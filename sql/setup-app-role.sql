@@ -29,6 +29,9 @@ DECLARE
     'crm_activities',
     'crm_tasks',
     'crm_mailboxes',
+    'crm_mailbox_sync_events',
+    'crm_portal_tokens',
+    'crm_bookings',
     'crm_bulk_jobs',
     'crm_audit_events',
     'crm_config_revisions'

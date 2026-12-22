@@ -1,0 +1,119 @@
+#!/usr/bin/env node
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PORTALS_DIR = path.join(ROOT, 'apps/portals');
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(typeof addr === 'object' && addr ? addr.port : 4322));
+    });
+    srv.on('error', reject);
+  });
+}
+
+async function waitForHealth(baseUrl, timeoutMs = 15000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const res = await fetch(`${baseUrl}/api/health`);
+      if (res.ok) return;
+    } catch {
+      // retry
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for ${baseUrl}/api/health`);
+}
+
+const port = await findFreePort();
+const baseUrl = `http://127.0.0.1:${port}`;
+const entry = path.join(PORTALS_DIR, 'dist/server/entry.mjs');
+
+const child = spawn(process.execPath, [entry], {
+  cwd: PORTALS_DIR,
+  stdio: ['ignore', 'pipe', 'pipe'],
+  env: { ...process.env, HOST: '127.0.0.1', PORT: String(port) },
+});
+
+let logs = '';
+child.stdout.on('data', (d) => { logs += d.toString(); });
+child.stderr.on('data', (d) => { logs += d.toString(); });
+
+try {
+  await waitForHealth(baseUrl);
+
+  const health = await fetch(`${baseUrl}/api/health`);
+  assert.equal(health.status, 200);
+  const hJson = await health.json();
+  assert.equal(hJson.ok, true);
+  assert.equal(hJson.service, 'archway-crm-portals');
+
+  const getRoutes = [
+    ['/', 'Public Buyer'],
+    ['/q/demo', 'Northstar Q1 Regional Wholesale Rollout'],
+    ['/apply/demo', 'Apply for B2B Wholesale'],
+    ['/book/demo', 'Book a 30-Minute B2B Discovery Call'],
+  ];
+
+  for (const [route, expected] of getRoutes) {
+    const res = await fetch(`${baseUrl}${route}`);
+    assert.equal(res.status, 200, `${route} returned ${res.status}`);
+    assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(res.headers.get('x-frame-options'), 'DENY');
+    const html = await res.text();
+    assert.ok(html.includes(expected), `${route} missing "${expected}"`);
+  }
+
+  // Test POST flows (Quote acceptance, Wholesale application, Discovery booking)
+  const quotePost = await fetch(`${baseUrl}/q/demo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      signer_name: 'Maya Chen',
+      signer_email: 'maya@northstarroasters.com',
+      po_number: 'PO-2026-991',
+    }),
+  });
+  assert.equal(quotePost.status, 200);
+  assert.ok((await quotePost.text()).includes('Quote Accepted'));
+
+  const applyPost = await fetch(`${baseUrl}/apply/demo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      first_name: 'Jordan',
+      email: 'jordan@blueridge.co',
+      company_name: 'Blue Ridge Goods',
+    }),
+  });
+  assert.equal(applyPost.status, 200);
+  assert.ok((await applyPost.text()).includes('Application Received'));
+
+  const bookPost = await fetch(`${baseUrl}/book/demo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      guest_name: 'Maya Chen',
+      guest_email: 'maya@northstarroasters.com',
+      slot_start_at: '2026-12-23T15:00:00.000Z',
+    }),
+  });
+  assert.equal(bookPost.status, 200);
+  assert.ok((await bookPost.text()).includes('Meeting Confirmed'));
+
+  console.log(`Astro Portals Smoke OK: 4 GET pages + 3 POST buyer flows + /api/health passed on ${baseUrl}.`);
+} catch (err) {
+  console.error('Astro Portals smoke failed:', err);
+  if (logs) console.error('Astro server output:\n', logs);
+  process.exitCode = 1;
+} finally {
+  child.kill('SIGTERM');
+}

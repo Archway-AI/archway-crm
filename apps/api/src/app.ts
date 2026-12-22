@@ -1,24 +1,42 @@
 import { Hono } from 'hono';
 import {
+  acceptPublicQuoteSchema,
   batchUpsertRequestSchema,
   cdpCohortSyncRequestSchema,
   compositeRequestSchema,
   createActivityRequestSchema,
   createBulkJobRequestSchema,
   createLinkRequestSchema,
+  createMailboxRequestSchema,
+  createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
   csvBulkRequestSchema,
+  estateCommerceOrderSyncSchema,
+  estateHelpdeskTicketSchema,
+  estateSubscriptionRenewalSchema,
+  inboundBccWebhookSchema,
   inboundLeadRouteRequestSchema,
   listEntryRequestSchema,
   mergeRecordsRequestSchema,
   nlFilterRequestSchema,
   parseCsvRecords,
   parseNaturalLanguageFilter,
+  publicBookingSubmitSchema,
+  publicLeadFormSubmitSchema,
+  sendMailboxEmailRequestSchema,
+  syncMailboxRequestSchema,
   updateTaskRequestSchema,
 } from '@archwayai/crm-contracts';
 import {
+  mintSignedPortalToken,
+  verifyConsoleJwt,
+  verifySignedPortalToken,
+  type CrmConsoleAuthConfig,
+} from '@archwayai/crm-contracts/server';
+import {
   CrmDomainError,
+  CrmPhase2Repository,
   type ActorContext,
   type CrmRepository,
 } from '@archwayai/crm-db';
@@ -32,7 +50,17 @@ import {
   type FilterNode,
   type SortSpec,
 } from '@archwayai/crm-kernel-wasm';
-import type { TransactionalMailTransport } from '@archwayai/crm-mail';
+import {
+  applyPrivacyTier,
+  buildSignedBccAddress,
+  enforceRepSendPolicy,
+  MailPolicyError,
+  verifySignedBccAddress,
+  type MailboxPrivacyTier,
+  type RepMailboxAdapter,
+  type RepMailboxProvider,
+  type TransactionalMailTransport,
+} from '@archwayai/crm-mail';
 import {
   executeGovernedQuoteSend,
   handleCrmMcpRequest,
@@ -47,11 +75,14 @@ export interface CrmApiConfig {
   mailFrom: string;
   replyToDomain: string;
   replySigningSecret: string;
+  portalSigningSecret?: string;
+  mailboxAdapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   ledger?: ActionLedgerPort;
   events?: EventEmitterPort;
   auth: {
     standaloneToken?: string;
     defaultOrgId?: string;
+    consoleAuth?: CrmConsoleAuthConfig;
     verifyToken?: (token: string, headers: Headers) => Promise<ActorContext | null>;
   };
 }
@@ -62,6 +93,8 @@ type ApiVariables = {
 
 export function createCrmApp(cfg: CrmApiConfig) {
   const app = new Hono<{ Variables: ApiVariables }>();
+  const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
+  const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   const mcpRuntime = {
     repo: cfg.repo,
@@ -72,13 +105,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     ledger: cfg.ledger,
   };
 
-  // Global error handler translating domain/kernel/Zod errors cleanly
+  // Global error handler translating domain/kernel/mail/Zod errors cleanly
   app.onError((err, c) => {
     if (err instanceof CrmDomainError) {
       return c.json(
         { ok: false, error: { code: err.code, message: err.message, details: err.details } },
         err.status as 400 | 403 | 404 | 409 | 422,
       );
+    }
+    if (err instanceof MailPolicyError) {
+      return c.json({ ok: false, error: { code: err.code, message: err.message } }, 403);
     }
     if (err instanceof KernelError) {
       return c.json({ ok: false, error: { code: err.code, message: err.message } }, 400);
@@ -92,14 +128,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
   });
 
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.1.0' }));
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.2.0' }));
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
   app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));
 
   // Fail-closed authentication middleware for all /v1/* mutations and reads
+  // Public signed-token routes (/v1/public/* and /v1/mail/inbound/bcc) verify HMAC signatures before any DB access.
   app.use('/v1/*', async (c, next) => {
-    if (c.req.path === '/v1/extensions/manifest' || c.req.path === '/v1/extensions/templates') return next();
+    if (
+      c.req.path === '/v1/extensions/manifest' ||
+      c.req.path === '/v1/extensions/templates' ||
+      c.req.path === '/v1/mail/inbound/bcc' ||
+      c.req.path.startsWith('/v1/public/')
+    ) {
+      return next();
+    }
 
     const authHeader = c.req.header('authorization') ?? '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -110,7 +154,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
     let actor: ActorContext | null = null;
     if (cfg.auth.verifyToken) {
       actor = await cfg.auth.verifyToken(token, c.req.raw.headers);
-    } else if (cfg.auth.standaloneToken && token === cfg.auth.standaloneToken) {
+    } else if (cfg.auth.consoleAuth) {
+      const verified = await verifyConsoleJwt(token, cfg.auth.consoleAuth);
+      if (verified.ok) {
+        actor = {
+          orgId: verified.orgId,
+          actorId: verified.subject,
+          actorKind: 'person',
+          sourceKind: 'api',
+          role: verified.crmRole,
+          teamIds: [],
+        };
+      }
+    }
+    if (!actor && cfg.auth.standaloneToken && token === cfg.auth.standaloneToken) {
       const orgId = c.req.header('x-archway-org-id') ?? cfg.auth.defaultOrgId ?? 'org_demo';
       const roleHeader = c.req.header('x-archway-role');
       const role: ActorContext['role'] =
@@ -508,6 +565,329 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = cdpCohortSyncRequestSchema.parse(await c.req.json());
     const result = await cfg.repo.syncCdpCohort(actor, parsed);
     return c.json({ ok: true, ...result });
+  });
+
+  // =========================================================================
+  // PHASE 2: LANE 1 REP MAILBOXES, PRIVACY-TIER SYNC, DAILY CAP & SIGNED BCC
+  // =========================================================================
+
+  app.get('/v1/mailboxes', async (c) => {
+    const actor = c.get('actor');
+    const mailboxes = await phase2.listMailboxes(actor);
+    return c.json({
+      ok: true,
+      mailboxes: mailboxes.map((m) => ({
+        ...m,
+        bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
+      })),
+    });
+  });
+
+  app.post('/v1/mailboxes', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot connect mailboxes');
+    const parsed = createMailboxRequestSchema.parse(await c.req.json());
+    const mailbox = await phase2.createMailbox(actor, parsed);
+    const bccAddress = buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
+    return c.json({ ok: true, mailbox, bcc_address: bccAddress }, 201);
+  });
+
+  app.post('/v1/mailboxes/:id/sync', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot sync mailboxes');
+    const mailboxId = c.req.param('id');
+    const mailbox = await phase2.getMailbox(actor, mailboxId);
+    const parsed = syncMailboxRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const provider = String(mailbox.provider) as RepMailboxProvider;
+
+    let rawMessages = (parsed.messages ?? []).map((m) => ({
+      externalMessageId: m.external_message_id,
+      threadId: m.thread_id ?? null,
+      direction: m.direction,
+      fromEmail: m.from_email,
+      toEmails: m.to_emails,
+      subject: m.subject,
+      bodyText: m.body_text ?? null,
+      occurredAt: m.occurred_at ?? new Date().toISOString(),
+    }));
+    let nextCursor = parsed.next_cursor;
+
+    if (rawMessages.length === 0 && cfg.mailboxAdapters?.[provider]) {
+      const adapterRes = await cfg.mailboxAdapters[provider]!.sync(
+        (mailbox.cursor_json as Record<string, unknown>) ?? {},
+        { accessToken: c.req.header('x-connect-access-token') ?? undefined },
+      );
+      rawMessages = adapterRes.messages.map((m) => ({
+        externalMessageId: m.externalMessageId,
+        threadId: m.threadId ?? null,
+        direction: m.direction,
+        fromEmail: m.fromEmail,
+        toEmails: m.toEmails,
+        subject: m.subject,
+        bodyText: m.bodyText ?? null,
+        occurredAt: m.occurredAt,
+      }));
+      nextCursor = adapterRes.nextCursor;
+    }
+
+    const redacted = rawMessages.map((m) => applyPrivacyTier(m, tier));
+    const result = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
+    return c.json({ ok: true, privacy_tier: tier, ...result });
+  });
+
+  app.post('/v1/mailboxes/:id/send', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send mail');
+    const mailboxId = c.req.param('id');
+    const parsed = sendMailboxEmailRequestSchema.parse(await c.req.json());
+    const state = await phase2.getRecipientConsentAndDailyCount(actor, mailboxId, parsed.to_email);
+    const mailbox = state.mailbox;
+
+    enforceRepSendPolicy({
+      dailySentCount: state.dailySentCount,
+      dailySendCap: Number(mailbox.daily_send_cap ?? 100),
+      recipientConsentState: state.recipientConsentState,
+      mailboxStatus: String(mailbox.status ?? 'active'),
+    });
+
+    const provider = String(mailbox.provider) as RepMailboxProvider;
+    const idempotencyKey = parsed.idempotency_key ?? `l1_${mailboxId.slice(0, 8)}_${Date.now()}`;
+    let externalMessageId = `l1_sandbox_${idempotencyKey}`;
+
+    if (provider === 'bcc') {
+      throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
+    }
+    if (cfg.mailboxAdapters?.[provider]) {
+      const sent = await cfg.mailboxAdapters[provider]!.send(
+        {
+          fromEmail: String(mailbox.email_address),
+          toEmail: parsed.to_email,
+          subject: parsed.subject,
+          text: parsed.text,
+          idempotencyKey,
+        },
+        { accessToken: c.req.header('x-connect-access-token') ?? undefined },
+      );
+      externalMessageId = sent.externalMessageId;
+    }
+
+    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const redacted = applyPrivacyTier(
+      {
+        externalMessageId,
+        direction: 'outbound',
+        fromEmail: String(mailbox.email_address),
+        toEmails: [parsed.to_email],
+        subject: parsed.subject,
+        bodyText: parsed.text,
+        occurredAt: new Date().toISOString(),
+      },
+      tier,
+    );
+    await phase2.ingestMailboxMessages(actor, mailboxId, [redacted]);
+    return c.json({
+      ok: true,
+      provider,
+      external_message_id: externalMessageId,
+      daily_sent_count: state.dailySentCount + 1,
+      daily_send_cap: Number(mailbox.daily_send_cap ?? 100),
+    });
+  });
+
+  // Zero-OAuth Cloudflare Email Routing Signed BCC webhook
+  app.post('/v1/mail/inbound/bcc', async (c) => {
+    const parsed = inboundBccWebhookSchema.parse(await c.req.json());
+    const verified = verifySignedBccAddress(parsed.bcc_address, cfg.replySigningSecret);
+    if (!verified.ok) {
+      return c.json({ ok: false, error: { code: 'INVALID_BCC_SIGNATURE', message: 'Invalid signed BCC address' } }, 401);
+    }
+    const actor: ActorContext = {
+      orgId: verified.orgId,
+      actorId: 'cloudflare-bcc-worker',
+      actorKind: 'sync',
+      sourceKind: 'sync',
+      role: 'admin',
+    };
+    const mailbox = await phase2.getMailbox(actor, verified.mailboxId);
+    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const isOutbound = parsed.from_email.toLowerCase().includes(String(mailbox.email_address).toLowerCase());
+    const redacted = applyPrivacyTier(
+      {
+        externalMessageId: parsed.external_message_id,
+        direction: isOutbound ? 'outbound' : 'inbound',
+        fromEmail: parsed.from_email,
+        toEmails: parsed.to_emails,
+        subject: parsed.subject,
+        bodyText: parsed.body_text ?? null,
+        occurredAt: parsed.occurred_at ?? new Date().toISOString(),
+      },
+      tier,
+    );
+    const out = await phase2.ingestMailboxMessages(actor, verified.mailboxId, [redacted]);
+    return c.json({ ok: true, org_id: verified.orgId, mailbox_id: verified.mailboxId, privacy_tier: tier, ...out });
+  });
+
+  // =========================================================================
+  // PHASE 2: SIGNED PUBLIC PORTALS (ASTRO QUOTE ROOM, LEAD FORM, BOOKINGS)
+  // =========================================================================
+
+  app.post('/v1/portals/tokens', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot mint portal links');
+    const parsed = createPortalTokenRequestSchema.parse(await c.req.json());
+    const minted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
+    const record = await phase2.createPortalToken(actor, {
+      kind: parsed.kind,
+      slug: parsed.slug,
+      target_object_slug: parsed.target_object_slug,
+      target_record_id: parsed.target_record_id,
+      tokenSha256: minted.tokenSha256,
+      expiresAt,
+      config: parsed.config,
+    });
+    const pathPrefix =
+      parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
+    return c.json({ ok: true, token: minted.rawToken, portal_path: `${pathPrefix}${minted.rawToken}`, portal: record }, 201);
+  });
+
+  app.get('/v1/public/quotes/:token', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    return c.json({ ok: true, ...room });
+  });
+
+  app.post('/v1/public/quotes/:token/accept', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const parsed = acceptPublicQuoteSchema.parse(await c.req.json());
+    const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
+
+    await cfg.mail.send({
+      to: [parsed.signer_email],
+      from: cfg.mailFrom,
+      subject: `Confirmation: Accepted ${String(out.quote.title)}`,
+      text: `Thank you ${parsed.signer_name}. Your acceptance of Quote v${out.quote.version_num} (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}) has been recorded.`,
+      category: 'quote_proposal',
+      idempotencyKey: `quote_accept_${String(out.quote.id)}`,
+    });
+
+    await events.emit(verified.orgId, 'crm_deal_won', {
+      deal_id: out.dealId,
+      amount_cents: Number(out.quote.total_cents),
+      currency: String(out.quote.currency),
+      occurred_at: new Date().toISOString(),
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/public/forms/:token/submit', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
+    const parsed = publicLeadFormSubmitSchema.parse(await c.req.json());
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const routeCtx: ActorContext = {
+      orgId: verified.orgId,
+      actorId: String(portal.created_by ?? 'public-portal'),
+      actorKind: 'flow',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+    const routed = await cfg.repo.routeInboundLead(routeCtx, {
+      email: parsed.email,
+      first_name: parsed.first_name,
+      last_name: parsed.last_name,
+      company_name: parsed.company_name,
+      domain: parsed.domain,
+      industry: parsed.industry,
+      arr_cents: parsed.estimated_annual_cents,
+      source: `portal_form:${String(portal.slug ?? 'wholesale')}`,
+      create_deal: true,
+      deal_amount_cents: parsed.estimated_annual_cents ?? 0,
+      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' ? portalCfg.pipeline_slug : undefined,
+      round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
+    });
+
+    await cfg.mail.send({
+      to: [parsed.email],
+      from: cfg.mailFrom,
+      subject: `We received your inquiry for ${parsed.company_name}`,
+      text: `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.`,
+      category: 'form_auto_reply',
+      idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+    });
+
+    return c.json({ ok: true, assigned_owner_id: routed.assignedOwnerId, routing_reason: routed.routingReason, deal_id: routed.deal?.id ?? null }, 201);
+  });
+
+  app.get('/v1/public/bookings/:token', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'booking_link');
+    return c.json({
+      ok: true,
+      portal: {
+        id: portal.id,
+        slug: portal.slug,
+        config: portal.config_json,
+        expires_at: portal.expires_at,
+      },
+    });
+  });
+
+  app.post('/v1/public/bookings/:token', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const parsed = publicBookingSubmitSchema.parse(await c.req.json());
+    const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed);
+
+    await cfg.mail.send({
+      to: [parsed.guest_email],
+      from: cfg.mailFrom,
+      subject: `Meeting Confirmed (${parsed.duration_minutes} min)`,
+      text: `Hi ${parsed.guest_name}, your meeting is confirmed for ${parsed.slot_start_at} (${parsed.timezone}).`,
+      category: 'booking_confirmation',
+      idempotencyKey: `booking_${String(out.booking.id)}`,
+    });
+
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  // =========================================================================
+  // PHASE 2: DEEP ARCHWAY ESTATE MESH & SEMANTIC LAYER REVENUE ANALYTICS
+  // =========================================================================
+
+  app.post('/v1/estate/commerce/order', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot sync estate events');
+    const parsed = estateCommerceOrderSyncSchema.parse(await c.req.json());
+    const out = await phase2.syncCommerceOrder(actor, parsed);
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.post('/v1/estate/subscriptions/renewal', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot sync estate events');
+    const parsed = estateSubscriptionRenewalSchema.parse(await c.req.json());
+    const out = await phase2.syncSubscriptionRenewal(actor, parsed);
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.post('/v1/estate/helpdesk/ticket', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot sync estate events');
+    const parsed = estateHelpdeskTicketSchema.parse(await c.req.json());
+    const out = await phase2.syncHelpdeskTicket(actor, parsed);
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/analytics/revenue', async (c) => {
+    const actor = c.get('actor');
+    const analytics = await phase2.getRevenueAnalytics(actor);
+    return c.json({ ok: true, ...analytics });
   });
 
   // =========================================================================

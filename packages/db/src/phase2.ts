@@ -1,0 +1,848 @@
+import type { Pool } from 'pg';
+import { initKernel } from '@archwayai/crm-kernel-wasm';
+import { withOrgTx } from './pool.js';
+import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
+
+function normalizeEmail(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const s = raw.trim().toLowerCase();
+  const at = s.indexOf('@');
+  return at > 0 && s.slice(at + 1).includes('.') ? s : null;
+}
+
+function normalizeDomain(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  let s = raw.trim().toLowerCase().replace(/^https?:\/\//, '');
+  s = (s.split(/[/?#]/)[0] ?? '').split(':')[0] ?? '';
+  s = s.replace(/^www\./, '').replace(/^\.+|\.+$/g, '');
+  return s.length >= 3 && s.includes('.') ? s : null;
+}
+
+export interface RedactedSyncMessageInput {
+  externalMessageId: string;
+  direction: 'inbound' | 'outbound';
+  fromEmail: string;
+  toEmails: string[];
+  summary: string;
+  bodyText: string | null;
+  visibilityLevel: 'metadata_only' | 'subject_and_metadata' | 'full_content';
+  occurredAt: string;
+}
+
+export class CrmPhase2Repository {
+  constructor(
+    private readonly pool: Pool,
+    private readonly core: CrmRepository,
+  ) {}
+
+  // =========================================================================
+  // LANE 1: REP MAILBOXES, PRIVACY-TIER SYNC & DAILY-CAP OUTBOUND
+  // =========================================================================
+
+  async listMailboxes(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT m.*,
+                (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
+                 WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
+                   AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
+         FROM public.crm_mailboxes m
+         ORDER BY m.created_at DESC`,
+      );
+      return res.rows;
+    });
+  }
+
+  async getMailbox(ctx: ActorContext, mailboxId: string): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT m.*,
+                (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
+                 WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
+                   AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
+         FROM public.crm_mailboxes m
+         WHERE m.id = $1`,
+        [mailboxId],
+      );
+      const row = res.rows[0];
+      if (!row) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
+      return row;
+    });
+  }
+
+  async createMailbox(
+    ctx: ActorContext,
+    input: {
+      email_address: string;
+      provider: 'gmail' | 'm365' | 'imap_smtp' | 'bcc';
+      connect_binding_ref?: string;
+      privacy_tier?: 'metadata_only' | 'subject_and_metadata' | 'full_content';
+      daily_send_cap?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    const emailNorm = normalizeEmail(input.email_address);
+    if (!emailNorm) throw new CrmDomainError(422, 'INVALID_EMAIL', 'Invalid mailbox email address');
+    if (input.provider !== 'bcc' && !input.connect_binding_ref) {
+      throw new CrmDomainError(
+        422,
+        'MISSING_CONNECT_BINDING_REF',
+        `Provider '${input.provider}' requires a connect_binding_ref (e.g. connect:google-workspace/rep-alice); raw tokens are never stored in CRM`,
+      );
+    }
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_mailboxes
+          (org_id, owner_id, email_address, provider, connect_binding_ref, privacy_tier, daily_send_cap)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (org_id, email_address) DO UPDATE SET
+           provider = EXCLUDED.provider,
+           connect_binding_ref = EXCLUDED.connect_binding_ref,
+           privacy_tier = EXCLUDED.privacy_tier,
+           daily_send_cap = EXCLUDED.daily_send_cap,
+           status = 'active',
+           updated_at = now()
+         RETURNING *`,
+        [
+          ctx.orgId,
+          ctx.actorId,
+          emailNorm,
+          input.provider,
+          input.connect_binding_ref ?? null,
+          input.privacy_tier ?? 'metadata_only',
+          input.daily_send_cap ?? 100,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async ingestMailboxMessages(
+    ctx: ActorContext,
+    mailboxId: string,
+    messages: RedactedSyncMessageInput[],
+    nextCursor?: Record<string, unknown>,
+  ): Promise<{ syncedCount: number; deduplicatedCount: number; updatedPeopleIds: string[] }> {
+    const kernel = await initKernel();
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const mbRes = await client.query<Record<string, unknown>>(
+        `SELECT id, email_address, privacy_tier, cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+        [mailboxId],
+      );
+      const mailbox = mbRes.rows[0];
+      if (!mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
+      const mailboxEmail = String(mailbox.email_address).toLowerCase();
+
+      let syncedCount = 0;
+      let deduplicatedCount = 0;
+      const touchedPeople = new Set<string>();
+
+      for (const m of messages) {
+        const counterparty =
+          m.direction === 'inbound'
+            ? m.fromEmail.toLowerCase()
+            : (m.toEmails.find((e) => e.toLowerCase() !== mailboxEmail) ?? m.toEmails[0] ?? '').toLowerCase();
+        if (!counterparty) continue;
+
+        const existingEvent = await client.query<{ id: string }>(
+          `SELECT id FROM public.crm_mailbox_sync_events WHERE mailbox_id = $1 AND external_message_id = $2`,
+          [mailboxId, m.externalMessageId],
+        );
+        if (existingEvent.rows[0]) {
+          deduplicatedCount += 1;
+          continue;
+        }
+
+        // Match counterparty person & company
+        const pRes = await client.query<{ id: string; company_id: string | null }>(
+          `SELECT id, company_id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+          [counterparty],
+        );
+        let personId = pRes.rows[0]?.id ?? null;
+        let companyId = pRes.rows[0]?.company_id ?? null;
+
+        if (!companyId) {
+          const dom = counterparty.split('@')[1];
+          if (dom) {
+            const cRes = await client.query<{ id: string }>(
+              `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
+              [dom],
+            );
+            companyId = cRes.rows[0]?.id ?? null;
+          }
+        }
+
+        let activityId: string | null = null;
+        if (personId) {
+          const act = await client.query<{ id: string }>(
+            `INSERT INTO public.crm_activities
+              (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
+             VALUES ($1, 'person', $2, 'email', $3, $4, $5, 'sync', $6, $7::timestamptz)
+             RETURNING id`,
+            [ctx.orgId, personId, m.summary, m.bodyText, m.visibilityLevel, mailboxEmail, m.occurredAt],
+          );
+          activityId = act.rows[0]!.id;
+          touchedPeople.add(personId);
+        } else if (companyId) {
+          const act = await client.query<{ id: string }>(
+            `INSERT INTO public.crm_activities
+              (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
+             VALUES ($1, 'company', $2, 'email', $3, $4, $5, 'sync', $6, $7::timestamptz)
+             RETURNING id`,
+            [ctx.orgId, companyId, m.summary, m.bodyText, m.visibilityLevel, mailboxEmail, m.occurredAt],
+          );
+          activityId = act.rows[0]!.id;
+        }
+
+        await client.query(
+          `INSERT INTO public.crm_mailbox_sync_events
+            (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)`,
+          [
+            ctx.orgId,
+            mailboxId,
+            m.externalMessageId,
+            m.direction,
+            counterparty,
+            personId,
+            companyId,
+            activityId,
+            m.visibilityLevel,
+            m.occurredAt,
+          ],
+        );
+        syncedCount += 1;
+      }
+
+      // Refresh Warmest Intro relationship score via crm-kernel for touched people
+      const nowMs = Date.now();
+      for (const pid of touchedPeople) {
+        const acts = await client.query<{ kind: string; occurred_at: string }>(
+          `SELECT kind, occurred_at FROM public.crm_activities
+           WHERE object_slug = 'person' AND record_id = $1 AND kind IN ('email', 'meeting', 'call')
+           ORDER BY occurred_at DESC LIMIT 50`,
+          [pid],
+        );
+        const events = acts.rows.map((a) => ({
+          kind: a.kind === 'meeting' ? 'meeting_1on1' : 'email_reply',
+          days_ago: Math.max(0, Math.floor((nowMs - new Date(a.occurred_at).getTime()) / 86_400_000)),
+        }));
+        const rel = kernel.scoreRelationship(events);
+        await client.query(
+          `UPDATE public.crm_people SET relationship_score = $2, last_contacted_at = now(), updated_at = now() WHERE id = $1`,
+          [pid, rel.score],
+        );
+      }
+
+      if (nextCursor) {
+        await client.query(
+          `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb, updated_at = now() WHERE id = $1`,
+          [mailboxId, JSON.stringify(nextCursor)],
+        );
+      }
+
+      return { syncedCount, deduplicatedCount, updatedPeopleIds: [...touchedPeople] };
+    });
+  }
+
+  async getRecipientConsentAndDailyCount(
+    ctx: ActorContext,
+    mailboxId: string,
+    toEmail: string,
+  ): Promise<{
+    mailbox: Record<string, unknown>;
+    dailySentCount: number;
+    personId: string | null;
+    recipientConsentState: string | null;
+  }> {
+    const emailNorm = normalizeEmail(toEmail);
+    if (!emailNorm) throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid recipient email '${toEmail}'`);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const mbRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_mailboxes WHERE id = $1`,
+        [mailboxId],
+      );
+      const mailbox = mbRes.rows[0];
+      if (!mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
+
+      const cntRes = await client.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM public.crm_mailbox_sync_events
+         WHERE mailbox_id = $1 AND direction = 'outbound' AND occurred_at >= date_trunc('day', now())`,
+        [mailboxId],
+      );
+      const pRes = await client.query<{ id: string; consent_state: string }>(
+        `SELECT id, consent_state FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        [emailNorm],
+      );
+      return {
+        mailbox,
+        dailySentCount: cntRes.rows[0]?.cnt ?? 0,
+        personId: pRes.rows[0]?.id ?? null,
+        recipientConsentState: pRes.rows[0]?.consent_state ?? null,
+      };
+    });
+  }
+
+  // =========================================================================
+  // PUBLIC ASTRO PORTALS (SIGNED TOKENS, QUOTE ROOM, LEAD FORM, BOOKING)
+  // =========================================================================
+
+  async createPortalToken(
+    ctx: ActorContext,
+    input: {
+      kind: 'quote_room' | 'lead_form' | 'booking_link';
+      slug?: string;
+      target_object_slug?: string;
+      target_record_id?: string;
+      tokenSha256: string;
+      expiresAt: string;
+      config?: Record<string, unknown>;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_portal_tokens
+          (org_id, kind, slug, target_object_slug, target_record_id, token_sha256, config_json, expires_at, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::timestamptz, $9)
+         RETURNING id, org_id, kind, slug, target_object_slug, target_record_id, config_json, expires_at, created_at`,
+        [
+          ctx.orgId,
+          input.kind,
+          input.slug ?? null,
+          input.target_object_slug ?? null,
+          input.target_record_id ?? null,
+          input.tokenSha256,
+          JSON.stringify(input.config ?? {}),
+          input.expiresAt,
+          ctx.actorId,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async resolvePortalToken(
+    orgId: string,
+    tokenSha256: string,
+    expectedKind: 'quote_room' | 'lead_form' | 'booking_link',
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_portal_tokens
+         SET access_count = access_count + 1, last_accessed_at = now()
+         WHERE token_sha256 = $1
+           AND kind = $2
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())
+         RETURNING *`,
+        [tokenSha256, expectedKind],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new CrmDomainError(404, 'PORTAL_TOKEN_INVALID', 'Portal link is invalid, expired, or revoked');
+      }
+      return row;
+    });
+  }
+
+  async getPublicQuoteRoom(orgId: string, tokenSha256: string): Promise<{
+    portal: Record<string, unknown>;
+    quote: Record<string, unknown>;
+    line_items: Array<Record<string, unknown>>;
+    deal: Record<string, unknown>;
+    company: Record<string, unknown> | null;
+  }> {
+    const portal = await this.resolvePortalToken(orgId, tokenSha256, 'quote_room');
+    const quoteId = String(portal.target_record_id ?? '');
+    if (!quoteId) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Portal token is not linked to a quote');
+
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const qRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_quotes WHERE id = $1`,
+        [quoteId],
+      );
+      const quote = qRes.rows[0];
+      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+
+      const liRes = await client.query<Record<string, unknown>>(
+        `SELECT id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval
+         FROM public.crm_quote_line_items WHERE quote_id = $1 ORDER BY created_at ASC`,
+        [quoteId],
+      );
+      const dRes = await client.query<Record<string, unknown>>(
+        `SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, company_id
+         FROM public.crm_deals WHERE id = $1`,
+        [quote.deal_id],
+      );
+      const deal = dRes.rows[0]!;
+      let company: Record<string, unknown> | null = null;
+      if (deal.company_id) {
+        const cRes = await client.query<Record<string, unknown>>(
+          `SELECT id, name, domain_norm, industry FROM public.crm_companies WHERE id = $1`,
+          [deal.company_id],
+        );
+        company = cRes.rows[0] ?? null;
+      }
+
+      return {
+        portal: { id: portal.id, expires_at: portal.expires_at, config: portal.config_json },
+        quote: { ...quote, total_cents: Number(quote.total_cents) },
+        line_items: liRes.rows.map((li) => ({
+          ...li,
+          unit_price_cents: Number(li.unit_price_cents),
+          line_total_cents: Number(li.line_total_cents),
+        })),
+        deal: { ...deal, amount_cents: Number(deal.amount_cents) },
+        company,
+      };
+    });
+  }
+
+  async acceptPublicQuote(
+    orgId: string,
+    tokenSha256: string,
+    input: { signer_name: string; signer_email: string; signer_title?: string; po_number?: string; mark_deal_won?: boolean },
+  ): Promise<{ quote: Record<string, unknown>; dealId: string }> {
+    const portal = await this.resolvePortalToken(orgId, tokenSha256, 'quote_room');
+    const quoteId = String(portal.target_record_id ?? '');
+
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const qRes = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes
+         SET status = 'accepted', signed_at = now(), updated_at = now()
+         WHERE id = $1 AND status IN ('draft', 'pending_approval', 'sent', 'accepted')
+         RETURNING *`,
+        [quoteId],
+      );
+      const quote = qRes.rows[0];
+      if (!quote) throw new CrmDomainError(409, 'QUOTE_NOT_ACCEPTABLE', 'Quote cannot be accepted in its current state');
+
+      const dealId = String(quote.deal_id);
+      if (input.mark_deal_won !== false) {
+        await client.query(
+          `UPDATE public.crm_deals
+           SET status = 'won', stage_slug = 'closed_won', amount_cents = $2, updated_at = now()
+           WHERE id = $1`,
+          [dealId, Number(quote.total_cents)],
+        );
+      }
+
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id)
+         VALUES ($1, 'deal', $2, 'deal_won', $3, $4, 'person', $5)`,
+        [
+          orgId,
+          dealId,
+          `Quote v${quote.version_num} accepted & e-signed by ${input.signer_name} (${input.signer_email})`,
+          input.po_number ? `PO Number: ${input.po_number}` : null,
+          input.signer_email.toLowerCase(),
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+         VALUES ($1, 'quote', $2, 'quote.accepted', 'ui', 'person', $3, $4::jsonb)`,
+        [
+          orgId,
+          quoteId,
+          input.signer_email.toLowerCase(),
+          JSON.stringify({
+            status: { before: 'sent', after: 'accepted' },
+            signer_name: input.signer_name,
+            signer_title: input.signer_title ?? null,
+            po_number: input.po_number ?? null,
+          }),
+        ],
+      );
+
+      return { quote: { ...quote, total_cents: Number(quote.total_cents) }, dealId };
+    });
+  }
+
+  async createPublicBooking(
+    orgId: string,
+    tokenSha256: string,
+    input: {
+      guest_name: string;
+      guest_email: string;
+      company_name?: string;
+      slot_start_at: string;
+      duration_minutes?: number;
+      timezone?: string;
+      notes?: string;
+    },
+  ): Promise<{ booking: Record<string, unknown>; personId: string; companyId: string | null }> {
+    const portal = await this.resolvePortalToken(orgId, tokenSha256, 'booking_link');
+    const cfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const hostOwnerId = String(cfg.host_owner_id ?? portal.created_by ?? 'operator');
+    const durationMin = input.duration_minutes ?? 30;
+    const startDate = new Date(input.slot_start_at);
+    const endDate = new Date(startDate.getTime() + durationMin * 60_000);
+
+    const ctx: ActorContext = {
+      orgId,
+      actorId: hostOwnerId,
+      actorKind: 'flow',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    const nameParts = input.guest_name.trim().split(/\s+/);
+    const routed = await this.core.routeInboundLead(ctx, {
+      email: input.guest_email,
+      first_name: nameParts[0] ?? input.guest_name,
+      last_name: nameParts.slice(1).join(' ') || undefined,
+      company_name: input.company_name,
+      source: `booking:${String(portal.slug ?? 'public')}`,
+      create_deal: false,
+      round_robin_pool: [hostOwnerId],
+    });
+
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const bRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_bookings
+          (org_id, portal_token_id, host_owner_id, guest_email_norm, guest_name, company_name, person_id, company_id, slot_start_at, slot_end_at, timezone, notes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::timestamptz, $10::timestamptz, $11, $12)
+         RETURNING *`,
+        [
+          orgId,
+          portal.id,
+          routed.assignedOwnerId,
+          input.guest_email.trim().toLowerCase(),
+          input.guest_name,
+          input.company_name ?? null,
+          routed.person.id,
+          routed.company.id,
+          startDate.toISOString(),
+          endDate.toISOString(),
+          input.timezone ?? 'UTC',
+          input.notes ?? null,
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id, occurred_at)
+         VALUES ($1, 'person', $2, 'meeting', $3, $4, 'person', $5, $6::timestamptz)`,
+        [
+          orgId,
+          routed.person.id,
+          `Booked ${durationMin}m meeting with ${routed.assignedOwnerId} (${input.timezone ?? 'UTC'})`,
+          input.notes ?? null,
+          input.guest_email.trim().toLowerCase(),
+          startDate.toISOString(),
+        ],
+      );
+
+      return {
+        booking: bRes.rows[0]!,
+        personId: String(routed.person.id),
+        companyId: String(routed.company.id),
+      };
+    });
+  }
+
+  // =========================================================================
+  // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
+  // =========================================================================
+
+  async syncCommerceOrder(
+    ctx: ActorContext,
+    input: {
+      commerce_company_id: string;
+      company_name: string;
+      company_domain?: string;
+      order_id: string;
+      order_number?: string;
+      total_cents: number;
+      currency: string;
+      buyer_email?: string;
+      occurred_at?: string;
+    },
+  ): Promise<{ company: Record<string, unknown>; activity: Record<string, unknown> }> {
+    const syncCtx: ActorContext = { ...ctx, actorKind: 'sync', sourceKind: 'sync' };
+    const dom = normalizeDomain(input.company_domain ?? (input.buyer_email ? input.buyer_email.split('@')[1] : undefined));
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      let companyRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_companies WHERE commerce_company_id = $1 AND archived_at IS NULL LIMIT 1`,
+        [input.commerce_company_id],
+      );
+      if (!companyRes.rows[0] && dom) {
+        companyRes = await client.query<Record<string, unknown>>(
+          `SELECT * FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
+          [dom],
+        );
+      }
+
+      let company: Record<string, unknown>;
+      if (companyRes.rows[0]) {
+        const existing = companyRes.rows[0]!;
+        const nextArr = Number(existing.arr_cents ?? 0) + input.total_cents;
+        const upd = await client.query<Record<string, unknown>>(
+          `UPDATE public.crm_companies
+           SET commerce_company_id = $2, arr_cents = $3, lifecycle_stage = 'customer', updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [existing.id, input.commerce_company_id, nextArr],
+        );
+        company = upd.rows[0]!;
+      } else {
+        const ins = await client.query<Record<string, unknown>>(
+          `INSERT INTO public.crm_companies
+            (org_id, name, domain_norm, arr_cents, currency, owner_id, lifecycle_stage, commerce_company_id)
+           VALUES ($1, $2, $3, $4, $5, $6, 'customer', $7)
+           RETURNING *`,
+          [ctx.orgId, input.company_name, dom, input.total_cents, input.currency, ctx.actorId, input.commerce_company_id],
+        );
+        company = ins.rows[0]!;
+      }
+
+      const actRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, occurred_at)
+         VALUES ($1, 'company', $2, 'commerce_order', $3, 'sync', 'archway-commerce', COALESCE($4::timestamptz, now()))
+         RETURNING *`,
+        [
+          ctx.orgId,
+          company.id,
+          `B2B Order ${input.order_number ?? input.order_id} paid (${input.currency} ${(input.total_cents / 100).toFixed(2)})`,
+          input.occurred_at ?? null,
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+         VALUES ($1, 'company', $2, 'estate.commerce_order_synced', $3, $4, $5, $6::jsonb)`,
+        [
+          ctx.orgId,
+          company.id,
+          syncCtx.sourceKind,
+          syncCtx.actorKind,
+          'archway-commerce',
+          JSON.stringify({ order_id: input.order_id, total_cents: input.total_cents }),
+        ],
+      );
+
+      return { company: { ...company, arr_cents: Number(company.arr_cents ?? 0) }, activity: actRes.rows[0]! };
+    });
+  }
+
+  async syncSubscriptionRenewal(
+    ctx: ActorContext,
+    input: {
+      subscription_contract_id: string;
+      company_domain: string;
+      company_name: string;
+      event_kind: 'renewal_upcoming' | 'billing_attempt_failed' | 'cancelled';
+      annual_value_cents: number;
+      currency: string;
+      renewal_date?: string;
+      pipeline_slug?: string;
+    },
+  ): Promise<{ company: Record<string, unknown>; deal: Record<string, unknown>; task: Record<string, unknown> | null }> {
+    const dom = normalizeDomain(input.company_domain);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const cRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_companies (org_id, name, domain_norm, arr_cents, currency, owner_id, lifecycle_stage)
+         VALUES ($1, $2, $3, $4, $5, $6, 'customer')
+         ON CONFLICT (org_id, domain_norm) WHERE domain_norm IS NOT NULL AND archived_at IS NULL
+         DO UPDATE SET arr_cents = GREATEST(COALESCE(public.crm_companies.arr_cents, 0), EXCLUDED.arr_cents), updated_at = now()
+         RETURNING *`,
+        [ctx.orgId, input.company_name, dom, input.annual_value_cents, input.currency, ctx.actorId],
+      );
+      const company = cRes.rows[0]!;
+
+      const existingDeal = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_deals WHERE subscription_contract_id = $1 AND archived_at IS NULL LIMIT 1`,
+        [input.subscription_contract_id],
+      );
+
+      let deal: Record<string, unknown>;
+      if (existingDeal.rows[0]) {
+        const upd = await client.query<Record<string, unknown>>(
+          `UPDATE public.crm_deals
+           SET amount_cents = $2, close_date = COALESCE($3::date, close_date), updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [existingDeal.rows[0].id, input.annual_value_cents, input.renewal_date ?? null],
+        );
+        deal = upd.rows[0]!;
+      } else {
+        const ins = await client.query<Record<string, unknown>>(
+          `INSERT INTO public.crm_deals
+            (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, owner_id, subscription_contract_id)
+           VALUES ($1, $2, $3, 'proposal', 'open', $4, $5, 7500, $6::date, $7, $8, $9)
+           RETURNING *`,
+          [
+            ctx.orgId,
+            `${input.company_name} — Subscription Renewal (${input.subscription_contract_id})`,
+            input.pipeline_slug ?? 'wholesale',
+            input.annual_value_cents,
+            input.currency,
+            input.renewal_date ?? null,
+            company.id,
+            company.owner_id ?? ctx.actorId,
+            input.subscription_contract_id,
+          ],
+        );
+        deal = ins.rows[0]!;
+      }
+
+      let task: Record<string, unknown> | null = null;
+      if (input.event_kind === 'billing_attempt_failed' || input.event_kind === 'cancelled') {
+        const tRes = await client.query<Record<string, unknown>>(
+          `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+           VALUES ($1, 'deal', $2, $3, 'urgent', $4, now() + interval '4 hours')
+           RETURNING *`,
+          [
+            ctx.orgId,
+            deal.id,
+            `Renewal Risk (${input.event_kind}): contact ${input.company_name} regarding ${input.subscription_contract_id}`,
+            deal.owner_id ?? ctx.actorId,
+          ],
+        );
+        task = tRes.rows[0]!;
+      }
+
+      return {
+        company: { ...company, arr_cents: Number(company.arr_cents ?? 0) },
+        deal: { ...deal, amount_cents: Number(deal.amount_cents ?? 0) },
+        task,
+      };
+    });
+  }
+
+  async syncHelpdeskTicket(
+    ctx: ActorContext,
+    input: {
+      ticket_id: string;
+      helpdesk_contact_id?: string;
+      contact_email: string;
+      subject: string;
+      priority: 'low' | 'normal' | 'high' | 'urgent';
+      status: 'open' | 'escalated' | 'resolved';
+    },
+  ): Promise<{ personId: string | null; companyId: string | null; loggedActivities: number }> {
+    const emailNorm = normalizeEmail(input.contact_email);
+    if (!emailNorm) throw new CrmDomainError(422, 'INVALID_EMAIL', 'Invalid contact_email');
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const pRes = await client.query<{ id: string; company_id: string | null }>(
+        `SELECT id, company_id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        [emailNorm],
+      );
+      const person = pRes.rows[0] ?? null;
+      let loggedActivities = 0;
+      const summary = `Helpdesk [${input.priority.toUpperCase()} · ${input.status}] #${input.ticket_id}: ${input.subject}`;
+
+      if (person) {
+        if (input.helpdesk_contact_id) {
+          await client.query(
+            `UPDATE public.crm_people SET helpdesk_contact_id = $2, updated_at = now() WHERE id = $1`,
+            [person.id, input.helpdesk_contact_id],
+          );
+        }
+        await client.query(
+          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
+           VALUES ($1, 'person', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk')`,
+          [ctx.orgId, person.id, summary],
+        );
+        loggedActivities += 1;
+
+        if (person.company_id) {
+          await client.query(
+            `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
+             VALUES ($1, 'company', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk')`,
+            [ctx.orgId, person.company_id, summary],
+          );
+          loggedActivities += 1;
+        }
+      }
+
+      return { personId: person?.id ?? null, companyId: person?.company_id ?? null, loggedActivities };
+    });
+  }
+
+  // =========================================================================
+  // SEMANTIC LAYER V3 LIVE REVENUE ANALYTICS ROLLUP (POSTGRES 18 / DUCKDB)
+  // =========================================================================
+
+  async getRevenueAnalytics(ctx: ActorContext): Promise<{
+    group: 'crm_revenue';
+    grain: { temporal: 'daily'; entity: 'merchant' };
+    basis: 'business';
+    generatedAt: string;
+    measures: {
+      open_pipeline_cents: number;
+      weighted_pipeline_cents: number;
+      closed_won_revenue_cents: number;
+      deals_created: number;
+      deals_won: number;
+      deals_lost: number;
+      win_rate_bps: number;
+      quotes_issued: number;
+      quotes_accepted: number;
+      quote_acceptance_rate_bps: number;
+      bookings_confirmed: number;
+    };
+  }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const deals = await client.query<{
+        open_pipeline_cents: string;
+        weighted_pipeline_cents: string;
+        closed_won_revenue_cents: string;
+        deals_created: string;
+        deals_won: string;
+        deals_lost: string;
+      }>(
+        `SELECT
+           COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text AS open_pipeline_cents,
+           COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text AS weighted_pipeline_cents,
+           COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text AS closed_won_revenue_cents,
+           COUNT(*)::text AS deals_created,
+           COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
+           COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
+         FROM public.crm_deals
+         WHERE archived_at IS NULL`,
+      );
+      const quotes = await client.query<{ issued: string; accepted: string }>(
+        `SELECT
+           COUNT(*) FILTER (WHERE status IN ('sent', 'accepted', 'expired'))::text AS issued,
+           COUNT(*) FILTER (WHERE status = 'accepted')::text AS accepted
+         FROM public.crm_quotes`,
+      );
+      const bookings = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt FROM public.crm_bookings WHERE status = 'confirmed'`,
+      );
+
+      const d = deals.rows[0]!;
+      const q = quotes.rows[0]!;
+      const won = Number(d.deals_won);
+      const lost = Number(d.deals_lost);
+      const closed = won + lost;
+      const issued = Number(q.issued);
+      const accepted = Number(q.accepted);
+
+      return {
+        group: 'crm_revenue',
+        grain: { temporal: 'daily', entity: 'merchant' },
+        basis: 'business',
+        generatedAt: new Date().toISOString(),
+        measures: {
+          open_pipeline_cents: Number(d.open_pipeline_cents),
+          weighted_pipeline_cents: Number(d.weighted_pipeline_cents),
+          closed_won_revenue_cents: Number(d.closed_won_revenue_cents),
+          deals_created: Number(d.deals_created),
+          deals_won: won,
+          deals_lost: lost,
+          win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : 0,
+          quotes_issued: issued,
+          quotes_accepted: accepted,
+          quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : 0,
+          bookings_confirmed: Number(bookings.rows[0]?.cnt ?? 0),
+        },
+      };
+    });
+  }
+}

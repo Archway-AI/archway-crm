@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -8,6 +9,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const HARD_DISALLOWED_LICENSE = /\b(AGPL|GPL-[23]|SSPL|SUL|BSL-1\.1|ELv2|Commons-Clause)\b/i;
 const LGPL_LICENSE = /\bLGPL-[23]\b/i;
 const PERMISSIVE_LICENSE = /\b(MIT|Apache-2\.0|BSD-|ISC|0BSD|Unlicense|Zlib|Unicode-3\.0|MPL-2\.0|CDLA-Permissive|BSL-1\.0|CC0-1\.0|CC-BY-4\.0|BlueOak-1\.0\.0|Python-2\.0|WTFPL|Public Domain|OpenSSL|PostgreSQL|LLVM-exception)\b/i;
+const VERIFIED_MIT_LICENSE_FILE_SHA256 = new Map([
+  ['zod-to-ts@1.2.0', '901eb546213d344758178277346c83df776b3566895c507a82ee36447c6662ba'],
+]);
 
 export function checkNoEnterpriseDirs(root = ROOT) {
   const errors = [];
@@ -113,9 +117,16 @@ export function checkNpmLicenses(root = ROOT) {
         if (!data.name || !data.version) continue;
         const key = `${data.name}@${data.version}`;
         if (seen.has(key)) continue;
-        const rawLic = typeof data.license === 'string'
+        let rawLic = typeof data.license === 'string'
           ? data.license
           : (data.license && data.license.type) || (Array.isArray(data.licenses) ? data.licenses.map(l => l.type || l).join(' OR ') : '');
+        if (!rawLic && VERIFIED_MIT_LICENSE_FILE_SHA256.has(key)) {
+          const licPath = path.join(dir, 'LICENSE');
+          if (existsSync(licPath)) {
+            const sha = createHash('sha256').update(readFileSync(licPath)).digest('hex');
+            if (sha === VERIFIED_MIT_LICENSE_FILE_SHA256.get(key)) rawLic = 'MIT';
+          }
+        }
         seen.set(key, rawLic);
       }
     }

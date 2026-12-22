@@ -1,0 +1,103 @@
+---
+import PortalLayout from '../../layouts/PortalLayout.astro';
+import { getCrmApiUrl } from '../../lib/portal-client';
+
+const token = Astro.params.token ?? '';
+let booked: { slot: string; guestEmail: string } | null = null;
+let errorMsg: string | null = null;
+
+if (Astro.request.method === 'POST') {
+  const form = await Astro.request.formData();
+  const payload = {
+    guest_name: String(form.get('guest_name') ?? '').trim(),
+    guest_email: String(form.get('guest_email') ?? '').trim(),
+    company_name: String(form.get('company_name') ?? '').trim() || undefined,
+    slot_start_at: String(form.get('slot_start_at') ?? '').trim(),
+    duration_minutes: 30,
+    timezone: String(form.get('timezone') ?? 'America/Chicago'),
+    notes: String(form.get('notes') ?? '').trim() || undefined,
+  };
+
+  const apiUrl = getCrmApiUrl();
+  if (apiUrl && token !== 'demo') {
+    const res = await fetch(`${apiUrl}/v1/public/bookings/${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+    if (!res.ok || !json.ok) {
+      errorMsg = json.error?.message ?? 'Booking failed.';
+    } else {
+      booked = { slot: payload.slot_start_at, guestEmail: payload.guest_email };
+    }
+  } else if (payload.guest_name && payload.guest_email && payload.slot_start_at) {
+    booked = { slot: payload.slot_start_at, guestEmail: payload.guest_email };
+  } else {
+    errorMsg = 'Please fill in your name, email, and preferred slot.';
+  }
+}
+
+const slots = [
+  { iso: '2026-12-23T15:00:00.000Z', label: 'Wed Dec 23 · 10:00 AM EST (30m)' },
+  { iso: '2026-12-23T18:30:00.000Z', label: 'Wed Dec 23 · 1:30 PM EST (30m)' },
+  { iso: '2026-12-24T16:00:00.000Z', label: 'Thu Dec 24 · 11:00 AM EST (30m)' },
+];
+---
+<PortalLayout title="Schedule a Discovery Call" eyebrow="Public Meeting Scheduler">
+  {booked && (
+    <section class="banner-ok">
+      <strong>Meeting Confirmed</strong>
+      <p style="color: inherit; margin-top: 0.25rem;">
+        Booked <span class="mono">{booked.slot}</span>. Confirmation sent to <strong>{booked.guestEmail}</strong> via Lane 2 transactional email.
+      </p>
+    </section>
+  )}
+  {errorMsg && <section class="banner-err">{errorMsg}</section>}
+
+  <section class="card">
+    <h1>Book a 30-Minute B2B Discovery Call</h1>
+    <p>Pick a time below. Your booking logs directly onto your account timeline with instant confirmation.</p>
+
+    <form method="post" style="display: grid; gap: 0.875rem;">
+      <div class="grid-2">
+        <label>
+          Your Name
+          <input name="guest_name" required placeholder="Maya Chen" />
+        </label>
+        <label>
+          Work Email
+          <input name="guest_email" type="email" required placeholder="maya@northstarroasters.com" />
+        </label>
+        <label>
+          Company
+          <input name="company_name" placeholder="Northstar Roasters" />
+        </label>
+        <label>
+          Timezone
+          <select name="timezone">
+            <option value="America/New_York">America/New_York (EST)</option>
+            <option value="America/Chicago">America/Chicago (CST)</option>
+            <option value="America/Los_Angeles">America/Los_Angeles (PST)</option>
+            <option value="UTC">UTC</option>
+          </select>
+        </label>
+      </div>
+      <label>
+        Available Time Slot
+        <select name="slot_start_at" required>
+          {slots.map((s) => (
+            <option value={s.iso}>{s.label}</option>
+          ))}
+        </select>
+      </label>
+      <label>
+        Agenda / Topics (optional)
+        <textarea name="notes" placeholder="Wholesale volume tiers, custom SKU pricing, Net-30 onboarding..."></textarea>
+      </label>
+      <div>
+        <button type="submit" class="btn">Confirm Booking</button>
+      </div>
+    </form>
+  </section>
+</PortalLayout>

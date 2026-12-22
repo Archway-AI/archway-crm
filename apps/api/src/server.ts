@@ -57,6 +57,21 @@ async function main() {
     auth: {
       standaloneToken: process.env.ARCHWAY_CRM_TOKEN,
       defaultOrgId: process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo',
+      ...(process.env.ARCHWAY_CONSOLE_URL
+        ? {
+            consoleAuth: {
+              issuerUrl: process.env.ARCHWAY_CONSOLE_URL.replace(/\/+$/, ''),
+              resourceUri: process.env.ARCHWAY_CONSOLE_RESOURCE_URI ?? 'https://api.crm.archwayai.com',
+              jwksUri:
+                process.env.ARCHWAY_CONSOLE_JWKS_URL ??
+                `${process.env.ARCHWAY_CONSOLE_URL.replace(/\/+$/, '')}/api/auth/jwks`,
+              allowedClientIds: process.env.ARCHWAY_CONSOLE_CLIENT_ID
+                ? [process.env.ARCHWAY_CONSOLE_CLIENT_ID]
+                : undefined,
+              allowLoopbackHttp: process.env.ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP === '1',
+            },
+          }
+        : {}),
     },
   });
 

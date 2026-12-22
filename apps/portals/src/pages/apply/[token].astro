@@ -1,0 +1,108 @@
+---
+import PortalLayout from '../../layouts/PortalLayout.astro';
+import { getCrmApiUrl } from '../../lib/portal-client';
+
+const token = Astro.params.token ?? '';
+let submitted: { assignedOwner: string; routingReason: string } | null = null;
+let errorMsg: string | null = null;
+
+if (Astro.request.method === 'POST') {
+  const form = await Astro.request.formData();
+  const payload = {
+    first_name: String(form.get('first_name') ?? '').trim(),
+    last_name: String(form.get('last_name') ?? '').trim() || undefined,
+    email: String(form.get('email') ?? '').trim(),
+    company_name: String(form.get('company_name') ?? '').trim(),
+    domain: String(form.get('domain') ?? '').trim() || undefined,
+    industry: String(form.get('industry') ?? '').trim() || undefined,
+    estimated_annual_cents: Number(form.get('estimated_volume') ?? 0) > 0
+      ? Math.round(Number(form.get('estimated_volume')) * 100)
+      : undefined,
+    notes: String(form.get('notes') ?? '').trim() || undefined,
+  };
+
+  const apiUrl = getCrmApiUrl();
+  if (apiUrl && token !== 'demo') {
+    const res = await fetch(`${apiUrl}/v1/public/forms/${encodeURIComponent(token)}/submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      assigned_owner_id?: string;
+      routing_reason?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok || !json.ok) {
+      errorMsg = json.error?.message ?? 'Application submission failed.';
+    } else {
+      submitted = {
+        assignedOwner: json.assigned_owner_id ?? 'wholesale-team',
+        routingReason: json.routing_reason ?? 'deterministic_routing',
+      };
+    }
+  } else if (payload.email && payload.company_name) {
+    submitted = { assignedOwner: 'alice', routingReason: 'preview_round_robin' };
+  } else {
+    errorMsg = 'Company name and work email are required.';
+  }
+}
+---
+<PortalLayout title="B2B Wholesale Application" eyebrow="Partner & Wholesale Intake">
+  {submitted && (
+    <section class="banner-ok">
+      <strong>Application Received</strong>
+      <p style="color: inherit; margin-top: 0.25rem;">
+        Your inquiry was routed deterministically to <strong>{submitted.assignedOwner}</strong>
+        (<span class="mono">{submitted.routingReason}</span>). Expect a response within 2 business hours.
+      </p>
+    </section>
+  )}
+  {errorMsg && <section class="banner-err">{errorMsg}</section>}
+
+  <section class="card">
+    <h1>Apply for B2B Wholesale &amp; Partnerships</h1>
+    <p>Tell us about your organization. Inquiries route immediately to the right account owner with zero manual handoffs.</p>
+
+    <form method="post" style="display: grid; gap: 0.875rem;">
+      <div class="grid-2">
+        <label>
+          First Name
+          <input name="first_name" required placeholder="Maya" />
+        </label>
+        <label>
+          Last Name
+          <input name="last_name" placeholder="Chen" />
+        </label>
+        <label>
+          Work Email
+          <input name="email" type="email" required placeholder="maya@northstarroasters.com" />
+        </label>
+        <label>
+          Company Name
+          <input name="company_name" required placeholder="Northstar Roasters" />
+        </label>
+        <label>
+          Company Website / Domain
+          <input name="domain" placeholder="northstarroasters.com" />
+        </label>
+        <label>
+          Industry
+          <input name="industry" placeholder="Specialty Beverage" />
+        </label>
+      </div>
+      <label>
+        Estimated Annual Volume (USD)
+        <input name="estimated_volume" type="number" min="0" step="100" placeholder="50000" />
+      </label>
+      <label>
+        Additional Notes
+        <textarea name="notes" placeholder="Locations, preferred delivery cadence, or Net-30 terms..."></textarea>
+      </label>
+      <div>
+        <button type="submit" class="btn">Submit Application</button>
+      </div>
+    </form>
+  </section>
+</PortalLayout>

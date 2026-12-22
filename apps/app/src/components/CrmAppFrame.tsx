@@ -6,6 +6,7 @@ import {
   AppFrame,
   type FrameAccount,
   type FrameAssistant,
+  type FrameConsole,
   type FrameNav,
 } from '@archwayai/ui/frame';
 import type { ArchwayShellLinkProps } from '@archwayai/ui/shell';
@@ -14,6 +15,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -46,15 +48,24 @@ export function CrmAppFrame({
   pendingDecisions,
   customObjects,
   dataSource,
+  consoleConfigured = false,
+  consoleState = 'none',
+  signedIn = false,
+  accountName,
   children,
 }: {
   pendingDecisions: number;
   customObjects: CustomObjectLink[];
   dataSource: 'live' | 'preview';
+  consoleConfigured?: boolean;
+  consoleState?: FrameConsole | 'unavailable' | 'none';
+  signedIn?: boolean;
+  accountName?: string;
   children: ReactNode;
 }) {
   const pathname = usePathname() || '/today';
   const router = useRouter();
+  const signOutRef = useRef<HTMLFormElement>(null);
   const [mode, setMode] = useState<'light' | 'dark'>('light');
   const [cmdOpen, setCmdOpen] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
@@ -139,7 +150,7 @@ export function CrmAppFrame({
 
   const account: FrameAccount = useMemo(
     () => ({
-      name: dataSource === 'live' ? 'Operator · Live' : 'Operator · Preview',
+      name: accountName ?? (dataSource === 'live' ? 'Operator · Live' : 'Operator · Preview'),
       items: [
         {
           label: mode === 'light' ? 'Dark appearance' : 'Light appearance',
@@ -149,9 +160,14 @@ export function CrmAppFrame({
           label: 'Command bar (⌘K)',
           onSelect: () => setCmdOpen(true),
         },
+        ...(consoleConfigured && signedIn
+          ? [{ label: 'Sign out', onSelect: () => signOutRef.current?.requestSubmit() }]
+          : consoleConfigured
+            ? [{ label: 'Sign in with Console', href: `/api/auth/sign-in?returnTo=${encodeURIComponent(pathname)}` }]
+            : []),
       ],
     }),
-    [dataSource, mode, toggleMode],
+    [accountName, consoleConfigured, dataSource, mode, pathname, signedIn, toggleMode],
   );
 
   const handleAssistantAsk = useCallback(
@@ -228,7 +244,7 @@ export function CrmAppFrame({
       <AppFrame
         appSlug="crm"
         appName="CRM"
-        console="none"
+        console={consoleState}
         nav={nav}
         title={meta.title}
         search={{
@@ -243,6 +259,10 @@ export function CrmAppFrame({
       >
         <div className="crm-frame-body">{children}</div>
       </AppFrame>
+
+      {consoleConfigured && signedIn && (
+        <form ref={signOutRef} method="post" action="/api/auth/sign-out" style={{ display: 'none' }} aria-hidden="true" />
+      )}
 
       <CommandBar
         open={cmdOpen}

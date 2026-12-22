@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool, type PoolClient, type PoolConfig } from 'pg';
 
@@ -60,9 +61,14 @@ export async function applyCrmMigrations(
   adminPool: Pool,
   opts: { appRole?: string; appPassword?: string } = {},
 ): Promise<void> {
-  const initSqlPath = fileURLToPath(new URL('../../../sql/0001_init.sql', import.meta.url));
-  const initSql = readFileSync(initSqlPath, 'utf8');
-  await adminPool.query(initSql);
+  const sqlDir = fileURLToPath(new URL('../../../sql', import.meta.url));
+  const migrationFiles = readdirSync(sqlDir)
+    .filter((f) => /^\d{4}_.+\.sql$/.test(f))
+    .sort();
+  for (const file of migrationFiles) {
+    const sql = readFileSync(path.join(sqlDir, file), 'utf8');
+    await adminPool.query(sql);
+  }
 
   if (opts.appPassword) {
     const roleSqlPath = fileURLToPath(new URL('../../../sql/setup-app-role.sql', import.meta.url));

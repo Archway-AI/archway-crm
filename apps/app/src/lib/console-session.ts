@@ -1,0 +1,229 @@
+import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
+import type { FrameConsole } from '@archwayai/ui/frame';
+import { verifyConsoleJwt, type VerifiedConsoleActor } from '@archwayai/crm-contracts/server';
+
+export const CONSOLE_FRAME_SCHEMA = 'archway.console-frame.v1' as const;
+
+export interface ConsoleSignInConfig {
+  readonly consoleUrl: string;
+  readonly clientId: string;
+  readonly resourceUri: string;
+  readonly redirectUri: string;
+  readonly jwksUri: string;
+  readonly cookieKeys: readonly string[];
+  readonly allowLoopbackHttp: boolean;
+}
+
+export interface ConsoleSession {
+  readonly accessToken: string;
+  readonly actor: VerifiedConsoleActor;
+}
+
+function shortHash(val: string | Buffer): string {
+  return createHash('sha256').update(val).digest('base64url').slice(0, 10);
+}
+
+function deriveKey(encoded: string): { id: string; key: Buffer } {
+  const secret = Buffer.from(encoded, 'base64');
+  if (secret.length < 32) {
+    throw new Error('ARCHWAY_CONSOLE_COOKIE_KEYS entries must decode to >= 32 bytes');
+  }
+  const key = Buffer.from(hkdfSync('sha256', secret, '', 'archway.crm-console-session.v1', 32));
+  return { id: shortHash(key), key };
+}
+
+function seal(key: { id: string; key: Buffer }, aad: string, data: object): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key.key, iv);
+  cipher.setAAD(Buffer.from(aad, 'utf8'));
+  const enc = Buffer.concat([iv, cipher.update(JSON.stringify(data), 'utf8'), cipher.final(), cipher.getAuthTag()]);
+  return `${key.id}.${enc.toString('base64url')}`;
+}
+
+function open<T>(keys: Array<{ id: string; key: Buffer }>, aad: string, raw: string): T | null {
+  const [id, enc] = raw.split('.');
+  const match = keys.find((k) => k.id === id);
+  if (!match || !enc) return null;
+  const buf = Buffer.from(enc, 'base64url');
+  if (buf.length < 28) return null;
+  try {
+    const dec = createDecipheriv('aes-256-gcm', match.key, buf.subarray(0, 12), { authTagLength: 16 });
+    dec.setAAD(Buffer.from(aad, 'utf8'));
+    dec.setAuthTag(buf.subarray(-16));
+    const plain = Buffer.concat([dec.update(buf.subarray(12, -16)), dec.final()]);
+    return JSON.parse(plain.toString('utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function readConsoleConfig(env: NodeJS.ProcessEnv = process.env): ConsoleSignInConfig | null {
+  const consoleUrl = env.ARCHWAY_CONSOLE_URL?.trim();
+  if (!consoleUrl) return null;
+  const origin = new URL(consoleUrl).origin;
+  const clientId = env.ARCHWAY_CONSOLE_CLIENT_ID?.trim() ?? '';
+  const resourceUri = env.ARCHWAY_CONSOLE_RESOURCE_URI?.trim() || env.CRM_API_URL?.trim() || '';
+  const redirectUri = env.ARCHWAY_CONSOLE_REDIRECT_URI?.trim() ?? '';
+  const jwksUri = env.ARCHWAY_CONSOLE_JWKS_URL?.trim() || `${origin}/api/auth/jwks`;
+  const cookieKeys = (env.ARCHWAY_CONSOLE_COOKIE_KEYS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!clientId || !resourceUri || !redirectUri || cookieKeys.length === 0) {
+    throw new Error('Incomplete Archway Console PKCE configuration');
+  }
+  cookieKeys.forEach(deriveKey);
+  return {
+    consoleUrl: origin,
+    clientId,
+    resourceUri,
+    redirectUri,
+    jwksUri,
+    cookieKeys,
+    allowLoopbackHttp: env.ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP === '1',
+  };
+}
+
+export function getCookieNames(cfg: ConsoleSignInConfig) {
+  const secure = new URL(cfg.redirectUri).protocol === 'https:';
+  const prefix = `${secure ? '__Host-' : ''}archway-crm`;
+  const ch = shortHash(cfg.clientId);
+  return {
+    sessionCookie: `${prefix}-session-${ch}`,
+    pendingPrefix: `${prefix}-signin-${ch}.`,
+    attrs: `; Path=/; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`,
+  };
+}
+
+export function startConsolePkceSignIn(request: Request, cfg: ConsoleSignInConfig): Response {
+  const names = getCookieNames(cfg);
+  const key = deriveKey(cfg.cookieKeys[0]!);
+  const returnToRaw = new URL(request.url).searchParams.get('returnTo') ?? '/today';
+  const returnTo = /^\/(?!\/)/.test(returnToRaw) ? returnToRaw : '/today';
+
+  const state = randomBytes(32).toString('base64url');
+  const codeVerifier = randomBytes(32).toString('base64url');
+  const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
+  const pendingName = `${names.pendingPrefix}${shortHash(state)}`;
+  const pendingVal = seal(key, pendingName, { codeVerifier, returnTo, expiresAtMs: Date.now() + 600_000 });
+
+  const authorize = new URL(`${cfg.consoleUrl}/api/auth/oauth2/authorize`);
+  authorize.searchParams.set('response_type', 'code');
+  authorize.searchParams.set('client_id', cfg.clientId);
+  authorize.searchParams.set('redirect_uri', cfg.redirectUri);
+  authorize.searchParams.set('scope', 'profile');
+  authorize.searchParams.set('resource', cfg.resourceUri);
+  authorize.searchParams.set('state', state);
+  authorize.searchParams.set('code_challenge', codeChallenge);
+  authorize.searchParams.set('code_challenge_method', 'S256');
+
+  const headers = new Headers({
+    Location: authorize.toString(),
+    'Cache-Control': 'no-store',
+    'Set-Cookie': `${pendingName}=${pendingVal}${names.attrs}; Max-Age=600`,
+  });
+  return new Response(null, { status: 302, headers });
+}
+
+export async function completeConsolePkceCallback(request: Request, cfg: ConsoleSignInConfig): Promise<Response> {
+  const names = getCookieNames(cfg);
+  const keys = cfg.cookieKeys.map(deriveKey);
+  const query = new URL(request.url).searchParams;
+  const state = query.get('state');
+  const code = query.get('code');
+  if (!state || !code) return new Response(null, { status: 302, headers: { Location: '/today?auth=invalid' } });
+
+  const cookieHeader = request.headers.get('cookie') ?? '';
+  const cookies = new Map(
+    cookieHeader
+      .split(';')
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => {
+        const i = p.indexOf('=');
+        return i > 0 ? [p.slice(0, i), p.slice(i + 1)] : ['', ''];
+      }),
+  );
+
+  const pendingName = `${names.pendingPrefix}${shortHash(state)}`;
+  const rawPending = cookies.get(pendingName);
+  const pending = rawPending ? open<{ codeVerifier: string; returnTo: string; expiresAtMs: number }>(keys, pendingName, rawPending) : null;
+  if (!pending || pending.expiresAtMs <= Date.now()) {
+    return new Response(null, { status: 302, headers: { Location: '/today?auth=expired' } });
+  }
+
+  const tokRes = await fetch(`${cfg.consoleUrl}/api/auth/oauth2/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      code_verifier: pending.codeVerifier,
+      redirect_uri: cfg.redirectUri,
+      client_id: cfg.clientId,
+      resource: cfg.resourceUri,
+    }).toString(),
+  });
+  if (!tokRes.ok) return new Response(null, { status: 302, headers: { Location: '/today?auth=token_failed' } });
+  const tokJson = (await tokRes.json()) as { access_token?: string };
+  if (!tokJson.access_token) return new Response(null, { status: 302, headers: { Location: '/today?auth=token_failed' } });
+
+  const verified = await verifyConsoleJwt(tokJson.access_token, {
+    issuerUrl: cfg.consoleUrl,
+    resourceUri: cfg.resourceUri,
+    jwksUri: cfg.jwksUri,
+    allowedClientIds: [cfg.clientId],
+    allowLoopbackHttp: cfg.allowLoopbackHttp,
+  });
+  if (!verified.ok) return new Response(null, { status: 302, headers: { Location: '/today?auth=refused' } });
+
+  const sealed = seal(keys[0]!, names.sessionCookie, { accessToken: tokJson.access_token });
+  const ttlSec = Math.max(60, Math.floor((verified.expiresAtMs - Date.now()) / 1000));
+  const headers = new Headers({ Location: pending.returnTo, 'Cache-Control': 'no-store' });
+  headers.append('Set-Cookie', `${pendingName}=${names.attrs}; Max-Age=0`);
+  headers.append('Set-Cookie', `${names.sessionCookie}=${sealed}${names.attrs}; Max-Age=${ttlSec}`);
+  return new Response(null, { status: 302, headers });
+}
+
+export function buildConsoleSignOut(cfg: ConsoleSignInConfig | null): Response {
+  const headers = new Headers({ Location: '/today', 'Cache-Control': 'no-store' });
+  if (cfg) {
+    const names = getCookieNames(cfg);
+    headers.append('Set-Cookie', `${names.sessionCookie}=${names.attrs}; Max-Age=0`);
+  }
+  return new Response(null, { status: 303, headers });
+}
+
+export async function readConsoleSessionFromCookie(
+  cookieVal: string | undefined,
+  cfg: ConsoleSignInConfig,
+): Promise<ConsoleSession | null> {
+  if (!cookieVal) return null;
+  const names = getCookieNames(cfg);
+  const keys = cfg.cookieKeys.map(deriveKey);
+  const payload = open<{ accessToken: string }>(keys, names.sessionCookie, cookieVal);
+  if (!payload?.accessToken) return null;
+  const verified = await verifyConsoleJwt(payload.accessToken, {
+    issuerUrl: cfg.consoleUrl,
+    resourceUri: cfg.resourceUri,
+    jwksUri: cfg.jwksUri,
+    allowedClientIds: [cfg.clientId],
+    allowLoopbackHttp: cfg.allowLoopbackHttp,
+  });
+  return verified.ok ? { accessToken: payload.accessToken, actor: verified } : null;
+}
+
+export async function fetchConsoleFrame(cfg: ConsoleSignInConfig, accessToken: string): Promise<FrameConsole | null> {
+  try {
+    const res = await fetch(`${cfg.consoleUrl}/api/apps/v1/frame`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}` },
+      cache: 'no-store',
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as Partial<FrameConsole> & { schema?: string };
+    if (body.schema !== CONSOLE_FRAME_SCHEMA || !body.org || !body.links) return null;
+    return body as FrameConsole;
+  } catch {
+    return null;
+  }
+}

@@ -1,0 +1,138 @@
+---
+import PortalLayout from '../../layouts/PortalLayout.astro';
+import { fetchPublicQuote, formatMoney, getCrmApiUrl } from '../../lib/portal-client';
+
+const token = Astro.params.token ?? '';
+let acceptedReceipt: { signerName: string; signerEmail: string; poNumber?: string } | null = null;
+let submitError: string | null = null;
+
+if (Astro.request.method === 'POST') {
+  const form = await Astro.request.formData();
+  const signerName = String(form.get('signer_name') ?? '').trim();
+  const signerEmail = String(form.get('signer_email') ?? '').trim();
+  const signerTitle = String(form.get('signer_title') ?? '').trim();
+  const poNumber = String(form.get('po_number') ?? '').trim();
+
+  const apiUrl = getCrmApiUrl();
+  if (apiUrl && token !== 'demo') {
+    const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/accept`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        signer_name: signerName,
+        signer_email: signerEmail,
+        signer_title: signerTitle || undefined,
+        po_number: poNumber || undefined,
+      }),
+    });
+    const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+    if (!res.ok || !json.ok) {
+      submitError = json.error?.message ?? 'Could not record quote acceptance.';
+    } else {
+      acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+    }
+  } else if (signerName && signerEmail) {
+    acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+  } else {
+    submitError = 'Signer name and email are required.';
+  }
+}
+
+const result = await fetchPublicQuote(token);
+---
+<PortalLayout title={result.ok ? result.data.quote.title : 'Quote Room'} eyebrow="Buyer Quote Room">
+  {!result.ok ? (
+    <section class="banner-err">
+      <strong>Portal Link Unavailable</strong>
+      <p style="color: inherit; margin-top: 0.25rem;">{result.error}</p>
+    </section>
+  ) : (
+    <>
+      {acceptedReceipt && (
+        <section class="banner-ok">
+          <strong>Quote Accepted &amp; Recorded</strong>
+          <p style="color: inherit; margin-top: 0.25rem;">
+            Signed by {acceptedReceipt.signerName} ({acceptedReceipt.signerEmail})
+            {acceptedReceipt.poNumber ? ` · PO #${acceptedReceipt.poNumber}` : ''}. A confirmation email has been queued via Lane 2.
+          </p>
+        </section>
+      )}
+      {submitError && <section class="banner-err">{submitError}</section>}
+
+      <section class="card">
+        <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 1rem;">
+          <div>
+            <span class="pill mono">Quote v{result.data.quote.version_num}</span>
+            <h1 style="margin-top: 0.5rem;">{result.data.quote.title}</h1>
+            <p style="margin-top: 0.25rem;">
+              Prepared for <strong>{result.data.company?.name ?? 'Valued Partner'}</strong>
+              {result.data.quote.expires_at ? ` · Valid through ${result.data.quote.expires_at.slice(0, 10)}` : ''}
+            </p>
+          </div>
+          <div style="text-align: right;">
+            <div class="eyebrow">Total Commitment</div>
+            <div class="mono" style="font-size: 1.75rem; font-weight: 700;">
+              {formatMoney(result.data.quote.total_cents, result.data.quote.currency)}
+            </div>
+            <span class="pill pill-ok">{acceptedReceipt ? 'accepted' : result.data.quote.status}</span>
+          </div>
+        </div>
+
+        <table>
+          <thead>
+            <tr>
+              <th>Line Item</th>
+              <th>SKU</th>
+              <th class="num">Qty</th>
+              <th class="num">Unit</th>
+              <th class="num">Discount</th>
+              <th class="num">Line Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {result.data.line_items.map((item) => (
+              <tr>
+                <td><strong>{item.name}</strong></td>
+                <td class="mono">{item.sku ?? '—'}</td>
+                <td class="mono num">{item.quantity}</td>
+                <td class="mono num">{formatMoney(item.unit_price_cents, result.data.quote.currency)}</td>
+                <td class="mono num">{item.discount_bps > 0 ? `${(item.discount_bps / 100).toFixed(1)}%` : '—'}</td>
+                <td class="mono num"><strong>{formatMoney(item.line_total_cents, result.data.quote.currency)}</strong></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </section>
+
+      {!acceptedReceipt && result.data.quote.status !== 'accepted' && (
+        <section class="card">
+          <h2>Accept &amp; E-Sign Quote</h2>
+          <p>Signing confirms your order commitment and updates the CRM deal timeline with an immutable audit event.</p>
+          <form method="post" style="display: grid; gap: 0.875rem;">
+            <div class="grid-2">
+              <label>
+                Full Name
+                <input name="signer_name" required placeholder="Maya Chen" />
+              </label>
+              <label>
+                Work Email
+                <input name="signer_email" type="email" required placeholder="maya@northstarroasters.com" />
+              </label>
+              <label>
+                Title (optional)
+                <input name="signer_title" placeholder="VP of Wholesale Buying" />
+              </label>
+              <label>
+                Purchase Order # (optional)
+                <input name="po_number" placeholder="PO-2026-884" />
+              </label>
+            </div>
+            <div>
+              <button type="submit" class="btn">Accept &amp; Sign Quote</button>
+            </div>
+          </form>
+        </section>
+      )}
+    </>
+  )}
+</PortalLayout>

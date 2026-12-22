@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict';
+import { createSign, generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  applyCrmMigrations,
+  assertNonPrivilegedRuntimeRole,
+  createCrmPool,
+  CrmRepository,
+} from '@archwayai/crm-db';
+import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { createCrmApp } from '../dist/app.js';
+import { ConnectionsEventEmitter } from '../dist/events.js';
+
+const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
+const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
+const APP_PW = 'crm_phase0_e2e_app_secret_2026';
+
+function makeAppUrl(adminUrl) {
+  const u = new URL(adminUrl);
+  u.username = 'crm_app';
+  u.password = APP_PW;
+  return u.toString();
+}
+
+function signRs256Jwt(header, payload, privateKey) {
+  const enc = (obj) => Buffer.from(JSON.stringify(obj), 'utf8').toString('base64url');
+  const h = enc(header);
+  const p = enc(payload);
+  const s = createSign('RSA-SHA256');
+  s.update(`${h}.${p}`);
+  s.end();
+  return `${h}.${p}.${s.sign(privateKey).toString('base64url')}`;
+}
+
+test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, Caps, Signed Portals, Estate Mesh, Semantic Rollups & Console JWKS Auth', async (t) => {
+  if (!ADMIN_URL) {
+    if (REQUIRE_PG) assert.fail('CRM_TEST_DATABASE_URL must be set when CRM_REQUIRE_PG=1');
+    t.skip('CRM_TEST_DATABASE_URL not set; skipping live Postgres 18 Phase 2 E2E');
+    return;
+  }
+
+  const adminPool = createCrmPool(ADMIN_URL);
+  await applyCrmMigrations(adminPool, { appRole: 'crm_app', appPassword: APP_PW });
+  await adminPool.end();
+
+  const appPool = createCrmPool(makeAppUrl(ADMIN_URL));
+  const roleInfo = await assertNonPrivilegedRuntimeRole(appPool);
+  assert.equal(roleInfo.role, 'crm_app');
+
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const consoleJwk = { ...publicKey.export({ format: 'jwk' }), kid: 'p2-kid', use: 'sig', alg: 'RS256' };
+
+  const mail = new SandboxMailTransport();
+  const events = new ConnectionsEventEmitter();
+  const { app } = createCrmApp({
+    repo: new CrmRepository(appPool),
+    mail,
+    mailFrom: 'quotes@crm.archway.local',
+    replyToDomain: 'inbound.archway.local',
+    replySigningSecret: 'p2_reply_secret_2026',
+    portalSigningSecret: 'p2_portal_secret_2026',
+    events,
+    auth: {
+      standaloneToken: 'phase2_token',
+      defaultOrgId: 'org_p2_a',
+      consoleAuth: {
+        issuerUrl: 'https://console.archwayai.com',
+        resourceUri: 'https://api.crm.archwayai.com',
+        jwks: { keys: [consoleJwk] },
+        allowedClientIds: ['crm-studio'],
+      },
+    },
+  });
+
+  const api = async (method, path, body, { orgId = 'org_p2_a', token = 'phase2_token', unauth = false } = {}) => {
+    const headers = {};
+    if (!unauth) {
+      headers.authorization = `Bearer ${token}`;
+      headers['x-archway-org-id'] = orgId;
+      headers['x-archway-actor-id'] = 'alice';
+      headers['x-archway-role'] = 'admin';
+    }
+    if (body) headers['content-type'] = 'application/json';
+    const res = await app.request(path, {
+      method,
+      headers,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const json = await res.json();
+    return { status: res.status, json };
+  };
+
+  try {
+    // 1. Seed pack & baseline company/person/deal/quote
+    const pack = JSON.parse(readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'));
+    assert.equal((await api('PUT', '/v1/config', { pack, dryRun: false })).status, 200);
+
+    const comp = await api('POST', '/v1/composite', {
+      rollbackOnFail: true,
+      operations: [
+        { refId: 'co', op: 'upsert', object: 'company', uniqueField: 'domain_norm', data: { name: 'Northstar Roasters', domain_norm: 'northstar.io', owner_id: 'alice' } },
+        { refId: 'p', op: 'upsert', object: 'person', uniqueField: 'primary_email_norm', data: { first_name: 'Maya', last_name: 'Chen', primary_email_norm: 'maya@northstar.io', company_id: '@co.id', relationship_score: 20 } },
+        { refId: 'optout', op: 'upsert', object: 'person', uniqueField: 'primary_email_norm', data: { first_name: 'Pat', last_name: 'Optout', primary_email_norm: 'optout@northstar.io', company_id: '@co.id' } },
+        { refId: 'deal', op: 'create', object: 'deal', data: { title: 'Northstar Phase 2 Rollout', pipeline_slug: 'wholesale', stage_slug: 'proposal', amount_cents: 6_000_000, company_id: '@co.id', primary_person_id: '@p.id' } },
+      ],
+    });
+    assert.equal(comp.status, 201);
+    const dealId = comp.json.results.deal.id;
+    const personId = comp.json.results.p.id;
+
+    // Mark optout@northstar.io consent_state = 'withdrawn' via CDP sync
+    await api('POST', '/v1/cdp/cohort-sync', {
+      cohort_slug: 'consent_sync',
+      cohort_name: 'Consent Sync',
+      members: [{ email: 'optout@northstar.io', consent_state: 'withdrawn' }],
+    });
+
+    const quoteRes = await api('POST', `/v1/deals/${dealId}/quotes`, {
+      title: 'Northstar Wholesale Quote v1',
+      currency: 'USD',
+      recipient_email: 'maya@northstar.io',
+      line_items: [{ name: 'Pallet x48', quantity: 25, unit_price_cents: 240_000 }],
+    });
+    assert.equal(quoteRes.status, 201);
+    const quoteId = quoteRes.json.quote.id;
+
+    // 2. Lane 1 Mailboxes: refuse Gmail without connect_binding_ref, then connect with binding ref & daily_send_cap=1
+    const badMbox = await api('POST', '/v1/mailboxes', { email_address: 'alice@archway.io', provider: 'gmail' });
+    assert.equal(badMbox.status, 422);
+
+    const mbox = await api('POST', '/v1/mailboxes', {
+      email_address: 'alice@archway.io',
+      provider: 'gmail',
+      connect_binding_ref: 'connect:google-workspace/rep-alice',
+      privacy_tier: 'metadata_only',
+      daily_send_cap: 1,
+    });
+    assert.equal(mbox.status, 201);
+    const mailboxId = mbox.json.mailbox.id;
+    const signedBcc = mbox.json.bcc_address;
+    assert.ok(signedBcc.startsWith('bcc+org_p2_a.'));
+
+    // Sync inbound reply under metadata_only privacy tier -> redacts subject/body + recalculates Warmest Intro!
+    const sync1 = await api('POST', `/v1/mailboxes/${mailboxId}/sync`, {
+      messages: [
+        {
+          external_message_id: 'gm_msg_001',
+          direction: 'inbound',
+          from_email: 'maya@northstar.io',
+          to_emails: ['alice@archway.io'],
+          subject: 'Secret Negotiated Discount',
+          body_text: 'Confidential body text',
+        },
+      ],
+      next_cursor: { historyId: '9001' },
+    });
+    assert.equal(sync1.status, 200);
+    assert.equal(sync1.json.syncedCount, 1);
+    assert.equal(sync1.json.privacy_tier, 'metadata_only');
+
+    // Replay same message -> idempotently deduplicated
+    const syncReplay = await api('POST', `/v1/mailboxes/${mailboxId}/sync`, {
+      messages: [
+        {
+          external_message_id: 'gm_msg_001',
+          direction: 'inbound',
+          from_email: 'maya@northstar.io',
+          to_emails: ['alice@archway.io'],
+          subject: 'Secret Negotiated Discount',
+        },
+      ],
+    });
+    assert.equal(syncReplay.json.deduplicatedCount, 1);
+
+    // Verify metadata_only privacy redaction in Maya's 360 timeline
+    const maya360 = await api('GET', `/v1/objects/person/records/${personId}/context`);
+    assert.ok(maya360.json.activities.some((a) => String(a.summary).includes('metadata_only') && !String(a.summary).includes('Secret')));
+    assert.equal(maya360.json.activities[0].body_text, null);
+
+    // Lane 1 send blocks consent_state='withdrawn' fail-closed
+    const blockedConsent = await api('POST', `/v1/mailboxes/${mailboxId}/send`, {
+      to_email: 'optout@northstar.io',
+      subject: 'Checking in',
+      text: 'Hi Pat',
+    });
+    assert.equal(blockedConsent.status, 403);
+    assert.equal(blockedConsent.json.error.code, 'CONSENT_WITHDRAWN');
+
+    // First valid send succeeds (1/1 cap); second hits DAILY_SEND_CAP_REACHED (403)
+    const send1 = await api('POST', `/v1/mailboxes/${mailboxId}/send`, {
+      to_email: 'maya@northstar.io',
+      subject: 'Follow up',
+      text: 'Sent quote link',
+    });
+    assert.equal(send1.status, 200);
+    assert.equal(send1.json.daily_sent_count, 1);
+
+    const send2 = await api('POST', `/v1/mailboxes/${mailboxId}/send`, {
+      to_email: 'maya@northstar.io',
+      subject: 'Second email',
+      text: 'Should hit cap',
+    });
+    assert.equal(send2.status, 403);
+    assert.equal(send2.json.error.code, 'DAILY_SEND_CAP_REACHED');
+
+    // Zero-OAuth Cloudflare Signed BCC Capture: rejects tampered sig (401), accepts valid signed address (200)
+    const badBcc = await api(
+      'POST',
+      '/v1/mail/inbound/bcc',
+      {
+        bcc_address: signedBcc.replace(/\.([0-9a-f]{16})@/, '.0000000000000000@'),
+        external_message_id: 'bcc_1',
+        from_email: 'maya@northstar.io',
+        to_emails: ['alice@archway.io'],
+        subject: 'BCC note',
+      },
+      { unauth: true },
+    );
+    assert.equal(badBcc.status, 401);
+
+    const okBcc = await api(
+      'POST',
+      '/v1/mail/inbound/bcc',
+      {
+        bcc_address: signedBcc,
+        external_message_id: 'bcc_1',
+        from_email: 'maya@northstar.io',
+        to_emails: ['alice@archway.io'],
+        subject: 'BCC captured thread',
+      },
+      { unauth: true },
+    );
+    assert.equal(okBcc.status, 200);
+    assert.equal(okBcc.json.syncedCount, 1);
+
+    // 3. Signed Public Portals (Quote Room, Lead Form, Booking Link)
+    const quoteTok = await api('POST', '/v1/portals/tokens', {
+      kind: 'quote_room',
+      target_object_slug: 'quote',
+      target_record_id: quoteId,
+    });
+    assert.equal(quoteTok.status, 201);
+    const rawQuoteToken = quoteTok.json.token;
+
+    // Tampered token rejected fail-closed (401) before touching Postgres
+    const badPortal = await api('GET', `/v1/public/quotes/${rawQuoteToken.slice(0, -4)}dead`, undefined, { unauth: true });
+    assert.equal(badPortal.status, 401);
+
+    // Public GET quote room + POST buyer acceptance
+    const getRoom = await api('GET', `/v1/public/quotes/${rawQuoteToken}`, undefined, { unauth: true });
+    assert.equal(getRoom.status, 200);
+    assert.equal(getRoom.json.quote.total_cents, 6_000_000);
+
+    const acceptRoom = await api(
+      'POST',
+      `/v1/public/quotes/${rawQuoteToken}/accept`,
+      { signer_name: 'Maya Chen', signer_email: 'maya@northstar.io', po_number: 'PO-777' },
+      { unauth: true },
+    );
+    assert.equal(acceptRoom.status, 200);
+    assert.equal(acceptRoom.json.quote.status, 'accepted');
+    assert.ok(events.emitted.some((e) => e.event.event_name === 'crm_deal_won'));
+
+    // Public B2B Lead Application Form -> deterministic routing + Lane 2 auto-reply
+    const formTok = await api('POST', '/v1/portals/tokens', {
+      kind: 'lead_form',
+      slug: 'wholesale_intake',
+      config: { pipeline_slug: 'wholesale', round_robin_pool: ['bob', 'carol'] },
+    });
+    const submitForm = await api(
+      'POST',
+      `/v1/public/forms/${formTok.json.token}/submit`,
+      {
+        first_name: 'Sam',
+        email: 'sam@northstar.io',
+        company_name: 'Northstar Roasters',
+        estimated_annual_cents: 3_500_000,
+      },
+      { unauth: true },
+    );
+    assert.equal(submitForm.status, 201);
+    assert.equal(submitForm.json.assigned_owner_id, 'alice');
+    assert.equal(submitForm.json.routing_reason, 'existing_account_owner');
+
+    // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation
+    const bookTok = await api('POST', '/v1/portals/tokens', {
+      kind: 'booking_link',
+      slug: 'alice_discovery',
+      config: { host_owner_id: 'alice' },
+    });
+    const bookRes = await api(
+      'POST',
+      `/v1/public/bookings/${bookTok.json.token}`,
+      {
+        guest_name: 'Taylor Brooks',
+        guest_email: 'taylor@cascadefoods.com',
+        company_name: 'Cascade Foods',
+        slot_start_at: '2026-12-23T16:00:00.000Z',
+        timezone: 'America/Chicago',
+      },
+      { unauth: true },
+    );
+    assert.equal(bookRes.status, 201);
+    assert.equal(bookRes.json.booking.status, 'confirmed');
+    assert.ok(mail.sent.some((m) => m.category === 'booking_confirmation'));
+    assert.ok(mail.sent.some((m) => m.category === 'form_auto_reply'));
+
+    // 4. Deep Archway Estate Mesh (Commerce B2B, Subscriptions Renewal, Helpdesk Ticket)
+    const commRes = await api('POST', '/v1/estate/commerce/order', {
+      commerce_company_id: 'com_co_42',
+      company_name: 'Northstar Roasters',
+      company_domain: 'northstar.io',
+      order_id: 'ord_9912',
+      order_number: '#B2B-9912',
+      total_cents: 1_500_000,
+      currency: 'USD',
+    });
+    assert.equal(commRes.status, 201);
+    assert.equal(commRes.json.company.commerce_company_id, 'com_co_42');
+
+    const subRes = await api('POST', '/v1/estate/subscriptions/renewal', {
+      subscription_contract_id: 'sub_contract_99',
+      company_domain: 'northstar.io',
+      company_name: 'Northstar Roasters',
+      event_kind: 'billing_attempt_failed',
+      annual_value_cents: 4_200_000,
+      currency: 'USD',
+      renewal_date: '2027-02-01',
+    });
+    assert.equal(subRes.status, 201);
+    assert.equal(subRes.json.task.priority, 'urgent');
+
+    const hdRes = await api('POST', '/v1/estate/helpdesk/ticket', {
+      ticket_id: 'tkt_504',
+      helpdesk_contact_id: 'hd_c_1',
+      contact_email: 'maya@northstar.io',
+      subject: 'Pallet delivery dock timing question',
+      priority: 'urgent',
+      status: 'escalated',
+    });
+    assert.equal(hdRes.status, 200);
+    assert.equal(hdRes.json.loggedActivities, 2);
+
+    // 5. Semantic Layer v3 Live Analytics Rollup + Console OIDC RS256 JWKS Auth verification
+    const nowSec = Math.floor(Date.now() / 1000);
+    const consoleJwt = signRs256Jwt(
+      { alg: 'RS256', kid: 'p2-kid', typ: 'at+jwt' },
+      {
+        iss: 'https://console.archwayai.com',
+        aud: 'https://api.crm.archwayai.com',
+        sub: 'usr_console_alice',
+        org_id: 'org_p2_a',
+        org_role: 'admin',
+        actor_kind: 'person',
+        client_id: 'crm-studio',
+        scope: 'profile',
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+      },
+      privateKey,
+    );
+
+    const analytics = await api('GET', '/v1/analytics/revenue', undefined, { token: consoleJwt });
+    assert.equal(analytics.status, 200, JSON.stringify(analytics.json));
+    assert.equal(analytics.json.group, 'crm_revenue');
+    assert.equal(analytics.json.measures.closed_won_revenue_cents, 6_000_000);
+    assert.equal(analytics.json.measures.quotes_accepted, 1);
+    assert.equal(analytics.json.measures.bookings_confirmed, 1);
+    assert.ok(analytics.json.measures.open_pipeline_cents >= 7_700_000);
+
+    // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
+    const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bMailboxes.json.mailboxes.length, 0);
+
+    const bAnalytics = await api('GET', '/v1/analytics/revenue', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bAnalytics.json.measures.deals_created, 0);
+    assert.equal(bAnalytics.json.measures.bookings_confirmed, 0);
+  } finally {
+    await appPool.end();
+  }
+});

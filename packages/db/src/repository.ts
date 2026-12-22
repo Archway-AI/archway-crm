@@ -300,7 +300,10 @@ async function enforceValidationAndStageGate(
 }
 
 export class CrmRepository {
-  constructor(private readonly pool: Pool) {}
+  readonly pool: Pool;
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
 
   async getLatestConfig(orgId: string): Promise<{ revision: string; content_sha256: string; pack: CrmConfigPack } | null> {
     return withOrgTx(this.pool, orgId, async (client) => {

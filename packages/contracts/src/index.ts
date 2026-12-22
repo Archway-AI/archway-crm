@@ -309,6 +309,128 @@ export const cdpCohortSyncRequestSchema = z.object({
 
 export type CdpCohortSyncRequest = z.infer<typeof cdpCohortSyncRequestSchema>;
 
+// =========================================================================
+// PHASE 2: LANE 1 MAILBOXES, SIGNED PORTALS, BOOKINGS & ESTATE MESH SCHEMAS
+// =========================================================================
+
+export const createMailboxRequestSchema = z.object({
+  email_address: z.string().email(),
+  provider: z.enum(['gmail', 'm365', 'imap_smtp', 'bcc']),
+  connect_binding_ref: z
+    .string()
+    .regex(/^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/)
+    .optional(),
+  privacy_tier: z.enum(['metadata_only', 'subject_and_metadata', 'full_content']).default('metadata_only'),
+  daily_send_cap: z.number().int().min(1).max(500).default(100),
+}).strict();
+
+export const syncMailboxRequestSchema = z.object({
+  messages: z
+    .array(
+      z.object({
+        external_message_id: z.string().min(1).max(256),
+        thread_id: z.string().max(256).optional(),
+        direction: z.enum(['inbound', 'outbound']),
+        from_email: z.string().min(3).max(255),
+        to_emails: z.array(z.string().min(3).max(255)).min(1),
+        subject: z.string().max(500).default(''),
+        body_text: z.string().max(20000).optional(),
+        occurred_at: z.string().datetime().optional(),
+      }).strict(),
+    )
+    .max(200)
+    .optional(),
+  next_cursor: z.record(z.unknown()).optional(),
+}).strict();
+
+export const sendMailboxEmailRequestSchema = z.object({
+  to_email: z.string().email(),
+  subject: z.string().min(1).max(250),
+  text: z.string().min(1).max(16000),
+  deal_id: z.string().uuid().optional(),
+  idempotency_key: z.string().min(4).max(128).optional(),
+}).strict();
+
+export const inboundBccWebhookSchema = z.object({
+  bcc_address: z.string().email(),
+  external_message_id: z.string().min(1).max(256),
+  from_email: z.string().min(3).max(255),
+  to_emails: z.array(z.string().min(3).max(255)).min(1),
+  subject: z.string().max(500).default(''),
+  body_text: z.string().max(20000).optional(),
+  occurred_at: z.string().datetime().optional(),
+}).strict();
+
+export const createPortalTokenRequestSchema = z.object({
+  kind: z.enum(['quote_room', 'lead_form', 'booking_link']),
+  slug: slugSchema.optional(),
+  target_object_slug: slugSchema.optional(),
+  target_record_id: z.string().uuid().optional(),
+  expires_in_hours: z.number().int().min(1).max(24 * 180).default(24 * 14),
+  config: z.record(z.unknown()).default({}),
+}).strict();
+
+export const acceptPublicQuoteSchema = z.object({
+  signer_name: z.string().min(1).max(160),
+  signer_email: z.string().email(),
+  signer_title: z.string().max(160).optional(),
+  po_number: z.string().max(128).optional(),
+  mark_deal_won: z.boolean().default(true),
+}).strict();
+
+export const publicLeadFormSubmitSchema = z.object({
+  email: z.string().email(),
+  first_name: z.string().min(1).max(128),
+  last_name: z.string().max(128).optional(),
+  company_name: z.string().min(1).max(256),
+  domain: z.string().max(255).optional(),
+  industry: z.string().max(128).optional(),
+  estimated_annual_cents: z.number().int().min(0).optional(),
+  notes: z.string().max(2000).optional(),
+}).strict();
+
+export const publicBookingSubmitSchema = z.object({
+  guest_name: z.string().min(1).max(160),
+  guest_email: z.string().email(),
+  company_name: z.string().max(256).optional(),
+  slot_start_at: z.string().datetime(),
+  duration_minutes: z.number().int().min(15).max(120).default(30),
+  timezone: z.string().min(2).max(64).default('UTC'),
+  notes: z.string().max(1000).optional(),
+}).strict();
+
+export const estateCommerceOrderSyncSchema = z.object({
+  commerce_company_id: z.string().min(1).max(128),
+  company_name: z.string().min(1).max(256),
+  company_domain: z.string().max(255).optional(),
+  order_id: z.string().min(1).max(128),
+  order_number: z.string().max(64).optional(),
+  total_cents: z.number().int().min(0),
+  currency: currencySchema.default('USD'),
+  buyer_email: z.string().email().optional(),
+  occurred_at: z.string().datetime().optional(),
+}).strict();
+
+export const estateSubscriptionRenewalSchema = z.object({
+  subscription_contract_id: z.string().min(1).max(128),
+  company_domain: z.string().min(3).max(255),
+  company_name: z.string().min(1).max(256),
+  event_kind: z.enum(['renewal_upcoming', 'billing_attempt_failed', 'cancelled']),
+  annual_value_cents: z.number().int().min(0),
+  currency: currencySchema.default('USD'),
+  renewal_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  pipeline_slug: slugSchema.optional(),
+}).strict();
+
+export const estateHelpdeskTicketSchema = z.object({
+  ticket_id: z.string().min(1).max(128),
+  helpdesk_contact_id: z.string().max(128).optional(),
+  contact_email: z.string().email(),
+  subject: z.string().min(1).max(300),
+  priority: z.enum(['low', 'normal', 'high', 'urgent']).default('high'),
+  status: z.enum(['open', 'escalated', 'resolved']).default('escalated'),
+}).strict();
+
 export * from './filter-types.js';
 export * from './nl-filter.js';
 export * from './csv.js';
