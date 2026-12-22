@@ -2,6 +2,13 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.1.1] - 2026-12-22
+
+### Fixed & Polished
+- **Astro Public Buyer Portals (`apps/portals`)**: Moved portal styles out of Astro-scoped `<style>` into global `src/styles/portal.css` aligned with **Archway New v3** warm-paper & ink tokens; redesigned Buyer Quote Room (`/q/[token]` with subtotal/discount breakdown and zero-overflow mobile receipt view), tactile zero-JS time-slot selector on `/book/[token]`, wholesale application on `/apply/[token]`, and customer-facing portal hub on `/`.
+- **Calm 4-Screen Daily Driver UI (`apps/app`, `packages/db`, `packages/cli`)**: Fixed 5-stage horizontal Pipeline layout and deal-card `<select>` clipping, fixed `company` pluralization (`Companies`) in Record 360 and repository fallbacks, moved internal Record IDs to a subtle footer row, switched prose fields from monospace to `Instrument Sans`, replaced `Live Postgres 18` badge with a calm live indicator, added empty-state handling for Agent & Flow awareness, and enriched `archway-crm seed` with open tasks and timeline activities.
+- **Archway Flows Schema Parity (`packages/flow-extension`)**: Completed all 9 required `billing_attempt_failed` properties in `crm-renewal-risk-escalation.flow.json` for full parity with `subscriptions.manifest.json`.
+
 ## [0.1.0] - 2026-12-22
 
 Initial open-source release covering the core engine, calm agent-first workspace, communications, public buyer portals, durable workers, and Archway Estate integrations.
