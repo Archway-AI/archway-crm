@@ -7,7 +7,7 @@
 - [x] Zero raw credentials or tokens persisted in Postgres (`*_ref` and `*_sha256` columns only).
 
 ## Security & Multi-Tenancy Gates
-- [x] All 31 tenant tables in `sql/0001_init.sql`..`sql/0003_phase3_cadences.sql` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `current_setting('app.org_id', true)`.
+- [x] All 33 tenant tables in `sql/0001_init.sql`..`sql/0004_phase4_scale_snapshots.sql` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `current_setting('app.org_id', true)`.
 - [x] Runtime enforces least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`) and refuses superuser/BYPASSRLS roles on startup.
 - [x] Every user/LLM filter compiles exclusively through `crm-kernel` WASM (`0` raw SQL interpolation).
 - [x] Public portal & BCC endpoints verify HMAC signatures (`timingSafeEqual`) before opening tenant-scoped DB transactions.

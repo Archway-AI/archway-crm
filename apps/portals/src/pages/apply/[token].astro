@@ -19,6 +19,9 @@ if (Astro.request.method === 'POST') {
       ? Math.round(Number(form.get('estimated_volume')) * 100)
       : undefined,
     notes: String(form.get('notes') ?? '').trim() || undefined,
+    ...(String(form.get('cf-turnstile-response') ?? '').trim()
+      ? { turnstile_token: String(form.get('cf-turnstile-response')).trim() }
+      : {}),
   };
 
   const apiUrl = getCrmApiUrl();

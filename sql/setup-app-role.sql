@@ -33,6 +33,8 @@ DECLARE
     'crm_portal_tokens',
     'crm_bookings',
     'crm_cadence_runs',
+    'crm_pipeline_snapshots',
+    'crm_org_quotas',
     'crm_bulk_jobs',
     'crm_audit_events',
     'crm_config_revisions'

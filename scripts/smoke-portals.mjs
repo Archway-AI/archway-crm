@@ -109,7 +109,13 @@ try {
   assert.equal(bookPost.status, 200);
   assert.ok((await bookPost.text()).includes('Meeting Confirmed'));
 
-  console.log(`Astro Portals Smoke OK: 4 GET pages + 3 POST buyer flows + /api/health passed on ${baseUrl}.`);
+  const pdfRes = await fetch(`${baseUrl}/api/quote-pdf/demo`);
+  assert.equal(pdfRes.status, 200);
+  assert.equal(pdfRes.headers.get('content-type'), 'application/pdf');
+  const pdfHead = new TextDecoder().decode((await pdfRes.arrayBuffer()).slice(0, 8));
+  assert.ok(pdfHead.startsWith('%PDF-1.4'), `Unexpected PDF header: ${pdfHead}`);
+
+  console.log(`Astro Portals Smoke OK: 4 GET pages + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

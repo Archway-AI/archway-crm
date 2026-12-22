@@ -21,17 +21,22 @@ import {
   inboundLeadRouteRequestSchema,
   listEntryRequestSchema,
   mergeRecordsRequestSchema,
+  migrationImportRequestSchema,
   nlFilterRequestSchema,
   parseCsvRecords,
   parseNaturalLanguageFilter,
+  pipelineWaterfallRequestSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
   sendMailboxEmailRequestSchema,
   syncMailboxRequestSchema,
+  transcriptIngestRequestSchema,
+  updateQuotasRequestSchema,
   updateTaskRequestSchema,
 } from '@archwayai/crm-contracts';
 import {
   mintSignedPortalToken,
+  renderQuotePdfBuffer,
   verifyConsoleJwt,
   verifySignedPortalToken,
   type CrmConsoleAuthConfig,
@@ -39,6 +44,7 @@ import {
 import {
   CrmDomainError,
   CrmPhase2Repository,
+  CrmPhase4Repository,
   type ActorContext,
   type CrmRepository,
 } from '@archwayai/crm-db';
@@ -71,13 +77,17 @@ import {
 } from '@archwayai/crm-mcp';
 import {
   advanceRepCadenceStep,
+  assembleMeetingBrief,
   CRM_WORKFLOW_SPECS,
   enrollRepCadence,
+  evaluateAiMagicFields,
   listCadenceRuns,
+  processTranscriptToCrm,
   runChunkedCsvIngest,
   runRottingDealSweep,
   type CrmWorkerDeps,
 } from '@archwayai/crm-workers';
+import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
 
 export interface CrmApiConfig {
@@ -87,6 +97,8 @@ export interface CrmApiConfig {
   replyToDomain: string;
   replySigningSecret: string;
   portalSigningSecret?: string;
+  turnstileSecretKey?: string;
+  verifyTurnstile?: (token: string) => Promise<boolean>;
   mailboxAdapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   ledger?: ActionLedgerPort;
   events?: EventEmitterPort;
@@ -105,7 +117,9 @@ type ApiVariables = {
 export function createCrmApp(cfg: CrmApiConfig) {
   const app = new Hono<{ Variables: ApiVariables }>();
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
+  const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
+  const orgRateBuckets = new Map<string, number[]>();
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   const workerDeps: CrmWorkerDeps = {
     pool: cfg.repo.pool,
@@ -130,7 +144,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (err instanceof CrmDomainError) {
       return c.json(
         { ok: false, error: { code: err.code, message: err.message, details: err.details } },
-        err.status as 400 | 403 | 404 | 409 | 422,
+        err.status as 400 | 403 | 404 | 409 | 422 | 429,
       );
     }
     if (err instanceof MailPolicyError) {
@@ -208,6 +222,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!actor) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer token' } }, 401);
     }
+
+    // Per-org sliding-window rate limit check (60s window backed by crm_org_quotas.api_rpm_limit)
+    const nowMs = Date.now();
+    const bucket = (orgRateBuckets.get(actor.orgId) ?? []).filter((ts) => nowMs - ts < 60_000);
+    const quota = await phase4.getOrgQuotas(actor.orgId);
+    if (bucket.length >= quota.api_rpm_limit) {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'RATE_LIMIT_EXCEEDED',
+            message: `Org '${actor.orgId}' exceeded ${quota.api_rpm_limit} requests/min`,
+          },
+        },
+        429,
+      );
+    }
+    bucket.push(nowMs);
+    orgRateBuckets.set(actor.orgId, bucket);
+
     c.set('actor', actor);
     await next();
   });
@@ -268,6 +302,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/objects/:slug/records', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot create records');
+    await phase4.assertRecordQuotaAvailable(actor.orgId, 1);
     const slug = c.req.param('slug');
     const body = (await c.req.json()) as Record<string, unknown>;
     const record = await cfg.repo.createRecord(actor, slug, body);
@@ -454,7 +489,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/today', async (c) => {
     const actor = c.get('actor');
     const briefing = await cfg.repo.getTodayBriefing(actor);
-    return c.json({ ok: true, ...briefing });
+    const upcomingBookings = await phase4.listUpcomingBookings(actor.orgId);
+    return c.json({ ok: true, ...briefing, upcomingBookings });
   });
 
   app.get('/v1/pipelines/board', async (c) => {
@@ -606,6 +642,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/mailboxes', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot connect mailboxes');
+    await phase4.assertMailboxQuotaAvailable(actor.orgId);
     const parsed = createMailboxRequestSchema.parse(await c.req.json());
     const mailbox = await phase2.createMailbox(actor, parsed);
     const bccAddress = buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
@@ -779,6 +816,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...room });
   });
 
+  app.get('/v1/public/quotes/:token/pdf', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    const pdf = renderQuotePdfBuffer({
+      quoteTitle: String(room.quote.title),
+      versionNum: Number(room.quote.version_num),
+      status: String(room.quote.status),
+      companyName: String(room.company?.name ?? 'Valued Partner'),
+      currency: String(room.quote.currency ?? 'USD'),
+      totalCents: Number(room.quote.total_cents),
+      expiresAt: room.quote.expires_at ? String(room.quote.expires_at) : null,
+      lineItems: room.line_items.map((li) => ({
+        name: String(li.name),
+        sku: li.sku ? String(li.sku) : null,
+        quantity: Number(li.quantity),
+        unit_price_cents: Number(li.unit_price_cents),
+        discount_bps: Number(li.discount_bps ?? 0),
+        line_total_cents: Number(li.line_total_cents),
+      })),
+    });
+    return new Response(Buffer.from(pdf), {
+      status: 200,
+      headers: {
+        'content-type': 'application/pdf',
+        'content-disposition': `inline; filename="quote-v${String(room.quote.version_num)}.pdf"`,
+        'x-content-type-options': 'nosniff',
+      },
+    });
+  });
+
   app.post('/v1/public/quotes/:token/accept', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
@@ -806,8 +874,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/public/forms/:token/submit', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const rawBody = (await c.req.json()) as Record<string, unknown>;
+
+    // Optional Cloudflare Turnstile verification when configured
+    if (cfg.turnstileSecretKey || cfg.verifyTurnstile) {
+      const turnstileToken = String(rawBody.turnstile_token ?? c.req.header('x-turnstile-token') ?? '').trim();
+      if (!turnstileToken) {
+        return c.json({ ok: false, error: { code: 'TURNSTILE_REQUIRED', message: 'Human verification token required' } }, 403);
+      }
+      const ok = cfg.verifyTurnstile
+        ? await cfg.verifyTurnstile(turnstileToken)
+        : await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ secret: cfg.turnstileSecretKey!, response: turnstileToken }).toString(),
+          })
+            .then((r) => r.json() as Promise<{ success?: boolean }>)
+            .then((j) => Boolean(j.success))
+            .catch(() => false);
+      if (!ok) {
+        return c.json({ ok: false, error: { code: 'TURNSTILE_FAILED', message: 'Human verification failed' } }, 403);
+      }
+      delete rawBody.turnstile_token;
+    }
+
     const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
-    const parsed = publicLeadFormSubmitSchema.parse(await c.req.json());
+    const parsed = publicLeadFormSubmitSchema.parse(rawBody);
     const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
     const routeCtx: ActorContext = {
       orgId: verified.orgId,
@@ -967,6 +1059,112 @@ export function createCrmApp(cfg: CrmApiConfig) {
       chunkSize: parsed.chunk_size,
     });
     return c.json({ ok: true, ...out }, 201);
+  });
+
+  // =========================================================================
+  // PHASE 4: AI AGENTS (TRANSCRIPT/BRIEF/MAGIC), WATERFALL, IMPORTERS, QUOTAS
+  // =========================================================================
+
+  app.post('/v1/agents/transcript', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot ingest transcripts');
+    const parsed = transcriptIngestRequestSchema.parse(await c.req.json());
+    const out = await processTranscriptToCrm(workerDeps, actor, {
+      objectSlug: parsed.object_slug,
+      recordId: parsed.record_id,
+      title: parsed.title,
+      transcriptText: parsed.transcript_text,
+      channel: parsed.channel,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.get('/v1/agents/brief/:slug/:id', async (c) => {
+    const actor = c.get('actor');
+    const brief = await assembleMeetingBrief(workerDeps, actor, c.req.param('slug'), c.req.param('id'));
+    return c.json({ ok: true, brief });
+  });
+
+  app.post('/v1/agents/magic-fields/:slug/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run enrichment');
+    const out = await evaluateAiMagicFields(workerDeps, actor, c.req.param('slug'), c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/analytics/snapshots', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot capture snapshots');
+    const body = (await c.req.json().catch(() => ({}))) as { snapshot_date?: string };
+    const out = await phase4.capturePipelineSnapshot(actor, body.snapshot_date);
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.post('/v1/analytics/pipeline-waterfall', async (c) => {
+    const actor = c.get('actor');
+    const parsed = pipelineWaterfallRequestSchema.parse(await c.req.json());
+    const startRows = await phase4.getPipelineSnapshotRows(actor.orgId, parsed.start_date);
+    const endRows = await phase4.getPipelineSnapshotRows(actor.orgId, parsed.end_date);
+    const waterfall = computePipelineWaterfall(
+      parsed.start_date,
+      parsed.end_date,
+      startRows,
+      endRows,
+      parsed.pipeline_slug ?? null,
+    );
+    return c.json({ ok: true, waterfall });
+  });
+
+  app.get('/v1/analytics/snapshots/export.ndjson', async (c) => {
+    const actor = c.get('actor');
+    const ndjson = await phase4.exportSnapshotsNdjson(actor.orgId);
+    return new Response(ndjson, {
+      status: 200,
+      headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
+    });
+  });
+
+  app.post('/v1/import/migrate', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run migrations');
+    const parsed = migrationImportRequestSchema.parse(await c.req.json());
+    const out = await phase4.executeIncumbentMigration(actor, {
+      source: parsed.source,
+      defaultPipelineSlug: parsed.default_pipeline_slug,
+      companiesCsv: parsed.companies_csv,
+      peopleCsv: parsed.people_csv,
+      dealsCsv: parsed.deals_csv,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.get('/v1/admin/quotas', async (c) => {
+    const actor = c.get('actor');
+    const quotas = await phase4.getOrgQuotas(actor.orgId);
+    return c.json({ ok: true, quotas });
+  });
+
+  app.put('/v1/admin/quotas', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can update org quotas');
+    const parsed = updateQuotasRequestSchema.parse(await c.req.json());
+    const quotas = await phase4.updateOrgQuotas(actor, parsed);
+    return c.json({ ok: true, quotas });
+  });
+
+  app.get('/v1/audit/export.jsonl', async (c) => {
+    const actor = c.get('actor');
+    const jsonl = await phase4.exportAuditJsonl(actor.orgId, {
+      since: c.req.query('since'),
+      limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
+    });
+    return new Response(jsonl, {
+      status: 200,
+      headers: {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'content-disposition': `attachment; filename="crm-audit-${actor.orgId}.jsonl"`,
+      },
+    });
   });
 
   // =========================================================================

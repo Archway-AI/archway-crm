@@ -516,3 +516,5 @@ export async function runChunkedCsvIngest(
     jobIds,
   };
 }
+
+export * from './intelligence.js';

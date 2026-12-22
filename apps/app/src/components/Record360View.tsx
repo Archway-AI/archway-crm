@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useState } from 'react';
 import { ReceiptAuditSection } from '@archwayai/ui/decision';
-import { ArrowLeft, FileText, History, MessageSquarePlus, Plus, Users } from 'lucide-react';
+import { ArrowLeft, FileText, History, Layers, MessageSquarePlus, Plus, Sparkles, Users } from 'lucide-react';
 import {
   formatCurrencyCents,
   formatRelativeTime,
@@ -47,6 +47,10 @@ export function Record360View({
   const [quoteUnitDollars, setQuoteUnitDollars] = useState('12000');
   const [quoteQty, setQuoteQty] = useState('1');
   const [busy, setBusy] = useState(false);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [transcriptText, setTranscriptText] = useState('');
+  const [proposals, setProposals] = useState<Array<{ headline: string; rationale: string; risk: string }>>([]);
+  const [brief, setBrief] = useState<{ headline: string; talkingPoints: string[] } | null>(null);
 
   const { record, object, related, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
@@ -134,6 +138,63 @@ export function Record360View({
     history.find((h) => Boolean(h.ledger_receipt_id)) ??
     null;
 
+  const commerceOrders = activities.filter((a) => a.kind === 'commerce_order');
+  const helpdeskTickets = activities.filter((a) => a.kind === 'helpdesk_ticket');
+
+  const handleLoadBrief = async () => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/crm/agents/brief/${encodeURIComponent(slug)}/${encodeURIComponent(recordId)}`);
+      const json = (await res.json()) as { ok?: boolean; brief?: { headline: string; talkingPoints: string[] } };
+      if (res.ok && json.brief) {
+        setBrief(json.brief);
+      } else {
+        setBrief({
+          headline: `Pre-Meeting Brief · ${title}`,
+          talkingPoints: [
+            related.people.length > 0
+              ? `Key stakeholder: ${recordDisplayTitle('person', related.people[0]!)}`
+              : 'Confirm economic buyer and procurement timeline.',
+            quotes.length > 0
+              ? `Review Quote v${String(quotes[0]!.version_num)} (${formatCurrencyCents(Number(quotes[0]!.total_cents ?? 0))})`
+              : 'Align on commercial pricing tiers and Net-30 terms.',
+          ],
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleIngestTranscript = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transcriptText.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/crm/agents/transcript', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: slug,
+          record_id: recordId,
+          title: `Call Notes · ${title}`,
+          transcript_text: transcriptText,
+          channel: 'call',
+        }),
+      });
+      const json = (await res.json()) as {
+        activity?: Record<string, unknown>;
+        governedProposals?: Array<{ headline: string; rationale: string; risk: string }>;
+      };
+      if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
+      if (Array.isArray(json.governedProposals)) setProposals(json.governedProposals);
+      setTranscriptText('');
+      setTranscriptOpen(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="crm-page">
       {/* Header & breadcrumb */}
@@ -157,18 +218,72 @@ export function Record360View({
           </div>
         </div>
 
-        {slug === 'deal' && (
-          <div style={{ textAlign: 'right' }}>
-            <div className="crm-kpi-value crm-num">
-              {formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD'))}
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+          <button type="button" className="crm-btn" disabled={busy} onClick={handleLoadBrief}>
+            <Sparkles size={14} /> Pre-Meeting Brief
+          </button>
+          <button type="button" className="crm-btn" onClick={() => setTranscriptOpen((v) => !v)}>
+            Paste Call Notes → CRM
+          </button>
+          {slug === 'deal' && (
+            <div style={{ textAlign: 'right', marginLeft: '0.5rem' }}>
+              <div className="crm-kpi-value crm-num">
+                {formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD'))}
+              </div>
+              <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                Close {formatShortDate(record.close_date ? String(record.close_date) : null)} ·{' '}
+                {Math.round(Number(record.probability_bps ?? 0) / 100)}% probability
+              </div>
             </div>
-            <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-              Close {formatShortDate(record.close_date ? String(record.close_date) : null)} ·{' '}
-              {Math.round(Number(record.probability_bps ?? 0) / 100)}% probability
-            </div>
-          </div>
-        )}
+          )}
+        </div>
       </div>
+
+      {brief && (
+        <section className="crm-card" style={{ borderColor: 'var(--ds-brand)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <strong>{brief.headline}</strong>
+            <button type="button" className="crm-btn crm-btn-ghost" onClick={() => setBrief(null)}>
+              Close
+            </button>
+          </div>
+          <ul style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.875rem', display: 'grid', gap: '0.25rem' }}>
+            {brief.talkingPoints.map((pt, i) => (
+              <li key={i}>{pt}</li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {transcriptOpen && (
+        <form className="crm-card" onSubmit={handleIngestTranscript}>
+          <strong>Voice / Call Transcript → CRM Agent</strong>
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            Logs notes and follow-up tasks immediately; stage moves and quotes queue as governed Action Ledger proposals.
+          </p>
+          <textarea
+            className="crm-textarea"
+            placeholder="Paste meeting notes (e.g. 'Buyer ready for proposal around $48k. Action: Send finalized Net-30 quote by Friday.')"
+            value={transcriptText}
+            onChange={(e) => setTranscriptText(e.target.value)}
+          />
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+            <button type="button" className="crm-btn" onClick={() => setTranscriptOpen(false)}>Cancel</button>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>Extract &amp; Log</button>
+          </div>
+        </form>
+      )}
+
+      {proposals.length > 0 && (
+        <div className="crm-approval-callout">
+          <strong>Governed Proposals Queued for Action Ledger Approval</strong>
+          {proposals.map((p, idx) => (
+            <div key={idx}>
+              <span className="crm-pill crm-pill-warn">{p.risk}</span> <strong>{p.headline}</strong> — {p.rationale}
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="crm-360-grid">
         {/* Left column: Properties + Buying Committee / Relationships */}
@@ -273,6 +388,33 @@ export function Record360View({
               </p>
             </section>
           )}
+
+          {/* Archway Estate 360 Context (Commerce B2B, Subscriptions, Helpdesk) */}
+          <section className="crm-card">
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Layers size={15} /> Archway Estate 360
+            </h2>
+            <dl className="crm-dl">
+              <dt>Commerce B2B</dt>
+              <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>
+                {record.commerce_company_id || related.company?.commerce_company_id
+                  ? `${String(record.commerce_company_id ?? related.company?.commerce_company_id)} (${commerceOrders.length} orders)`
+                  : `${commerceOrders.length} synced order(s)`}
+              </dd>
+              <dt>Subscriptions</dt>
+              <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>
+                {record.subscription_contract_id ? String(record.subscription_contract_id) : 'No linked contract'}
+              </dd>
+              <dt>Helpdesk VIP</dt>
+              <dd>
+                {helpdeskTickets.length > 0 ? (
+                  <span className="crm-pill crm-pill-warn">{helpdeskTickets.length} ticket alert(s)</span>
+                ) : (
+                  <span className="crm-pill crm-pill-ok">Clear</span>
+                )}
+              </dd>
+            </dl>
+          </section>
 
           {related.company && (
             <section className="crm-card">

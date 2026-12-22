@@ -31,6 +31,9 @@ importers:
       '@archwayai/crm-mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@archwayai/crm-semantic-layer':
+        specifier: workspace:*
+        version: link:../../packages/semantic-layer
       '@archwayai/crm-workers':
         specifier: workspace:*
         version: link:../../packages/workers

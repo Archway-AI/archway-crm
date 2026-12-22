@@ -234,3 +234,5 @@ FROM crm_deals
 WHERE archived_at IS NULL
 GROUP BY 1, 2, 3
 `.trim();
+
+export * from './waterfall.js';

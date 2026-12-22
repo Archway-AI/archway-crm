@@ -148,6 +148,34 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, record: { ...deal, ...parsedBody } });
   }
 
+  if (joined === 'agents/transcript' && req.method === 'POST') {
+    const text = String(parsedBody.transcript_text ?? '');
+    const title = String(parsedBody.title ?? 'Call Notes');
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      activity: {
+        id: `local-tr-${Date.now()}`,
+        kind: 'call',
+        summary: `${title}: ${text.slice(0, 140)}`,
+        body_text: text,
+        actor_kind: 'agent',
+        actor_id: 'archway-revenue-agent',
+        occurred_at: new Date().toISOString(),
+      },
+      governedProposals: /\b(proposal|quote|discount|negotiation)\b/i.test(text)
+        ? [
+            {
+              kind: 'quote_draft',
+              risk: 'high',
+              headline: 'Draft & issue updated commercial quote',
+              rationale: 'Extracted pricing/quote cue from call notes — gated by Action Ledger.',
+            },
+          ]
+        : [],
+    });
+  }
+
   return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });
 }
 

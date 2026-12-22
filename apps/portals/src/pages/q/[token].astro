@@ -74,7 +74,12 @@ const result = await fetchPublicQuote(token);
             <div class="mono" style="font-size: 1.75rem; font-weight: 700;">
               {formatMoney(result.data.quote.total_cents, result.data.quote.currency)}
             </div>
-            <span class="pill pill-ok">{acceptedReceipt ? 'accepted' : result.data.quote.status}</span>
+            <div style="margin-top: 0.5rem; display: flex; justify-content: flex-end; gap: 0.5rem; align-items: center;">
+              <span class="pill pill-ok">{acceptedReceipt ? 'accepted' : result.data.quote.status}</span>
+              <a class="btn btn-secondary" style="padding: 0.25rem 0.625rem; font-size: 0.75rem;" href={`/api/quote-pdf/${encodeURIComponent(token)}`}>
+                Download PDF
+              </a>
+            </div>
           </div>
         </div>
 

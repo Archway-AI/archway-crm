@@ -453,6 +453,36 @@ export const chunkedCsvIngestRequestSchema = z.object({
   chunk_size: z.number().int().min(1).max(1000).default(250),
 }).strict();
 
+export const transcriptIngestRequestSchema = z.object({
+  object_slug: slugSchema,
+  record_id: z.string().uuid(),
+  title: z.string().min(1).max(240).default('Call / Meeting Notes'),
+  transcript_text: z.string().min(1).max(60000),
+  channel: z.enum(['call', 'meeting', 'chat', 'voice']).default('call'),
+}).strict();
+
+export const migrationImportRequestSchema = z.object({
+  source: z.enum(['salesforce', 'hubspot', 'folk']),
+  default_pipeline_slug: slugSchema.optional(),
+  companies_csv: z.string().max(5_000_000).optional(),
+  people_csv: z.string().max(5_000_000).optional(),
+  deals_csv: z.string().max(5_000_000).optional(),
+}).strict();
+
+export const pipelineWaterfallRequestSchema = z.object({
+  start_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  end_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  pipeline_slug: slugSchema.optional(),
+}).strict();
+
+export const updateQuotasRequestSchema = z.object({
+  max_records: z.number().int().min(10).max(10_000_000).optional(),
+  max_mailboxes: z.number().int().min(1).max(10_000).optional(),
+  max_bulk_rows_per_job: z.number().int().min(10).max(500_000).optional(),
+  api_rpm_limit: z.number().int().min(10).max(100_000).optional(),
+}).strict();
+
 export * from './filter-types.js';
 export * from './nl-filter.js';
 export * from './csv.js';
+export * from './importers.js';

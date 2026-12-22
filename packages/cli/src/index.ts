@@ -8,6 +8,7 @@ import {
   applyCrmMigrations,
   createCrmPool,
   CrmPhase2Repository,
+  CrmPhase4Repository,
   CrmRepository,
   withOrgTx,
 } from '@archwayai/crm-db';
@@ -375,6 +376,34 @@ export async function runCli(argv: string[]): Promise<number> {
     }
   }
 
+  if (command === 'import') {
+    const source = typeof flags.source === 'string' ? flags.source : '';
+    const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
+    if (!['salesforce', 'hubspot', 'folk'].includes(source) || !dbUrl) {
+      console.error('Usage: archway-crm import --source salesforce|hubspot|folk --database-url <appUrl> [--companies f.csv] [--people f.csv] [--deals f.csv]');
+      return 2;
+    }
+    const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
+    const pool = createCrmPool(dbUrl);
+    try {
+      const repo = new CrmRepository(pool);
+      const phase4 = new CrmPhase4Repository(pool, repo);
+      const out = await phase4.executeIncumbentMigration(
+        { orgId, actorId: 'cli_importer', actorKind: 'person', sourceKind: 'cli', role: 'admin' },
+        {
+          source: source as 'salesforce' | 'hubspot' | 'folk',
+          companiesCsv: typeof flags.companies === 'string' ? readFileSync(flags.companies, 'utf8') : undefined,
+          peopleCsv: typeof flags.people === 'string' ? readFileSync(flags.people, 'utf8') : undefined,
+          dealsCsv: typeof flags.deals === 'string' ? readFileSync(flags.deals, 'utf8') : undefined,
+        },
+      );
+      console.log(JSON.stringify({ ok: true, ...out }, null, 2));
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+
   console.log(
     JSON.stringify({
       cli: 'archway-crm',
@@ -382,6 +411,7 @@ export async function runCli(argv: string[]): Promise<number> {
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo]',
+        'import --source salesforce|hubspot|folk --database-url <appUrl> [--companies ... --people ... --deals ...]',
         'validate <pack.json>',
         'plan <pack.json> [--prune]',
         'apply <pack.json> --dry-run=false',
