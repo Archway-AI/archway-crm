@@ -377,11 +377,16 @@ export function getDemoRecordContext(slug: string, id: string) {
           ? DEMO_DEALS
           : DEMO_CUSTOM_CONTRACTS;
   const record = pool.find((r) => String(r.id) === id) ?? pool[0]!;
+  const defaultPlural: Record<string, string> = {
+    company: 'Companies',
+    person: 'People',
+    deal: 'Deals',
+  };
   const object =
     DEMO_METADATA.objects.find((o) => o.slug === slug) ?? {
       slug,
-      singular_name: slug,
-      plural_name: `${slug}s`,
+      singular_name: slug.charAt(0).toUpperCase() + slug.slice(1),
+      plural_name: defaultPlural[slug] ?? `${slug}s`,
       kind: 'custom',
       fields: [],
     };

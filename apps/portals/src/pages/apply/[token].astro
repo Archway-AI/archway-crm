@@ -52,58 +52,78 @@ if (Astro.request.method === 'POST') {
   }
 }
 ---
-<PortalLayout title="B2B Wholesale Application" eyebrow="Partner & Wholesale Intake">
+<PortalLayout title="B2B Wholesale Application" eyebrow="Wholesale Application">
   {submitted && (
     <section class="banner-ok">
       <strong>Application Received</strong>
-      <p style="color: inherit; margin-top: 0.25rem;">
-        Your inquiry was routed deterministically to <strong>{submitted.assignedOwner}</strong>
-        (<span class="mono">{submitted.routingReason}</span>). Expect a response within 2 business hours.
+      <p>
+        Your inquiry was routed to <strong>{submitted.assignedOwner}</strong>. Expect a direct reply within 2 business
+        hours.
       </p>
     </section>
   )}
-  {errorMsg && <section class="banner-err">{errorMsg}</section>}
+  {errorMsg && (
+    <section class="banner-err">
+      <strong>Could not submit application</strong>
+      <p>{errorMsg}</p>
+    </section>
+  )}
 
   <section class="card">
-    <h1>Apply for B2B Wholesale &amp; Partnerships</h1>
-    <p>Tell us about your organization. Inquiries route immediately to the right account owner with zero manual handoffs.</p>
+    <div>
+      <div class="eyebrow">Partner &amp; Wholesale Intake</div>
+      <h1 style="margin-top: 0.375rem;">Apply for B2B Wholesale &amp; Partnerships</h1>
+      <p style="margin-top: 0.5rem;">
+        Share a few details about your organization. Inquiries route directly to your regional account lead with no
+        manual handoffs.
+      </p>
+    </div>
 
-    <form method="post" style="display: grid; gap: 0.875rem;">
+    <form method="post" class="portal-form">
       <div class="grid-2">
-        <label>
-          First Name
-          <input name="first_name" required placeholder="Maya" />
+        <label class="field">
+          <span class="field-label">First Name</span>
+          <input type="text" name="first_name" required placeholder="Maya" autocomplete="given-name" />
         </label>
-        <label>
-          Last Name
-          <input name="last_name" placeholder="Chen" />
+        <label class="field">
+          <span class="field-label">Last Name <span class="field-optional">(optional)</span></span>
+          <input type="text" name="last_name" placeholder="Chen" autocomplete="family-name" />
         </label>
-        <label>
-          Work Email
-          <input name="email" type="email" required placeholder="maya@northstarroasters.com" />
+        <label class="field">
+          <span class="field-label">Work Email</span>
+          <input type="email" name="email" required placeholder="maya@northstarroasters.com" autocomplete="email" />
         </label>
-        <label>
-          Company Name
-          <input name="company_name" required placeholder="Northstar Roasters" />
+        <label class="field">
+          <span class="field-label">Company Name</span>
+          <input type="text" name="company_name" required placeholder="Northstar Roasters" autocomplete="organization" />
         </label>
-        <label>
-          Company Website / Domain
-          <input name="domain" placeholder="northstarroasters.com" />
+        <label class="field">
+          <span class="field-label">Company Website <span class="field-optional">(optional)</span></span>
+          <input type="text" name="domain" placeholder="northstarroasters.com" />
         </label>
-        <label>
-          Industry
-          <input name="industry" placeholder="Specialty Beverage" />
+        <label class="field">
+          <span class="field-label">Industry <span class="field-optional">(optional)</span></span>
+          <input type="text" name="industry" placeholder="Specialty Beverage" />
         </label>
       </div>
-      <label>
-        Estimated Annual Volume (USD)
-        <input name="estimated_volume" type="number" min="0" step="100" placeholder="50000" />
+
+      <hr class="form-divider" />
+
+      <label class="field">
+        <span class="field-label">Estimated Annual Volume (USD) <span class="field-optional">(optional)</span></span>
+        <div class="input-prefix-wrap">
+          <span class="input-prefix">$</span>
+          <input type="number" name="estimated_volume" min="0" step="100" placeholder="50000" />
+        </div>
       </label>
-      <label>
-        Additional Notes
-        <textarea name="notes" placeholder="Locations, preferred delivery cadence, or Net-30 terms..."></textarea>
+
+      <label class="field">
+        <span class="field-label">Additional Notes <span class="field-optional">(optional)</span></span>
+        <textarea name="notes" placeholder="Store locations, preferred delivery cadence, or Net-30 terms..."></textarea>
       </label>
-      <div>
+
+      <div class="form-actions">
+        <span class="trust-note">Typical response time: under 2 business hours.</span>
         <button type="submit" class="btn">Submit Application</button>
       </div>
     </form>

@@ -57,10 +57,10 @@ try {
   assert.equal(hJson.service, 'archway-crm-portals');
 
   const getRoutes = [
-    ['/', 'Public Buyer'],
+    ['/', 'Buyer Quote Room'],
     ['/q/demo', 'Northstar Q1 Regional Wholesale Rollout'],
     ['/apply/demo', 'Apply for B2B Wholesale'],
-    ['/book/demo', 'Book a 30-Minute B2B Discovery Call'],
+    ['/book/demo', 'Book a B2B Discovery Call'],
   ];
 
   for (const [route, expected] of getRoutes) {

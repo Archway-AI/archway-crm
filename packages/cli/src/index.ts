@@ -299,6 +299,7 @@ export async function runCli(argv: string[]): Promise<number> {
         ],
       });
 
+      const northstarId = String(comp.results.northstar!.id);
       const dealNsId = String(comp.results.deal_ns!.id);
       const dealPcId = String(comp.results.deal_pc!.id);
 
@@ -319,6 +320,49 @@ export async function runCli(argv: string[]): Promise<number> {
           { name: 'Cold Chain Regional Delivery & Merchandising Kit', sku: 'SKU-LOG-01', quantity: 1, unit_price_cents: 620_000 },
         ],
       });
+
+      // Seed realistic open tasks & timeline/awareness activity so /today and Record 360 look complete out of the box
+      await repo.createTask(ctx, {
+        object_slug: 'deal',
+        record_id: dealNsId,
+        title: 'Confirm Q1 cold-chain delivery window with Maya Chen',
+        priority: 'high',
+        assignee_id: 'alice',
+        due_at: new Date(Date.now() + 2 * 86_400_000).toISOString(),
+      });
+      await repo.createTask(ctx, {
+        object_slug: 'deal',
+        record_id: dealPcId,
+        title: 'Share revised Net-30 tier schedule for Pacific Craft renewal',
+        priority: 'normal',
+        assignee_id: 'alice',
+        due_at: new Date(Date.now() + 4 * 86_400_000).toISOString(),
+      });
+      await repo.createActivity(ctx, {
+        object_slug: 'company',
+        record_id: northstarId,
+        kind: 'call',
+        summary: 'Discovery call with Maya Chen — confirmed 20-pallet Q1 rollout and Net-30 terms',
+        body_text: 'Maya approved sample roast profile across 14 regional stores; requested finalized quote PDF for procurement sign-off.',
+      });
+      await repo.createActivity(
+        { ...ctx, actorKind: 'agent', actorId: 'revenue-agent', sourceKind: 'agent' },
+        {
+          object_slug: 'deal',
+          record_id: dealNsId,
+          kind: 'note',
+          summary: 'Drafted Quote v1 ($48,000) with 5.0% pallet discount — queued for Action Ledger approval',
+        },
+      );
+      await repo.createActivity(
+        { ...ctx, actorKind: 'flow', actorId: 'rotting-deal-sweep', sourceKind: 'flow' },
+        {
+          object_slug: 'deal',
+          record_id: dealPcId,
+          kind: 'note',
+          summary: 'Flagged Pacific Craft renewal (19d in Quote & Terms, 10d SLA threshold)',
+        },
+      );
 
       const expiresAt = new Date(Date.now() + 14 * 86_400_000).toISOString();
       const qTok = mintSignedPortalToken(orgId, portalSecret);

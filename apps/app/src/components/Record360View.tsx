@@ -206,11 +206,18 @@ export function Record360View({
             style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', textDecoration: 'none', fontSize: '0.8125rem' }}
           >
             <ArrowLeft size={14} />
-            Back to {slug === 'deal' ? 'Pipeline' : String(object.plural_name ?? slug)}
+            Back to{' '}
+            {slug === 'deal'
+              ? 'Pipeline'
+              : slug === 'company'
+                ? 'Companies'
+                : slug === 'person'
+                  ? 'People'
+                  : String(object.plural_name ?? slug)}
           </Link>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.625rem' }}>
             <h1 style={{ margin: 0, fontSize: '1.375rem', fontWeight: 600, letterSpacing: '-0.02em' }}>{title}</h1>
-            <span className="crm-pill crm-mono">{String(object.singular_name ?? slug)}</span>
+            <span className="crm-pill">{String(object.singular_name ?? slug)}</span>
             {slug === 'deal' && <span className="crm-pill crm-pill-brand">{String(record.stage_slug)}</span>}
             {initialContext.redirectedFrom && (
               <span className="crm-pill crm-pill-warn">Merged from {initialContext.redirectedFrom.slice(0, 8)}</span>
@@ -291,19 +298,15 @@ export function Record360View({
           <section className="crm-card">
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Properties</h2>
             <dl className="crm-dl">
-              <dt>Record ID</dt>
-              <dd className="crm-mono" style={{ fontSize: '0.75rem' }}>
-                {recordId}
-              </dd>
               <dt>Owner</dt>
-              <dd>{String(record.owner_id ?? 'unassigned')}</dd>
+              <dd>{String(record.owner_id ?? 'Unassigned')}</dd>
 
               {slug === 'deal' && (
                 <>
                   <dt>Pipeline</dt>
-                  <dd className="crm-mono">{String(record.pipeline_slug)}</dd>
+                  <dd>{String(record.pipeline_slug)}</dd>
                   <dt>Stage</dt>
-                  <dd>{String(record.stage_slug)}</dd>
+                  <dd><span className="crm-pill">{String(record.stage_slug)}</span></dd>
                   <dt>Status</dt>
                   <dd>{String(record.status)}</dd>
                 </>
@@ -312,28 +315,32 @@ export function Record360View({
               {slug === 'company' && (
                 <>
                   <dt>Domain</dt>
-                  <dd className="crm-mono">{String(record.domain_norm ?? '—')}</dd>
+                  <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>{String(record.domain_norm ?? '—')}</dd>
                   <dt>Industry</dt>
                   <dd>{String(record.industry ?? '—')}</dd>
                   <dt>ARR</dt>
-                  <dd className="crm-num">
+                  <dd className="crm-tabular">
                     {record.arr_cents
                       ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
                       : '—'}
                   </dd>
                   <dt>Lifecycle</dt>
-                  <dd>{String(record.lifecycle_stage ?? 'prospect')}</dd>
+                  <dd>
+                    <span className={`crm-pill ${String(record.lifecycle_stage ?? '') === 'customer' ? 'crm-pill-ok' : ''}`}>
+                      {String(record.lifecycle_stage ?? 'prospect').replace(/^\w/, (c) => c.toUpperCase())}
+                    </span>
+                  </dd>
                 </>
               )}
 
               {slug === 'person' && (
                 <>
                   <dt>Email</dt>
-                  <dd className="crm-mono">{String(record.primary_email_norm ?? '—')}</dd>
+                  <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>{String(record.primary_email_norm ?? '—')}</dd>
                   <dt>Title</dt>
                   <dd>{String(record.title ?? '—')}</dd>
                   <dt>Consent</dt>
-                  <dd>{String(record.consent_state ?? 'unknown')}</dd>
+                  <dd>{String(record.consent_state ?? 'Unknown')}</dd>
                   <dt>Last Contact</dt>
                   <dd>{formatRelativeTime(record.last_contacted_at ? String(record.last_contacted_at) : null)}</dd>
                 </>
@@ -347,7 +354,7 @@ export function Record360View({
                       return (
                         <div key={fSlug} style={{ display: 'contents' }}>
                           <dt>{String(f.label ?? fSlug)}</dt>
-                          <dd className={f.field_type === 'money' || f.field_type === 'number' ? 'crm-num' : ''}>
+                          <dd className={f.field_type === 'money' || f.field_type === 'number' ? 'crm-tabular' : ''}>
                             {f.field_type === 'money' && typeof val === 'number'
                               ? formatCurrencyCents(val)
                               : val !== undefined && val !== null
@@ -364,6 +371,12 @@ export function Record360View({
                       </div>
                     )))}
             </dl>
+            <div className="crm-record-id-footer">
+              <span>Record ID</span>
+              <span className="crm-mono" title={recordId}>
+                {recordId.slice(0, 8)}…{recordId.slice(-6)}
+              </span>
+            </div>
           </section>
 
           {relationshipBreakdown && (
@@ -396,13 +409,13 @@ export function Record360View({
             </h2>
             <dl className="crm-dl">
               <dt>Commerce B2B</dt>
-              <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>
+              <dd style={{ fontSize: '0.8125rem' }}>
                 {record.commerce_company_id || related.company?.commerce_company_id
                   ? `${String(record.commerce_company_id ?? related.company?.commerce_company_id)} (${commerceOrders.length} orders)`
-                  : `${commerceOrders.length} synced order(s)`}
+                  : `${commerceOrders.length} synced orders`}
               </dd>
               <dt>Subscriptions</dt>
-              <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>
+              <dd style={{ fontSize: '0.8125rem', color: record.subscription_contract_id ? 'var(--ds-foreground)' : 'var(--ds-muted)' }}>
                 {record.subscription_contract_id ? String(record.subscription_contract_id) : 'No linked contract'}
               </dd>
               <dt>Helpdesk VIP</dt>

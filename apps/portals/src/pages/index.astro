@@ -1,29 +1,67 @@
 ---
 import PortalLayout from '../layouts/PortalLayout.astro';
 ---
-<PortalLayout title="Public Buyer Portals" eyebrow="Edge-Ready Astro 5 Surfaces">
+<PortalLayout title="Customer Portals" eyebrow="Customer Portals">
   <section class="card">
-    <h1>Public Buyer &amp; Lead Portals</h1>
-    <p>
-      Zero-bloat, server-rendered Astro portals secured by HMAC-signed portal tokens and backed by
-      Archway CRM Postgres 18 <span class="mono">FORCE ROW LEVEL SECURITY</span>.
-    </p>
-    <div class="grid-2">
-      <div class="card" style="padding: 1rem;">
-        <h2>Buyer Quote Room</h2>
-        <p>Inspect versioned B2B line items, discounts, and e-sign acceptance with instant deal sync.</p>
-        <div><a class="btn" href="/q/demo">Open Sample Quote →</a></div>
-      </div>
-      <div class="card" style="padding: 1rem;">
-        <h2>B2B Wholesale Application</h2>
-        <p>Routes directly into deterministic owner-stickiness, territory, and round-robin assignment.</p>
-        <div><a class="btn" href="/apply/demo">Open Application Form →</a></div>
-      </div>
-      <div class="card" style="padding: 1rem;">
-        <h2>Meeting Scheduler</h2>
-        <p>Books discovery calls directly onto a rep timeline with automatic Lane 2 confirmations.</p>
-        <div><a class="btn" href="/book/demo">Open Booking Link →</a></div>
-      </div>
+    <div>
+      <div class="eyebrow">Self-Service Buyer Surfaces</div>
+      <h1 style="margin-top: 0.375rem;">Review quotes, apply for wholesale, or book time</h1>
+      <p style="margin-top: 0.5rem; max-width: 40rem;">
+        Every buyer portal runs on a signed, expiring link connected directly to your account team—no account
+        creation or password required.
+      </p>
+    </div>
+
+    <div class="portal-grid-3">
+      <article class="portal-tile">
+        <div class="portal-tile-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+            <line x1="16" y1="13" x2="8" y2="13" />
+            <line x1="16" y1="17" x2="8" y2="17" />
+          </svg>
+        </div>
+        <h3>Buyer Quote Room</h3>
+        <p>Inspect versioned pricing, volume discounts, download a clean PDF, and e-sign acceptance.</p>
+        <div>
+          <a class="btn btn-sm" href="/q/demo">Open Sample Quote →</a>
+        </div>
+      </article>
+
+      <article class="portal-tile">
+        <div class="portal-tile-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 21h18" />
+            <path d="M5 21V7l8-4v18" />
+            <path d="M19 21V11l-6-4" />
+            <path d="M9 9v.01" />
+            <path d="M9 12v.01" />
+            <path d="M9 15v.01" />
+          </svg>
+        </div>
+        <h3>Wholesale Application</h3>
+        <p>Submit organization details and annual volume to connect immediately with your regional account lead.</p>
+        <div>
+          <a class="btn btn-secondary btn-sm" href="/apply/demo">Open Application →</a>
+        </div>
+      </article>
+
+      <article class="portal-tile">
+        <div class="portal-tile-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="2" ry="2" />
+            <line x1="16" y1="2" x2="16" y2="6" />
+            <line x1="8" y1="2" x2="8" y2="6" />
+            <line x1="3" y1="10" x2="21" y2="10" />
+          </svg>
+        </div>
+        <h3>Discovery Call Scheduler</h3>
+        <p>Pick an open 30-minute slot with your account rep and receive instant calendar confirmation.</p>
+        <div>
+          <a class="btn btn-secondary btn-sm" href="/book/demo">Open Scheduler →</a>
+        </div>
+      </article>
     </div>
   </section>
 </PortalLayout>

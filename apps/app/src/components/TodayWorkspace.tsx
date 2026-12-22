@@ -172,28 +172,28 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       <section className="crm-kpi-strip" aria-label="Pipeline summary">
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Open Pipeline</span>
-          <span className="crm-kpi-value crm-num">
+          <span className="crm-kpi-value">
             {formatCurrencyCents(summary.openPipelineCents, summary.currency)}
           </span>
           <span className="crm-kpi-sub">{summary.openDealsCount} active B2B deals</span>
         </div>
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Weighted Forecast</span>
-          <span className="crm-kpi-value crm-num">
+          <span className="crm-kpi-value">
             {formatCurrencyCents(summary.weightedPipelineCents, summary.currency)}
           </span>
           <span className="crm-kpi-sub">Stage-probability weighted</span>
         </div>
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Needs Decision</span>
-          <span className="crm-kpi-value crm-num">{quotes.length + rottingDeals.length}</span>
+          <span className="crm-kpi-value">{quotes.length + rottingDeals.length}</span>
           <span className="crm-kpi-sub">
             {quotes.length} quote approval · {rottingDeals.length} rotting alert
           </span>
         </div>
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Open Tasks</span>
-          <span className="crm-kpi-value crm-num">{tasks.length}</span>
+          <span className="crm-kpi-value">{tasks.length}</span>
           <span className="crm-kpi-sub">SLA &amp; deal follow-ups</span>
         </div>
       </section>
@@ -371,7 +371,16 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           </section>
 
           <section className="crm-section" aria-label="Agent and Flow awareness">
-            <ExecutiveAwarenessList title="Agent & Flow awareness" rows={awarenessRows} />
+            {awarenessRows.length > 0 ? (
+              <ExecutiveAwarenessList title="Agent & Flow awareness" rows={awarenessRows} />
+            ) : (
+              <div className="crm-card">
+                <div className="crm-kpi-label">Agent &amp; Flow awareness</div>
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  No recent agent or automation activity yet. Governed Flow runs and CRM actions appear here automatically.
+                </p>
+              </div>
+            )}
           </section>
         </div>
       </div>

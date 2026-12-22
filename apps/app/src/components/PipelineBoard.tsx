@@ -126,11 +126,13 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             ))}
           </select>
 
-          <span className="crm-pill crm-num">
-            Raw: {formatCurrencyCents(initialBoard.totals.rawCents, initialBoard.totals.currency)}
+          <span className="crm-pill crm-tabular">
+            <span style={{ color: 'var(--ds-muted)' }}>Raw</span>
+            <strong>{formatCurrencyCents(initialBoard.totals.rawCents, initialBoard.totals.currency)}</strong>
           </span>
-          <span className="crm-pill crm-pill-brand crm-num">
-            Weighted: {formatCurrencyCents(initialBoard.totals.weightedCents, initialBoard.totals.currency)}
+          <span className="crm-pill crm-tabular">
+            <span style={{ color: 'var(--ds-muted)' }}>Weighted</span>
+            <strong>{formatCurrencyCents(initialBoard.totals.weightedCents, initialBoard.totals.currency)}</strong>
           </span>
           <span className="crm-muted">{initialBoard.totals.dealCount} deals</span>
         </div>
@@ -248,7 +250,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       </div>
 
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                        <span className="crm-num" style={{ fontWeight: 600, fontSize: '0.9375rem' }}>
+                        <span className="crm-tabular" style={{ fontWeight: 600, fontSize: '0.9375rem' }}>
                           {formatCurrencyCents(Number(deal.amount_cents ?? 0), String(deal.currency ?? 'USD'))}
                         </span>
                         <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
@@ -275,7 +277,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       <select
                         aria-label={`Move ${String(deal.title)} stage`}
                         className="crm-select"
-                        style={{ minHeight: '1.875rem', fontSize: '0.75rem', padding: '0.25rem 0.5rem' }}
+                        style={{ minHeight: '2rem', fontSize: '0.75rem', padding: '0.25rem 2rem 0.25rem 0.625rem' }}
                         disabled={busyDealId === String(deal.id)}
                         value={String(deal.stage_slug)}
                         onChange={(e) => moveDealStage(deal, e.target.value)}

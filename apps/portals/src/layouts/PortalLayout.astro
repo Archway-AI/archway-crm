@@ -1,9 +1,11 @@
 ---
+import '../styles/portal.css';
+
 interface Props {
   title: string;
   eyebrow?: string;
 }
-const { title, eyebrow = 'Archway CRM Portal' } = Astro.props;
+const { title, eyebrow = 'Customer Portal' } = Astro.props;
 ---
 <!doctype html>
 <html lang="en">
@@ -11,138 +13,38 @@ const { title, eyebrow = 'Archway CRM Portal' } = Astro.props;
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title} · Archway CRM</title>
-    <style>
-      :root {
-        --ground: #fafaf9;
-        --card: #ffffff;
-        --subtle: #f4f4f2;
-        --line: #e4e4e0;
-        --line-strong: #cfcfc8;
-        --ink: #171715;
-        --muted: #5c5c55;
-        --brand: #1c1917;
-        --on-brand: #ffffff;
-        --ok: #15803d;
-        --warn: #b45309;
-        --danger: #b91c1c;
-        --radius: 10px;
-      }
-      * { box-sizing: border-box; }
-      body {
-        margin: 0;
-        background: var(--ground);
-        color: var(--ink);
-        font-family: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-        line-height: 1.5;
-        -webkit-font-smoothing: antialiased;
-      }
-      .mono { font-family: "Geist Mono", ui-monospace, SFMono-Regular, monospace; font-variant-numeric: tabular-nums; }
-      .shell {
-        max-width: 52rem;
-        margin: 0 auto;
-        padding: 2.5rem 1.25rem 4rem;
-        display: grid;
-        gap: 1.5rem;
-      }
-      .top {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        border-bottom: 1px solid var(--line);
-        padding-bottom: 1rem;
-      }
-      .eyebrow {
-        font-size: 0.75rem;
-        font-weight: 600;
-        letter-spacing: 0.06em;
-        text-transform: uppercase;
-        color: var(--muted);
-      }
-      .card {
-        background: var(--card);
-        border: 1px solid var(--line);
-        border-radius: var(--radius);
-        padding: 1.5rem;
-        display: grid;
-        gap: 1rem;
-      }
-      h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; font-weight: 600; }
-      h2 { margin: 0; font-size: 1.0625rem; font-weight: 600; }
-      p { margin: 0; color: var(--muted); }
-      .pill {
-        display: inline-flex;
-        align-items: center;
-        padding: 0.1875rem 0.625rem;
-        border: 1px solid var(--line);
-        border-radius: 999px;
-        background: var(--subtle);
-        font-size: 0.75rem;
-        font-weight: 600;
-        color: var(--ink);
-      }
-      .pill-ok { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
-      table { width: 100%; border-collapse: collapse; font-size: 0.875rem; }
-      th, td { padding: 0.75rem 0.75rem; border-bottom: 1px solid var(--line); text-align: left; }
-      th { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--subtle); }
-      .num { text-align: right; }
-      .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.875rem; }
-      label { display: grid; gap: 0.375rem; font-size: 0.8125rem; font-weight: 500; }
-      input, select, textarea {
-        width: 100%;
-        padding: 0.5625rem 0.75rem;
-        border: 1px solid var(--line-strong);
-        border-radius: 6px;
-        background: var(--card);
-        color: var(--ink);
-        font: inherit;
-      }
-      textarea { min-height: 5rem; resize: vertical; }
-      .btn {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        padding: 0.625rem 1rem;
-        border-radius: 6px;
-        border: 1px solid var(--brand);
-        background: var(--brand);
-        color: var(--on-brand);
-        font: inherit;
-        font-size: 0.875rem;
-        font-weight: 600;
-        cursor: pointer;
-        text-decoration: none;
-      }
-      .btn-secondary {
-        background: var(--card);
-        color: var(--ink);
-        border-color: var(--line-strong);
-      }
-      .banner-ok {
-        padding: 1rem 1.25rem;
-        border-radius: var(--radius);
-        border: 1px solid var(--ok);
-        background: #f0fdf4;
-        color: #14532d;
-      }
-      .banner-err {
-        padding: 1rem 1.25rem;
-        border-radius: var(--radius);
-        border: 1px solid var(--danger);
-        background: #fef2f2;
-        color: #7f1d1d;
-      }
-    </style>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
   </head>
   <body>
-    <main class="shell">
-      <header class="top">
-        <div>
-          <div class="eyebrow">{eyebrow}</div>
-          <div style="font-weight: 600; margin-top: 0.125rem;">Archway CRM</div>
+    <div class="portal-shell">
+      <header class="portal-topbar">
+        <div class="portal-topbar-inner">
+          <a href="/" class="portal-brand">
+            <span class="portal-brand-mark" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 20V11a8 8 0 0 1 16 0v9" />
+                <path d="M9 20v-6a3 3 0 0 1 6 0v6" />
+              </svg>
+            </span>
+            <span>Archway CRM</span>
+          </a>
+          <span class="pill">{eyebrow}</span>
         </div>
-        <a href="/" class="pill" style="text-decoration: none;">Public Portals</a>
       </header>
-      <slot />
-    </main>
+
+      <main class="portal-main">
+        <slot />
+      </main>
+
+      <footer class="portal-footer">
+        <span>Archway CRM · Verified Customer Portal</span>
+        <span>Encrypted session · Instant account sync</span>
+      </footer>
+    </div>
   </body>
 </html>

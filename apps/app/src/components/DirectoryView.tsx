@@ -132,7 +132,10 @@ export function DirectoryView({
               <Upload size={14} /> Import CSV
             </button>
           )}
-          <span className="crm-pill crm-mono">{dataSource === 'live' ? 'Live Postgres 18' : 'Preview'}</span>
+          <span className="crm-pill">
+            {dataSource === 'live' && <span className="crm-live-dot" aria-hidden="true" />}
+            {dataSource === 'live' ? 'Live' : 'Preview'}
+          </span>
         </div>
       </div>
 
@@ -159,7 +162,13 @@ export function DirectoryView({
                 </div>
                 <div>
                   <Link href={`/directory/${String(l.target_object_slug)}`} className="crm-btn">
-                    Browse {String(l.target_object_slug)}s →
+                    Browse{' '}
+                    {String(l.target_object_slug) === 'company'
+                      ? 'Companies'
+                      : String(l.target_object_slug) === 'person'
+                        ? 'People'
+                        : `${String(l.target_object_slug)}s`}{' '}
+                    →
                   </Link>
                 </div>
               </div>
@@ -338,6 +347,7 @@ export function DirectoryView({
                     }
 
                     if (activeSlug === 'company') {
+                      const lifecycle = String(row.lifecycle_stage ?? 'prospect');
                       return (
                         <tr key={id}>
                           <td>
@@ -353,7 +363,9 @@ export function DirectoryView({
                               : '—'}
                           </td>
                           <td>
-                            <span className="crm-pill">{String(row.lifecycle_stage ?? 'prospect')}</span>
+                            <span className={`crm-pill ${lifecycle === 'customer' ? 'crm-pill-ok' : ''}`}>
+                              {lifecycle.charAt(0).toUpperCase() + lifecycle.slice(1)}
+                            </span>
                           </td>
                           <td className="crm-muted">{String(row.owner_id ?? '—')}</td>
                         </tr>

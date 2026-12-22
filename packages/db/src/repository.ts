@@ -2050,12 +2050,17 @@ export class CrmRepository {
         }
       }
 
+      const defaultPlural: Record<string, string> = {
+        company: 'Companies',
+        person: 'People',
+        deal: 'Deals',
+      };
       const objInfo = objDefRes.rows[0]
         ? { ...objDefRes.rows[0], fields: fieldsRes.rows }
         : {
             slug: objectSlug,
             singular_name: objectSlug.charAt(0).toUpperCase() + objectSlug.slice(1),
-            plural_name: `${objectSlug}s`,
+            plural_name: defaultPlural[objectSlug] ?? `${objectSlug.charAt(0).toUpperCase() + objectSlug.slice(1)}s`,
             kind: meta.kind,
             fields: fieldsRes.rows,
           };

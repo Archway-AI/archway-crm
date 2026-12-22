@@ -39,64 +39,88 @@ if (Astro.request.method === 'POST') {
 }
 
 const slots = [
-  { iso: '2026-12-23T15:00:00.000Z', label: 'Wed Dec 23 · 10:00 AM EST (30m)' },
-  { iso: '2026-12-23T18:30:00.000Z', label: 'Wed Dec 23 · 1:30 PM EST (30m)' },
-  { iso: '2026-12-24T16:00:00.000Z', label: 'Thu Dec 24 · 11:00 AM EST (30m)' },
+  { iso: '2026-12-23T15:00:00.000Z', day: 'Wed · Dec 23', time: '10:00 AM EST', duration: '30 min · Video call' },
+  { iso: '2026-12-23T18:30:00.000Z', day: 'Wed · Dec 23', time: '1:30 PM EST', duration: '30 min · Video call' },
+  { iso: '2026-12-24T16:00:00.000Z', day: 'Thu · Dec 24', time: '11:00 AM EST', duration: '30 min · Video call' },
 ];
 ---
-<PortalLayout title="Schedule a Discovery Call" eyebrow="Public Meeting Scheduler">
+<PortalLayout title="Schedule a Discovery Call" eyebrow="Meeting Scheduler">
   {booked && (
     <section class="banner-ok">
       <strong>Meeting Confirmed</strong>
-      <p style="color: inherit; margin-top: 0.25rem;">
-        Booked <span class="mono">{booked.slot}</span>. Confirmation sent to <strong>{booked.guestEmail}</strong> via Lane 2 transactional email.
+      <p>
+        Reserved <span class="mono">{booked.slot}</span>. A calendar invite and confirmation email have been sent to{' '}
+        <strong>{booked.guestEmail}</strong>.
       </p>
     </section>
   )}
-  {errorMsg && <section class="banner-err">{errorMsg}</section>}
+  {errorMsg && (
+    <section class="banner-err">
+      <strong>Unable to book time slot</strong>
+      <p>{errorMsg}</p>
+    </section>
+  )}
 
   <section class="card">
-    <h1>Book a 30-Minute B2B Discovery Call</h1>
-    <p>Pick a time below. Your booking logs directly onto your account timeline with instant confirmation.</p>
+    <div>
+      <div class="eyebrow">30-Minute Intro · Wholesale &amp; Partnerships</div>
+      <h1 style="margin-top: 0.375rem;">Book a B2B Discovery Call</h1>
+      <p style="margin-top: 0.5rem;">
+        Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.
+      </p>
+    </div>
 
-    <form method="post" style="display: grid; gap: 0.875rem;">
+    <form method="post" class="portal-form">
+      <div class="field">
+        <span class="field-label">Select an Available Time Slot</span>
+        <div class="slot-grid" role="radiogroup" aria-label="Available time slots">
+          {slots.map((s, idx) => (
+            <label class="slot-option">
+              <input type="radio" name="slot_start_at" value={s.iso} checked={idx === 0} required />
+              <span class="slot-card">
+                <span class="slot-day">{s.day}</span>
+                <span class="slot-time">{s.time}</span>
+                <span class="slot-duration">{s.duration}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
+
+      <hr class="form-divider" />
+
       <div class="grid-2">
-        <label>
-          Your Name
-          <input name="guest_name" required placeholder="Maya Chen" />
+        <label class="field">
+          <span class="field-label">Your Name</span>
+          <input type="text" name="guest_name" required placeholder="Maya Chen" autocomplete="name" />
         </label>
-        <label>
-          Work Email
-          <input name="guest_email" type="email" required placeholder="maya@northstarroasters.com" />
+        <label class="field">
+          <span class="field-label">Work Email</span>
+          <input type="email" name="guest_email" required placeholder="maya@northstarroasters.com" autocomplete="email" />
         </label>
-        <label>
-          Company
-          <input name="company_name" placeholder="Northstar Roasters" />
+        <label class="field">
+          <span class="field-label">Company <span class="field-optional">(optional)</span></span>
+          <input type="text" name="company_name" placeholder="Northstar Roasters" autocomplete="organization" />
         </label>
-        <label>
-          Timezone
+        <label class="field">
+          <span class="field-label">Timezone</span>
           <select name="timezone">
-            <option value="America/New_York">America/New_York (EST)</option>
-            <option value="America/Chicago">America/Chicago (CST)</option>
-            <option value="America/Los_Angeles">America/Los_Angeles (PST)</option>
+            <option value="America/New_York">Eastern Time (EST)</option>
+            <option value="America/Chicago">Central Time (CST)</option>
+            <option value="America/Los_Angeles">Pacific Time (PST)</option>
             <option value="UTC">UTC</option>
           </select>
         </label>
       </div>
-      <label>
-        Available Time Slot
-        <select name="slot_start_at" required>
-          {slots.map((s) => (
-            <option value={s.iso}>{s.label}</option>
-          ))}
-        </select>
-      </label>
-      <label>
-        Agenda / Topics (optional)
+
+      <label class="field">
+        <span class="field-label">Agenda / Topics <span class="field-optional">(optional)</span></span>
         <textarea name="notes" placeholder="Wholesale volume tiers, custom SKU pricing, Net-30 onboarding..."></textarea>
       </label>
-      <div>
-        <button type="submit" class="btn">Confirm Booking</button>
+
+      <div class="form-actions">
+        <span class="trust-note">Instant calendar invite · Reschedule anytime.</span>
+        <button type="submit" class="btn">Confirm 30-Minute Call</button>
       </div>
     </form>
   </section>
