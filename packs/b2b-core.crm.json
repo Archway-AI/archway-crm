@@ -1,0 +1,101 @@
+{
+  "schema": "archway.crm.config.v1",
+  "schema_version": "1",
+  "pack_slug": "b2b_core",
+  "resources": {
+    "objects": [],
+    "relations": [
+      {
+        "slug": "deal_buying_committee",
+        "source_object": "deal",
+        "target_object": "person",
+        "cardinality": "N:M",
+        "roles": ["champion", "economic_buyer", "technical_evaluator", "legal", "blocker"]
+      }
+    ],
+    "pipelines": [
+      {
+        "slug": "sales",
+        "name": "B2B Sales",
+        "is_default": true,
+        "stages": [
+          { "slug": "qualification", "name": "Qualification", "position": 0, "probability_bps": 1500, "stage_category": "open", "rotting_days": 14 },
+          { "slug": "discovery", "name": "Discovery", "position": 1, "probability_bps": 3000, "stage_category": "open", "rotting_days": 14 },
+          {
+            "slug": "proposal",
+            "name": "Proposal",
+            "position": 2,
+            "probability_bps": 6000,
+            "stage_category": "open",
+            "rotting_days": 10,
+            "stage_gate": {
+              "required_fields": ["close_date", "company_id"],
+              "required_link_roles": ["champion"],
+              "rules": [
+                {
+                  "id": "proposal_positive_value",
+                  "field": "amount_cents",
+                  "expr": "amount_cents > 0",
+                  "message": "Deal value must be greater than $0 to enter Proposal"
+                }
+              ],
+              "requires_approval": false
+            }
+          },
+          { "slug": "negotiation", "name": "Negotiation", "position": 3, "probability_bps": 8000, "stage_category": "open", "rotting_days": 7 },
+          {
+            "slug": "closed_won",
+            "name": "Closed Won",
+            "position": 4,
+            "probability_bps": 10000,
+            "stage_category": "won",
+            "stage_gate": {
+              "required_fields": ["close_date", "company_id"],
+              "required_link_roles": ["champion"],
+              "rules": [
+                {
+                  "id": "won_positive_value",
+                  "field": "amount_cents",
+                  "expr": "amount_cents > 0",
+                  "message": "Closed Won deals must have a positive value"
+                }
+              ],
+              "requires_approval": true
+            }
+          },
+          {
+            "slug": "closed_lost",
+            "name": "Closed Lost",
+            "position": 5,
+            "probability_bps": 0,
+            "stage_category": "lost",
+            "stage_gate": {
+              "required_fields": ["loss_reason_code"],
+              "required_link_roles": [],
+              "rules": [],
+              "requires_approval": false
+            }
+          }
+        ]
+      }
+    ],
+    "views": [
+      {
+        "slug": "open_pipeline_deals",
+        "name": "Open Pipeline Deals",
+        "object_slug": "deal",
+        "view_type": "kanban",
+        "filter_ast": { "op": "eq", "field": "status", "value": "open" },
+        "sort": { "field": "amount_cents", "dir": "desc" },
+        "visibility": "workspace"
+      }
+    ],
+    "lists": [
+      { "slug": "target_accounts", "name": "Target Accounts", "target_object": "company" }
+    ],
+    "teams": [
+      { "slug": "core_sales", "name": "Core Sales" }
+    ],
+    "mail_transports": []
+  }
+}

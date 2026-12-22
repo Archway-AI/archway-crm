@@ -1,0 +1,73 @@
+import { serve } from '@hono/node-server';
+import {
+  assertNonPrivilegedRuntimeRole,
+  createCrmPool,
+  CrmRepository,
+} from '@archwayai/crm-db';
+import {
+  AmazonSesMailTransport,
+  ResendMailTransport,
+  SandboxMailTransport,
+  type TransactionalMailTransport,
+} from '@archwayai/crm-mail';
+import { HttpActionLedgerClient } from '@archwayai/crm-mcp';
+import { createCrmApp } from './app.js';
+import { ConnectionsEventEmitter } from './events.js';
+
+async function main() {
+  const databaseUrl = process.env.DATABASE_URL;
+  if (!databaseUrl) throw new Error('DATABASE_URL is required (must connect as least-privilege crm_app)');
+
+  const pool = createCrmPool(databaseUrl);
+  const { role } = await assertNonPrivilegedRuntimeRole(pool);
+
+  const mailProvider = process.env.CRM_MAIL_PROVIDER ?? 'sandbox';
+  let mail: TransactionalMailTransport;
+  if (mailProvider === 'resend' && process.env.RESEND_API_KEY) {
+    mail = new ResendMailTransport(process.env.RESEND_API_KEY);
+  } else if (mailProvider === 'ses' && process.env.AWS_SES_ACCESS_KEY_ID && process.env.AWS_SES_SECRET_ACCESS_KEY) {
+    mail = new AmazonSesMailTransport({
+      region: process.env.AWS_SES_REGION ?? 'us-east-1',
+      accessKeyId: process.env.AWS_SES_ACCESS_KEY_ID,
+      secretAccessKey: process.env.AWS_SES_SECRET_ACCESS_KEY,
+    });
+  } else {
+    mail = new SandboxMailTransport();
+  }
+
+  const ledger =
+    process.env.ARCHWAY_ACTION_LEDGER_URL && process.env.ARCHWAY_ACTION_LEDGER_API_KEY
+      ? new HttpActionLedgerClient({
+          url: process.env.ARCHWAY_ACTION_LEDGER_URL,
+          apiKey: process.env.ARCHWAY_ACTION_LEDGER_API_KEY,
+        })
+      : undefined;
+
+  const { app } = createCrmApp({
+    repo: new CrmRepository(pool),
+    mail,
+    mailFrom: process.env.CRM_MAIL_FROM ?? 'quotes@crm.archway.local',
+    replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.archway.local',
+    replySigningSecret: process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only',
+    ledger,
+    events: new ConnectionsEventEmitter({
+      url: process.env.ARCHWAY_CONNECTIONS_URL,
+      webhookSecret: process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET,
+    }),
+    auth: {
+      standaloneToken: process.env.ARCHWAY_CRM_TOKEN,
+      defaultOrgId: process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo',
+    },
+  });
+
+  const host = process.env.CRM_API_HOST ?? '127.0.0.1';
+  const port = Number(process.env.CRM_API_PORT ?? '4201');
+  serve({ fetch: app.fetch, hostname: host, port }, () => {
+    console.log(`archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider})`);
+  });
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

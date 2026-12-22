@@ -1,0 +1,53 @@
+{
+  "schema": "archway.crm.config.v1",
+  "schema_version": "1",
+  "pack_slug": "agency_partnerships",
+  "resources": {
+    "objects": [
+      {
+        "slug": "retainer",
+        "singular_name": "Client Retainer",
+        "plural_name": "Client Retainers",
+        "kind": "custom",
+        "fields": [
+          { "slug": "retainer_code", "label": "Retainer Code", "field_type": "text", "is_required": true, "is_unique": true, "is_indexed": true },
+          { "slug": "monthly_fee_cents", "label": "Monthly Retainer", "field_type": "money", "is_indexed": true },
+          { "slug": "renewal_date", "label": "Renewal Date", "field_type": "timestamptz", "is_indexed": true },
+          { "slug": "health", "label": "Account Health", "field_type": "select", "is_indexed": true, "options": ["green", "yellow", "red"] }
+        ]
+      }
+    ],
+    "relations": [
+      {
+        "slug": "deal_buying_committee",
+        "source_object": "deal",
+        "target_object": "person",
+        "cardinality": "N:M",
+        "roles": ["champion", "sponsor", "creative_lead"]
+      }
+    ],
+    "pipelines": [
+      {
+        "slug": "partnerships",
+        "name": "Agency & Creator Partnerships",
+        "is_default": true,
+        "stages": [
+          { "slug": "warm_intro", "name": "Warm Intro", "position": 0, "probability_bps": 2500, "stage_category": "open", "rotting_days": 10 },
+          { "slug": "scoping", "name": "Scoping", "position": 1, "probability_bps": 5000, "stage_category": "open", "rotting_days": 14 },
+          { "slug": "proposal", "name": "Proposal Sent", "position": 2, "probability_bps": 7500, "stage_category": "open", "rotting_days": 10 },
+          { "slug": "closed_won", "name": "Signed Partner", "position": 3, "probability_bps": 10000, "stage_category": "won" },
+          { "slug": "closed_lost", "name": "Passed", "position": 4, "probability_bps": 0, "stage_category": "lost" }
+        ]
+      }
+    ],
+    "views": [],
+    "lists": [
+      { "slug": "creator_partners", "name": "Creator Partners", "target_object": "person" },
+      { "slug": "agency_referrals", "name": "Agency Referral Network", "target_object": "company" }
+    ],
+    "teams": [
+      { "slug": "partnerships", "name": "Partnerships" }
+    ],
+    "mail_transports": []
+  }
+}

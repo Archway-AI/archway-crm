@@ -1,0 +1,114 @@
+{
+  "schema": "archway.crm.config.v1",
+  "schema_version": "1",
+  "pack_slug": "b2b_wholesale_commerce",
+  "resources": {
+    "objects": [
+      {
+        "slug": "wholesale_contract",
+        "singular_name": "Wholesale Contract",
+        "plural_name": "Wholesale Contracts",
+        "kind": "custom",
+        "fields": [
+          { "slug": "contract_code", "label": "Contract Code", "field_type": "text", "is_required": true, "is_unique": true, "is_indexed": true },
+          { "slug": "tier", "label": "Wholesale Tier", "field_type": "select", "is_indexed": true, "options": ["starter", "growth", "enterprise", "strategic"] },
+          { "slug": "annual_contract_value", "label": "Annual Contract Value", "field_type": "money", "is_indexed": true },
+          { "slug": "net_terms_days", "label": "Net Terms (Days)", "field_type": "number", "is_indexed": true },
+          { "slug": "renewal_date", "label": "Renewal Date", "field_type": "timestamptz", "is_indexed": true },
+          { "slug": "tax_exempt_cert", "label": "Tax Exempt Certificate", "field_type": "text", "is_indexed": false },
+          { "slug": "is_active", "label": "Active", "field_type": "boolean", "is_indexed": true }
+        ],
+        "validation_rules": [
+          {
+            "id": "valid_net_terms",
+            "field": "net_terms_days",
+            "expr": "coalesce(net_terms_days, 30) <= 90",
+            "message": "Net terms cannot exceed 90 days without executive exception"
+          }
+        ]
+      }
+    ],
+    "relations": [
+      {
+        "slug": "deal_buying_committee",
+        "source_object": "deal",
+        "target_object": "person",
+        "cardinality": "N:M",
+        "roles": ["champion", "economic_buyer", "procurement", "finance"]
+      }
+    ],
+    "pipelines": [
+      {
+        "slug": "wholesale",
+        "name": "B2B Wholesale",
+        "is_default": true,
+        "stages": [
+          { "slug": "inbound_application", "name": "Application", "position": 0, "probability_bps": 2000, "stage_category": "open", "rotting_days": 7 },
+          { "slug": "sample_review", "name": "Sample Review", "position": 1, "probability_bps": 4000, "stage_category": "open", "rotting_days": 14 },
+          {
+            "slug": "proposal",
+            "name": "Quote & Terms",
+            "position": 2,
+            "probability_bps": 7000,
+            "stage_category": "open",
+            "rotting_days": 10,
+            "stage_gate": {
+              "required_fields": ["close_date", "company_id"],
+              "required_link_roles": ["champion"],
+              "rules": [
+                {
+                  "id": "wholesale_min_order",
+                  "field": "amount_cents",
+                  "expr": "amount_cents >= 100000",
+                  "message": "Wholesale quote requires minimum order value of $1,000"
+                }
+              ],
+              "requires_approval": false
+            }
+          },
+          {
+            "slug": "closed_won",
+            "name": "Approved Wholesale Partner",
+            "position": 3,
+            "probability_bps": 10000,
+            "stage_category": "won",
+            "stage_gate": {
+              "required_fields": ["close_date", "company_id"],
+              "required_link_roles": ["champion"],
+              "rules": [],
+              "requires_approval": true
+            }
+          },
+          { "slug": "closed_lost", "name": "Declined", "position": 4, "probability_bps": 0, "stage_category": "lost" }
+        ]
+      }
+    ],
+    "views": [
+      {
+        "slug": "active_wholesale_contracts",
+        "name": "Active Wholesale Contracts",
+        "object_slug": "wholesale_contract",
+        "view_type": "table",
+        "filter_ast": { "op": "eq", "field": "is_active", "value": true },
+        "sort": { "field": "annual_contract_value", "dir": "desc" },
+        "visibility": "workspace"
+      }
+    ],
+    "lists": [
+      { "slug": "retail_buyers_q1", "name": "Q1 Retail Buyers", "target_object": "person" }
+    ],
+    "teams": [
+      { "slug": "wholesale_west", "name": "Wholesale West" },
+      { "slug": "wholesale_east", "name": "Wholesale East" }
+    ],
+    "mail_transports": [
+      {
+        "provider": "resend",
+        "from_email": "wholesale@archway.example",
+        "reply_to_domain": "inbound.archway.example",
+        "credential_ref": { "$secretRef": "connect:primary/resend" },
+        "allow_cold_outbound": false
+      }
+    ]
+  }
+}

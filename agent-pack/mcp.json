@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "archway-crm": {
+      "transport": "streamable-http",
+      "url": "${ARCHWAY_CRM_URL}/v1/mcp"
+    }
+  }
+}

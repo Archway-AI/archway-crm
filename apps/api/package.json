@@ -1,0 +1,32 @@
+{
+  "name": "@archwayai/crm-api",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": "./dist/index.js",
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b",
+    "test": "tsc -b && node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "dependencies": {
+    "@archwayai/crm-config": "workspace:*",
+    "@archwayai/crm-contracts": "workspace:*",
+    "@archwayai/crm-db": "workspace:*",
+    "@archwayai/crm-flow-extension": "workspace:*",
+    "@archwayai/crm-kernel-wasm": "workspace:*",
+    "@archwayai/crm-mail": "workspace:*",
+    "@archwayai/crm-mcp": "workspace:*",
+    "@hono/node-server": "^1.14.0",
+    "hono": "^4.7.0",
+    "pg": "^8.14.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/pg": "^8.11.11",
+    "typescript": "^5.8.0"
+  }
+}
