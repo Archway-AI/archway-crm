@@ -1,0 +1,11 @@
+@import "tailwindcss";
+@import "@archwayai/ui/styles.css";
+@import "@archwayai/ui/shell.css";
+@import "@archwayai/ui/tailwind.css";
+@import "../crm.css";
+@source "../../node_modules/@archwayai/ui/dist";
+
+@theme inline {
+  --font-sans: var(--font-instrument-sans), "Instrument Sans", system-ui, sans-serif;
+  --font-mono: var(--font-geist-mono), "Geist Mono", ui-monospace, monospace;
+}

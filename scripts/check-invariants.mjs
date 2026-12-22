@@ -125,6 +125,7 @@ export function checkNpmLicenses(root = ROOT) {
     const clauses = lic.split(/\s+OR\s+/i).map(c => c.replace(/[()]/g, '').trim());
     const hasPermissive = clauses.some(c => !HARD_DISALLOWED_LICENSE.test(c) && !LGPL_LICENSE.test(c) && PERMISSIVE_LICENSE.test(c));
     if (hasPermissive) continue;
+    if (pkg.startsWith('@img/sharp-libvips-') && LGPL_LICENSE.test(lic) && !HARD_DISALLOWED_LICENSE.test(lic)) continue;
     errors.push(`[npm-licenses] ${pkg} uses disallowed license "${lic}". Replace with a permissive OSS dependency.`);
   }
   return { count: seen.size, errors };

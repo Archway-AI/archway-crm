@@ -90,6 +90,34 @@
         "occurred_at": "2026-12-22T12:00:00Z"
       },
       "refreshQueryId": "crm.get_deal"
+    },
+    {
+      "id": "crm.lead_routed",
+      "eventName": "crm_lead_routed",
+      "title": "Inbound Lead Routed",
+      "description": "Emitted when an inbound B2B lead is deterministically matched, deduplicated, and assigned to an owner.",
+      "propertiesSchema": {
+        "type": "object",
+        "properties": {
+          "person_id": { "type": "string", "maxLength": 128 },
+          "company_id": { "type": "string", "maxLength": 128 },
+          "deal_id": { "type": "string", "maxLength": 128 },
+          "assigned_owner_id": { "type": "string", "maxLength": 128 },
+          "routing_reason": { "type": "string", "maxLength": 128 },
+          "source": { "type": "string", "maxLength": 128 },
+          "occurred_at": { "type": "string", "format": "date-time" }
+        },
+        "required": ["person_id", "company_id", "assigned_owner_id", "routing_reason", "source", "occurred_at"],
+        "additionalProperties": false
+      },
+      "samplePayload": {
+        "person_id": "01944444-1111-7222-8333-777777777777",
+        "company_id": "01944444-1111-7222-8333-555555555555",
+        "assigned_owner_id": "alice",
+        "routing_reason": "existing_account_owner",
+        "source": "wholesale_form",
+        "occurred_at": "2026-12-22T12:00:00Z"
+      }
     }
   ],
   "queries": [
@@ -235,6 +263,68 @@
       },
       "sideEffects": "non_idempotent",
       "defaultRisk": "high"
+    },
+    {
+      "id": "crm.route_inbound_lead",
+      "title": "Route Inbound Lead",
+      "description": "Deterministically normalize, deduplicate, match account hierarchy/territory, upsert Company + Person, and assign SLA task.",
+      "toolOrOperation": "crm_route_inbound_lead",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "email": { "type": "string", "maxLength": 255 },
+          "first_name": { "type": "string", "maxLength": 128 },
+          "last_name": { "type": "string", "maxLength": 128 },
+          "company_name": { "type": "string", "maxLength": 255 },
+          "domain": { "type": "string", "maxLength": 255 },
+          "industry": { "type": "string", "maxLength": 128 },
+          "source": { "type": "string", "maxLength": 128 }
+        },
+        "required": ["email", "source"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "assigned_owner_id": { "type": "string" },
+          "routing_reason": { "type": "string" },
+          "company_id": { "type": "string" },
+          "person_id": { "type": "string" }
+        },
+        "required": ["assigned_owner_id", "routing_reason", "company_id", "person_id"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
+    },
+    {
+      "id": "crm.create_task",
+      "title": "Create Follow-Up Task",
+      "description": "Create an assigned CRM follow-up task surfacing in /today.",
+      "toolOrOperation": "crm_create_task",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "object_slug": { "type": "string", "maxLength": 64 },
+          "record_id": { "type": "string", "maxLength": 128 },
+          "title": { "type": "string", "maxLength": 300 },
+          "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"] },
+          "assignee_id": { "type": "string", "maxLength": 128 }
+        },
+        "required": ["title", "priority"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "status": { "type": "string" }
+        },
+        "required": ["id", "status"],
+        "additionalProperties": false
+      },
+      "sideEffects": "idempotent",
+      "defaultRisk": "low"
     }
   ],
   "pickers": [

@@ -207,3 +207,108 @@ export const createBulkJobRequestSchema = z.object({
   unique_field: fieldSlugSchema.optional(),
   rows: z.array(z.record(z.unknown())).max(10000).optional(),
 }).strict();
+
+export const createActivityRequestSchema = z.object({
+  object_slug: slugSchema,
+  record_id: z.string().uuid(),
+  kind: z.enum([
+    'email',
+    'meeting',
+    'call',
+    'note',
+    'task_done',
+    'stage_change',
+    'quote_sent',
+    'deal_won',
+    'commerce_order',
+    'helpdesk_ticket',
+    'ledger_receipt',
+  ]),
+  summary: z.string().min(1).max(300),
+  body_text: z.string().max(16000).optional(),
+  visibility_level: z
+    .enum(['metadata_only', 'subject_only', 'full_content', 'workspace', 'private'])
+    .default('workspace'),
+  occurred_at: z.string().datetime().optional(),
+}).strict();
+
+export const createTaskRequestSchema = z.object({
+  object_slug: slugSchema.optional(),
+  record_id: z.string().uuid().optional(),
+  title: z.string().min(1).max(300),
+  priority: z.enum(['low', 'normal', 'high', 'urgent']).default('normal'),
+  assignee_id: z.string().min(1).max(128).optional(),
+  due_at: z.string().datetime().optional(),
+}).strict();
+
+export const updateTaskRequestSchema = z.object({
+  status: z.enum(['open', 'completed', 'cancelled']).optional(),
+  priority: z.enum(['low', 'normal', 'high', 'urgent']).optional(),
+  title: z.string().min(1).max(300).optional(),
+  assignee_id: z.string().min(1).max(128).optional(),
+  due_at: z.string().datetime().nullable().optional(),
+}).strict();
+
+export const nlFilterRequestSchema = z.object({
+  object_slug: slugSchema,
+  query: z.string().max(500),
+}).strict();
+
+export const csvBulkRequestSchema = z.object({
+  object_slug: slugSchema,
+  unique_field: fieldSlugSchema,
+  csv_text: z.string().min(1).max(2_000_000),
+  dry_run: z.boolean().default(true),
+  column_map: z.record(z.string()).optional(),
+}).strict();
+
+export const listEntryRequestSchema = z.object({
+  record_id: z.string().uuid(),
+  entry_values: z.record(z.unknown()).default({}),
+}).strict();
+
+export const inboundLeadRouteRequestSchema = z.object({
+  email: z.string().email(),
+  first_name: z.string().max(128).optional(),
+  last_name: z.string().max(128).optional(),
+  title: z.string().max(128).optional(),
+  company_name: z.string().max(256).optional(),
+  domain: z.string().max(255).optional(),
+  industry: z.string().max(128).optional(),
+  arr_cents: z.number().int().min(0).optional(),
+  source: z.string().max(128).default('inbound_form'),
+  create_deal: z.boolean().default(false),
+  deal_title: z.string().max(256).optional(),
+  deal_amount_cents: z.number().int().min(0).optional(),
+  pipeline_slug: slugSchema.optional(),
+  round_robin_pool: z.array(z.string().min(1).max(128)).max(50).optional(),
+}).strict();
+
+export type InboundLeadRouteRequest = z.infer<typeof inboundLeadRouteRequestSchema>;
+
+export const cdpCohortMemberSchema = z.object({
+  action: z.enum(['upsert', 'remove']).default('upsert'),
+  email: z.string().email(),
+  first_name: z.string().max(128).optional(),
+  last_name: z.string().max(128).optional(),
+  title: z.string().max(128).optional(),
+  cdp_profile_id: z.string().max(128).optional(),
+  company_domain: z.string().max(255).optional(),
+  company_name: z.string().max(256).optional(),
+  cdp_account_id: z.string().max(128).optional(),
+  consent_state: z.enum(['unknown', 'granted', 'withdrawn']).default('granted'),
+  traits: z.record(z.unknown()).default({}),
+}).strict();
+
+export const cdpCohortSyncRequestSchema = z.object({
+  cohort_slug: slugSchema,
+  cohort_name: z.string().min(1).max(128),
+  list_slug: slugSchema.optional(),
+  members: z.array(cdpCohortMemberSchema).min(1).max(500),
+}).strict();
+
+export type CdpCohortSyncRequest = z.infer<typeof cdpCohortSyncRequestSchema>;
+
+export * from './filter-types.js';
+export * from './nl-filter.js';
+export * from './csv.js';

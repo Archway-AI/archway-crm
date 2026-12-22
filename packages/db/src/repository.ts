@@ -4,8 +4,10 @@ import {
   type ConfigPlan,
 } from '@archwayai/crm-config';
 import type {
+  CdpCohortSyncRequest,
   CompositeRequest,
   CrmConfigPack,
+  InboundLeadRouteRequest,
 } from '@archwayai/crm-contracts';
 import {
   initKernel,
@@ -1577,6 +1579,1238 @@ export class CrmRepository {
         [job.id, processed, failed, JSON.stringify(errors.slice(0, 100))],
       );
       return done.rows[0]!;
+    });
+  }
+
+  // =========================================================================
+  // PHASE 1: METADATA, /TODAY BRIEFING, PIPELINE BOARD, UNIVERSAL 360 CONTEXT
+  // =========================================================================
+
+  async getMetadata(orgId: string): Promise<{
+    objects: Array<Record<string, unknown>>;
+    relations: Array<Record<string, unknown>>;
+    pipelines: Array<Record<string, unknown>>;
+    views: Array<Record<string, unknown>>;
+    lists: Array<Record<string, unknown>>;
+    teams: Array<Record<string, unknown>>;
+  }> {
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const objs = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, singular_name, plural_name, kind, storage_table, validation_rules_json, version
+         FROM public.crm_object_definitions WHERE is_active = true ORDER BY kind DESC, slug ASC`,
+      );
+      const fields = await client.query<Record<string, unknown>>(
+        `SELECT id, object_id, slug, label, field_type, is_required, is_unique, is_indexed, pii_class, formula_expr, config_json
+         FROM public.crm_field_definitions ORDER BY slug ASC`,
+      );
+      const rels = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, source_object_slug, target_object_slug, cardinality, role_enum_json, inverse_slug
+         FROM public.crm_relation_definitions ORDER BY slug ASC`,
+      );
+      const pips = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, name, is_default FROM public.crm_pipelines ORDER BY is_default DESC, slug ASC`,
+      );
+      const stages = await client.query<Record<string, unknown>>(
+        `SELECT id, pipeline_id, slug, name, position, probability_bps, stage_category, rotting_days, stage_gate_json
+         FROM public.crm_pipeline_stages ORDER BY position ASC, slug ASC`,
+      );
+      const views = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility
+         FROM public.crm_views ORDER BY object_slug ASC, slug ASC`,
+      );
+      const lists = await client.query<Record<string, unknown>>(
+        `SELECT l.id, l.slug, l.name, l.target_object_slug,
+                COUNT(e.id)::int AS entry_count
+         FROM public.crm_lists l
+         LEFT JOIN public.crm_list_entries e ON e.org_id = l.org_id AND e.list_id = l.id
+         GROUP BY l.id ORDER BY l.slug ASC`,
+      );
+      const teams = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, name, territory_filter_ast_json FROM public.crm_teams ORDER BY slug ASC`,
+      );
+
+      const fieldsByObject = new Map<string, Record<string, unknown>[]>();
+      for (const f of fields.rows) {
+        const oid = String(f.object_id);
+        const list = fieldsByObject.get(oid) ?? [];
+        list.push(f);
+        fieldsByObject.set(oid, list);
+      }
+
+      const stagesByPipeline = new Map<string, Record<string, unknown>[]>();
+      for (const s of stages.rows) {
+        const pid = String(s.pipeline_id);
+        const list = stagesByPipeline.get(pid) ?? [];
+        list.push(hydrateNumericCols(s));
+        stagesByPipeline.set(pid, list);
+      }
+
+      return {
+        objects: objs.rows.map((o) => ({
+          ...o,
+          fields: fieldsByObject.get(String(o.id)) ?? [],
+        })),
+        relations: rels.rows,
+        pipelines: pips.rows.map((p) => ({
+          ...p,
+          stages: stagesByPipeline.get(String(p.id)) ?? [],
+        })),
+        views: views.rows,
+        lists: lists.rows,
+        teams: teams.rows,
+      };
+    });
+  }
+
+  async getTodayBriefing(ctx: ActorContext): Promise<{
+    generatedAt: string;
+    summary: {
+      openDealsCount: number;
+      openPipelineCents: number;
+      weightedPipelineCents: number;
+      rottingDealsCount: number;
+      openTasksCount: number;
+      pendingDecisionsCount: number;
+      currency: string;
+    };
+    pendingQuotes: Array<Record<string, unknown>>;
+    rottingDeals: Array<Record<string, unknown>>;
+    openTasks: Array<Record<string, unknown>>;
+    recentActivities: Array<Record<string, unknown>>;
+  }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const dealsRes = await client.query<Record<string, unknown>>(
+        `SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency,
+                d.probability_bps, d.close_date, d.owner_id, d.stage_entered_at, d.company_id,
+                c.name AS company_name,
+                COALESCE(s.name, d.stage_slug) AS stage_name,
+                COALESCE(s.rotting_days, 14) AS rotting_days,
+                EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0 AS days_in_stage
+         FROM public.crm_deals d
+         LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+         LEFT JOIN public.crm_pipelines p ON p.org_id = d.org_id AND p.slug = d.pipeline_slug
+         LEFT JOIN public.crm_pipeline_stages s ON s.org_id = d.org_id AND s.pipeline_id = p.id AND s.slug = d.stage_slug
+         WHERE d.archived_at IS NULL AND d.status = 'open'
+         ORDER BY d.amount_cents DESC, d.id DESC`,
+      );
+      const pendingQuotesRes = await client.query<Record<string, unknown>>(
+        `SELECT q.id, q.deal_id, q.version_num, q.title, q.status, q.total_cents, q.currency,
+                q.recipient_email, q.expires_at, q.created_at,
+                d.title AS deal_title, d.stage_slug,
+                c.name AS company_name
+         FROM public.crm_quotes q
+         JOIN public.crm_deals d ON d.org_id = q.org_id AND d.id = q.deal_id
+         LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+         WHERE q.status IN ('draft', 'pending_approval')
+         ORDER BY q.created_at DESC
+         LIMIT 20`,
+      );
+      const tasksRes = await client.query<Record<string, unknown>>(
+        `SELECT id, object_slug, record_id, title, status, priority, assignee_id, due_at, created_at
+         FROM public.crm_tasks
+         WHERE status = 'open'
+         ORDER BY
+           CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END ASC,
+           due_at ASC NULLS LAST,
+           created_at DESC
+         LIMIT 30`,
+      );
+      const activitiesRes = await client.query<Record<string, unknown>>(
+        `SELECT id, object_slug, record_id, kind, summary, actor_kind, actor_id,
+                ledger_action_id, ledger_receipt_id, occurred_at
+         FROM public.crm_activities
+         ORDER BY occurred_at DESC, id DESC
+         LIMIT 25`,
+      );
+
+      let openPipelineCents = 0;
+      let weightedPipelineCents = 0;
+      let currency = 'USD';
+      const rottingDeals: Array<Record<string, unknown>> = [];
+
+      for (const raw of dealsRes.rows) {
+        const d = hydrateNumericCols(raw);
+        const amount = Number(d.amount_cents ?? 0);
+        const prob = Number(d.probability_bps ?? 0);
+        openPipelineCents += amount;
+        weightedPipelineCents += Math.round((amount * prob) / 10000);
+        if (typeof d.currency === 'string') currency = d.currency;
+        const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
+        const rottingDays = Number(d.rotting_days ?? 14);
+        if (daysInStage >= rottingDays) {
+          rottingDeals.push({ ...d, days_in_stage: daysInStage, rotting_days: rottingDays });
+        }
+      }
+
+      const pendingQuotes = pendingQuotesRes.rows.map(hydrateNumericCols);
+
+      return {
+        generatedAt: new Date().toISOString(),
+        summary: {
+          openDealsCount: dealsRes.rows.length,
+          openPipelineCents,
+          weightedPipelineCents,
+          rottingDealsCount: rottingDeals.length,
+          openTasksCount: tasksRes.rows.length,
+          pendingDecisionsCount: pendingQuotes.length + rottingDeals.length,
+          currency,
+        },
+        pendingQuotes,
+        rottingDeals,
+        openTasks: tasksRes.rows,
+        recentActivities: activitiesRes.rows,
+      };
+    });
+  }
+
+  async getPipelineBoard(
+    ctx: ActorContext,
+    pipelineSlug?: string,
+  ): Promise<{
+    pipeline: Record<string, unknown>;
+    availablePipelines: Array<{ slug: string; name: string; is_default: boolean }>;
+    totals: { dealCount: number; rawCents: number; weightedCents: number; currency: string };
+    columns: Array<{
+      stage: Record<string, unknown>;
+      dealCount: number;
+      rawCents: number;
+      weightedCents: number;
+      deals: Array<Record<string, unknown>>;
+    }>;
+  }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const pipsRes = await client.query<{ id: string; slug: string; name: string; is_default: boolean }>(
+        `SELECT id, slug, name, is_default FROM public.crm_pipelines ORDER BY is_default DESC, slug ASC`,
+      );
+      if (pipsRes.rows.length === 0) {
+        throw new CrmDomainError(404, 'NO_PIPELINES', 'No pipelines configured. Apply a CRM config pack first.');
+      }
+      const chosen =
+        (pipelineSlug ? pipsRes.rows.find((p) => p.slug === pipelineSlug) : pipsRes.rows[0]) ?? null;
+      if (!chosen) {
+        throw new CrmDomainError(404, 'PIPELINE_NOT_FOUND', `Pipeline '${pipelineSlug}' not found`);
+      }
+
+      const stagesRes = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, name, position, probability_bps, stage_category, rotting_days, stage_gate_json
+         FROM public.crm_pipeline_stages
+         WHERE pipeline_id = $1
+         ORDER BY position ASC, slug ASC`,
+        [chosen.id],
+      );
+      const dealsRes = await client.query<Record<string, unknown>>(
+        `SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency,
+                d.probability_bps, d.close_date, d.owner_id, d.company_id, d.stage_entered_at,
+                d.custom_fields,
+                c.name AS company_name,
+                c.domain_norm AS company_domain,
+                EXTRACT(EPOCH FROM (now() - d.stage_entered_at)) / 86400.0 AS days_in_stage,
+                (SELECT COUNT(*)::int FROM public.crm_record_links l
+                 WHERE l.org_id = d.org_id AND l.source_object_slug = 'deal' AND l.source_record_id = d.id) AS linked_count
+         FROM public.crm_deals d
+         LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+         WHERE d.archived_at IS NULL AND d.pipeline_slug = $1
+         ORDER BY d.amount_cents DESC, d.id DESC`,
+        [chosen.slug],
+      );
+
+      const dealsByStage = new Map<string, Array<Record<string, unknown>>>();
+      let totalRaw = 0;
+      let totalWeighted = 0;
+      let currency = 'USD';
+
+      for (const raw of dealsRes.rows) {
+        const d = hydrateNumericCols(raw);
+        const stSlug = String(d.stage_slug);
+        const list = dealsByStage.get(stSlug) ?? [];
+        list.push(d);
+        dealsByStage.set(stSlug, list);
+      }
+
+      const columns = stagesRes.rows.map((rawStage) => {
+        const stage = hydrateNumericCols(rawStage);
+        const stSlug = String(stage.slug);
+        const stageProb = Number(stage.probability_bps ?? 0);
+        const rottingDays = stage.rotting_days ? Number(stage.rotting_days) : null;
+        const deals: Array<Record<string, unknown>> = (dealsByStage.get(stSlug) ?? []).map((d) => {
+          const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
+          const isRotting =
+            d.status === 'open' && rottingDays !== null && daysInStage >= rottingDays;
+          const amount = Number(d.amount_cents ?? 0);
+          const prob = Number(d.probability_bps ?? stageProb);
+          const weighted = Math.round((amount * prob) / 10000);
+          if (typeof d.currency === 'string') currency = d.currency;
+          return {
+            ...d,
+            days_in_stage: daysInStage,
+            is_rotting: isRotting,
+            weighted_cents: weighted,
+          };
+        });
+
+        const rawCents = deals.reduce((acc, d) => acc + Number(d.amount_cents ?? 0), 0);
+        const weightedCents = deals.reduce((acc, d) => acc + Number(d.weighted_cents ?? 0), 0);
+        totalRaw += rawCents;
+        totalWeighted += weightedCents;
+
+        return {
+          stage,
+          dealCount: deals.length,
+          rawCents,
+          weightedCents,
+          deals,
+        };
+      });
+
+      return {
+        pipeline: chosen,
+        availablePipelines: pipsRes.rows.map(({ slug, name, is_default }) => ({ slug, name, is_default })),
+        totals: {
+          dealCount: dealsRes.rows.length,
+          rawCents: totalRaw,
+          weightedCents: totalWeighted,
+          currency,
+        },
+        columns,
+      };
+    });
+  }
+
+  async getRecordContext(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+  ): Promise<{
+    object: Record<string, unknown>;
+    record: Record<string, unknown>;
+    redirectedFrom: string | null;
+    links: Array<Record<string, unknown>>;
+    related: {
+      company: Record<string, unknown> | null;
+      people: Array<Record<string, unknown>>;
+      deals: Array<Record<string, unknown>>;
+      quotes: Array<Record<string, unknown>>;
+    };
+    activities: Array<Record<string, unknown>>;
+    tasks: Array<Record<string, unknown>>;
+    history: Array<Record<string, unknown>>;
+    relationshipBreakdown: { score: number; band: string } | null;
+  }> {
+    const kernel = await initKernel();
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const meta = await loadObjectMeta(client, objectSlug);
+      if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
+
+      const { record, redirectedFrom } = await this.getRecordTx(client, ctx, objectSlug, recordId);
+      const id = String(record.id);
+
+      const objDefRes = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, singular_name, plural_name, kind, storage_table, validation_rules_json
+         FROM public.crm_object_definitions WHERE slug = $1`,
+        [objectSlug],
+      );
+      const fieldsRes = meta.objectId
+        ? await client.query<Record<string, unknown>>(
+            `SELECT id, slug, label, field_type, is_required, is_unique, is_indexed, pii_class, formula_expr, config_json
+             FROM public.crm_field_definitions WHERE object_id = $1 ORDER BY slug ASC`,
+            [meta.objectId],
+          )
+        : { rows: [] as Record<string, unknown>[] };
+      const linksRes = await client.query<Record<string, unknown>>(
+        `SELECT id, relation_slug, source_object_slug, source_record_id, target_object_slug, target_record_id, role, metadata_json, created_at
+         FROM public.crm_record_links
+         WHERE (source_object_slug = $1 AND source_record_id = $2)
+            OR (target_object_slug = $1 AND target_record_id = $2)
+         ORDER BY created_at DESC`,
+        [objectSlug, id],
+      );
+      const activitiesRes = await client.query<Record<string, unknown>>(
+        `SELECT id, kind, summary, body_text, visibility_level, actor_kind, actor_id,
+                ledger_action_id, ledger_receipt_id, occurred_at
+         FROM public.crm_activities
+         WHERE object_slug = $1 AND record_id = $2
+         ORDER BY occurred_at DESC, id DESC
+         LIMIT 100`,
+        [objectSlug, id],
+      );
+      const tasksRes = await client.query<Record<string, unknown>>(
+        `SELECT id, title, status, priority, assignee_id, due_at, created_at
+         FROM public.crm_tasks
+         WHERE object_slug = $1 AND record_id = $2
+         ORDER BY status ASC, due_at ASC NULLS LAST`,
+        [objectSlug, id],
+      );
+      const historyRes = await client.query<Record<string, unknown>>(
+        `SELECT id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json, occurred_at
+         FROM public.crm_audit_events
+         WHERE object_slug = $1 AND record_id = $2
+         ORDER BY occurred_at DESC, id DESC
+         LIMIT 100`,
+        [objectSlug, id],
+      );
+
+      // Hydrate related standard entities cleanly
+      let company: Record<string, unknown> | null = null;
+      let people: Array<Record<string, unknown>> = [];
+      let deals: Array<Record<string, unknown>> = [];
+      let quotes: Array<Record<string, unknown>> = [];
+
+      if (objectSlug === 'company') {
+        const pRes = await client.query<Record<string, unknown>>(
+          `SELECT id, first_name, last_name, primary_email_norm, title, relationship_score, last_contacted_at
+           FROM public.crm_people WHERE company_id = $1 AND archived_at IS NULL
+           ORDER BY relationship_score DESC, created_at DESC`,
+          [id],
+        );
+        const dRes = await client.query<Record<string, unknown>>(
+          `SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date
+           FROM public.crm_deals WHERE company_id = $1 AND archived_at IS NULL
+           ORDER BY amount_cents DESC`,
+          [id],
+        );
+        people = pRes.rows.map(hydrateNumericCols);
+        deals = dRes.rows.map(hydrateNumericCols);
+      } else if (objectSlug === 'person') {
+        if (record.company_id) {
+          const cRes = await client.query<Record<string, unknown>>(
+            `SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage
+             FROM public.crm_companies WHERE id = $1 AND archived_at IS NULL`,
+            [record.company_id],
+          );
+          company = cRes.rows[0] ? hydrateNumericCols(cRes.rows[0]) : null;
+        }
+        const dRes = await client.query<Record<string, unknown>>(
+          `SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency
+           FROM public.crm_deals d
+           WHERE d.archived_at IS NULL AND (
+             d.primary_person_id = $1 OR EXISTS (
+               SELECT 1 FROM public.crm_record_links l
+               WHERE l.org_id = d.org_id AND l.source_object_slug = 'deal' AND l.source_record_id = d.id
+                 AND l.target_object_slug = 'person' AND l.target_record_id = $1
+             )
+           )
+           ORDER BY d.amount_cents DESC`,
+          [id],
+        );
+        deals = dRes.rows.map(hydrateNumericCols);
+      } else if (objectSlug === 'deal') {
+        if (record.company_id) {
+          const cRes = await client.query<Record<string, unknown>>(
+            `SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage
+             FROM public.crm_companies WHERE id = $1 AND archived_at IS NULL`,
+            [record.company_id],
+          );
+          company = cRes.rows[0] ? hydrateNumericCols(cRes.rows[0]) : null;
+        }
+        const pRes = await client.query<Record<string, unknown>>(
+          `SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.relationship_score, l.role AS committee_role
+           FROM public.crm_record_links l
+           JOIN public.crm_people p ON p.org_id = l.org_id AND p.id = l.target_record_id
+           WHERE l.source_object_slug = 'deal' AND l.source_record_id = $1
+             AND l.target_object_slug = 'person' AND p.archived_at IS NULL
+           ORDER BY p.relationship_score DESC`,
+          [id],
+        );
+        const qRes = await client.query<Record<string, unknown>>(
+          `SELECT q.*, COALESCE(
+             (SELECT jsonb_agg(li ORDER BY li.created_at ASC)
+              FROM public.crm_quote_line_items li WHERE li.org_id = q.org_id AND li.quote_id = q.id),
+             '[]'::jsonb
+           ) AS line_items
+           FROM public.crm_quotes q
+           WHERE q.deal_id = $1
+           ORDER BY q.version_num DESC`,
+          [id],
+        );
+        people = pRes.rows.map(hydrateNumericCols);
+        quotes = qRes.rows.map(hydrateNumericCols);
+      }
+
+      // Compute deterministic relationship score breakdown via crm-kernel for person records
+      let relationshipBreakdown: { score: number; band: string } | null = null;
+      if (objectSlug === 'person') {
+        const nowMs = Date.now();
+        const events = activitiesRes.rows
+          .filter((a) => ['email', 'meeting', 'call'].includes(String(a.kind)))
+          .map((a) => ({
+            kind: a.kind === 'meeting' ? 'meeting_1on1' : a.kind === 'call' ? 'email_reply' : 'email_reply',
+            days_ago: Math.max(0, Math.floor((nowMs - new Date(String(a.occurred_at)).getTime()) / 86_400_000)),
+          }));
+        if (events.length > 0) {
+          relationshipBreakdown = kernel.scoreRelationship(events);
+        } else {
+          const score = Number(record.relationship_score ?? 0);
+          relationshipBreakdown = {
+            score,
+            band: score >= 70 ? 'strong' : score >= 45 ? 'warm' : score >= 20 ? 'fading' : 'cold',
+          };
+        }
+      }
+
+      const objInfo = objDefRes.rows[0]
+        ? { ...objDefRes.rows[0], fields: fieldsRes.rows }
+        : {
+            slug: objectSlug,
+            singular_name: objectSlug.charAt(0).toUpperCase() + objectSlug.slice(1),
+            plural_name: `${objectSlug}s`,
+            kind: meta.kind,
+            fields: fieldsRes.rows,
+          };
+
+      return {
+        object: objInfo,
+        record,
+        redirectedFrom,
+        links: linksRes.rows,
+        related: { company, people, deals, quotes },
+        activities: activitiesRes.rows,
+        tasks: tasksRes.rows,
+        history: historyRes.rows,
+        relationshipBreakdown,
+      };
+    });
+  }
+
+  // =========================================================================
+  // PHASE 1: ACTIVITIES, TASKS, FOLK-STYLE LISTS
+  // =========================================================================
+
+  async createActivity(
+    ctx: ActorContext,
+    input: {
+      object_slug: string;
+      record_id: string;
+      kind: string;
+      summary: string;
+      body_text?: string;
+      visibility_level?: string;
+      occurred_at?: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const { record } = await this.getRecordTx(client, ctx, input.object_slug, input.record_id);
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, ledger_receipt_id, occurred_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::timestamptz, now()))
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.object_slug,
+          record.id,
+          input.kind,
+          input.summary,
+          input.body_text ?? null,
+          input.visibility_level ?? 'workspace',
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.ledgerReceiptId ?? null,
+          input.occurred_at ?? null,
+        ],
+      );
+      if (input.object_slug === 'person' && ['email', 'meeting', 'call'].includes(input.kind)) {
+        await client.query(
+          `UPDATE public.crm_people SET last_contacted_at = now(), updated_at = now() WHERE id = $1`,
+          [record.id],
+        );
+      }
+      return res.rows[0]!;
+    });
+  }
+
+  async createTask(
+    ctx: ActorContext,
+    input: {
+      object_slug?: string;
+      record_id?: string;
+      title: string;
+      priority?: string;
+      assignee_id?: string;
+      due_at?: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      let resolvedId = input.record_id ?? null;
+      if (input.object_slug && input.record_id) {
+        const { record } = await this.getRecordTx(client, ctx, input.object_slug, input.record_id);
+        resolvedId = String(record.id);
+      }
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.object_slug ?? null,
+          resolvedId,
+          input.title,
+          input.priority ?? 'normal',
+          input.assignee_id ?? ctx.actorId,
+          input.due_at ?? null,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async updateTask(
+    ctx: ActorContext,
+    taskId: string,
+    patch: {
+      status?: string;
+      priority?: string;
+      title?: string;
+      assignee_id?: string;
+      due_at?: string | null;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const existingRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_tasks WHERE id = $1`,
+        [taskId],
+      );
+      const existing = existingRes.rows[0];
+      if (!existing) throw new CrmDomainError(404, 'TASK_NOT_FOUND', `Task '${taskId}' not found`);
+
+      const nextStatus = patch.status ?? String(existing.status);
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_tasks SET
+           status = $2,
+           priority = $3,
+           title = $4,
+           assignee_id = $5,
+           due_at = $6,
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          taskId,
+          nextStatus,
+          patch.priority ?? String(existing.priority),
+          patch.title ?? String(existing.title),
+          patch.assignee_id !== undefined ? patch.assignee_id : existing.assignee_id,
+          patch.due_at !== undefined ? patch.due_at : existing.due_at,
+        ],
+      );
+      const updated = res.rows[0]!;
+      if (existing.status !== 'completed' && nextStatus === 'completed' && updated.object_slug && updated.record_id) {
+        await client.query(
+          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
+           VALUES ($1, $2, $3, 'task_done', $4, $5, $6)`,
+          [ctx.orgId, updated.object_slug, updated.record_id, `Completed task: ${updated.title}`, ctx.actorKind, ctx.actorId],
+        );
+      }
+      return updated;
+    });
+  }
+
+  async listLists(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT l.id, l.slug, l.name, l.target_object_slug, l.created_at,
+                COUNT(e.id)::int AS entry_count
+         FROM public.crm_lists l
+         LEFT JOIN public.crm_list_entries e ON e.org_id = l.org_id AND e.list_id = l.id
+         GROUP BY l.id
+         ORDER BY l.name ASC`,
+      );
+      return res.rows;
+    });
+  }
+
+  async getListEntries(
+    ctx: ActorContext,
+    listSlug: string,
+  ): Promise<{ list: Record<string, unknown>; entries: Array<Record<string, unknown>> }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const lRes = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, name, target_object_slug, created_at FROM public.crm_lists WHERE slug = $1`,
+        [listSlug],
+      );
+      const list = lRes.rows[0];
+      if (!list) throw new CrmDomainError(404, 'LIST_NOT_FOUND', `List '${listSlug}' not found`);
+
+      const targetSlug = String(list.target_object_slug);
+      let entries: Array<Record<string, unknown>> = [];
+      if (targetSlug === 'person') {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT e.id AS entry_id, e.record_id, e.entry_values_json, e.added_by, e.created_at AS added_at,
+                  p.first_name, p.last_name, p.primary_email_norm, p.title, p.relationship_score, p.consent_state,
+                  c.name AS company_name
+           FROM public.crm_list_entries e
+           JOIN public.crm_people p ON p.org_id = e.org_id AND p.id = e.record_id AND p.archived_at IS NULL
+           LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
+           WHERE e.list_id = $1
+           ORDER BY e.created_at DESC`,
+          [list.id],
+        );
+        entries = res.rows.map(hydrateNumericCols);
+      } else if (targetSlug === 'company') {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT e.id AS entry_id, e.record_id, e.entry_values_json, e.added_by, e.created_at AS added_at,
+                  c.name, c.domain_norm, c.industry, c.arr_cents, c.currency, c.lifecycle_stage
+           FROM public.crm_list_entries e
+           JOIN public.crm_companies c ON c.org_id = e.org_id AND c.id = e.record_id AND c.archived_at IS NULL
+           WHERE e.list_id = $1
+           ORDER BY e.created_at DESC`,
+          [list.id],
+        );
+        entries = res.rows.map(hydrateNumericCols);
+      } else {
+        const res = await client.query<Record<string, unknown>>(
+          `SELECT id AS entry_id, record_id, entry_values_json, added_by, created_at AS added_at
+           FROM public.crm_list_entries WHERE list_id = $1 ORDER BY created_at DESC`,
+          [list.id],
+        );
+        entries = res.rows;
+      }
+
+      return { list, entries };
+    });
+  }
+
+  async upsertListEntry(
+    ctx: ActorContext,
+    listSlug: string,
+    recordId: string,
+    entryValues: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const lRes = await client.query<{ id: string; target_object_slug: string }>(
+        `SELECT id, target_object_slug FROM public.crm_lists WHERE slug = $1`,
+        [listSlug],
+      );
+      const list = lRes.rows[0];
+      if (!list) throw new CrmDomainError(404, 'LIST_NOT_FOUND', `List '${listSlug}' not found`);
+      const { record } = await this.getRecordTx(client, ctx, list.target_object_slug, recordId);
+
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
+         VALUES ($1, $2, $3, $4::jsonb, $5)
+         ON CONFLICT (org_id, list_id, record_id)
+         DO UPDATE SET entry_values_json = EXCLUDED.entry_values_json
+         RETURNING *`,
+        [ctx.orgId, list.id, record.id, JSON.stringify(entryValues), ctx.actorId],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async removeListEntry(ctx: ActorContext, listSlug: string, recordId: string): Promise<{ removed: boolean }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const lRes = await client.query<{ id: string }>(`SELECT id FROM public.crm_lists WHERE slug = $1`, [listSlug]);
+      const list = lRes.rows[0];
+      if (!list) throw new CrmDomainError(404, 'LIST_NOT_FOUND', `List '${listSlug}' not found`);
+      const del = await client.query(
+        `DELETE FROM public.crm_list_entries WHERE list_id = $1 AND record_id = $2`,
+        [list.id, recordId],
+      );
+      return { removed: (del.rowCount ?? 0) > 0 };
+    });
+  }
+
+  // =========================================================================
+  // PHASE 1: CSV DEDUPE PREVIEW, DETERMINISTIC ROUTING, CDP COHORT SYNC
+  // =========================================================================
+
+  async previewCsvDedupe(
+    ctx: ActorContext,
+    objectSlug: string,
+    uniqueField: string,
+    rows: Record<string, unknown>[],
+  ): Promise<{
+    totalRows: number;
+    creates: number;
+    exactUpdates: number;
+    possibleDuplicates: number;
+    invalid: number;
+    preview: Array<{
+      rowIndex: number;
+      key: string | null;
+      disposition: 'create' | 'update_exact' | 'possible_duplicate' | 'invalid';
+      matchedRecordId?: string;
+      matchedLabel?: string;
+      dedupeScoreBps?: number;
+      reason?: string;
+    }>;
+  }> {
+    const kernel = await initKernel();
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const existing: Array<{ id: string; name: string; domain?: string | null; email?: string | null }> = [];
+      if (objectSlug === 'company') {
+        const res = await client.query<{ id: string; name: string; domain_norm: string | null }>(
+          `SELECT id, name, domain_norm FROM public.crm_companies WHERE archived_at IS NULL LIMIT 500`,
+        );
+        for (const r of res.rows) existing.push({ id: r.id, name: r.name, domain: r.domain_norm });
+      } else if (objectSlug === 'person') {
+        const res = await client.query<{
+          id: string;
+          first_name: string | null;
+          last_name: string | null;
+          primary_email_norm: string | null;
+        }>(
+          `SELECT id, first_name, last_name, primary_email_norm FROM public.crm_people WHERE archived_at IS NULL LIMIT 500`,
+        );
+        for (const r of res.rows) {
+          existing.push({
+            id: r.id,
+            name: `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim() || r.primary_email_norm || 'Person',
+            email: r.primary_email_norm,
+          });
+        }
+      }
+
+      let creates = 0;
+      let exactUpdates = 0;
+      let possibleDuplicates = 0;
+      let invalid = 0;
+      const preview: Array<{
+        rowIndex: number;
+        key: string | null;
+        disposition: 'create' | 'update_exact' | 'possible_duplicate' | 'invalid';
+        matchedRecordId?: string;
+        matchedLabel?: string;
+        dedupeScoreBps?: number;
+        reason?: string;
+      }> = [];
+
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i]!;
+        const rawKey = r[uniqueField];
+        if (typeof rawKey !== 'string' || !rawKey.trim()) {
+          invalid += 1;
+          preview.push({
+            rowIndex: i,
+            key: null,
+            disposition: 'invalid',
+            reason: `Missing required unique field '${uniqueField}'`,
+          });
+          continue;
+        }
+        const keyNorm =
+          uniqueField === 'domain_norm' || uniqueField === 'domain'
+            ? normalizeDomain(rawKey)
+            : uniqueField === 'primary_email_norm' || uniqueField === 'email'
+              ? normalizeEmail(rawKey)
+              : rawKey.trim().toLowerCase();
+
+        if (!keyNorm) {
+          invalid += 1;
+          preview.push({
+            rowIndex: i,
+            key: rawKey,
+            disposition: 'invalid',
+            reason: `Invalid format for '${uniqueField}': ${rawKey}`,
+          });
+          continue;
+        }
+
+        const candidateName =
+          objectSlug === 'person'
+            ? `${String(r.first_name ?? '')} ${String(r.last_name ?? '')}`.trim() || keyNorm
+            : String(r.name ?? r.title ?? r.display_name ?? keyNorm);
+
+        let bestMatch: { id: string; name: string; score_bps: number; match_band: string; reason: string } | null =
+          null;
+        for (const ex of existing) {
+          const score = kernel.scoreDedupe({
+            a_name: candidateName,
+            b_name: ex.name,
+            a_domain: objectSlug === 'company' ? keyNorm : null,
+            b_domain: ex.domain ?? null,
+            a_email: objectSlug === 'person' ? keyNorm : null,
+            b_email: ex.email ?? null,
+          });
+          if (!bestMatch || score.score_bps > bestMatch.score_bps) {
+            bestMatch = { id: ex.id, name: ex.name, ...score };
+          }
+          if (score.match_band === 'exact') break;
+        }
+
+        if (bestMatch && bestMatch.match_band === 'exact') {
+          exactUpdates += 1;
+          preview.push({
+            rowIndex: i,
+            key: keyNorm,
+            disposition: 'update_exact',
+            matchedRecordId: bestMatch.id,
+            matchedLabel: bestMatch.name,
+            dedupeScoreBps: bestMatch.score_bps,
+            reason: bestMatch.reason,
+          });
+        } else if (bestMatch && (bestMatch.match_band === 'high' || bestMatch.match_band === 'possible')) {
+          possibleDuplicates += 1;
+          preview.push({
+            rowIndex: i,
+            key: keyNorm,
+            disposition: 'possible_duplicate',
+            matchedRecordId: bestMatch.id,
+            matchedLabel: bestMatch.name,
+            dedupeScoreBps: bestMatch.score_bps,
+            reason: bestMatch.reason,
+          });
+        } else {
+          creates += 1;
+          preview.push({ rowIndex: i, key: keyNorm, disposition: 'create' });
+        }
+      }
+
+      return {
+        totalRows: rows.length,
+        creates,
+        exactUpdates,
+        possibleDuplicates,
+        invalid,
+        preview: preview.slice(0, 200),
+      };
+    });
+  }
+
+  /**
+   * Wave 1.3 Deterministic Inbound Lead Routing Engine:
+   * 1. Domain/email normalization + crm-kernel fuzzy dedupe & parent account hierarchy lookup
+   * 2. Existing account owner stickiness (account owner -> parent account owner)
+   * 3. Territory filter match (crm_teams)
+   * 4. Deterministic hash round-robin fallback
+   * 5. Atomic upsert of Company + Person (+ optional Deal) + routing activity + SLA task
+   */
+  async routeInboundLead(
+    ctx: ActorContext,
+    input: InboundLeadRouteRequest,
+  ): Promise<{
+    assignedOwnerId: string;
+    assignedTeamId: string | null;
+    routingReason: string;
+    company: Record<string, unknown>;
+    person: Record<string, unknown>;
+    deal: Record<string, unknown> | null;
+    task: Record<string, unknown>;
+  }> {
+    const kernel = await initKernel();
+    const emailNorm = normalizeEmail(input.email);
+    if (!emailNorm) throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid email '${input.email}'`);
+    const emailDomain = emailNorm.split('@')[1] ?? '';
+    const FREE_MAIL_DOMAINS = new Set(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'proton.me']);
+    const domainNorm =
+      normalizeDomain(input.domain) ?? (emailDomain && !FREE_MAIL_DOMAINS.has(emailDomain) ? emailDomain : null);
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      // 1. Find exact or high-confidence fuzzy company match
+      let matchedCompany: Record<string, unknown> | null = null;
+      if (domainNorm) {
+        const exact = await client.query<Record<string, unknown>>(
+          `SELECT * FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
+          [domainNorm],
+        );
+        matchedCompany = exact.rows[0] ?? null;
+      }
+
+      if (!matchedCompany && input.company_name) {
+        const candidates = await client.query<Record<string, unknown>>(
+          `SELECT * FROM public.crm_companies WHERE archived_at IS NULL LIMIT 300`,
+        );
+        for (const c of candidates.rows) {
+          const score = kernel.scoreDedupe({
+            a_name: input.company_name,
+            b_name: String(c.name ?? ''),
+            a_domain: domainNorm,
+            b_domain: c.domain_norm ? String(c.domain_norm) : null,
+          });
+          if (score.score_bps >= 8800) {
+            matchedCompany = c;
+            break;
+          }
+        }
+      }
+
+      // 2. Owner stickiness (existing account -> parent account)
+      let assignedOwnerId: string | null = null;
+      let assignedTeamId: string | null = null;
+      let routingReason = 'default_operator';
+
+      if (matchedCompany?.owner_id) {
+        assignedOwnerId = String(matchedCompany.owner_id);
+        assignedTeamId = matchedCompany.team_id ? String(matchedCompany.team_id) : null;
+        routingReason = 'existing_account_owner';
+      } else if (matchedCompany?.parent_company_id) {
+        const parentRes = await client.query<{ owner_id: string | null; team_id: string | null }>(
+          `SELECT owner_id, team_id FROM public.crm_companies WHERE id = $1 AND archived_at IS NULL`,
+          [matchedCompany.parent_company_id],
+        );
+        if (parentRes.rows[0]?.owner_id) {
+          assignedOwnerId = parentRes.rows[0].owner_id;
+          assignedTeamId = parentRes.rows[0].team_id;
+          routingReason = 'parent_account_owner';
+        }
+      }
+
+      // 3. Territory match on crm_teams (matches industry / arr_cents / lifecycle_stage rules)
+      if (!assignedOwnerId) {
+        const teamsRes = await client.query<{
+          id: string;
+          slug: string;
+          territory_filter_ast_json: Record<string, unknown> | null;
+        }>(`SELECT id, slug, territory_filter_ast_json FROM public.crm_teams ORDER BY slug ASC`);
+
+        for (const team of teamsRes.rows) {
+          const rule = team.territory_filter_ast_json;
+          if (!rule) continue;
+          const op = String(rule.op ?? '');
+          const field = String(rule.field ?? '');
+          const val = rule.value;
+          const candidateVal =
+            field === 'industry'
+              ? input.industry
+              : field === 'arr_cents'
+                ? input.arr_cents
+                : field === 'domain_norm'
+                  ? domainNorm
+                  : undefined;
+
+          const matched =
+            (op === 'eq' && candidateVal !== undefined && String(candidateVal).toLowerCase() === String(val).toLowerCase()) ||
+            (op === 'gte' && typeof candidateVal === 'number' && typeof val === 'number' && candidateVal >= val);
+
+          if (matched) {
+            assignedTeamId = team.id;
+            const membersRes = await client.query<{ user_id: string }>(
+              `SELECT user_id FROM public.crm_team_members WHERE team_id = $1 ORDER BY user_id ASC`,
+              [team.id],
+            );
+            if (membersRes.rows.length > 0) {
+              let hash = 0;
+              for (const ch of emailNorm) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+              assignedOwnerId = membersRes.rows[hash % membersRes.rows.length]!.user_id;
+              routingReason = `territory:${team.slug}`;
+            }
+            break;
+          }
+        }
+      }
+
+      // 4. Deterministic round-robin pool fallback
+      if (!assignedOwnerId && input.round_robin_pool && input.round_robin_pool.length > 0) {
+        let hash = 0;
+        for (const ch of emailNorm) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+        assignedOwnerId = input.round_robin_pool[hash % input.round_robin_pool.length]!;
+        routingReason = 'round_robin_pool';
+      }
+
+      if (!assignedOwnerId) {
+        assignedOwnerId = ctx.actorId;
+        routingReason = 'fallback_actor';
+      }
+
+      const routeCtx: ActorContext = { ...ctx, sourceKind: 'flow' };
+
+      // 5. Atomic upsert of Company + Person (+ optional Deal)
+      let company: Record<string, unknown>;
+      if (matchedCompany) {
+        company = await this.updateRecordTx(client, routeCtx, 'company', String(matchedCompany.id), {
+          industry: input.industry ?? matchedCompany.industry,
+          arr_cents: input.arr_cents ?? matchedCompany.arr_cents,
+          owner_id: matchedCompany.owner_id ?? assignedOwnerId,
+          team_id: matchedCompany.team_id ?? assignedTeamId,
+        });
+      } else if (domainNorm) {
+        const up = await this.upsertByUniqueFieldTx(client, routeCtx, 'company', 'domain_norm', domainNorm, {
+          name: input.company_name ?? domainNorm.split('.')[0]!.replace(/^./, (c) => c.toUpperCase()),
+          industry: input.industry ?? null,
+          arr_cents: input.arr_cents ?? null,
+          owner_id: assignedOwnerId,
+          team_id: assignedTeamId,
+        });
+        company = up.record;
+      } else {
+        company = await this.createRecordTx(client, routeCtx, 'company', {
+          name: input.company_name ?? `${input.first_name ?? 'Inbound'} Account`,
+          industry: input.industry ?? null,
+          arr_cents: input.arr_cents ?? null,
+          owner_id: assignedOwnerId,
+          team_id: assignedTeamId,
+        });
+      }
+
+      const personUp = await this.upsertByUniqueFieldTx(client, routeCtx, 'person', 'primary_email_norm', emailNorm, {
+        first_name: input.first_name ?? null,
+        last_name: input.last_name ?? null,
+        title: input.title ?? null,
+        company_id: company.id,
+        owner_id: assignedOwnerId,
+        team_id: assignedTeamId,
+      });
+      const person = personUp.record;
+
+      let deal: Record<string, unknown> | null = null;
+      if (input.create_deal) {
+        const pipRes = await client.query<{ slug: string; first_stage: string }>(
+          `SELECT p.slug,
+                  (SELECT s.slug FROM public.crm_pipeline_stages s
+                   WHERE s.org_id = p.org_id AND s.pipeline_id = p.id
+                   ORDER BY s.position ASC LIMIT 1) AS first_stage
+           FROM public.crm_pipelines p
+           WHERE ($1::text IS NULL AND p.is_default = true) OR p.slug = $1
+           ORDER BY p.is_default DESC LIMIT 1`,
+          [input.pipeline_slug ?? null],
+        );
+        const pip = pipRes.rows[0];
+        deal = await this.createRecordTx(client, routeCtx, 'deal', {
+          title: input.deal_title ?? `${String(company.name)} — Inbound Opportunity`,
+          pipeline_slug: pip?.slug ?? input.pipeline_slug ?? 'sales',
+          stage_slug: pip?.first_stage ?? 'qualification',
+          amount_cents: input.deal_amount_cents ?? 0,
+          company_id: company.id,
+          primary_person_id: person.id,
+          owner_id: assignedOwnerId,
+          team_id: assignedTeamId,
+        });
+        await this.createLinkTx(client, routeCtx, {
+          relation_slug: 'deal_buying_committee',
+          source_object_slug: 'deal',
+          source_record_id: String(deal.id),
+          target_object_slug: 'person',
+          target_record_id: String(person.id),
+          role: 'champion',
+        });
+      }
+
+      // Log deterministic routing activity & create SLA follow-up task
+      await client.query(
+        `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
+         VALUES ($1, 'person', $2, 'note', $3, 'flow', $4)`,
+        [
+          ctx.orgId,
+          person.id,
+          `Routed inbound lead (${input.source}) to ${assignedOwnerId} via ${routingReason}`,
+          ctx.actorId,
+        ],
+      );
+
+      const dueAt = new Date(Date.now() + 2 * 3_600_000).toISOString();
+      const taskRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+         VALUES ($1, $2, $3, $4, 'high', $5, $6)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          deal ? 'deal' : 'person',
+          deal ? deal.id : person.id,
+          `Follow up with ${input.first_name ?? emailNorm} (${String(company.name)}) — ${input.source}`,
+          assignedOwnerId,
+          dueAt,
+        ],
+      );
+
+      return {
+        assignedOwnerId,
+        assignedTeamId,
+        routingReason,
+        company,
+        person,
+        deal,
+        task: taskRes.rows[0]!,
+      };
+    });
+  }
+
+  /**
+   * Wave 1.3 connections-cdp Cohort Destination (`crm_list` adapter):
+   * Syncs CDP cohorts into a CRM List while strictly honoring consent withdrawals.
+   */
+  async syncCdpCohort(
+    ctx: ActorContext,
+    input: CdpCohortSyncRequest,
+  ): Promise<{
+    listSlug: string;
+    upserted: number;
+    removed: number;
+    consentSuppressed: number;
+  }> {
+    const listSlug = input.list_slug ?? input.cohort_slug;
+    const syncCtx: ActorContext = { ...ctx, actorKind: 'sync', sourceKind: 'sync' };
+
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const listRes = await client.query<{ id: string }>(
+        `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
+         VALUES ($1, $2, $3, 'person')
+         ON CONFLICT (org_id, slug) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id`,
+        [ctx.orgId, listSlug, input.cohort_name],
+      );
+      const listId = listRes.rows[0]!.id;
+
+      let upserted = 0;
+      let removed = 0;
+      let consentSuppressed = 0;
+
+      for (const m of input.members) {
+        const emailNorm = normalizeEmail(m.email);
+        if (!emailNorm) continue;
+
+        let companyId: string | null = null;
+        if (m.company_domain) {
+          const dom = normalizeDomain(m.company_domain);
+          if (dom) {
+            const comp = await this.upsertByUniqueFieldTx(client, syncCtx, 'company', 'domain_norm', dom, {
+              name: m.company_name ?? dom,
+              cdp_account_id: m.cdp_account_id ?? null,
+            });
+            companyId = String(comp.record.id);
+          }
+        }
+
+        const personUp = await this.upsertByUniqueFieldTx(client, syncCtx, 'person', 'primary_email_norm', emailNorm, {
+          first_name: m.first_name ?? undefined,
+          last_name: m.last_name ?? undefined,
+          title: m.title ?? undefined,
+          company_id: companyId ?? undefined,
+          cdp_profile_id: m.cdp_profile_id ?? undefined,
+        });
+        const personId = String(personUp.record.id);
+
+        // Always persist consent state explicitly on crm_people
+        await client.query(
+          `UPDATE public.crm_people SET consent_state = $2, updated_at = now() WHERE id = $1`,
+          [personId, m.consent_state],
+        );
+
+        if (m.consent_state === 'withdrawn') {
+          consentSuppressed += 1;
+          await client.query(`DELETE FROM public.crm_list_entries WHERE list_id = $1 AND record_id = $2`, [
+            listId,
+            personId,
+          ]);
+          continue;
+        }
+
+        if (m.action === 'remove') {
+          const del = await client.query(
+            `DELETE FROM public.crm_list_entries WHERE list_id = $1 AND record_id = $2`,
+            [listId, personId],
+          );
+          if ((del.rowCount ?? 0) > 0) removed += 1;
+        } else {
+          await client.query(
+            `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
+             VALUES ($1, $2, $3, $4::jsonb, 'connections-cdp')
+             ON CONFLICT (org_id, list_id, record_id)
+             DO UPDATE SET entry_values_json = EXCLUDED.entry_values_json`,
+            [
+              ctx.orgId,
+              listId,
+              personId,
+              JSON.stringify({
+                cohort_slug: input.cohort_slug,
+                synced_at: new Date().toISOString(),
+                traits: m.traits,
+              }),
+            ],
+          );
+          upserted += 1;
+        }
+      }
+
+      return { listSlug, upserted, removed, consentSuppressed };
     });
   }
 }

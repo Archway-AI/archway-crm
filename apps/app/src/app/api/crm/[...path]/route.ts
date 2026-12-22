@@ -1,0 +1,158 @@
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  parseCsvRecords,
+  parseNaturalLanguageFilter,
+} from '@archwayai/crm-contracts';
+import {
+  DEMO_COMPANIES,
+  DEMO_CUSTOM_CONTRACTS,
+  DEMO_DEALS,
+  DEMO_METADATA,
+  DEMO_PEOPLE,
+} from '@/lib/demo-data';
+
+function getUpstreamConfig() {
+  return {
+    baseUrl: (process.env.CRM_API_URL ?? '').replace(/\/+$/, ''),
+    token: process.env.ARCHWAY_CRM_TOKEN ?? 'dev_crm_token',
+    orgId: process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo',
+    actorId: process.env.ARCHWAY_CRM_ACTOR_ID ?? 'operator',
+  };
+}
+
+function evalPreviewFilter(rows: Array<Record<string, unknown>>, node: Record<string, unknown> | null): Array<Record<string, unknown>> {
+  if (!node) return rows;
+  const match = (row: Record<string, unknown>, n: Record<string, unknown>): boolean => {
+    const op = String(n.op ?? '');
+    if (op === 'and' && Array.isArray(n.children)) return n.children.every((c) => match(row, c as Record<string, unknown>));
+    if (op === 'or' && Array.isArray(n.children)) return n.children.some((c) => match(row, c as Record<string, unknown>));
+    if (op === 'not' && n.child) return !match(row, n.child as Record<string, unknown>);
+    const field = String(n.field ?? '');
+    const nested = (row.values_json as Record<string, unknown> | undefined) ?? {};
+    const val = field in row ? row[field] : nested[field];
+    const target = n.value;
+    if (op === 'eq') return String(val ?? '').toLowerCase() === String(target ?? '').toLowerCase();
+    if (op === 'neq') return String(val ?? '').toLowerCase() !== String(target ?? '').toLowerCase();
+    if (op === 'gt') return Number(val) > Number(target);
+    if (op === 'gte') return typeof target === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(target) ? String(val ?? '') >= target : Number(val) >= Number(target);
+    if (op === 'lt') return Number(val) < Number(target);
+    if (op === 'lte') return typeof target === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(target) ? String(val ?? '') <= target : Number(val) <= Number(target);
+    if (op === 'contains') return String(val ?? '').toLowerCase().includes(String(target ?? '').toLowerCase());
+    if (op === 'is_null') return val === null || val === undefined || val === '';
+    if (op === 'is_not_null') return val !== null && val !== undefined && val !== '';
+    return true;
+  };
+  return rows.filter((r) => match(r, node));
+}
+
+async function handleProxy(req: NextRequest, context: { params: Promise<{ path: string[] }> }) {
+  const { path } = await context.params;
+  const joined = path.join('/');
+  const { baseUrl, token, orgId, actorId } = getUpstreamConfig();
+  const bodyText = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
+
+  if (baseUrl) {
+    try {
+      const qs = req.nextUrl.search;
+      const upstream = await fetch(`${baseUrl}/v1/${joined}${qs}`, {
+        method: req.method,
+        body: bodyText,
+        cache: 'no-store',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+          'x-archway-org-id': orgId,
+          'x-archway-actor-id': actorId,
+          'x-archway-role': 'admin',
+        },
+      });
+      const text = await upstream.text();
+      return new NextResponse(text, {
+        status: upstream.status,
+        headers: { 'content-type': upstream.headers.get('content-type') ?? 'application/json' },
+      });
+    } catch {
+      // Fall through to deterministic preview handlers below when API is offline
+    }
+  }
+
+  // Deterministic preview handlers so interactive UI works cleanly even without live API
+  const parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+
+  if (joined === 'nl-filter' && req.method === 'POST') {
+    const slug = String(parsedBody.object_slug ?? 'deal');
+    const obj = DEMO_METADATA.objects.find((o) => o.slug === slug);
+    const compiled = parseNaturalLanguageFilter(slug, String(parsedBody.query ?? ''), {
+      customFields: (obj?.fields as Array<{ slug: string; label: string; field_type: string }>) ?? [],
+    });
+    return NextResponse.json({ ok: true, previewMode: true, ...compiled });
+  }
+
+  const queryMatch = joined.match(/^objects\/([a-z0-9_]+)\/query$/);
+  if (queryMatch && req.method === 'POST') {
+    const slug = queryMatch[1]!;
+    const base =
+      slug === 'company'
+        ? DEMO_COMPANIES
+        : slug === 'person'
+          ? DEMO_PEOPLE
+          : slug === 'deal'
+            ? DEMO_DEALS
+            : DEMO_CUSTOM_CONTRACTS;
+    const rows = evalPreviewFilter(base, (parsedBody.filter as Record<string, unknown> | null) ?? null);
+    return NextResponse.json({ ok: true, previewMode: true, rows, nextCursor: null });
+  }
+
+  if (joined === 'bulk/csv' && req.method === 'POST') {
+    const slug = String(parsedBody.object_slug ?? 'company');
+    const uniqueField = String(parsedBody.unique_field ?? 'domain_norm');
+    const csv = parseCsvRecords(String(parsedBody.csv_text ?? ''), slug);
+    const preview = csv.rows.map((r, i) => ({
+      rowIndex: i,
+      key: r[uniqueField] ? String(r[uniqueField]) : null,
+      disposition: r[uniqueField] ? 'create' : 'invalid',
+      reason: r[uniqueField] ? undefined : `Missing '${uniqueField}'`,
+    }));
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      dryRun: Boolean(parsedBody.dry_run ?? true),
+      headers: csv.headers,
+      totalRows: csv.rawRowCount,
+      creates: preview.filter((p) => p.disposition === 'create').length,
+      exactUpdates: 0,
+      possibleDuplicates: 0,
+      invalid: preview.filter((p) => p.disposition === 'invalid').length,
+      preview,
+      job: parsedBody.dry_run === false ? { id: 'preview-job', status: 'completed', processed_rows: csv.rawRowCount, failed_rows: 0 } : undefined,
+    });
+  }
+
+  const patchDealMatch = joined.match(/^objects\/deal\/records\/([^/]+)$/);
+  if (patchDealMatch && req.method === 'PATCH') {
+    const stageSlug = String(parsedBody.stage_slug ?? '');
+    if (stageSlug === 'negotiation') {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: 'APPROVAL_REQUIRED',
+            message: "Transition into stage 'negotiation' requires a verified Action Ledger approval warrant",
+            details: { stage_slug: 'negotiation', requires_approval: true },
+          },
+        },
+        { status: 403 },
+      );
+    }
+    const deal = DEMO_DEALS.find((d) => d.id === patchDealMatch[1]) ?? DEMO_DEALS[0]!;
+    return NextResponse.json({ ok: true, previewMode: true, record: { ...deal, ...parsedBody } });
+  }
+
+  return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });
+}
+
+export const GET = handleProxy;
+export const POST = handleProxy;
+export const PATCH = handleProxy;
+export const PUT = handleProxy;
+export const DELETE = handleProxy;

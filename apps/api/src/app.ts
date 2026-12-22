@@ -1,18 +1,31 @@
 import { Hono } from 'hono';
 import {
   batchUpsertRequestSchema,
+  cdpCohortSyncRequestSchema,
   compositeRequestSchema,
+  createActivityRequestSchema,
   createBulkJobRequestSchema,
   createLinkRequestSchema,
   createQuoteRequestSchema,
+  createTaskRequestSchema,
+  csvBulkRequestSchema,
+  inboundLeadRouteRequestSchema,
+  listEntryRequestSchema,
   mergeRecordsRequestSchema,
+  nlFilterRequestSchema,
+  parseCsvRecords,
+  parseNaturalLanguageFilter,
+  updateTaskRequestSchema,
 } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
   type ActorContext,
   type CrmRepository,
 } from '@archwayai/crm-db';
-import { loadCrmFlowExtensionManifest } from '@archwayai/crm-flow-extension';
+import {
+  loadCrmFlowExtensionManifest,
+  loadCrmFlowTemplates,
+} from '@archwayai/crm-flow-extension';
 import {
   KernelError,
   type CursorSpec,
@@ -82,10 +95,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.1.0' }));
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
+  app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));
 
   // Fail-closed authentication middleware for all /v1/* mutations and reads
   app.use('/v1/*', async (c, next) => {
-    if (c.req.path === '/v1/extensions/manifest') return next();
+    if (c.req.path === '/v1/extensions/manifest' || c.req.path === '/v1/extensions/templates') return next();
 
     const authHeader = c.req.header('authorization') ?? '';
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -348,6 +362,152 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const job = await cfg.repo.createBulkIngestJob(actor, parsed.object_slug, parsed.unique_field, parsed.rows);
     return c.json({ ok: true, job }, 201);
+  });
+
+  // =========================================================================
+  // PHASE 1: METADATA, /TODAY BRIEFING, PIPELINE BOARD, 360 CONTEXT, NL-FILTER
+  // =========================================================================
+
+  app.get('/v1/metadata', async (c) => {
+    const actor = c.get('actor');
+    const metadata = await cfg.repo.getMetadata(actor.orgId);
+    return c.json({ ok: true, ...metadata });
+  });
+
+  app.get('/v1/today', async (c) => {
+    const actor = c.get('actor');
+    const briefing = await cfg.repo.getTodayBriefing(actor);
+    return c.json({ ok: true, ...briefing });
+  });
+
+  app.get('/v1/pipelines/board', async (c) => {
+    const actor = c.get('actor');
+    const board = await cfg.repo.getPipelineBoard(actor, c.req.query('pipeline'));
+    return c.json({ ok: true, ...board });
+  });
+
+  app.get('/v1/pipelines/:slug/board', async (c) => {
+    const actor = c.get('actor');
+    const board = await cfg.repo.getPipelineBoard(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...board });
+  });
+
+  app.get('/v1/objects/:slug/records/:id/context', async (c) => {
+    const actor = c.get('actor');
+    const ctxOut = await cfg.repo.getRecordContext(actor, c.req.param('slug'), c.req.param('id'));
+    if (ctxOut.redirectedFrom) {
+      c.header('X-Merged-Into', String(ctxOut.record.id));
+    }
+    return c.json({ ok: true, ...ctxOut });
+  });
+
+  app.post('/v1/nl-filter', async (c) => {
+    const actor = c.get('actor');
+    const parsed = nlFilterRequestSchema.parse(await c.req.json());
+    const meta = await cfg.repo.getMetadata(actor.orgId);
+    const obj = meta.objects.find((o) => o.slug === parsed.object_slug);
+    const customFields = Array.isArray(obj?.fields)
+      ? (obj.fields as Array<{ slug: string; label: string; field_type: string }>)
+      : [];
+    const compiled = parseNaturalLanguageFilter(parsed.object_slug, parsed.query, { customFields });
+    return c.json({ ok: true, ...compiled });
+  });
+
+  // =========================================================================
+  // PHASE 1: ACTIVITIES, TASKS, FOLK-STYLE LISTS
+  // =========================================================================
+
+  app.post('/v1/activities', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot log activities');
+    const parsed = createActivityRequestSchema.parse(await c.req.json());
+    const activity = await cfg.repo.createActivity(actor, parsed);
+    return c.json({ ok: true, activity }, 201);
+  });
+
+  app.post('/v1/tasks', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot create tasks');
+    const parsed = createTaskRequestSchema.parse(await c.req.json());
+    const task = await cfg.repo.createTask(actor, parsed);
+    return c.json({ ok: true, task }, 201);
+  });
+
+  app.patch('/v1/tasks/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update tasks');
+    const parsed = updateTaskRequestSchema.parse(await c.req.json());
+    const task = await cfg.repo.updateTask(actor, c.req.param('id'), parsed);
+    return c.json({ ok: true, task });
+  });
+
+  app.get('/v1/lists', async (c) => {
+    const actor = c.get('actor');
+    const lists = await cfg.repo.listLists(actor);
+    return c.json({ ok: true, lists });
+  });
+
+  app.get('/v1/lists/:slug/entries', async (c) => {
+    const actor = c.get('actor');
+    const out = await cfg.repo.getListEntries(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/lists/:slug/entries', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot edit lists');
+    const parsed = listEntryRequestSchema.parse(await c.req.json());
+    const entry = await cfg.repo.upsertListEntry(actor, c.req.param('slug'), parsed.record_id, parsed.entry_values);
+    return c.json({ ok: true, entry }, 201);
+  });
+
+  app.delete('/v1/lists/:slug/entries/:recordId', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot edit lists');
+    const out = await cfg.repo.removeListEntry(actor, c.req.param('slug'), c.req.param('recordId'));
+    return c.json({ ok: true, ...out });
+  });
+
+  // =========================================================================
+  // PHASE 1: CSV BULK IMPORT + DEDUPE PREVIEW, ROUTING, CDP COHORT BRIDGE
+  // =========================================================================
+
+  app.post('/v1/bulk/csv', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
+    const parsed = csvBulkRequestSchema.parse(await c.req.json());
+    const csv = parseCsvRecords(parsed.csv_text, parsed.object_slug, parsed.column_map);
+    if (parsed.dry_run) {
+      const preview = await cfg.repo.previewCsvDedupe(actor, parsed.object_slug, parsed.unique_field, csv.rows);
+      return c.json({ ok: true, dryRun: true, headers: csv.headers, ...preview });
+    }
+    const job = await cfg.repo.createBulkIngestJob(actor, parsed.object_slug, parsed.unique_field, csv.rows);
+    return c.json({ ok: true, dryRun: false, headers: csv.headers, job }, 201);
+  });
+
+  app.post('/v1/routing/inbound', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot route leads');
+    const parsed = inboundLeadRouteRequestSchema.parse(await c.req.json());
+    const routed = await cfg.repo.routeInboundLead(actor, parsed);
+    await events.emit(actor.orgId, 'crm_lead_routed', {
+      person_id: String(routed.person.id),
+      company_id: String(routed.company.id),
+      deal_id: routed.deal ? String(routed.deal.id) : undefined,
+      assigned_owner_id: routed.assignedOwnerId,
+      routing_reason: routed.routingReason,
+      source: parsed.source,
+      occurred_at: new Date().toISOString(),
+    });
+    return c.json({ ok: true, ...routed }, 201);
+  });
+
+  app.post('/v1/cdp/cohort-sync', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot sync cohorts');
+    const parsed = cdpCohortSyncRequestSchema.parse(await c.req.json());
+    const result = await cfg.repo.syncCdpCohort(actor, parsed);
+    return c.json({ ok: true, ...result });
   });
 
   // =========================================================================
