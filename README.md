@@ -18,7 +18,9 @@ Archway CRM is an Apache-2.0, **agent-driven, zero-data-entry B2B CRM** designed
 - `packages/semantic-layer` — Archway Semantic Layer v3 `crm_revenue` extension group (`basis: 'business'`, explicit `additiveOver`) and DuckDB/Postgres analytical SQL rollups.
 - `packages/flow-extension` — `crm.manifest.json` (`archway.flow-extension.v1`) and 3 verified starter Flow templates (`templates/*.flow.json`).
 - `packages/mcp` — Agent-safe CRM MCP server (`/v1/mcp` + stdio) with Action Ledger v2 warrant gating.
-- `packages/cli` — `archway-crm` CLI (`init`, `validate`, `diff`, `plan`, `apply`, `export`, `query`).
+- `packages/cli` — `archway-crm` CLI (`migrate`, `seed`, `validate`, `plan`, `apply`, `export`, `query`).
+- `packages/workers` — Durable Temporal workflow & activity definitions (`mailboxSyncWorkflow`, `rottingDealSweepWorkflow`, `repCadenceWorkflow` with stop-on-reply/consent/deal-closed guards, `bulkCsvIngestWorkflow` with RFC-4180 error CSVs).
+- `deploy/` — Production non-root Dockerfiles (`api`, `app`, `portals`), hardened `docker-compose.prod.yml`, `single-host/backup.sh`, and [deploy/DEPLOY.md](deploy/DEPLOY.md).
 - `apps/api` — Hono HTTP control plane with Console OAuth 2.1 JWKS auth + standalone token mode, Stage-Gate enforcement, Lane 1 mailbox sync/send/BCC capture, HMAC-signed public portal endpoints, Estate Mesh webhooks (Commerce B2B, Subscriptions, Helpdesk), live Semantic Layer revenue rollups, Connections `archway.event.v1` emission, Action Ledger warrant verification, and `/v1/mcp`.
 - `apps/app` — Calm 4-Screen Agent-First Daily Driver UI (Next.js 16 + React 19 + `@archwayai/ui@0.12.0` + Console OIDC PKCE & `archway.console-frame.v1`): `/today`, `/pipeline`, `/records/[slug]/[id]`, `/directory/[slug]`, and `Cmd+K`. See [DESIGN.md](DESIGN.md).
 - `apps/portals` — Cloudflare Workers-ready Astro 5 public buyer surfaces: Buyer Quote Room (`/q/[token]`), B2B Wholesale Application (`/apply/[token]`), and Public Meeting Scheduler (`/book/[token]`).

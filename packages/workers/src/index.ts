@@ -1,0 +1,518 @@
+import type { Pool } from 'pg';
+import { parseCsvRecords } from '@archwayai/crm-contracts';
+import {
+  CrmDomainError,
+  CrmPhase2Repository,
+  CrmRepository,
+  withOrgTx,
+  type ActorContext,
+} from '@archwayai/crm-db';
+import {
+  applyPrivacyTier,
+  enforceRepSendPolicy,
+  MailPolicyError,
+  type MailboxPrivacyTier,
+  type RepMailboxAdapter,
+  type RepMailboxProvider,
+} from '@archwayai/crm-mail';
+
+export const CRM_TEMPORAL_TASK_QUEUE = 'archway-crm-workers' as const;
+
+export interface CadenceStepSpec {
+  delay_hours: number;
+  subject: string;
+  body_text: string;
+  requires_approval?: boolean;
+}
+
+export interface DurableWorkflowSpec {
+  readonly workflowType: string;
+  readonly taskQueue: typeof CRM_TEMPORAL_TASK_QUEUE;
+  readonly defaultScheduleCron?: string;
+  readonly retryPolicy: {
+    readonly initialIntervalSec: number;
+    readonly backoffCoefficient: number;
+    readonly maximumAttempts: number;
+  };
+}
+
+/**
+ * Canonical Temporal workflow & schedule registry for Archway CRM.
+ * All workflow transitions are pure & idempotent; side effects execute exclusively inside activities.
+ */
+export const CRM_WORKFLOW_SPECS: Record<string, DurableWorkflowSpec> = {
+  mailboxSyncWorkflow: {
+    workflowType: 'crm.mailboxSyncWorkflow',
+    taskQueue: CRM_TEMPORAL_TASK_QUEUE,
+    defaultScheduleCron: '*/2 * * * *',
+    retryPolicy: { initialIntervalSec: 10, backoffCoefficient: 2, maximumAttempts: 5 },
+  },
+  rottingDealSweepWorkflow: {
+    workflowType: 'crm.rottingDealSweepWorkflow',
+    taskQueue: CRM_TEMPORAL_TASK_QUEUE,
+    defaultScheduleCron: '0 */4 * * *',
+    retryPolicy: { initialIntervalSec: 15, backoffCoefficient: 2, maximumAttempts: 3 },
+  },
+  repCadenceWorkflow: {
+    workflowType: 'crm.repCadenceWorkflow',
+    taskQueue: CRM_TEMPORAL_TASK_QUEUE,
+    retryPolicy: { initialIntervalSec: 30, backoffCoefficient: 2, maximumAttempts: 5 },
+  },
+  bulkCsvIngestWorkflow: {
+    workflowType: 'crm.bulkCsvIngestWorkflow',
+    taskQueue: CRM_TEMPORAL_TASK_QUEUE,
+    retryPolicy: { initialIntervalSec: 10, backoffCoefficient: 2, maximumAttempts: 3 },
+  },
+};
+
+export interface CrmWorkerDeps {
+  pool: Pool;
+  repo: CrmRepository;
+  phase2: CrmPhase2Repository;
+  adapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
+  resolveConnectToken?: (bindingRef: string) => Promise<string | undefined>;
+  onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
+}
+
+/**
+ * 1. Durable Rotting-Deal Escalation Sweep Activity/Workflow:
+ * Scans open deals exceeding their stage's `rotting_days` SLA and idempotently opens
+ * a single high-priority /today intervention task per rotting deal (never duplicates).
+ */
+export async function runRottingDealSweep(
+  deps: CrmWorkerDeps,
+  orgId: string,
+  opts: { now?: Date } = {},
+): Promise<{ checkedCount: number; escalatedCount: number; skippedExistingCount: number; createdTaskIds: string[] }> {
+  const actor: ActorContext = {
+    orgId,
+    actorId: 'crm-rotting-sweep-worker',
+    actorKind: 'flow',
+    sourceKind: 'flow',
+    role: 'admin',
+  };
+  const nowIso = (opts.now ?? new Date()).toISOString();
+
+  return withOrgTx(deps.pool, orgId, async (client) => {
+    const rotting = await client.query<{
+      id: string;
+      title: string;
+      stage_slug: string;
+      owner_id: string | null;
+      amount_cents: string;
+      currency: string;
+      rotting_days: number;
+      days_in_stage: number;
+    }>(
+      `SELECT d.id, d.title, d.stage_slug, d.owner_id, d.amount_cents::text, d.currency,
+              COALESCE(s.rotting_days, 14)::int AS rotting_days,
+              FLOOR(EXTRACT(EPOCH FROM ($1::timestamptz - d.stage_entered_at)) / 86400.0)::int AS days_in_stage
+       FROM public.crm_deals d
+       LEFT JOIN public.crm_pipelines p ON p.org_id = d.org_id AND p.slug = d.pipeline_slug
+       LEFT JOIN public.crm_pipeline_stages s ON s.org_id = d.org_id AND s.pipeline_id = p.id AND s.slug = d.stage_slug
+       WHERE d.archived_at IS NULL
+         AND d.status = 'open'
+         AND d.stage_entered_at <= ($1::timestamptz - make_interval(days => COALESCE(s.rotting_days, 14)))
+       ORDER BY d.amount_cents DESC`,
+      [nowIso],
+    );
+
+    let escalatedCount = 0;
+    let skippedExistingCount = 0;
+    const createdTaskIds: string[] = [];
+
+    for (const deal of rotting.rows) {
+      const existing = await client.query<{ id: string }>(
+        `SELECT id FROM public.crm_tasks
+         WHERE object_slug = 'deal' AND record_id = $1 AND status = 'open'
+           AND title LIKE '[Rotting SLA]%'
+         LIMIT 1`,
+        [deal.id],
+      );
+      if (existing.rows[0]) {
+        skippedExistingCount += 1;
+        continue;
+      }
+
+      const taskRes = await client.query<{ id: string }>(
+        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+         VALUES ($1, 'deal', $2, $3, 'high', $4, $5::timestamptz + interval '24 hours')
+         RETURNING id`,
+        [
+          orgId,
+          deal.id,
+          `[Rotting SLA] Unblock "${deal.title}" (${deal.days_in_stage}d in ${deal.stage_slug}, SLA ${deal.rotting_days}d)`,
+          deal.owner_id ?? actor.actorId,
+          nowIso,
+        ],
+      );
+      createdTaskIds.push(taskRes.rows[0]!.id);
+      escalatedCount += 1;
+
+      if (deps.onEvent) {
+        await deps.onEvent(orgId, 'crm_deal_rotting', {
+          deal_id: deal.id,
+          stage_slug: deal.stage_slug,
+          days_in_stage: deal.days_in_stage,
+          rotting_days: deal.rotting_days,
+          amount_cents: Number(deal.amount_cents),
+          currency: deal.currency,
+          occurred_at: nowIso,
+        });
+      }
+    }
+
+    return {
+      checkedCount: rotting.rows.length,
+      escalatedCount,
+      skippedExistingCount,
+      createdTaskIds,
+    };
+  });
+}
+
+/**
+ * 2. Durable Lane 1 Mailbox Sync Sweep:
+ * Polls every active non-BCC mailbox for an org via its configured RepMailboxAdapter,
+ * applies privacy tier redaction, deduplicates, and updates Warmest Intro scores.
+ */
+export async function runOrgMailboxSyncSweep(
+  deps: CrmWorkerDeps,
+  orgId: string,
+): Promise<{ mailboxesPolled: number; messagesSynced: number; deduplicated: number }> {
+  const actor: ActorContext = {
+    orgId,
+    actorId: 'crm-mailbox-sync-worker',
+    actorKind: 'sync',
+    sourceKind: 'sync',
+    role: 'admin',
+  };
+  const mailboxes = await deps.phase2.listMailboxes(actor);
+  let mailboxesPolled = 0;
+  let messagesSynced = 0;
+  let deduplicated = 0;
+
+  for (const mb of mailboxes) {
+    if (mb.status !== 'active') continue;
+    const provider = String(mb.provider) as RepMailboxProvider;
+    const adapter = deps.adapters?.[provider];
+    if (!adapter || provider === 'bcc') continue;
+
+    mailboxesPolled += 1;
+    const accessToken =
+      mb.connect_binding_ref && deps.resolveConnectToken
+        ? await deps.resolveConnectToken(String(mb.connect_binding_ref))
+        : undefined;
+    const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, { accessToken });
+    const tier = String(mb.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const redacted = syncOut.messages.map((m) => applyPrivacyTier(m, tier));
+    const ingested = await deps.phase2.ingestMailboxMessages(actor, String(mb.id), redacted, syncOut.nextCursor);
+    messagesSynced += ingested.syncedCount;
+    deduplicated += ingested.deduplicatedCount;
+  }
+
+  return { mailboxesPolled, messagesSynced, deduplicated };
+}
+
+/**
+ * 3. Durable 1:1 Rep Cadence Lifecycle (Enroll + Step Advance with Stop-on-Reply, Consent & Cap Guards)
+ */
+export async function enrollRepCadence(
+  deps: CrmWorkerDeps,
+  ctx: ActorContext,
+  input: {
+    cadence_slug: string;
+    mailbox_id: string;
+    person_id: string;
+    deal_id?: string;
+    steps: CadenceStepSpec[];
+    temporal_workflow_id?: string;
+  },
+): Promise<Record<string, unknown>> {
+  if (!input.steps.length) {
+    throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
+  }
+  return withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const firstDelay = input.steps[0]?.delay_hours ?? 0;
+    const res = await client.query<Record<string, unknown>>(
+      `INSERT INTO public.crm_cadence_runs
+        (org_id, cadence_slug, mailbox_id, person_id, deal_id, status, current_step, steps_json, next_run_at, temporal_workflow_id, started_by)
+       VALUES ($1, $2, $3, $4, $5, 'active', 0, $6::jsonb, now() + make_interval(hours => $7), $8, $9)
+       RETURNING *`,
+      [
+        ctx.orgId,
+        input.cadence_slug,
+        input.mailbox_id,
+        input.person_id,
+        input.deal_id ?? null,
+        JSON.stringify(input.steps),
+        firstDelay,
+        input.temporal_workflow_id ?? `wf_cadence_${input.cadence_slug}_${Date.now()}`,
+        ctx.actorId,
+      ],
+    );
+    return res.rows[0]!;
+  });
+}
+
+export async function listCadenceRuns(
+  deps: CrmWorkerDeps,
+  orgId: string,
+): Promise<Array<Record<string, unknown>>> {
+  return withOrgTx(deps.pool, orgId, async (client) => {
+    const res = await client.query<Record<string, unknown>>(
+      `SELECT r.*, p.primary_email_norm AS person_email, p.first_name, p.last_name
+       FROM public.crm_cadence_runs r
+       JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+       ORDER BY r.started_at DESC
+       LIMIT 100`,
+    );
+    return res.rows;
+  });
+}
+
+export async function advanceRepCadenceStep(
+  deps: CrmWorkerDeps,
+  ctx: ActorContext,
+  cadenceRunId: string,
+  opts: { hasApprovalWarrant?: boolean; now?: Date } = {},
+): Promise<{
+  cadenceRunId: string;
+  outcome:
+    | 'sent'
+    | 'completed'
+    | 'stopped_reply'
+    | 'stopped_consent'
+    | 'stopped_deal_closed'
+    | 'deferred_daily_cap'
+    | 'awaiting_approval'
+    | 'noop';
+  stepExecuted?: number;
+  externalMessageId?: string;
+}> {
+  const now = opts.now ?? new Date();
+
+  const snapshot = await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const runRes = await client.query<Record<string, unknown>>(
+      `SELECT * FROM public.crm_cadence_runs WHERE id = $1`,
+      [cadenceRunId],
+    );
+    const run = runRes.rows[0];
+    if (!run) throw new CrmDomainError(404, 'CADENCE_NOT_FOUND', `Cadence run '${cadenceRunId}' not found`);
+
+    const personRes = await client.query<{
+      id: string;
+      primary_email_norm: string | null;
+      consent_state: string;
+    }>(`SELECT id, primary_email_norm, consent_state FROM public.crm_people WHERE id = $1`, [run.person_id]);
+    const person = personRes.rows[0];
+    if (!person || !person.primary_email_norm) {
+      throw new CrmDomainError(422, 'MISSING_EMAIL', 'Person has no normalized email address');
+    }
+
+    // Stop Condition 1: Inbound reply received after cadence started
+    const replyRes = await client.query<{ id: string }>(
+      `SELECT id FROM public.crm_mailbox_sync_events
+       WHERE person_id = $1 AND direction = 'inbound' AND occurred_at >= $2::timestamptz
+       LIMIT 1`,
+      [run.person_id, run.started_at],
+    );
+
+    // Stop Condition 2: Linked deal closed (won or lost)
+    let dealClosed = false;
+    if (run.deal_id) {
+      const dealRes = await client.query<{ status: string }>(
+        `SELECT status FROM public.crm_deals WHERE id = $1`,
+        [run.deal_id],
+      );
+      if (dealRes.rows[0] && dealRes.rows[0].status !== 'open') dealClosed = true;
+    }
+
+    return { run, person, hasInboundReply: Boolean(replyRes.rows[0]), dealClosed };
+  });
+
+  const { run, person, hasInboundReply, dealClosed } = snapshot;
+  if (run.status !== 'active') {
+    return { cadenceRunId, outcome: 'noop' };
+  }
+
+  const markStopped = async (status: 'stopped_reply' | 'stopped_consent' | 'stopped_deal_closed', reason: string) => {
+    await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+      await client.query(
+        `UPDATE public.crm_cadence_runs SET status = $2, stopped_reason = $3, updated_at = now() WHERE id = $1`,
+        [cadenceRunId, status, reason],
+      );
+    });
+    return { cadenceRunId, outcome: status };
+  };
+
+  // Enforce automatic stop conditions BEFORE sending anything
+  if (person.consent_state === 'withdrawn') {
+    return markStopped('stopped_consent', 'Recipient withdrew consent');
+  }
+  if (hasInboundReply) {
+    return markStopped('stopped_reply', 'Inbound reply detected on mailbox timeline');
+  }
+  if (dealClosed) {
+    return markStopped('stopped_deal_closed', 'Associated deal is no longer open');
+  }
+
+  const steps = (run.steps_json as CadenceStepSpec[]) ?? [];
+  const stepIdx = Number(run.current_step ?? 0);
+  const step = steps[stepIdx];
+  if (!step) {
+    await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+      await client.query(
+        `UPDATE public.crm_cadence_runs SET status = 'completed', updated_at = now() WHERE id = $1`,
+        [cadenceRunId],
+      );
+    });
+    return { cadenceRunId, outcome: 'completed' };
+  }
+
+  if (step.requires_approval && !opts.hasApprovalWarrant) {
+    return { cadenceRunId, outcome: 'awaiting_approval' };
+  }
+
+  const mailboxId = String(run.mailbox_id);
+  const toEmail = person.primary_email_norm!;
+  const state = await deps.phase2.getRecipientConsentAndDailyCount(ctx, mailboxId, toEmail);
+  try {
+    enforceRepSendPolicy({
+      dailySentCount: state.dailySentCount,
+      dailySendCap: Number(state.mailbox.daily_send_cap ?? 100),
+      recipientConsentState: state.recipientConsentState,
+      mailboxStatus: String(state.mailbox.status ?? 'active'),
+    });
+  } catch (err) {
+    if (err instanceof MailPolicyError && err.code === 'DAILY_SEND_CAP_REACHED') {
+      // Defer cleanly by 12 hours instead of failing hard
+      await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+        await client.query(
+          `UPDATE public.crm_cadence_runs SET next_run_at = $2::timestamptz + interval '12 hours', updated_at = now() WHERE id = $1`,
+          [cadenceRunId, now.toISOString()],
+        );
+      });
+      return { cadenceRunId, outcome: 'deferred_daily_cap' };
+    }
+    throw err;
+  }
+
+  const provider = String(state.mailbox.provider) as RepMailboxProvider;
+  const idempotencyKey = `cadence_${cadenceRunId}_step_${stepIdx}`;
+  let externalMessageId = `cadence_sbx_${idempotencyKey}`;
+  if (deps.adapters?.[provider]) {
+    const accessToken =
+      state.mailbox.connect_binding_ref && deps.resolveConnectToken
+        ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref))
+        : undefined;
+    const sent = await deps.adapters[provider]!.send(
+      {
+        fromEmail: String(state.mailbox.email_address),
+        toEmail,
+        subject: step.subject,
+        text: step.body_text,
+        idempotencyKey,
+      },
+      { accessToken },
+    );
+    externalMessageId = sent.externalMessageId;
+  }
+
+  const tier = String(state.mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+  const redacted = applyPrivacyTier(
+    {
+      externalMessageId,
+      direction: 'outbound',
+      fromEmail: String(state.mailbox.email_address),
+      toEmails: [toEmail],
+      subject: step.subject,
+      bodyText: step.body_text,
+      occurredAt: now.toISOString(),
+    },
+    tier,
+  );
+  await deps.phase2.ingestMailboxMessages(ctx, mailboxId, [redacted]);
+
+  const nextIdx = stepIdx + 1;
+  const isDone = nextIdx >= steps.length;
+  const nextDelayHours = steps[nextIdx]?.delay_hours ?? 0;
+
+  await withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    await client.query(
+      `UPDATE public.crm_cadence_runs
+       SET current_step = $2,
+           status = $3,
+           next_run_at = $4::timestamptz + make_interval(hours => $5),
+           updated_at = now()
+       WHERE id = $1`,
+      [cadenceRunId, nextIdx, isDone ? 'completed' : 'active', now.toISOString(), nextDelayHours],
+    );
+  });
+
+  return {
+    cadenceRunId,
+    outcome: isDone ? 'completed' : 'sent',
+    stepExecuted: stepIdx,
+    externalMessageId,
+  };
+}
+
+/**
+ * 4. Chunked Durable CSV Bulk Ingest Workflow with RFC-4180 Error Report Generation:
+ * Processes large CSV imports in bounded transactional chunks (default 250 rows/chunk)
+ * and builds an RFC-4180 downloadable error report CSV ready for R2 upload.
+ */
+export async function runChunkedCsvIngest(
+  deps: CrmWorkerDeps,
+  ctx: ActorContext,
+  input: {
+    objectSlug: string;
+    uniqueField: string;
+    csvText: string;
+    chunkSize?: number;
+  },
+): Promise<{
+  totalRows: number;
+  chunksProcessed: number;
+  processedRows: number;
+  failedRows: number;
+  errorCsv: string;
+  jobIds: string[];
+}> {
+  const parsed = parseCsvRecords(input.csvText, input.objectSlug);
+  const chunkSize = Math.max(1, Math.min(input.chunkSize ?? 250, 1000));
+  let processedRows = 0;
+  let failedRows = 0;
+  let chunksProcessed = 0;
+  const jobIds: string[] = [];
+  const errorLines = ['row_index,unique_value,error'];
+
+  const csvEscape = (v: string) =>
+    /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+
+  for (let offset = 0; offset < parsed.rows.length; offset += chunkSize) {
+    const slice = parsed.rows.slice(offset, offset + chunkSize);
+    const job = await deps.repo.createBulkIngestJob(ctx, input.objectSlug, input.uniqueField, slice);
+    chunksProcessed += 1;
+    jobIds.push(String(job.id));
+    processedRows += Number(job.processed_rows ?? 0);
+    failedRows += Number(job.failed_rows ?? 0);
+
+    const errs = (job.error_summary_json as Array<{ rowIndex: number; message: string }>) ?? [];
+    for (const e of errs) {
+      const globalIdx = offset + e.rowIndex + 1;
+      const keyVal = String(slice[e.rowIndex]?.[input.uniqueField] ?? '');
+      errorLines.push(`${globalIdx},${csvEscape(keyVal)},${csvEscape(e.message)}`);
+    }
+  }
+
+  return {
+    totalRows: parsed.rawRowCount,
+    chunksProcessed,
+    processedRows,
+    failedRows,
+    errorCsv: errorLines.join('\n'),
+    jobIds,
+  };
+}

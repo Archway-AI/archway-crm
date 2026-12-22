@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@archwayai/crm-config": "workspace:*",
+    "@archwayai/crm-contracts": "workspace:*",
     "@archwayai/crm-db": "workspace:*"
   },
   "devDependencies": {

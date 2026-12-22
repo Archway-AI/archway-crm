@@ -20,6 +20,7 @@
     "@archwayai/crm-kernel-wasm": "workspace:*",
     "@archwayai/crm-mail": "workspace:*",
     "@archwayai/crm-mcp": "workspace:*",
+    "@archwayai/crm-workers": "workspace:*",
     "@hono/node-server": "^1.14.0",
     "hono": "^4.7.0",
     "pg": "^8.14.0"

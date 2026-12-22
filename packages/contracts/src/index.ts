@@ -431,6 +431,28 @@ export const estateHelpdeskTicketSchema = z.object({
   status: z.enum(['open', 'escalated', 'resolved']).default('escalated'),
 }).strict();
 
+export const cadenceStepSchema = z.object({
+  delay_hours: z.number().int().min(0).max(24 * 60).default(0),
+  subject: z.string().min(1).max(250),
+  body_text: z.string().min(1).max(16000),
+  requires_approval: z.boolean().default(false),
+}).strict();
+
+export const enrollCadenceRequestSchema = z.object({
+  cadence_slug: slugSchema,
+  mailbox_id: z.string().uuid(),
+  person_id: z.string().uuid(),
+  deal_id: z.string().uuid().optional(),
+  steps: z.array(cadenceStepSchema).min(1).max(12),
+}).strict();
+
+export const chunkedCsvIngestRequestSchema = z.object({
+  object_slug: slugSchema,
+  unique_field: fieldSlugSchema,
+  csv_text: z.string().min(1).max(5_000_000),
+  chunk_size: z.number().int().min(1).max(1000).default(250),
+}).strict();
+
 export * from './filter-types.js';
 export * from './nl-filter.js';
 export * from './csv.js';

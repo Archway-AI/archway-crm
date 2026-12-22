@@ -31,6 +31,9 @@ importers:
       '@archwayai/crm-mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@archwayai/crm-workers':
+        specifier: workspace:*
+        version: link:../../packages/workers
       '@hono/node-server':
         specifier: ^1.14.0
         version: 1.19.20(hono@4.13.27)
@@ -112,6 +115,9 @@ importers:
       '@archwayai/crm-config':
         specifier: workspace:*
         version: link:../config
+      '@archwayai/crm-contracts':
+        specifier: workspace:*
+        version: link:../contracts
       '@archwayai/crm-db':
         specifier: workspace:*
         version: link:../db
@@ -231,6 +237,31 @@ importers:
       '@types/node':
         specifier: ^22.15.0
         version: 22.20.8
+      typescript:
+        specifier: ^5.8.0
+        version: 5.9.3
+
+  packages/workers:
+    dependencies:
+      '@archwayai/crm-contracts':
+        specifier: workspace:*
+        version: link:../contracts
+      '@archwayai/crm-db':
+        specifier: workspace:*
+        version: link:../db
+      '@archwayai/crm-mail':
+        specifier: workspace:*
+        version: link:../mail
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.8
+      '@types/pg':
+        specifier: ^8.11.11
+        version: 8.23.1
+      pg:
+        specifier: ^8.14.0
+        version: 8.23.1
       typescript:
         specifier: ^5.8.0
         version: 5.9.3

@@ -3,6 +3,7 @@ import {
   acceptPublicQuoteSchema,
   batchUpsertRequestSchema,
   cdpCohortSyncRequestSchema,
+  chunkedCsvIngestRequestSchema,
   compositeRequestSchema,
   createActivityRequestSchema,
   createBulkJobRequestSchema,
@@ -12,6 +13,7 @@ import {
   createQuoteRequestSchema,
   createTaskRequestSchema,
   csvBulkRequestSchema,
+  enrollCadenceRequestSchema,
   estateCommerceOrderSyncSchema,
   estateHelpdeskTicketSchema,
   estateSubscriptionRenewalSchema,
@@ -67,6 +69,15 @@ import {
   type ActionLedgerPort,
   type JsonRpcRequest,
 } from '@archwayai/crm-mcp';
+import {
+  advanceRepCadenceStep,
+  CRM_WORKFLOW_SPECS,
+  enrollRepCadence,
+  listCadenceRuns,
+  runChunkedCsvIngest,
+  runRottingDealSweep,
+  type CrmWorkerDeps,
+} from '@archwayai/crm-workers';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
 
 export interface CrmApiConfig {
@@ -96,6 +107,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
+  const workerDeps: CrmWorkerDeps = {
+    pool: cfg.repo.pool,
+    repo: cfg.repo,
+    phase2,
+    adapters: cfg.mailboxAdapters,
+    onEvent: async (orgId, eventName, props) => {
+      await events.emit(orgId, eventName, props);
+    },
+  };
   const mcpRuntime = {
     repo: cfg.repo,
     mail: cfg.mail,
@@ -888,6 +908,65 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const analytics = await phase2.getRevenueAnalytics(actor);
     return c.json({ ok: true, ...analytics });
+  });
+
+  // =========================================================================
+  // PHASE 3: DURABLE TEMPORAL WORKERS, ROTTING SWEEP, CADENCES & CHUNKED CSV
+  // =========================================================================
+
+  app.get('/v1/workers/specs', (c) => {
+    return c.json({ ok: true, workflows: CRM_WORKFLOW_SPECS });
+  });
+
+  app.post('/v1/workers/rotting-sweep', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot trigger sweeps');
+    const body = (await c.req.json().catch(() => ({}))) as { now?: string };
+    const out = await runRottingDealSweep(workerDeps, actor.orgId, {
+      now: body.now ? new Date(body.now) : undefined,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/cadences', async (c) => {
+    const actor = c.get('actor');
+    const runs = await listCadenceRuns(workerDeps, actor.orgId);
+    return c.json({ ok: true, runs });
+  });
+
+  app.post('/v1/cadences/enroll', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enroll cadences');
+    const parsed = enrollCadenceRequestSchema.parse(await c.req.json());
+    const run = await enrollRepCadence(workerDeps, actor, parsed);
+    return c.json({ ok: true, run }, 201);
+  });
+
+  app.post('/v1/cadences/:id/advance', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot advance cadences');
+    const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
+    let hasApprovalWarrant = false;
+    if (warrantToken && cfg.ledger) {
+      const verified = await cfg.ledger.verifyWarrant(warrantToken, 'crm.send.cadence_email');
+      if (!verified.valid) throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
+      hasApprovalWarrant = true;
+    }
+    const out = await advanceRepCadenceStep(workerDeps, actor, c.req.param('id'), { hasApprovalWarrant });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/bulk/csv/chunked', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
+    const parsed = chunkedCsvIngestRequestSchema.parse(await c.req.json());
+    const out = await runChunkedCsvIngest(workerDeps, actor, {
+      objectSlug: parsed.object_slug,
+      uniqueField: parsed.unique_field,
+      csvText: parsed.csv_text,
+      chunkSize: parsed.chunk_size,
+    });
+    return c.json({ ok: true, ...out }, 201);
   });
 
   // =========================================================================

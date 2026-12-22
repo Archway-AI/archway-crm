@@ -2,7 +2,15 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { planConfigApply, validateConfigPack } from '@archwayai/crm-config';
-import { createCrmPool, CrmRepository } from '@archwayai/crm-db';
+import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
+import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
+import {
+  applyCrmMigrations,
+  createCrmPool,
+  CrmPhase2Repository,
+  CrmRepository,
+  withOrgTx,
+} from '@archwayai/crm-db';
 
 function parseArgs(argv: string[]) {
   const positionals: string[] = [];
@@ -115,11 +123,271 @@ export async function runCli(argv: string[]): Promise<number> {
     }
   }
 
+  if (command === 'migrate') {
+    const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
+    const appPassword = typeof flags['app-password'] === 'string' ? flags['app-password'] : process.env.CRM_APP_PASSWORD;
+    const appRole = typeof flags['app-role'] === 'string' ? flags['app-role'] : 'crm_app';
+    if (!dbUrl) {
+      console.error('Usage: archway-crm migrate --database-url <adminUrl> [--app-password <>=16-char-secret>]');
+      return 2;
+    }
+    const pool = createCrmPool(dbUrl);
+    try {
+      await applyCrmMigrations(pool, { appRole, appPassword });
+      console.log(JSON.stringify({ ok: true, migrated: true, appRole: appPassword ? appRole : null }, null, 2));
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+
+  if (command === 'export') {
+    const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
+    if (!dbUrl) {
+      console.error('Usage: archway-crm export --database-url <appUrl> [--org <orgId>]');
+      return 2;
+    }
+    const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
+    const pool = createCrmPool(dbUrl);
+    try {
+      const repo = new CrmRepository(pool);
+      const latest = await repo.getLatestConfig(orgId);
+      if (!latest) {
+        console.error(`No config revision found for org '${orgId}'`);
+        return 1;
+      }
+      console.log(JSON.stringify(latest.pack, null, 2));
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+
+  if (command === 'query') {
+    const objectSlug = args[0];
+    const nlQuery = args.slice(1).join(' ');
+    const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
+    if (!objectSlug || !dbUrl) {
+      console.error('Usage: archway-crm query <objectSlug> "<natural language filter>" --database-url <appUrl> [--org <orgId>]');
+      return 2;
+    }
+    const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
+    const pool = createCrmPool(dbUrl);
+    try {
+      const repo = new CrmRepository(pool);
+      const meta = await repo.getMetadata(orgId);
+      const obj = meta.objects.find((o) => o.slug === objectSlug);
+      const customFields = Array.isArray(obj?.fields)
+        ? (obj.fields as Array<{ slug: string; label: string; field_type: string }>)
+        : [];
+      const compiled = parseNaturalLanguageFilter(objectSlug, nlQuery, { customFields });
+      const res = await repo.queryRecords(
+        { orgId, actorId: 'cli_operator', actorKind: 'person', sourceKind: 'cli', role: 'admin' },
+        objectSlug,
+        { filter: compiled.filter, sort: compiled.sort, limit: 50 },
+      );
+      console.log(JSON.stringify({ ok: true, chips: compiled.chips, count: res.rows.length, rows: res.rows }, null, 2));
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+
+  if (command === 'seed') {
+    const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
+    if (!dbUrl) {
+      console.error('Usage: archway-crm seed --database-url <appUrl> [--org <orgId>] [--pack <slug>]');
+      return 2;
+    }
+    const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
+    const packSlug = typeof flags.pack === 'string' ? flags.pack : 'b2b-wholesale-commerce';
+    const portalSecret =
+      typeof flags['portal-secret'] === 'string'
+        ? flags['portal-secret']
+        : (process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only');
+
+    const packPath = fileURLToPath(new URL(`../../../packs/${packSlug}.crm.json`, import.meta.url));
+    const pack = JSON.parse(readFileSync(packPath, 'utf8'));
+    const pool = createCrmPool(dbUrl);
+    try {
+      const repo = new CrmRepository(pool);
+      const phase2 = new CrmPhase2Repository(pool, repo);
+      const ctx = {
+        orgId,
+        actorId: 'alice',
+        actorKind: 'person' as const,
+        sourceKind: 'cli' as const,
+        role: 'admin' as const,
+      };
+
+      await repo.applyConfigPack(ctx, pack, { dryRun: false });
+
+      const comp = await repo.executeComposite(ctx, {
+        rollbackOnFail: true,
+        operations: [
+          {
+            refId: 'northstar',
+            op: 'upsert',
+            object: 'company',
+            uniqueField: 'domain_norm',
+            data: { name: 'Northstar Roasters', domain_norm: 'northstarroasters.com', industry: 'Specialty Beverage', arr_cents: 42_000_000, owner_id: 'alice' },
+          },
+          {
+            refId: 'pacific',
+            op: 'upsert',
+            object: 'company',
+            uniqueField: 'domain_norm',
+            data: { name: 'Pacific Craft Grocers', domain_norm: 'pacificcraft.co', industry: 'Regional Retail', arr_cents: 115_000_000, lifecycle_stage: 'customer', owner_id: 'alice' },
+          },
+          {
+            refId: 'maya',
+            op: 'upsert',
+            object: 'person',
+            uniqueField: 'primary_email_norm',
+            data: { first_name: 'Maya', last_name: 'Chen', primary_email_norm: 'maya@northstarroasters.com', title: 'VP of Wholesale Buying', company_id: '@northstar.id', relationship_score: 86 },
+          },
+          {
+            refId: 'devon',
+            op: 'upsert',
+            object: 'person',
+            uniqueField: 'primary_email_norm',
+            data: { first_name: 'Devon', last_name: 'Patel', primary_email_norm: 'devon@pacificcraft.co', title: 'Director of Merchandising', company_id: '@pacific.id', relationship_score: 74 },
+          },
+          {
+            refId: 'deal_ns',
+            op: 'create',
+            object: 'deal',
+            data: {
+              title: 'Northstar Q1 Regional Wholesale Rollout',
+              pipeline_slug: 'wholesale',
+              stage_slug: 'proposal',
+              amount_cents: 4_800_000,
+              probability_bps: 6000,
+              close_date: '2027-01-30',
+              company_id: '@northstar.id',
+              primary_person_id: '@maya.id',
+            },
+          },
+          {
+            refId: 'deal_pc',
+            op: 'create',
+            object: 'deal',
+            data: {
+              title: 'Pacific Craft 2027 Annual Private Label Renewal',
+              pipeline_slug: 'wholesale',
+              stage_slug: 'proposal',
+              amount_cents: 12_500_000,
+              probability_bps: 8000,
+              close_date: '2027-01-15',
+              company_id: '@pacific.id',
+              primary_person_id: '@devon.id',
+            },
+          },
+          {
+            refId: 'link_ns',
+            op: 'link',
+            data: {
+              relation_slug: 'deal_buying_committee',
+              source_object_slug: 'deal',
+              source_record_id: '@deal_ns.id',
+              target_object_slug: 'person',
+              target_record_id: '@maya.id',
+              role: 'champion',
+            },
+          },
+        ],
+      });
+
+      const dealNsId = String(comp.results.deal_ns!.id);
+      const dealPcId = String(comp.results.deal_pc!.id);
+
+      // Backdate Pacific Craft's stage_entered_at by 19 days so /today demonstrates live rotting SLA alerts
+      await withOrgTx(pool, orgId, async (client) => {
+        await client.query(
+          `UPDATE public.crm_deals SET stage_entered_at = now() - interval '19 days' WHERE id = $1`,
+          [dealPcId],
+        );
+      });
+
+      const quote = await repo.createQuote(ctx, dealNsId, {
+        title: 'Northstar Q1 Wholesale Rollout — Net-30 Tier',
+        currency: 'USD',
+        recipient_email: 'maya@northstarroasters.com',
+        line_items: [
+          { name: 'Single-Origin Wholesale Pallet (Case x48)', sku: 'SKU-ROAST-48', quantity: 20, unit_price_cents: 220_000, discount_bps: 500 },
+          { name: 'Cold Chain Regional Delivery & Merchandising Kit', sku: 'SKU-LOG-01', quantity: 1, unit_price_cents: 620_000 },
+        ],
+      });
+
+      const expiresAt = new Date(Date.now() + 14 * 86_400_000).toISOString();
+      const qTok = mintSignedPortalToken(orgId, portalSecret);
+      await phase2.createPortalToken(ctx, {
+        kind: 'quote_room',
+        target_object_slug: 'quote',
+        target_record_id: String(quote.quote.id),
+        tokenSha256: qTok.tokenSha256,
+        expiresAt,
+      });
+
+      const fTok = mintSignedPortalToken(orgId, portalSecret);
+      await phase2.createPortalToken(ctx, {
+        kind: 'lead_form',
+        slug: 'wholesale_application',
+        tokenSha256: fTok.tokenSha256,
+        expiresAt,
+        config: { pipeline_slug: 'wholesale', round_robin_pool: ['alice', 'marcus'] },
+      });
+
+      const bTok = mintSignedPortalToken(orgId, portalSecret);
+      await phase2.createPortalToken(ctx, {
+        kind: 'booking_link',
+        slug: 'alice_discovery',
+        tokenSha256: bTok.tokenSha256,
+        expiresAt,
+        config: { host_owner_id: 'alice' },
+      });
+
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            orgId,
+            pack: packSlug,
+            seeded: {
+              companies: 2,
+              people: 2,
+              deals: 2,
+              quotes: 1,
+            },
+            portals: {
+              quote_room: `/q/${qTok.rawToken}`,
+              wholesale_application: `/apply/${fTok.rawToken}`,
+              booking_link: `/book/${bTok.rawToken}`,
+            },
+          },
+          null,
+          2,
+        ),
+      );
+      return 0;
+    } finally {
+      await pool.end();
+    }
+  }
+
   console.log(
     JSON.stringify({
       cli: 'archway-crm',
       version: '0.1.0',
-      commands: ['validate <pack.json>', 'plan <pack.json>', 'apply <pack.json> --dry-run=false'],
+      commands: [
+        'migrate --database-url <adminUrl> --app-password <secret>',
+        'seed --database-url <appUrl> [--org org_demo]',
+        'validate <pack.json>',
+        'plan <pack.json> [--prune]',
+        'apply <pack.json> --dry-run=false',
+        'export --database-url <appUrl> [--org org_demo]',
+        'query <objectSlug> "<nl query>" --database-url <appUrl>',
+      ],
     }),
   );
   return 0;

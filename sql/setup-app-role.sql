@@ -32,6 +32,7 @@ DECLARE
     'crm_mailbox_sync_events',
     'crm_portal_tokens',
     'crm_bookings',
+    'crm_cadence_runs',
     'crm_bulk_jobs',
     'crm_audit_events',
     'crm_config_revisions'

@@ -1,0 +1,86 @@
+# Production single-host self-hosting stack for Archway CRM (Apache-2.0).
+# Requires strong secrets in .env (zero weak defaults):
+#   POSTGRES_ADMIN_PASSWORD, CRM_APP_PASSWORD (>=16 chars),
+#   ARCHWAY_CRM_TOKEN, CRM_REPLY_SIGNING_SECRET, CRM_PORTAL_SIGNING_SECRET
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: crm_admin
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD}
+      POSTGRES_DB: archway_crm
+    volumes:
+      - crm_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crm_admin -d archway_crm"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  temporal:
+    image: temporalio/temporal:latest
+    restart: unless-stopped
+    command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233"]
+    ports:
+      - "127.0.0.1:8233:8233"
+
+  crm-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CRM_API_HOST: 0.0.0.0
+      CRM_API_PORT: "4201"
+      DATABASE_URL: postgres://crm_app:${CRM_APP_PASSWORD:?set CRM_APP_PASSWORD}@postgres:5432/archway_crm
+      ARCHWAY_CRM_TOKEN: ${ARCHWAY_CRM_TOKEN:?set ARCHWAY_CRM_TOKEN}
+      ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_default}
+      CRM_MAIL_PROVIDER: ${CRM_MAIL_PROVIDER:-sandbox}
+      CRM_MAIL_FROM: ${CRM_MAIL_FROM:-quotes@crm.example.com}
+      CRM_MAIL_REPLY_TO_DOMAIN: ${CRM_MAIL_REPLY_TO_DOMAIN:-inbound.example.com}
+      CRM_REPLY_SIGNING_SECRET: ${CRM_REPLY_SIGNING_SECRET:?set CRM_REPLY_SIGNING_SECRET}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      ARCHWAY_CONSOLE_URL: ${ARCHWAY_CONSOLE_URL:-}
+      ARCHWAY_ACTION_LEDGER_URL: ${ARCHWAY_ACTION_LEDGER_URL:-}
+    ports:
+      - "127.0.0.1:4201:4201"
+
+  crm-app:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.app
+    restart: unless-stopped
+    depends_on:
+      crm-api:
+        condition: service_healthy
+    environment:
+      CRM_API_URL: http://crm-api:4201
+      ARCHWAY_CRM_TOKEN: ${ARCHWAY_CRM_TOKEN:?set ARCHWAY_CRM_TOKEN}
+      ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_default}
+      ARCHWAY_CONSOLE_URL: ${ARCHWAY_CONSOLE_URL:-}
+      ARCHWAY_CONSOLE_CLIENT_ID: ${ARCHWAY_CONSOLE_CLIENT_ID:-}
+      ARCHWAY_CONSOLE_REDIRECT_URI: ${ARCHWAY_CONSOLE_REDIRECT_URI:-}
+      ARCHWAY_CONSOLE_COOKIE_KEYS: ${ARCHWAY_CONSOLE_COOKIE_KEYS:-}
+    ports:
+      - "127.0.0.1:3020:3020"
+
+  crm-portals:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.portals
+    restart: unless-stopped
+    depends_on:
+      crm-api:
+        condition: service_healthy
+    environment:
+      CRM_API_URL: http://crm-api:4201
+    ports:
+      - "127.0.0.1:4321:4321"
+
+volumes:
+  crm_pgdata:

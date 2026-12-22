@@ -1,0 +1,215 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  applyCrmMigrations,
+  assertNonPrivilegedRuntimeRole,
+  createCrmPool,
+  CrmRepository,
+  withOrgTx,
+} from '@archwayai/crm-db';
+import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { createCrmApp } from '../dist/app.js';
+import { ConnectionsEventEmitter } from '../dist/events.js';
+
+const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
+const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
+const APP_PW = 'crm_phase0_e2e_app_secret_2026';
+
+function makeAppUrl(adminUrl) {
+  const u = new URL(adminUrl);
+  u.username = 'crm_app';
+  u.password = APP_PW;
+  return u.toString();
+}
+
+test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-Reply/Consent/Deal-Closed Cadences, Chunked CSV Error Reports & Tenant Isolation', async (t) => {
+  if (!ADMIN_URL) {
+    if (REQUIRE_PG) assert.fail('CRM_TEST_DATABASE_URL must be set when CRM_REQUIRE_PG=1');
+    t.skip('CRM_TEST_DATABASE_URL not set; skipping live Postgres 18 Phase 3 E2E');
+    return;
+  }
+
+  const adminPool = createCrmPool(ADMIN_URL);
+  await applyCrmMigrations(adminPool, { appRole: 'crm_app', appPassword: APP_PW });
+  await adminPool.end();
+
+  const appPool = createCrmPool(makeAppUrl(ADMIN_URL));
+  assert.equal((await assertNonPrivilegedRuntimeRole(appPool)).role, 'crm_app');
+
+  const events = new ConnectionsEventEmitter();
+  const { app } = createCrmApp({
+    repo: new CrmRepository(appPool),
+    mail: new SandboxMailTransport(),
+    mailFrom: 'quotes@crm.archway.local',
+    replyToDomain: 'inbound.archway.local',
+    replySigningSecret: 'p3_secret_2026',
+    events,
+    auth: { standaloneToken: 'phase3_token', defaultOrgId: 'org_p3_a' },
+  });
+
+  const api = async (method, path, body, orgId = 'org_p3_a') => {
+    const res = await app.request(path, {
+      method,
+      headers: {
+        authorization: 'Bearer phase3_token',
+        'x-archway-org-id': orgId,
+        'x-archway-actor-id': 'alice',
+        'x-archway-role': 'admin',
+        ...(body ? { 'content-type': 'application/json' } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, json: await res.json() };
+  };
+
+  try {
+    // 1. Apply pack & inspect registered Temporal workflow specs
+    const pack = JSON.parse(readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'));
+    assert.equal((await api('PUT', '/v1/config', { pack, dryRun: false })).status, 200);
+
+    const specs = await api('GET', '/v1/workers/specs');
+    assert.equal(specs.status, 200);
+    assert.ok(specs.json.workflows.rottingDealSweepWorkflow);
+    assert.ok(specs.json.workflows.repCadenceWorkflow);
+
+    // 2. Seed Company, 3 People, 2 Deals, and Lane 1 Mailbox
+    const comp = await api('POST', '/v1/composite', {
+      rollbackOnFail: true,
+      operations: [
+        { refId: 'co', op: 'upsert', object: 'company', uniqueField: 'domain_norm', data: { name: 'Summit Goods', domain_norm: 'summitgoods.io', owner_id: 'alice' } },
+        { refId: 'p1', op: 'upsert', object: 'person', uniqueField: 'primary_email_norm', data: { first_name: 'Riley', primary_email_norm: 'riley@summitgoods.io', company_id: '@co.id' } },
+        { refId: 'p2', op: 'upsert', object: 'person', uniqueField: 'primary_email_norm', data: { first_name: 'Casey', primary_email_norm: 'casey@summitgoods.io', company_id: '@co.id' } },
+        { refId: 'p3', op: 'upsert', object: 'person', uniqueField: 'primary_email_norm', data: { first_name: 'Morgan', primary_email_norm: 'morgan@summitgoods.io', company_id: '@co.id' } },
+        { refId: 'd1', op: 'create', object: 'deal', data: { title: 'Summit Q1 Stale Deal', pipeline_slug: 'wholesale', stage_slug: 'proposal', amount_cents: 5_500_000, company_id: '@co.id', primary_person_id: '@p1.id' } },
+        { refId: 'd2', op: 'create', object: 'deal', data: { title: 'Summit Quick Win', pipeline_slug: 'wholesale', stage_slug: 'proposal', amount_cents: 2_000_000, company_id: '@co.id', primary_person_id: '@p3.id' } },
+      ],
+    });
+    assert.equal(comp.status, 201);
+    const deal1Id = comp.json.results.d1.id;
+    const deal2Id = comp.json.results.d2.id;
+    const p1Id = comp.json.results.p1.id;
+    const p2Id = comp.json.results.p2.id;
+    const p3Id = comp.json.results.p3.id;
+
+    // Backdate deal1 stage_entered_at by 20 days to trigger rotting SLA
+    await withOrgTx(appPool, 'org_p3_a', async (client) => {
+      await client.query(`UPDATE public.crm_deals SET stage_entered_at = now() - interval '20 days' WHERE id = $1`, [deal1Id]);
+    });
+
+    // 3. Idempotent Rotting-Deal Sweep
+    const sweep1 = await api('POST', '/v1/workers/rotting-sweep', {});
+    assert.equal(sweep1.status, 200);
+    assert.equal(sweep1.json.escalatedCount, 1);
+    assert.equal(sweep1.json.skippedExistingCount, 0);
+    assert.ok(events.emitted.some((e) => e.event.event_name === 'crm_deal_rotting'));
+
+    const sweep2 = await api('POST', '/v1/workers/rotting-sweep', {});
+    assert.equal(sweep2.status, 200);
+    assert.equal(sweep2.json.escalatedCount, 0);
+    assert.equal(sweep2.json.skippedExistingCount, 1);
+
+    // 4. Durable 1:1 Rep Cadence: Step 0 send -> Inbound reply -> Stop-on-Reply!
+    const mb = await api('POST', '/v1/mailboxes', {
+      email_address: 'alice@archway.io',
+      provider: 'gmail',
+      connect_binding_ref: 'connect:google-workspace/rep-alice',
+      privacy_tier: 'metadata_only',
+      daily_send_cap: 50,
+    });
+    const mailboxId = mb.json.mailbox.id;
+
+    const cad1 = await api('POST', '/v1/cadences/enroll', {
+      cadence_slug: 'wholesale_followup',
+      mailbox_id: mailboxId,
+      person_id: p1Id,
+      deal_id: deal1Id,
+      steps: [
+        { delay_hours: 0, subject: 'Quick follow-up on Summit Q1', body_text: 'Hi Riley, any questions?' },
+        { delay_hours: 72, subject: 'Checking back in', body_text: 'Bumping this up.' },
+      ],
+    });
+    assert.equal(cad1.status, 201);
+    const cad1Id = cad1.json.run.id;
+
+    const adv0 = await api('POST', `/v1/cadences/${cad1Id}/advance`, {});
+    assert.equal(adv0.status, 200);
+    assert.equal(adv0.json.outcome, 'sent');
+    assert.equal(adv0.json.stepExecuted, 0);
+
+    // Simulate inbound reply from Riley via Lane 1 mailbox sync
+    await api('POST', `/v1/mailboxes/${mailboxId}/sync`, {
+      messages: [
+        {
+          external_message_id: 'reply_riley_1',
+          direction: 'inbound',
+          from_email: 'riley@summitgoods.io',
+          to_emails: ['alice@archway.io'],
+          subject: 'Re: Quick follow-up',
+          occurred_at: new Date(Date.now() + 5000).toISOString(),
+        },
+      ],
+    });
+
+    const adv1 = await api('POST', `/v1/cadences/${cad1Id}/advance`, {});
+    assert.equal(adv1.status, 200);
+    assert.equal(adv1.json.outcome, 'stopped_reply');
+
+    // 5. Consent withdrawal stops cadence before sending
+    await api('POST', '/v1/cdp/cohort-sync', {
+      cohort_slug: 'optouts',
+      cohort_name: 'Optouts',
+      members: [{ email: 'casey@summitgoods.io', consent_state: 'withdrawn' }],
+    });
+    const cad2 = await api('POST', '/v1/cadences/enroll', {
+      cadence_slug: 'wholesale_followup',
+      mailbox_id: mailboxId,
+      person_id: p2Id,
+      steps: [{ delay_hours: 0, subject: 'Hi', body_text: 'Should not send' }],
+    });
+    const adv2 = await api('POST', `/v1/cadences/${cad2.json.run.id}/advance`, {});
+    assert.equal(adv2.json.outcome, 'stopped_consent');
+
+    // 6. Deal closed stops cadence + approval-gated step pauses cleanly
+    const cad3 = await api('POST', '/v1/cadences/enroll', {
+      cadence_slug: 'closing_check',
+      mailbox_id: mailboxId,
+      person_id: p3Id,
+      deal_id: deal2Id,
+      steps: [{ delay_hours: 0, subject: 'Discount offer', body_text: 'Special terms', requires_approval: true }],
+    });
+    const needApproval = await api('POST', `/v1/cadences/${cad3.json.run.id}/advance`, {});
+    assert.equal(needApproval.json.outcome, 'awaiting_approval');
+
+    await api('PATCH', `/v1/objects/deal/records/${deal2Id}`, { status: 'won' });
+    const closedStop = await api('POST', `/v1/cadences/${cad3.json.run.id}/advance`, {});
+    assert.equal(closedStop.json.outcome, 'stopped_deal_closed');
+
+    // 7. Chunked CSV Bulk Ingest with RFC-4180 Error CSV Report
+    const csv = [
+      'Company Name,Domain,Industry',
+      'Alpha Coffee,alphacoffee.io,Beverage',
+      'Beta Tea,betatea.io,Beverage',
+      'Broken Row,not_a_valid_domain,Retail',
+      'Gamma Roasters,gammaroasters.io,Beverage',
+    ].join('\n');
+    const chunked = await api('POST', '/v1/bulk/csv/chunked', {
+      object_slug: 'company',
+      unique_field: 'domain_norm',
+      csv_text: csv,
+      chunk_size: 2,
+    });
+    assert.equal(chunked.status, 201);
+    assert.equal(chunked.json.chunksProcessed, 2);
+    assert.equal(chunked.json.processedRows, 3);
+    assert.equal(chunked.json.failedRows, 1);
+    assert.ok(chunked.json.errorCsv.includes('not_a_valid_domain'));
+
+    // 8. Cross-Tenant FORCE RLS Isolation on crm_cadence_runs
+    const bCadences = await api('GET', '/v1/cadences', undefined, 'org_p3_b');
+    assert.equal(bCadences.status, 200);
+    assert.equal(bCadences.json.runs.length, 0);
+  } finally {
+    await appPool.end();
+  }
+});
