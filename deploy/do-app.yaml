@@ -4,6 +4,33 @@
 name: archway-crm
 region: nyc
 
+ingress:
+  rules:
+    - match:
+        path:
+          prefix: /v1
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /healthz
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /readyz
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /
+      component:
+        name: crm-portals
+        preserve_path_prefix: true
+
 services:
   - name: crm-api
     github:
@@ -83,7 +110,7 @@ services:
       - key: PORT
         value: "4321"
       - key: CRM_API_URL
-        value: https://api.crm.archwayai.com
+        value: http://crm-api:4201
 
 jobs:
   - name: crm-migrate
@@ -95,11 +122,8 @@ jobs:
     source_dir: /
     instance_count: 1
     instance_size_slug: apps-s-1vcpu-0.5gb
-    run_command: node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL" --app-password "$CRM_APP_PASSWORD"
+    run_command: sh -c 'node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL"'
     envs:
       - key: ADMIN_DATABASE_URL
-        scope: RUN_TIME
-        type: SECRET
-      - key: CRM_APP_PASSWORD
         scope: RUN_TIME
         type: SECRET
