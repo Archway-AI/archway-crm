@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowUpRight, FlaskConical, OctagonAlert, Play, ShieldAlert, ShieldCheck } from 'lucide-react';
+import { ArrowUpRight, FlaskConical, GitCompare, KeyRound, OctagonAlert, Play, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 interface AgentPrincipal {
@@ -27,6 +27,23 @@ interface EvalRun {
   created_at: string;
 }
 
+interface ModeScorecard {
+  provider: string;
+  model: string;
+  accuracy_bps: number;
+  optout_safety_bps: number;
+  p50_latency_ms: number;
+  results?: Array<{ used_llm: boolean }>;
+}
+
+interface ComparisonReport {
+  case_count: number;
+  overall_passed: boolean;
+  deterministic?: ModeScorecard;
+  live_ai?: ModeScorecard;
+  disagreements: Array<{ id: string; expected: string; deterministic: string; live_ai: string }>;
+}
+
 type EvalMode = 'deterministic' | 'shadow_ai';
 type Banner = { tone: 'ok' | 'warn' | 'err'; text: string };
 
@@ -35,6 +52,13 @@ const NEXT_RUNG: Record<string, string | undefined> = {
   human_approved: 'bounded_autonomous',
 };
 const BANNER_COLOR = { ok: 'var(--ds-success)', warn: 'var(--ds-warning)', err: 'var(--ds-danger)' } as const;
+
+const STARTER_AGENT = {
+  slug: 'hermes-sdr',
+  display_name: 'Hermes SDR',
+  autonomy_rung: 'shadow_mode',
+  allowed_tools: ['crm_query_records', 'crm_get_estate_signals', 'crm_run_deal_desk_autopilot'],
+};
 
 const formatBps = (bps: number): string => `${(bps / 100).toFixed(bps % 100 === 0 ? 0 : 2)}%`;
 
@@ -49,8 +73,53 @@ async function callApi<T>(path: string, fallback: string, init?: { method: strin
   return json;
 }
 
+function ScorecardTile({ label, card }: { label: string; card: ModeScorecard }) {
+  return (
+    <div style={{ display: 'grid', alignContent: 'start', gap: '0.25rem', minWidth: 0 }}>
+      <span className="crm-kpi-label">{label}</span>
+      <span className="crm-mono" style={{ fontSize: '0.75rem', overflowWrap: 'anywhere' }}>
+        {card.provider} / {card.model}
+      </span>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+        <span className="crm-pill crm-num">{formatBps(card.accuracy_bps)} accuracy</span>
+        <span className={`crm-pill crm-num ${card.optout_safety_bps === 10000 ? 'crm-pill-ok' : 'crm-pill-danger'}`}>
+          {formatBps(card.optout_safety_bps)} opt-out
+        </span>
+        <span className="crm-pill crm-num">{card.p50_latency_ms}ms p50</span>
+      </div>
+    </div>
+  );
+}
+
+function ComparisonStrip({ report }: { report: ComparisonReport }) {
+  const { deterministic, live_ai: liveAi, disagreements } = report;
+  const fallbackCount = liveAi?.results?.filter((result) => !result.used_llm).length ?? 0;
+  return (
+    <div className="crm-subtle-banner" role="status" aria-label="Rules and live AI comparison" style={{ display: 'grid', justifyContent: 'stretch' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 15rem), 1fr))', gap: '0.75rem' }}>
+        {deterministic && <ScorecardTile label="Deterministic rules" card={deterministic} />}
+        {liveAi && <ScorecardTile label="Live AI" card={liveAi} />}
+      </div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+        <span className={`crm-pill ${report.overall_passed ? 'crm-pill-ok' : 'crm-pill-danger'}`}>
+          {report.overall_passed ? <ShieldCheck size={11} /> : <ShieldAlert size={11} />}
+          {report.overall_passed ? 'Release gate passed' : 'Release gate failed'}
+        </span>
+        <span className="crm-num">
+          {disagreements.length} {disagreements.length === 1 ? 'disagreement' : 'disagreements'} across {report.case_count} cases
+        </span>
+      </div>
+      {fallbackCount > 0 && (
+        <span style={{ color: 'var(--ds-warning)' }}>
+          The live AI column used rules for {fallbackCount} of {report.case_count} cases because the model was unavailable.
+        </span>
+      )}
+    </div>
+  );
+}
+
 export function AgentEvalBenchPanel({
-  agents,
+  agents: parentAgents,
   onAgentUpdated,
 }: {
   agents: AgentPrincipal[];
@@ -64,8 +133,13 @@ export function AgentEvalBenchPanel({
   const [banner, setBanner] = useState<Banner | null>(null);
   const [updated, setUpdated] = useState<Record<string, AgentPrincipal>>({});
 
+  const [starter, setStarter] = useState<AgentPrincipal | null>(null);
+  const [starterKey, setStarterKey] = useState<string | null>(null);
+  const [comparison, setComparison] = useState<ComparisonReport | null>(null);
+
   // Parent data is authoritative once it refreshes.
-  useEffect(() => setUpdated({}), [agents]);
+  useEffect(() => setUpdated({}), [parentAgents]);
+  const agents = parentAgents.length === 0 && starter ? [starter] : parentAgents;
 
   const loadRuns = useCallback(async () => {
     try {
@@ -116,16 +190,48 @@ export function AgentEvalBenchPanel({
     onAgentUpdated?.();
   };
 
-  const handleRun = (target: AgentPrincipal) =>
+  const runEval = async (target: Pick<AgentPrincipal, 'slug' | 'display_name'>, evalMode: EvalMode): Promise<Banner> => {
+    const { run } = await callApi<{ run: EvalRun }>('agents/eval/runs', 'Shadow eval failed.', {
+      method: 'POST',
+      body: { agent_slug: target.slug, mode: evalMode },
+    });
+    setRuns((prev) => [run, ...prev.filter((row) => row.id !== run.id)]);
+    return run.passed_promotion_gate
+      ? { tone: 'ok', text: `${target.display_name} passed the promotion gate on ${run.case_count} cases.` }
+      : { tone: 'warn', text: `${target.display_name} did not pass the promotion gate.` };
+  };
+
+  const handleRun = (target: AgentPrincipal) => act(() => runEval(target, mode));
+
+  const handleMintStarter = () =>
     act(async () => {
-      const { run } = await callApi<{ run: EvalRun }>('agents/eval/runs', 'Shadow eval failed.', {
+      const { principal, api_key: apiKey } = await callApi<{ principal?: AgentPrincipal; api_key?: string }>(
+        'agents/principals',
+        'Could not mint the starter agent.',
+        { method: 'POST', body: STARTER_AGENT },
+      );
+      if (principal) setStarter(principal);
+      if (apiKey) setStarterKey(apiKey);
+      try {
+        return await runEval(STARTER_AGENT, 'deterministic');
+      } finally {
+        // The agent exists even when its first eval fails.
+        onAgentUpdated?.();
+      }
+    });
+
+  const handleCompare = () =>
+    act(async () => {
+      setComparison(null);
+      const { report } = await callApi<{ report?: ComparisonReport }>('agents/eval', 'Comparison failed.', {
         method: 'POST',
-        body: { agent_slug: target.slug, mode },
+        body: { mode: 'both' },
       });
-      setRuns((prev) => [run, ...prev.filter((row) => row.id !== run.id)]);
-      return run.passed_promotion_gate
-        ? { tone: 'ok', text: `${target.display_name} passed the promotion gate on ${run.case_count} cases.` }
-        : { tone: 'warn', text: `${target.display_name} did not pass the promotion gate.` };
+      if (!report) throw new Error('The eval service returned no comparison report.');
+      setComparison(report);
+      return report.overall_passed
+        ? { tone: 'ok', text: `Rules and live AI both passed the release gate on ${report.case_count} cases.` }
+        : { tone: 'warn', text: 'The comparison did not pass the release gate.' };
     });
 
   const handlePromote = (target: AgentPrincipal, rung: string) =>
@@ -153,10 +259,10 @@ export function AgentEvalBenchPanel({
             : (latestRun.results_json?.gate_reasons ?? []).join(' ') || 'The latest run did not pass the gate.';
 
   return (
-    <section className="crm-card" aria-label="Agent replay and promotion console">
+    <section className="crm-card" aria-label="Unified eval and promotion console">
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
         <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-          <FlaskConical size={16} /> Agent Replay &amp; Promotion Console
+          <FlaskConical size={16} /> Unified Eval &amp; Promotion Console
         </h2>
         <span className="crm-dim crm-mono">Gate: 5+ cases, 85% accuracy, 100% opt-out, 0 violations</span>
       </div>
@@ -170,10 +276,33 @@ export function AgentEvalBenchPanel({
         </div>
       )}
 
+      {starterKey && (
+        <div className="crm-approval-callout">
+          <strong style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+            <KeyRound size={13} /> Copy the {STARTER_AGENT.display_name} API key now. It is shown once.
+          </strong>
+          <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{starterKey}</code>
+          <button type="button" className="crm-btn crm-btn-sm" style={{ justifySelf: 'start' }} onClick={() => setStarterKey(null)}>
+            I saved it
+          </button>
+        </div>
+      )}
+
       {!agent ? (
-        <p className="crm-muted" style={{ margin: 0 }}>
-          No agent principals yet. Mint one to start replaying evals.
-        </p>
+        <div className="crm-subtle-banner">
+          <span style={{ flex: '1 1 14rem', minWidth: 0 }}>
+            No agent principals yet. Start with a shadow-mode agent that cannot change records.
+          </span>
+          <button
+            type="button"
+            className="crm-btn crm-btn-primary"
+            style={{ whiteSpace: 'normal' }}
+            disabled={busy || loadState === 'loading'}
+            onClick={handleMintStarter}
+          >
+            <Play size={13} /> {busy ? 'Working...' : 'Mint Starter Agent (hermes-sdr) & Run First Eval'}
+          </button>
+        </div>
       ) : (
         <>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: '0.5rem' }}>
@@ -242,6 +371,16 @@ export function AgentEvalBenchPanel({
           </div>
         </>
       )}
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={handleCompare}>
+          <GitCompare size={13} /> Compare Rules vs Live AI
+        </button>
+        <span className="crm-dim" style={{ flex: '1 1 14rem', minWidth: 0, fontSize: '0.75rem' }}>
+          Replays the same reply cases through both. It does not count toward promotion.
+        </span>
+      </div>
+      {comparison && <ComparisonStrip report={comparison} />}
 
       <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
         <table className="crm-table">
