@@ -1,15 +1,18 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Pool, type PoolClient, type PoolConfig } from 'pg';
+import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 
 const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function createCrmPool(connectionString: string, extra: Omit<PoolConfig, 'connectionString'> = {}): Pool {
   return new Pool({
     connectionString,
-    max: extra.max ?? 10,
+    max: extra.max ?? 20,
     idleTimeoutMillis: extra.idleTimeoutMillis ?? 30_000,
+    // Enable PostgreSQL wire-protocol pipelining (pg >= 8.23) so multi-command
+    // tenant-scoped BEGIN + set_config + SELECT + COMMIT execute in 1 network RTT.
+    pipeline: extra.pipeline ?? true,
     ...extra,
   });
 }
@@ -34,24 +37,86 @@ export async function assertNonPrivilegedRuntimeRole(pool: Pool): Promise<{ role
   return { role: row.current_user };
 }
 
+/**
+ * Executes a tenant-scoped transaction under Postgres 18 FORCE RLS.
+ * Validates `orgId` strictly against `ORG_ID_RE` (ASCII alphanumerics, `_`, `-` only),
+ * then combines `BEGIN` + transaction-local `set_config('app.org_id', ..., true)` into
+ * a single wire round-trip so every tenant query saves 1 full RTT while preserving
+ * strict transaction-scoped RLS isolation.
+ */
 export async function withOrgTx<T>(
   pool: Pool,
   orgId: string,
   fn: (client: PoolClient) => Promise<T>,
+  opts: { readOnly?: boolean } = {},
 ): Promise<T> {
   if (!ORG_ID_RE.test(orgId)) {
     throw new Error(`Invalid org_id '${orgId}'`);
   }
   const client = await pool.connect();
+  const beginSql = opts.readOnly ? 'BEGIN READ ONLY' : 'BEGIN';
+  // Pipeline BEGIN + set_config onto the wire immediately without blocking fn(client)
+  // so fn's first query travels in the same TCP burst when pipeline mode is enabled.
+  const pBegin = client.query(`${beginSql}; SELECT set_config('app.org_id', '${orgId}', true)`);
+  pBegin.catch(() => {});
   try {
-    await client.query('BEGIN');
-    await client.query(`SELECT set_config('app.org_id', $1, true)`, [orgId]);
     const out = await fn(client);
+    await pBegin;
     await client.query('COMMIT');
     return out;
   } catch (err) {
+    await pBegin.catch(() => {});
     await client.query('ROLLBACK').catch(() => {});
     throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export function withOrgRead<T>(
+  pool: Pool,
+  orgId: string,
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  return withOrgTx(pool, orgId, fn, { readOnly: true });
+}
+
+/**
+ * Single-statement tenant-scoped read executing BEGIN READ ONLY + set_config +
+ * parameterized SELECT + COMMIT in ONE single pipelined TCP round-trip while
+ * preserving strict Postgres 18 FORCE RLS isolation and parameterized inputs.
+ */
+export async function withOrgReadQuery<R extends QueryResultRow = Record<string, unknown>>(
+  pool: Pool,
+  orgId: string,
+  sql: string,
+  values?: unknown[],
+): Promise<QueryResult<R>> {
+  if (!ORG_ID_RE.test(orgId)) {
+    throw new Error(`Invalid org_id '${orgId}'`);
+  }
+  const client = await pool.connect();
+  try {
+    const pBegin = client.query(`BEGIN READ ONLY; SELECT set_config('app.org_id', '${orgId}', true)`);
+    const pQuery = values !== undefined ? client.query<R>(sql, values) : client.query<R>(sql);
+    const pCommit = client.query('COMMIT');
+    const [rBegin, rQuery, rCommit] = await Promise.allSettled([pBegin, pQuery, pCommit]);
+    if (rBegin.status === 'rejected') {
+      await client.query('ROLLBACK').catch(() => {});
+      throw rBegin.reason;
+    }
+    if (rQuery.status === 'rejected') {
+      const txStatus = (client as unknown as { getTransactionStatus?: () => string | null }).getTransactionStatus?.();
+      if (txStatus && txStatus !== 'I') {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw rQuery.reason;
+    }
+    if (rCommit.status === 'rejected') {
+      await client.query('ROLLBACK').catch(() => {});
+      throw rCommit.reason;
+    }
+    return rQuery.value;
   } finally {
     client.release();
   }

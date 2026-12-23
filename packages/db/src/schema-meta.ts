@@ -26,6 +26,30 @@ export interface LoadedObjectMeta {
   >;
 }
 
+const SCHEMA_META_TTL_MS = 30_000;
+const SCHEMA_META_MAX_ENTRIES = 2_000;
+const schemaMetaCache = new Map<string, { value: LoadedObjectMeta | null; expiresAt: number }>();
+
+export function invalidateOrgSchemaMeta(orgId: string): void {
+  const prefix = `${orgId}:`;
+  for (const key of schemaMetaCache.keys()) {
+    if (key.startsWith(prefix)) schemaMetaCache.delete(key);
+  }
+}
+
+export function clearSchemaMetaCache(): void {
+  schemaMetaCache.clear();
+}
+
+export function getCachedObjectMeta(orgId: string, slug: string): LoadedObjectMeta | null | undefined {
+  const cacheKey = `${orgId}:${slug}`;
+  const hit = schemaMetaCache.get(cacheKey);
+  if (!hit) return undefined;
+  if (hit.expiresAt > Date.now()) return hit.value;
+  schemaMetaCache.delete(cacheKey);
+  return undefined;
+}
+
 const STANDARD_SCHEMAS: Record<
   string,
   { table: string; fields: FieldSchema[] }
@@ -125,19 +149,52 @@ function toKernelFieldType(raw: string): FieldType {
 export async function loadObjectMeta(
   client: PoolClient,
   slug: string,
+  orgId?: string,
 ): Promise<LoadedObjectMeta | null> {
+  const cacheKey = orgId ? `${orgId}:${slug}` : null;
+  if (cacheKey) {
+    const hit = schemaMetaCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.value;
+    }
+    if (hit) schemaMetaCache.delete(cacheKey);
+  }
+
   const std = STANDARD_SCHEMAS[slug];
+  // Single query combining crm_object_definitions + crm_field_definitions (eliminates 2nd RTT on cache miss)
   const objRes = await client.query<{
     id: string;
     kind: 'standard' | 'custom';
     storage_table: string;
     validation_rules_json: ValidationRuleSpec[];
+    fields_json: Array<{
+      id: string;
+      slug: string;
+      field_type: string;
+      is_indexed: boolean;
+      is_unique: boolean;
+      is_required: boolean;
+    }>;
   }>(
-    `SELECT id, kind, storage_table, validation_rules_json
-     FROM public.crm_object_definitions
-     WHERE slug = $1 AND is_active = true`,
+    `SELECT o.id, o.kind, o.storage_table, o.validation_rules_json,
+            COALESCE(
+              (SELECT jsonb_agg(jsonb_build_object(
+                 'id', f.id,
+                 'slug', f.slug,
+                 'field_type', f.field_type,
+                 'is_indexed', f.is_indexed,
+                 'is_unique', f.is_unique,
+                 'is_required', f.is_required
+               ))
+               FROM public.crm_field_definitions f
+               WHERE f.org_id = o.org_id AND f.object_id = o.id),
+              '[]'::jsonb
+            ) AS fields_json
+     FROM public.crm_object_definitions o
+     WHERE o.slug = $1 AND o.is_active = true`,
     [slug],
   );
+
   const dbObj = objRes.rows[0];
   const customFieldsBySlug = new Map<
     string,
@@ -152,21 +209,8 @@ export async function loadObjectMeta(
   >();
 
   const extraFields: FieldSchema[] = [];
-  if (dbObj) {
-    const fRes = await client.query<{
-      id: string;
-      slug: string;
-      field_type: string;
-      is_indexed: boolean;
-      is_unique: boolean;
-      is_required: boolean;
-    }>(
-      `SELECT id, slug, field_type, is_indexed, is_unique, is_required
-       FROM public.crm_field_definitions
-       WHERE object_id = $1`,
-      [dbObj.id],
-    );
-    for (const f of fRes.rows) {
+  if (dbObj && Array.isArray(dbObj.fields_json)) {
+    for (const f of dbObj.fields_json) {
       customFieldsBySlug.set(f.slug, {
         id: f.id,
         slug: f.slug,
@@ -186,8 +230,9 @@ export async function loadObjectMeta(
     }
   }
 
+  let loaded: LoadedObjectMeta | null = null;
   if (std) {
-    return {
+    loaded = {
       slug,
       kind: 'standard',
       objectId: dbObj?.id ?? null,
@@ -200,31 +245,37 @@ export async function loadObjectMeta(
       },
       customFieldsBySlug,
     };
+  } else if (dbObj) {
+    const coreCustomCols: FieldSchema[] = [
+      { slug: 'id', field_type: 'uuid', storage: { core_column: { column: 'id' } } },
+      { slug: 'display_name', field_type: 'text', storage: { core_column: { column: 'display_name' } } },
+      { slug: 'owner_id', field_type: 'text', storage: { core_column: { column: 'owner_id' } } },
+      { slug: 'team_id', field_type: 'uuid', storage: { core_column: { column: 'team_id' } } },
+      { slug: 'visibility_scope', field_type: 'select', storage: { core_column: { column: 'visibility_scope' } } },
+      { slug: 'created_at', field_type: 'timestamptz', storage: { core_column: { column: 'created_at' } } },
+      { slug: 'updated_at', field_type: 'timestamptz', storage: { core_column: { column: 'updated_at' } } },
+    ];
+    loaded = {
+      slug,
+      kind: 'custom',
+      objectId: dbObj.id,
+      storageTable: 'crm_custom_records',
+      validationRules: dbObj.validation_rules_json ?? [],
+      kernelSchema: {
+        slug,
+        kind: { custom: { object_id: dbObj.id } },
+        fields: [...coreCustomCols, ...extraFields],
+      },
+      customFieldsBySlug,
+    };
   }
 
-  if (!dbObj) return null;
-
-  const coreCustomCols: FieldSchema[] = [
-    { slug: 'id', field_type: 'uuid', storage: { core_column: { column: 'id' } } },
-    { slug: 'display_name', field_type: 'text', storage: { core_column: { column: 'display_name' } } },
-    { slug: 'owner_id', field_type: 'text', storage: { core_column: { column: 'owner_id' } } },
-    { slug: 'team_id', field_type: 'uuid', storage: { core_column: { column: 'team_id' } } },
-    { slug: 'visibility_scope', field_type: 'select', storage: { core_column: { column: 'visibility_scope' } } },
-    { slug: 'created_at', field_type: 'timestamptz', storage: { core_column: { column: 'created_at' } } },
-    { slug: 'updated_at', field_type: 'timestamptz', storage: { core_column: { column: 'updated_at' } } },
-  ];
-
-  return {
-    slug,
-    kind: 'custom',
-    objectId: dbObj.id,
-    storageTable: 'crm_custom_records',
-    validationRules: dbObj.validation_rules_json ?? [],
-    kernelSchema: {
-      slug,
-      kind: { custom: { object_id: dbObj.id } },
-      fields: [...coreCustomCols, ...extraFields],
-    },
-    customFieldsBySlug,
-  };
+  if (cacheKey) {
+    if (schemaMetaCache.size >= SCHEMA_META_MAX_ENTRIES) {
+      const oldestKey = schemaMetaCache.keys().next().value;
+      if (oldestKey !== undefined) schemaMetaCache.delete(oldestKey);
+    }
+    schemaMetaCache.set(cacheKey, { value: loaded, expiresAt: Date.now() + SCHEMA_META_TTL_MS });
+  }
+  return loaded;
 }

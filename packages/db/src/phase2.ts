@@ -133,9 +133,10 @@ export class CrmPhase2Repository {
       if (!mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
       const mailboxEmail = String(mailbox.email_address).toLowerCase();
 
-      let syncedCount = 0;
+      // Normalize valid messages & deduplicate within the incoming batch first
+      const prepared: Array<RedactedSyncMessageInput & { counterparty: string; domain: string | null }> = [];
+      const seenBatchIds = new Set<string>();
       let deduplicatedCount = 0;
-      const touchedPeople = new Set<string>();
 
       for (const m of messages) {
         const counterparty =
@@ -143,94 +144,198 @@ export class CrmPhase2Repository {
             ? m.fromEmail.toLowerCase()
             : (m.toEmails.find((e) => e.toLowerCase() !== mailboxEmail) ?? m.toEmails[0] ?? '').toLowerCase();
         if (!counterparty) continue;
-
-        const existingEvent = await client.query<{ id: string }>(
-          `SELECT id FROM public.crm_mailbox_sync_events WHERE mailbox_id = $1 AND external_message_id = $2`,
-          [mailboxId, m.externalMessageId],
-        );
-        if (existingEvent.rows[0]) {
+        if (seenBatchIds.has(m.externalMessageId)) {
           deduplicatedCount += 1;
           continue;
         }
+        seenBatchIds.add(m.externalMessageId);
+        prepared.push({ ...m, counterparty, domain: counterparty.split('@')[1] ?? null });
+      }
 
-        // Match counterparty person & company
-        const pRes = await client.query<{ id: string; company_id: string | null }>(
-          `SELECT id, company_id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
-          [counterparty],
-        );
-        let personId = pRes.rows[0]?.id ?? null;
-        let companyId = pRes.rows[0]?.company_id ?? null;
+      if (prepared.length === 0) {
+        if (nextCursor) {
+          await client.query(
+            `UPDATE public.crm_mailboxes SET cursor_json = $2::jsonb, updated_at = now() WHERE id = $1`,
+            [mailboxId, JSON.stringify(nextCursor)],
+          );
+        }
+        return { syncedCount: 0, deduplicatedCount, updatedPeopleIds: [] };
+      }
 
-        if (!companyId) {
-          const dom = counterparty.split('@')[1];
-          if (dom) {
-            const cRes = await client.query<{ id: string }>(
-              `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
-              [dom],
-            );
-            companyId = cRes.rows[0]?.id ?? null;
+      // 1 single query: check already-synced external_message_ids AND match people/companies in bulk
+      const extIds = prepared.map((m) => m.externalMessageId);
+      const uniqueEmails = [...new Set(prepared.map((m) => m.counterparty))];
+      const uniqueDomains = [...new Set(prepared.map((m) => m.domain).filter((d): d is string => Boolean(d)))];
+
+      const lookupRes = await client.query<{
+        existing_ext_ids: string[];
+        people: Array<{ id: string; primary_email_norm: string; company_id: string | null }>;
+        companies: Array<{ id: string; domain_norm: string }>;
+      }>(
+        `SELECT
+           COALESCE(
+             (SELECT array_agg(external_message_id)
+              FROM public.crm_mailbox_sync_events
+              WHERE mailbox_id = $1 AND external_message_id = ANY($2::text[])),
+             ARRAY[]::text[]
+           ) AS existing_ext_ids,
+           COALESCE(
+             (SELECT jsonb_agg(jsonb_build_object('id', id, 'primary_email_norm', primary_email_norm, 'company_id', company_id))
+              FROM public.crm_people
+              WHERE archived_at IS NULL AND primary_email_norm = ANY($3::text[])),
+             '[]'::jsonb
+           ) AS people,
+           COALESCE(
+             (SELECT jsonb_agg(jsonb_build_object('id', id, 'domain_norm', domain_norm))
+              FROM public.crm_companies
+              WHERE archived_at IS NULL AND domain_norm = ANY($4::text[])),
+             '[]'::jsonb
+           ) AS companies`,
+        [mailboxId, extIds, uniqueEmails, uniqueDomains],
+      );
+
+      const lookup = lookupRes.rows[0]!;
+      const existingExtSet = new Set(lookup.existing_ext_ids ?? []);
+      const personByEmail = new Map<string, { id: string; company_id: string | null }>();
+      for (const p of lookup.people ?? []) {
+        personByEmail.set(p.primary_email_norm.toLowerCase(), { id: p.id, company_id: p.company_id });
+      }
+      const companyByDomain = new Map<string, string>();
+      for (const c of lookup.companies ?? []) {
+        companyByDomain.set(c.domain_norm.toLowerCase(), c.id);
+      }
+
+      const toInsert: Array<{
+        msg: RedactedSyncMessageInput & { counterparty: string; domain: string | null };
+        personId: string | null;
+        companyId: string | null;
+        activityTargetSlug: 'person' | 'company' | null;
+        activityTargetId: string | null;
+      }> = [];
+      const touchedPeople = new Set<string>();
+
+      for (const m of prepared) {
+        if (existingExtSet.has(m.externalMessageId)) {
+          deduplicatedCount += 1;
+          continue;
+        }
+        const matchedPerson = personByEmail.get(m.counterparty);
+        const personId = matchedPerson?.id ?? null;
+        const companyId = matchedPerson?.company_id ?? (m.domain ? companyByDomain.get(m.domain) ?? null : null);
+        if (personId) touchedPeople.add(personId);
+        toInsert.push({
+          msg: m,
+          personId,
+          companyId,
+          activityTargetSlug: personId ? 'person' : companyId ? 'company' : null,
+          activityTargetId: personId ?? companyId ?? null,
+        });
+      }
+
+      if (toInsert.length > 0) {
+        // Bulk UNNEST insert activities for matched messages
+        const actItems = toInsert
+          .map((item, idx) => ({ item, idx }))
+          .filter((x) => x.item.activityTargetSlug !== null && x.item.activityTargetId !== null);
+
+        const activityIdByIdx = new Map<number, string>();
+        if (actItems.length > 0) {
+          const actRes = await client.query<{ ord: number; id: string }>(
+            `WITH input_rows AS (
+               SELECT * FROM unnest(
+                 $2::int[], $3::text[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::timestamptz[]
+               ) AS u(ord, object_slug, record_id, summary, body_text, visibility_level, occurred_at)
+             ),
+             inserted AS (
+               INSERT INTO public.crm_activities
+                 (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
+               SELECT $1, object_slug, record_id, 'email', summary, body_text, visibility_level, 'sync', $9, occurred_at
+               FROM input_rows
+               ORDER BY ord
+               RETURNING id
+             )
+             SELECT i.ord, ins.id
+             FROM (SELECT ord, row_number() OVER (ORDER BY ord) AS rn FROM input_rows) i
+             JOIN (SELECT id, row_number() OVER () AS rn FROM inserted) ins ON ins.rn = i.rn`,
+            [
+              ctx.orgId,
+              actItems.map((x) => x.idx),
+              actItems.map((x) => x.item.activityTargetSlug!),
+              actItems.map((x) => x.item.activityTargetId!),
+              actItems.map((x) => x.item.msg.summary),
+              actItems.map((x) => x.item.msg.bodyText),
+              actItems.map((x) => x.item.msg.visibilityLevel),
+              actItems.map((x) => x.item.msg.occurredAt),
+              mailboxEmail,
+            ],
+          );
+          for (const row of actRes.rows) {
+            activityIdByIdx.set(row.ord, row.id);
           }
         }
 
-        let activityId: string | null = null;
-        if (personId) {
-          const act = await client.query<{ id: string }>(
-            `INSERT INTO public.crm_activities
-              (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
-             VALUES ($1, 'person', $2, 'email', $3, $4, $5, 'sync', $6, $7::timestamptz)
-             RETURNING id`,
-            [ctx.orgId, personId, m.summary, m.bodyText, m.visibilityLevel, mailboxEmail, m.occurredAt],
-          );
-          activityId = act.rows[0]!.id;
-          touchedPeople.add(personId);
-        } else if (companyId) {
-          const act = await client.query<{ id: string }>(
-            `INSERT INTO public.crm_activities
-              (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, occurred_at)
-             VALUES ($1, 'company', $2, 'email', $3, $4, $5, 'sync', $6, $7::timestamptz)
-             RETURNING id`,
-            [ctx.orgId, companyId, m.summary, m.bodyText, m.visibilityLevel, mailboxEmail, m.occurredAt],
-          );
-          activityId = act.rows[0]!.id;
-        }
-
+        // Bulk UNNEST insert sync events
         await client.query(
           `INSERT INTO public.crm_mailbox_sync_events
             (org_id, mailbox_id, external_message_id, direction, counterparty_email_norm, person_id, company_id, activity_id, privacy_tier, occurred_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::timestamptz)`,
+           SELECT $1, $2, u.ext_id, u.direction, u.counterparty, u.person_id, u.company_id, u.activity_id, u.privacy_tier, u.occurred_at
+           FROM unnest(
+             $3::text[], $4::text[], $5::text[], $6::uuid[], $7::uuid[], $8::uuid[], $9::text[], $10::timestamptz[]
+           ) AS u(ext_id, direction, counterparty, person_id, company_id, activity_id, privacy_tier, occurred_at)`,
           [
             ctx.orgId,
             mailboxId,
-            m.externalMessageId,
-            m.direction,
-            counterparty,
-            personId,
-            companyId,
-            activityId,
-            m.visibilityLevel,
-            m.occurredAt,
+            toInsert.map((x) => x.msg.externalMessageId),
+            toInsert.map((x) => x.msg.direction),
+            toInsert.map((x) => x.msg.counterparty),
+            toInsert.map((x) => x.personId),
+            toInsert.map((x) => x.companyId),
+            toInsert.map((_, idx) => activityIdByIdx.get(idx) ?? null),
+            toInsert.map((x) => x.msg.visibilityLevel),
+            toInsert.map((x) => x.msg.occurredAt),
           ],
         );
-        syncedCount += 1;
       }
 
-      // Refresh Warmest Intro relationship score via crm-kernel for touched people
-      const nowMs = Date.now();
-      for (const pid of touchedPeople) {
-        const acts = await client.query<{ kind: string; occurred_at: string }>(
-          `SELECT kind, occurred_at FROM public.crm_activities
-           WHERE object_slug = 'person' AND record_id = $1 AND kind IN ('email', 'meeting', 'call')
-           ORDER BY occurred_at DESC LIMIT 50`,
-          [pid],
+      // Refresh Warmest Intro relationship scores in bulk (2 queries total instead of 2N)
+      const touchedIds = [...touchedPeople];
+      if (touchedIds.length > 0) {
+        const actsRes = await client.query<{ record_id: string; kind: string; occurred_at: string }>(
+          `SELECT record_id, kind, occurred_at
+           FROM (
+             SELECT record_id, kind, occurred_at,
+                    row_number() OVER (PARTITION BY record_id ORDER BY occurred_at DESC) AS rn
+             FROM public.crm_activities
+             WHERE object_slug = 'person'
+               AND record_id = ANY($1::uuid[])
+               AND kind IN ('email', 'meeting', 'call')
+           ) ranked
+           WHERE rn <= 50`,
+          [touchedIds],
         );
-        const events = acts.rows.map((a) => ({
-          kind: a.kind === 'meeting' ? 'meeting_1on1' : 'email_reply',
-          days_ago: Math.max(0, Math.floor((nowMs - new Date(a.occurred_at).getTime()) / 86_400_000)),
-        }));
-        const rel = kernel.scoreRelationship(events);
+
+        const actsByPerson = new Map<string, Array<{ kind: string; occurred_at: string }>>();
+        for (const a of actsRes.rows) {
+          const list = actsByPerson.get(a.record_id) ?? [];
+          list.push(a);
+          actsByPerson.set(a.record_id, list);
+        }
+
+        const nowMs = Date.now();
+        const scores = touchedIds.map((pid) => {
+          const events = (actsByPerson.get(pid) ?? []).map((a) => ({
+            kind: a.kind === 'meeting' ? 'meeting_1on1' : 'email_reply',
+            days_ago: Math.max(0, Math.floor((nowMs - new Date(a.occurred_at).getTime()) / 86_400_000)),
+          }));
+          return kernel.scoreRelationship(events).score;
+        });
+
         await client.query(
-          `UPDATE public.crm_people SET relationship_score = $2, last_contacted_at = now(), updated_at = now() WHERE id = $1`,
-          [pid, rel.score],
+          `UPDATE public.crm_people p
+           SET relationship_score = u.score, last_contacted_at = now(), updated_at = now()
+           FROM unnest($1::uuid[], $2::smallint[]) AS u(id, score)
+           WHERE p.id = u.id`,
+          [touchedIds, scores],
         );
       }
 
@@ -241,7 +346,7 @@ export class CrmPhase2Repository {
         );
       }
 
-      return { syncedCount, deduplicatedCount, updatedPeopleIds: [...touchedPeople] };
+      return { syncedCount: toInsert.length, deduplicatedCount, updatedPeopleIds: touchedIds };
     });
   }
 

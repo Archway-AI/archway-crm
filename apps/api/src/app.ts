@@ -119,7 +119,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
-  const orgRateBuckets = new Map<string, number[]>();
+  const MAX_RATE_BUCKET_ORGS = 10_000;
+  const RATE_WINDOW_MS = 60_000;
+  const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   const workerDeps: CrmWorkerDeps = {
     pool: cfg.repo.pool,
@@ -223,11 +225,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer token' } }, 401);
     }
 
-    // Per-org sliding-window rate limit check (60s window backed by crm_org_quotas.api_rpm_limit)
+    // Per-org O(1) bounded two-window sliding rate limit (60s window backed by cached crm_org_quotas.api_rpm_limit)
     const nowMs = Date.now();
-    const bucket = (orgRateBuckets.get(actor.orgId) ?? []).filter((ts) => nowMs - ts < 60_000);
+    const windowStart = Math.floor(nowMs / RATE_WINDOW_MS) * RATE_WINDOW_MS;
+    let bucket = orgRateBuckets.get(actor.orgId);
+    if (!bucket) {
+      if (orgRateBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+        const oldest = orgRateBuckets.keys().next().value;
+        if (oldest !== undefined) orgRateBuckets.delete(oldest);
+      }
+      bucket = { windowStart, count: 0, prevCount: 0 };
+      orgRateBuckets.set(actor.orgId, bucket);
+    } else if (bucket.windowStart !== windowStart) {
+      bucket.prevCount = bucket.windowStart === windowStart - RATE_WINDOW_MS ? bucket.count : 0;
+      bucket.windowStart = windowStart;
+      bucket.count = 0;
+    }
+    const elapsedFraction = (nowMs - windowStart) / RATE_WINDOW_MS;
+    const effectiveCount = bucket.prevCount * (1 - elapsedFraction) + bucket.count;
     const quota = await phase4.getOrgQuotas(actor.orgId);
-    if (bucket.length >= quota.api_rpm_limit) {
+    if (effectiveCount >= quota.api_rpm_limit) {
       return c.json(
         {
           ok: false,
@@ -239,8 +256,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         429,
       );
     }
-    bucket.push(nowMs);
-    orgRateBuckets.set(actor.orgId, bucket);
+    bucket.count += 1;
 
     c.set('actor', actor);
     await next();
@@ -486,11 +502,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...metadata });
   });
 
+  app.get('/v1/shell', async (c) => {
+    const actor = c.get('actor');
+    const summary = await cfg.repo.getShellSummary(actor.orgId);
+    return c.json({ ok: true, ...summary });
+  });
+
   app.get('/v1/today', async (c) => {
     const actor = c.get('actor');
     const briefing = await cfg.repo.getTodayBriefing(actor);
-    const upcomingBookings = await phase4.listUpcomingBookings(actor.orgId);
-    return c.json({ ok: true, ...briefing, upcomingBookings });
+    return c.json({ ok: true, ...briefing });
   });
 
   app.get('/v1/pipelines/board', async (c) => {

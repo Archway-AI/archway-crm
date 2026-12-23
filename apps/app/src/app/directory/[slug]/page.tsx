@@ -20,9 +20,10 @@ export default async function DirectorySlugPage({
   const { slug: rawSlug } = await params;
   const slug = SLUG_ALIASES[rawSlug] ?? rawSlug;
   const { q = '' } = await searchParams;
-  const meta = await fetchMetadata();
+  const trimmedQ = q.trim();
 
   if (slug === 'lists') {
+    const meta = await fetchMetadata();
     return (
       <DirectoryView
         activeSlug="lists"
@@ -37,16 +38,24 @@ export default async function DirectorySlugPage({
     );
   }
 
-  const activeObj = meta.objects.find((o) => o.slug === slug);
-  const customFields = Array.isArray(activeObj?.fields)
-    ? (activeObj.fields as Array<{ slug: string; label: string; field_type: string }>)
-    : [];
+  let meta: Awaited<ReturnType<typeof fetchMetadata>>;
+  let parsed: Pick<ReturnType<typeof parseNaturalLanguageFilter>, 'chips' | 'filter' | 'sort'>;
+  let recordsRes: Awaited<ReturnType<typeof fetchDirectoryRecords>>;
 
-  const parsed = q.trim()
-    ? parseNaturalLanguageFilter(slug, q, { customFields })
-    : { chips: [], filter: null, sort: null };
+  if (!trimmedQ) {
+    [meta, recordsRes] = await Promise.all([fetchMetadata(), fetchDirectoryRecords(slug, null, null)]);
+    parsed = { chips: [], filter: null, sort: null };
+  } else {
+    meta = await fetchMetadata();
+    const activeObj = meta.objects.find((o) => o.slug === slug);
+    const customFields = Array.isArray(activeObj?.fields)
+      ? (activeObj.fields as Array<{ slug: string; label: string; field_type: string }>)
+      : [];
+    parsed = parseNaturalLanguageFilter(slug, q, { customFields });
+    recordsRes = await fetchDirectoryRecords(slug, parsed.filter, parsed.sort);
+  }
 
-  const { rows, source } = await fetchDirectoryRecords(slug, parsed.filter, parsed.sort);
+  const { rows, source } = recordsRes;
 
   return (
     <DirectoryView

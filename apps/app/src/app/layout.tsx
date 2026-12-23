@@ -10,7 +10,7 @@ import {
   readConsoleConfig,
   readConsoleSessionFromCookie,
 } from '@/lib/console-session';
-import { fetchMetadata, fetchTodayBriefing } from '@/lib/crm-api';
+import { fetchShellSummary } from '@/lib/crm-api';
 import './globals.css';
 
 const instrumentSans = Instrument_Sans({
@@ -60,10 +60,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
     consoleState = 'unavailable';
   }
 
-  const [today, meta] = await Promise.all([fetchTodayBriefing(), fetchMetadata()]);
-  const customObjects = meta.objects
-    .filter((o) => o.kind === 'custom')
-    .map((o) => ({ slug: String(o.slug), pluralName: String(o.plural_name) }));
+  const shell = await fetchShellSummary();
 
   return (
     <html
@@ -76,9 +73,9 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
     >
       <body>
         <CrmAppFrame
-          pendingDecisions={today.summary.pendingDecisionsCount}
-          customObjects={customObjects}
-          dataSource={today.source}
+          pendingDecisions={shell.pendingDecisionsCount}
+          customObjects={shell.customObjects}
+          dataSource={shell.source}
           consoleConfigured={consoleConfigured}
           consoleState={consoleState}
           signedIn={signedIn}

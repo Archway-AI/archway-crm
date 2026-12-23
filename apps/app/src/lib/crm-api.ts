@@ -1,3 +1,4 @@
+import { cache } from 'react';
 import {
   DEMO_COMPANIES,
   DEMO_CUSTOM_CONTRACTS,
@@ -48,34 +49,56 @@ export async function crmServerFetch<T>(
   }
 }
 
-export async function fetchMetadata() {
+export const fetchMetadata = cache(async () => {
   const live = await crmServerFetch<typeof DEMO_METADATA>('/v1/metadata');
   if (live.ok) return { ...live.data, source: 'live' as const };
   return { ...DEMO_METADATA, source: 'preview' as const };
-}
+});
 
-export async function fetchTodayBriefing() {
+export const fetchShellSummary = cache(async () => {
+  const live = await crmServerFetch<{
+    pendingDecisionsCount: number;
+    customObjects: Array<{ slug: string; pluralName: string }>;
+  }>('/v1/shell');
+  if (live.ok) {
+    return {
+      pendingDecisionsCount: live.data.pendingDecisionsCount,
+      customObjects: live.data.customObjects,
+      source: 'live' as const,
+    };
+  }
+  const demoToday = getDemoTodayBriefing();
+  return {
+    pendingDecisionsCount: demoToday.summary.pendingDecisionsCount,
+    customObjects: DEMO_METADATA.objects
+      .filter((o) => o.kind === 'custom')
+      .map((o) => ({ slug: String(o.slug), pluralName: String(o.plural_name) })),
+    source: 'preview' as const,
+  };
+});
+
+export const fetchTodayBriefing = cache(async () => {
   const live = await crmServerFetch<Omit<ReturnType<typeof getDemoTodayBriefing>, 'source'>>('/v1/today');
   if (live.ok) return { ...live.data, source: 'live' as const };
   return getDemoTodayBriefing();
-}
+});
 
-export async function fetchPipelineBoard(pipelineSlug?: string) {
+export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
   const path = pipelineSlug
     ? `/v1/pipelines/${encodeURIComponent(pipelineSlug)}/board`
     : '/v1/pipelines/board';
   const live = await crmServerFetch<Omit<ReturnType<typeof getDemoPipelineBoard>, 'source'>>(path);
   if (live.ok) return { ...live.data, source: 'live' as const };
   return getDemoPipelineBoard();
-}
+});
 
-export async function fetchRecordContext(slug: string, id: string) {
+export const fetchRecordContext = cache(async (slug: string, id: string) => {
   const live = await crmServerFetch<Omit<ReturnType<typeof getDemoRecordContext>, 'source'>>(
     `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}/context`,
   );
   if (live.ok) return { ...live.data, source: 'live' as const };
   return getDemoRecordContext(slug, id);
-}
+});
 
 export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort?: unknown) {
   const live = await crmServerFetch<{ rows: Array<Record<string, unknown>>; nextCursor: unknown }>(

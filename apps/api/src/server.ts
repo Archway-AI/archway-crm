@@ -4,6 +4,7 @@ import {
   createCrmPool,
   CrmRepository,
 } from '@archwayai/crm-db';
+import { initKernel } from '@archwayai/crm-kernel-wasm';
 import {
   AmazonSesMailTransport,
   ResendMailTransport,
@@ -19,7 +20,7 @@ async function main() {
   if (!databaseUrl) throw new Error('DATABASE_URL is required (must connect as least-privilege crm_app)');
 
   const pool = createCrmPool(databaseUrl);
-  const { role } = await assertNonPrivilegedRuntimeRole(pool);
+  const [{ role }] = await Promise.all([assertNonPrivilegedRuntimeRole(pool), initKernel()]);
 
   const mailProvider = process.env.CRM_MAIL_PROVIDER ?? 'sandbox';
   let mail: TransactionalMailTransport;
