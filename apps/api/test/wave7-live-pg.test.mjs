@@ -184,6 +184,22 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(mcpBlockedWrite.result.isError, true);
     assert.ok(mcpBlockedWrite.result.content[0].text.includes('SHADOW_MODE_ONLY'));
 
+    // Shadow agent is ALSO blocked on REST mutation and governance admin endpoints!
+    const restBlockedWrite = await app.fetch(
+      new Request('http://local/v1/tasks', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${shadowAgent.api_key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Should fail on REST too' }),
+      }),
+    );
+    assert.equal(restBlockedWrite.status, 403);
+    const restBlockedAdmin = await app.fetch(
+      new Request('http://local/v1/webhooks', {
+        headers: { authorization: `Bearer ${shadowAgent.api_key}` },
+      }),
+    );
+    assert.equal(restBlockedAdmin.status, 403);
+
     // Activate 1-click kill switch -> immediate 403 AGENT_KILLED!
     const killRes = await app
       .fetch(
@@ -367,7 +383,21 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
         }),
       )
       .then((r) => r.json());
-    assert.equal(checkout.paymentStatus, 'paid');
+    assert.equal(checkout.paymentStatus, 'pending');
+    assert.equal(checkout.alreadyProcessed, false);
+
+    // Duplicate replay is strictly idempotent
+    const checkoutReplay = await app
+      .fetch(
+        new Request(`http://local/v1/public/quotes/${qPortal.token}/checkout`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ payer_email: 'ap@nordiccoffee.example', payment_method: 'ach' }),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(checkoutReplay.alreadyProcessed, true);
+    assert.equal(checkoutReplay.paymentReference, checkout.paymentReference);
 
     // 6. Calendar Free-Busy Slots + Record 360 Email Composer + Enrichment + Memory Hybrid Search
     await app.fetch(

@@ -22,6 +22,9 @@ test('assertSafeWebhookUrl enforces HTTPS and blocks SSRF loopback/private/metad
     'https://192.168.1.10/hook',
     'https://169.254.169.254/latest/meta-data',
     'https://[::1]/hook',
+    'https://[::ffff:169.254.169.254]/latest/meta-data',
+    'https://[::ffff:a9fe:a9fe]/latest/meta-data',
+    'https://metadata.google.internal./computeMetadata/v1/',
     'https://metadata.google.internal/computeMetadata/v1/',
     'https://user:pass@hooks.example.com/crm',
     'https://2130706433/hook',
@@ -39,10 +42,12 @@ test('assertSafeWebhookUrl enforces HTTPS and blocks SSRF loopback/private/metad
   );
 });
 
-test('webhook signing derives deterministic per-subscription key and matches wildcard patterns', () => {
-  const k1 = deriveWebhookSigningKey('master_secret', 'org_a', 'sub_1');
-  const k2 = deriveWebhookSigningKey('master_secret', 'org_a', 'sub_1');
-  const k3 = deriveWebhookSigningKey('master_secret', 'org_b', 'sub_1');
+test('webhook signing derives deterministic per-subscription key, rejects weak secrets, and matches wildcard patterns', () => {
+  assert.throws(() => deriveWebhookSigningKey('short', 'org_a', 'sub_1'));
+  const secret = 'master_secret_minimum_32_bytes_ok';
+  const k1 = deriveWebhookSigningKey(secret, 'org_a', 'sub_1');
+  const k2 = deriveWebhookSigningKey(secret, 'org_a', 'sub_1');
+  const k3 = deriveWebhookSigningKey(secret, 'org_b', 'sub_1');
   assert.equal(k1, k2);
   assert.notEqual(k1, k3);
   assert.ok(k1.startsWith('whsec_'));

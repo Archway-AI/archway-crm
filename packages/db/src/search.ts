@@ -455,6 +455,9 @@ export class CrmWave6Repository {
            FROM public.crm_account_memories m
            CROSS JOIN q
            WHERE $7::boolean
+             AND NOT (m.object_slug = 'deal' AND EXISTS (SELECT 1 FROM public.crm_deals d WHERE d.id = m.record_id AND d.archived_at IS NOT NULL))
+             AND NOT (m.object_slug = 'company' AND EXISTS (SELECT 1 FROM public.crm_companies c WHERE c.id = m.record_id AND c.archived_at IS NOT NULL))
+             AND NOT (m.object_slug = 'person' AND EXISTS (SELECT 1 FROM public.crm_people p WHERE p.id = m.record_id AND p.archived_at IS NOT NULL))
            ORDER BY fts_score DESC, trgm_score DESC, m.created_at DESC
            LIMIT 30
          )

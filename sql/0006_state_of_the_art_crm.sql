@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS public.crm_webhook_subscriptions (
   max_retries smallint NOT NULL DEFAULT 5 CHECK (max_retries BETWEEN 0 AND 10),
   created_by text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (org_id, id)
 );
 
 CREATE INDEX IF NOT EXISTS crm_webhook_subs_active_idx
@@ -51,7 +52,7 @@ CREATE TABLE IF NOT EXISTS public.crm_webhook_deliveries (
   delivered_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
-  FOREIGN KEY (subscription_id) REFERENCES public.crm_webhook_subscriptions (id) ON DELETE CASCADE
+  FOREIGN KEY (org_id, subscription_id) REFERENCES public.crm_webhook_subscriptions (org_id, id) ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS crm_webhook_deliveries_status_idx

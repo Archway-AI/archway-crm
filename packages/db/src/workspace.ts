@@ -26,6 +26,26 @@ const DEFAULT_WORKING_HOURS: WorkingHoursRule = {
   bufferMinutes: 15,
 };
 
+function getTzOffsetMinutesAt(dateUtc: Date, timeZone: string): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      timeZoneName: 'shortOffset',
+    }).formatToParts(dateUtc);
+    const tzPart = parts.find((p) => p.type === 'timeZoneName')?.value ?? 'GMT';
+    if (tzPart === 'GMT' || tzPart === 'UTC') return 0;
+    const m = /^GMT([+-])(\d{1,2})(?::(\d{2}))?$/.exec(tzPart);
+    if (!m) return 0;
+    const sign = m[1] === '+' ? 1 : -1;
+    const hrs = Number(m[2]);
+    const mins = Number(m[3] ?? 0);
+    // Offset from UTC in minutes (e.g. America/New_York EST -> -300, EDT -> -240)
+    return sign * (hrs * 60 + mins);
+  } catch {
+    return 0;
+  }
+}
+
 export function generateFreeBusySlots(opts: {
   workingHours?: Partial<WorkingHoursRule>;
   busyIntervals?: Array<{ startMs: number; endMs: number }>;
@@ -71,11 +91,12 @@ export function generateFreeBusySlots(opts: {
     const dow = dayDate.getUTCDay();
     if (!wh.days.includes(dow)) continue;
 
-    // Interpret working hours in UTC+5 offset approximation for US Eastern if needed,
-    // using clean deterministic UTC slots shifted by standard business window
-    const utcOffsetHours = tz.includes('Los_Angeles') ? 8 : tz.includes('Chicago') ? 6 : tz === 'UTC' ? 0 : 5;
-    const windowStartMs = dayDate.getTime() + (wh.startHour + utcOffsetHours) * 3_600_000;
-    const windowEndMs = dayDate.getTime() + (wh.endHour + utcOffsetHours) * 3_600_000;
+    // Exact DST-aware local-to-UTC conversion using Intl shortOffset for the target day
+    const middayUtc = new Date(dayDate.getTime() + 12 * 3_600_000);
+    const tzOffsetMin = getTzOffsetMinutesAt(middayUtc, tz);
+    const localMidnightUtcMs = dayDate.getTime() - tzOffsetMin * 60_000;
+    const windowStartMs = localMidnightUtcMs + wh.startHour * 3_600_000;
+    const windowEndMs = localMidnightUtcMs + wh.endHour * 3_600_000;
 
     for (let cursor = windowStartMs; cursor + slotMs <= windowEndMs && out.length < maxSlots; cursor += slotMs) {
       if (cursor < minStartMs) continue;
@@ -197,9 +218,11 @@ export class CrmWorkspaceRepository {
       }>(
         `SELECT slot_start_at::text, slot_end_at::text
          FROM public.crm_bookings
-         WHERE status <> 'cancelled'
-           AND slot_start_at >= now() - interval '2 hours'
+         WHERE host_owner_id = $1
+           AND status <> 'cancelled'
+           AND slot_end_at > now()
            AND slot_start_at <= now() + interval '30 days'`,
+        [effectiveHost],
       );
       return { cal, effectiveHost, bookings: bookingsRes.rows };
     });

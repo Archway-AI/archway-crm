@@ -647,14 +647,20 @@ export async function handleCrmMcpRequest(
     try {
       let data: unknown;
       if (uri === 'crm://today') {
+        assertAgentToolPolicy(ctx, 'crm_get_today_briefing');
         data = await runtime.repo.getTodayBriefing(ctx);
       } else if (uri === 'crm://pipeline/default') {
+        assertAgentToolPolicy(ctx, 'crm_get_pipeline_board');
         data = await runtime.repo.getPipelineBoard(ctx);
       } else if (uri === 'crm://forecast/current') {
+        assertAgentToolPolicy(ctx, 'crm_get_forecast');
         data = runtime.getForecast
           ? await runtime.getForecast(ctx)
           : { note: 'Forecast repository not attached' };
       } else if (uri === 'crm://agents/status') {
+        if (ctx.agentPrincipal && !ctx.agentPrincipal.allowedTools.includes('*')) {
+          throw new CrmDomainError(403, 'TOOL_NOT_ALLOWED', 'Scoped agent principal cannot inspect org agent status');
+        }
         data = runtime.listAgentPrincipals
           ? await runtime.listAgentPrincipals(ctx)
           : { principals: [] };

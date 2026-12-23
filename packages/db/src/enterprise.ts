@@ -1,9 +1,36 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { lookup as dnsLookup } from 'node:dns/promises';
+import { BlockList, isIP } from 'node:net';
 import type { Pool } from 'pg';
 import { withOrgRead, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+const PRIVATE_IP_BLOCKLIST = (() => {
+  const bl = new BlockList();
+  // IPv4 loopback, private, link-local/metadata, CGNAT, unspecified, multicast
+  bl.addSubnet('0.0.0.0', 8, 'ipv4');
+  bl.addSubnet('10.0.0.0', 8, 'ipv4');
+  bl.addSubnet('100.64.0.0', 10, 'ipv4');
+  bl.addSubnet('127.0.0.0', 8, 'ipv4');
+  bl.addSubnet('169.254.0.0', 16, 'ipv4');
+  bl.addSubnet('172.16.0.0', 12, 'ipv4');
+  bl.addSubnet('192.0.0.0', 24, 'ipv4');
+  bl.addSubnet('192.168.0.0', 16, 'ipv4');
+  bl.addSubnet('198.18.0.0', 15, 'ipv4');
+  bl.addSubnet('224.0.0.0', 4, 'ipv4');
+  bl.addSubnet('240.0.0.0', 4, 'ipv4');
+  // IPv6 unspecified, loopback, unique-local, link-local, multicast, IPv4-mapped private/loopback/metadata
+  bl.addAddress('::', 'ipv6');
+  bl.addAddress('::1', 'ipv6');
+  bl.addSubnet('fc00::', 7, 'ipv6');
+  bl.addSubnet('fe80::', 10, 'ipv6');
+  bl.addSubnet('ff00::', 8, 'ipv6');
+  bl.addSubnet('::ffff:0.0.0.0', 96, 'ipv6');
+  bl.addSubnet('64:ff9b::', 96, 'ipv6');
+  return bl;
+})();
 
 export interface WebhookSubscriptionInput {
   name: string;
@@ -38,6 +65,9 @@ export function sha256Hex(value: string): string {
 }
 
 export function deriveWebhookSigningKey(masterSecret: string, orgId: string, subscriptionId: string): string {
+  if (!masterSecret || masterSecret.length < 16) {
+    throw new CrmDomainError(500, 'WEAK_SIGNING_SECRET', 'Webhook master signing secret must be at least 16 characters');
+  }
   const mac = createHmac('sha256', masterSecret)
     .update(`archway-crm:whsec:v1:${orgId}:${subscriptionId}`)
     .digest('hex');
@@ -54,7 +84,7 @@ export function signOutboundWebhookPayload(
 }
 
 export function isPrivateOrBlockedHost(hostname: string): boolean {
-  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
   if (
     h === 'localhost' ||
@@ -71,43 +101,47 @@ export function isPrivateOrBlockedHost(hostname: string): boolean {
     return true;
   }
 
-  // IPv6 private / link-local / unique-local / IPv4-mapped loopback or private
-  if (h.includes(':')) {
-    if (
-      h.startsWith('fe80:') ||
-      h.startsWith('fc') ||
-      h.startsWith('fd') ||
-      h.startsWith('::ffff:127.') ||
-      h.startsWith('::ffff:10.') ||
-      h.startsWith('::ffff:169.254.') ||
-      h.startsWith('::ffff:192.168.') ||
-      /^::ffff:172\.(1[6-9]|2\d|3[0-1])\./.test(h) ||
-      h.startsWith('::ffff:7f')
-    ) {
-      return true;
-    }
-    return false;
+  // Exact IPv4/IPv6 CIDR check via Node net.BlockList (covers ::ffff:a9fe:a9fe, hex-mapped IPv4, ULA, CGNAT, link-local)
+  const ipVer = isIP(h);
+  if (ipVer === 4) {
+    return PRIVATE_IP_BLOCKLIST.check(h, 'ipv4');
+  }
+  if (ipVer === 6) {
+    return PRIVATE_IP_BLOCKLIST.check(h, 'ipv6');
   }
 
-  // IPv4 literal check
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
-  if (ipv4) {
-    const a = Number(ipv4[1]);
-    const b = Number(ipv4[2]);
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    return false;
-  }
-
-  // Decimal/hex single-number IPv4 obfuscation (e.g. 2130706433 or 0x7f000001)
+  // Decimal/hex/octal single-number IPv4 obfuscation (e.g. 2130706433 or 0x7f000001)
   if (/^(0x[0-9a-f]+|\d+)$/i.test(h)) {
     return true;
   }
 
   return false;
+}
+
+export async function assertSafeWebhookUrlResolved(
+  rawUrl: string,
+  opts: { allowPrivateUrls?: boolean; skipDnsCheck?: boolean } = {},
+): Promise<URL> {
+  const parsed = assertSafeWebhookUrl(rawUrl, opts);
+  if (opts.allowPrivateUrls || opts.skipDnsCheck) return parsed;
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (isIP(host)) return parsed;
+  try {
+    const records = await dnsLookup(host, { all: true });
+    for (const rec of records) {
+      if (isPrivateOrBlockedHost(rec.address)) {
+        throw new CrmDomainError(
+          422,
+          'SSRF_DNS_BLOCKED',
+          `Webhook host '${host}' resolved to blocked address '${rec.address}'`,
+        );
+      }
+    }
+  } catch (err) {
+    if (err instanceof CrmDomainError) throw err;
+    throw new CrmDomainError(422, 'WEBHOOK_DNS_FAILED', `Could not resolve webhook host '${host}'`);
+  }
+  return parsed;
 }
 
 export function assertSafeWebhookUrl(rawUrl: string, opts: { allowPrivateUrls?: boolean } = {}): URL {
@@ -361,8 +395,8 @@ export class CrmEnterpriseRepository {
       const deliveryId = await withOrgTx(this.pool, orgId, async (client) => {
         const ins = await client.query<{ id: string }>(
           `INSERT INTO public.crm_webhook_deliveries
-            (org_id, subscription_id, event_id, event_name, payload_json, status, attempts, max_attempts)
-           VALUES ($1, $2, $3, $4, $5::jsonb, 'pending', 1, $6)
+            (org_id, subscription_id, event_id, event_name, payload_json, status, attempts, max_attempts, next_retry_at)
+           VALUES ($1, $2, $3, $4, $5::jsonb, 'pending', 1, $6, now() + interval '1 minute')
            RETURNING id`,
           [orgId, sub.id, event.event_id, event.event_name, rawBody, maxAttempts],
         );
@@ -370,7 +404,10 @@ export class CrmEnterpriseRepository {
       });
 
       try {
-        assertSafeWebhookUrl(sub.target_url, opts);
+        await assertSafeWebhookUrlResolved(sub.target_url, {
+          allowPrivateUrls: opts.allowPrivateUrls,
+          skipDnsCheck: Boolean(opts.fetchImpl),
+        });
         const signingKey = deriveWebhookSigningKey(masterSecret, orgId, sub.id);
         const signature = signOutboundWebhookPayload(rawBody, signingKey);
         const controller = new AbortController();
@@ -378,6 +415,7 @@ export class CrmEnterpriseRepository {
         try {
           const resp = await fetchImpl(sub.target_url, {
             method: 'POST',
+            redirect: 'manual',
             headers: {
               'content-type': 'application/json',
               'user-agent': 'Archway-CRM-Webhooks/0.8',
@@ -389,7 +427,10 @@ export class CrmEnterpriseRepository {
             signal: controller.signal,
           });
           httpStatus = resp.status;
-          if (!resp.ok) {
+          if (resp.status >= 300 && resp.status < 400) {
+            lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
+            status = 'dead_letter';
+          } else if (!resp.ok) {
             lastError = `HTTP ${resp.status}`;
             status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
             if (status === 'retrying') {
@@ -472,13 +513,15 @@ export class CrmEnterpriseRepository {
       const res = await client.query<{
         id: string;
         subscription_id: string;
+        subscription_status: string;
         target_url: string;
         event_name: string;
         payload_json: Record<string, unknown>;
         attempts: number;
         max_attempts: number;
       }>(
-        `SELECT d.id, d.subscription_id, s.target_url, d.event_name, d.payload_json, d.attempts, d.max_attempts
+        `SELECT d.id, d.subscription_id, s.status AS subscription_status, s.target_url,
+                d.event_name, d.payload_json, d.attempts, d.max_attempts
          FROM public.crm_webhook_deliveries d
          JOIN public.crm_webhook_subscriptions s ON s.id = d.subscription_id
          WHERE d.id = $1`,
@@ -490,8 +533,14 @@ export class CrmEnterpriseRepository {
     if (!row) {
       throw new CrmDomainError(404, 'NOT_FOUND', `Webhook delivery '${deliveryId}' not found`);
     }
+    if (row.subscription_status !== 'active') {
+      throw new CrmDomainError(
+        409,
+        'SUBSCRIPTION_INACTIVE',
+        `Cannot deliver to ${row.subscription_status} webhook subscription`,
+      );
+    }
 
-    assertSafeWebhookUrl(row.target_url, opts);
     const rawBody = JSON.stringify(row.payload_json);
     const signingKey = deriveWebhookSigningKey(masterSecret, ctx.orgId, row.subscription_id);
     const signature = signOutboundWebhookPayload(rawBody, signingKey);
@@ -505,11 +554,16 @@ export class CrmEnterpriseRepository {
     let nextRetryAt: string | null = null;
 
     try {
+      await assertSafeWebhookUrlResolved(row.target_url, {
+        allowPrivateUrls: opts.allowPrivateUrls,
+        skipDnsCheck: Boolean(opts.fetchImpl),
+      });
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const resp = await fetchImpl(row.target_url, {
           method: 'POST',
+          redirect: 'manual',
           headers: {
             'content-type': 'application/json',
             'user-agent': 'Archway-CRM-Webhooks/0.8',
@@ -522,7 +576,10 @@ export class CrmEnterpriseRepository {
           signal: controller.signal,
         });
         httpStatus = resp.status;
-        if (!resp.ok) {
+        if (resp.status >= 300 && resp.status < 400) {
+          lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
+          status = 'dead_letter';
+        } else if (!resp.ok) {
           lastError = `HTTP ${resp.status}`;
           status = nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
           if (status === 'retrying') {
@@ -535,7 +592,8 @@ export class CrmEnterpriseRepository {
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
-      status = nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
+      const isBlocked = err instanceof CrmDomainError && (err.code === 'SSRF_BLOCKED' || err.code === 'SSRF_DNS_BLOCKED');
+      status = !isBlocked && nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
       if (status === 'retrying') {
         const backoffSec = Math.min(3600, 30 * 2 ** (nextAttempts - 1));
         nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
@@ -565,13 +623,24 @@ export class CrmEnterpriseRepository {
     masterSecret: string,
     opts: { fetchImpl?: typeof fetch; allowPrivateUrls?: boolean; limit?: number } = {},
   ): Promise<{ attempted: number; delivered: number; failed: number }> {
-    const dueIds = await withOrgRead(this.pool, orgId, async (client) => {
+    const dueIds = await withOrgTx(this.pool, orgId, async (client) => {
       const res = await client.query<{ id: string }>(
-        `SELECT id
-         FROM public.crm_webhook_deliveries
-         WHERE status = 'retrying' AND (next_retry_at IS NULL OR next_retry_at <= now())
-         ORDER BY next_retry_at ASC NULLS FIRST
-         LIMIT $1`,
+        `WITH claimed AS (
+           SELECT d.id
+           FROM public.crm_webhook_deliveries d
+           JOIN public.crm_webhook_subscriptions s ON s.org_id = d.org_id AND s.id = d.subscription_id
+           WHERE s.status = 'active'
+             AND d.status IN ('pending', 'retrying')
+             AND (d.next_retry_at IS NULL OR d.next_retry_at <= now())
+           ORDER BY d.next_retry_at ASC NULLS FIRST
+           LIMIT $1
+           FOR UPDATE OF d SKIP LOCKED
+         )
+         UPDATE public.crm_webhook_deliveries d
+         SET next_retry_at = now() + interval '2 minutes', updated_at = now()
+         FROM claimed
+         WHERE d.id = claimed.id
+         RETURNING d.id`,
         [opts.limit ?? 25],
       );
       return res.rows.map((r) => r.id);

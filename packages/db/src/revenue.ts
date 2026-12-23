@@ -130,6 +130,13 @@ export function computeCpqQuotePricing(
   let totalCents = 0;
 
   for (const req of items) {
+    if (!Number.isSafeInteger(req.quantity) || req.quantity < 1) {
+      throw new CrmDomainError(422, 'INVALID_QUANTITY', `Quantity for SKU '${req.sku}' must be a positive integer`);
+    }
+    const extraRaw = req.extra_discount_bps ?? 0;
+    if (!Number.isSafeInteger(extraRaw) || extraRaw < 0 || extraRaw > 10000) {
+      throw new CrmDomainError(422, 'INVALID_DISCOUNT', `Extra discount for SKU '${req.sku}' must be 0..10000 bps`);
+    }
     const product = productsBySku.get(req.sku);
     if (!product) {
       throw new CrmDomainError(404, 'SKU_NOT_FOUND', `Product SKU '${req.sku}' not found in catalog`);
@@ -137,8 +144,6 @@ export function computeCpqQuotePricing(
     const bookEntry = bookEntries.get(req.sku);
     const sourceCurrency = bookEntry && priceBook ? priceBook.currency : product.currency;
     const baseUnitPrice = bookEntry ? Number(bookEntry.unit_price_cents) : Number(product.default_unit_price_cents);
-    const fx = convertCurrencyCents(baseUnitPrice, sourceCurrency, targetCurrency, fxRatesMicros);
-    if (fx.missingPair) missingPairs.add(fx.missingPair);
 
     const tiers = Array.isArray(product.volume_tiers_json) ? product.volume_tiers_json : [];
     let volumeDiscountBps = 0;
@@ -151,14 +156,28 @@ export function computeCpqQuotePricing(
     const bookDiscountBps = bookEntry?.discount_bps !== undefined
       ? Number(bookEntry.discount_bps)
       : Number(priceBook?.default_discount_bps ?? 0);
-    const extraDiscountBps = Number(req.extra_discount_bps ?? 0);
-    const effectiveDiscountBps = Math.min(10000, Math.max(0, bookDiscountBps + volumeDiscountBps + extraDiscountBps));
+    const effectiveDiscountBps = Math.min(10000, Math.max(0, bookDiscountBps + volumeDiscountBps + extraRaw));
 
-    const unitTarget = fx.convertedCents;
-    const lineSub = Number(BigInt(unitTarget) * BigInt(req.quantity));
-    const lineTot = Number(
-      (BigInt(unitTarget) * BigInt(req.quantity) * BigInt(10000 - effectiveDiscountBps) + 5000n) / 10000n,
+    // Convert once at the line level so FX rounding is never multiplied by quantity; fail closed on missing FX pair
+    const sourceLineSub = Number(BigInt(baseUnitPrice) * BigInt(req.quantity));
+    const sourceLineTot = Number(
+      (BigInt(baseUnitPrice) * BigInt(req.quantity) * BigInt(10000 - effectiveDiscountBps) + 5000n) / 10000n,
     );
+    const unitFx = convertCurrencyCents(baseUnitPrice, sourceCurrency, targetCurrency, fxRatesMicros);
+    const subFx = convertCurrencyCents(sourceLineSub, sourceCurrency, targetCurrency, fxRatesMicros);
+    const totFx = convertCurrencyCents(sourceLineTot, sourceCurrency, targetCurrency, fxRatesMicros);
+    if (subFx.missingPair) {
+      missingPairs.add(subFx.missingPair);
+      throw new CrmDomainError(
+        422,
+        'MISSING_FX_RATE',
+        `No FX rate configured for '${subFx.missingPair}'. Upsert rate via PUT /v1/fx-rates first.`,
+      );
+    }
+
+    const unitTarget = unitFx.convertedCents;
+    const lineSub = subFx.convertedCents;
+    const lineTot = totFx.convertedCents;
 
     subtotalCents += lineSub;
     totalCents += lineTot;
@@ -536,13 +555,26 @@ export class CrmRevenueRepository {
 
     for (const [, touches] of byDeal) {
       const first = touches[0]!;
-      const totalWeight = touches.reduce((sum, t) => sum + Math.max(1, Number(t.weight_bps ?? 10000)), 0);
+      const weights = touches.map((t) => Math.max(1, Number(t.weight_bps ?? 10000)));
+      const totalWeight = BigInt(weights.reduce((s, w) => s + w, 0));
       const fx = convertCurrencyCents(Number(first.amount_cents ?? 0), first.currency ?? 'USD', baseCurrency, fxMap);
+      if (fx.missingPair) continue; // Never mix unconverted currency into baseCurrency totals
       const amtBig = BigInt(fx.convertedCents);
 
-      for (const t of touches) {
-        const w = BigInt(Math.max(1, Number(t.weight_bps ?? 10000)));
-        const share = Number((amtBig * w + BigInt(totalWeight) / 2n) / BigInt(totalWeight));
+      // Exact largest-remainder allocation so sum(shares) === amtBig to the cent
+      const parts = weights.map((w, idx) => {
+        const num = amtBig * BigInt(w);
+        return { idx, floor: Number(num / totalWeight), rem: num % totalWeight };
+      });
+      let leftover = fx.convertedCents - parts.reduce((s, p) => s + p.floor, 0);
+      const byRem = [...parts].sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.idx - b.idx));
+      for (let i = 0; i < leftover && i < byRem.length; i += 1) {
+        byRem[i]!.floor += 1;
+      }
+
+      for (let idx = 0; idx < touches.length; idx += 1) {
+        const t = touches[idx]!;
+        const share = parts[idx]!.floor;
 
         const addTo = (map: Map<string, Bucket>, key: string, campaignSlug: string | null) => {
           let b = map.get(key);
@@ -786,10 +818,16 @@ export class CrmRevenueRepository {
     orgId: string,
     tokenSha256: string,
     input: { payer_email: string; payment_method: 'ach' | 'card' | 'wire_po' | 'commerce_checkout'; po_number?: string },
-  ): Promise<{ quote: Record<string, unknown>; dealId: string; paymentReference: string; paymentStatus: string }> {
+  ): Promise<{
+    quote: Record<string, unknown>;
+    dealId: string;
+    paymentReference: string;
+    paymentStatus: string;
+    alreadyProcessed: boolean;
+  }> {
     return withOrgTx(this.pool, orgId, async (client) => {
-      const tokRes = await client.query<{ target_record_id: string | null }>(
-        `SELECT target_record_id
+      const tokRes = await client.query<{ id: string; target_record_id: string | null }>(
+        `SELECT id, target_record_id
          FROM public.crm_portal_tokens
          WHERE token_sha256 = $1
            AND kind = 'quote_room'
@@ -800,6 +838,7 @@ export class CrmRevenueRepository {
       if (tokRes.rowCount === 0 || !tokRes.rows[0]!.target_record_id) {
         throw new CrmDomainError(401, 'INVALID_PORTAL_TOKEN', 'Quote portal link is expired or invalid');
       }
+      const portalId = tokRes.rows[0]!.id;
       const quoteId = tokRes.rows[0]!.target_record_id;
       const qRes = await client.query<{
         id: string;
@@ -809,10 +848,12 @@ export class CrmRevenueRepository {
         total_cents: string | number;
         currency: string;
         payment_status: string;
+        payment_reference: string | null;
       }>(
-        `SELECT id, deal_id, title, status, total_cents, currency, payment_status
+        `SELECT id, deal_id, title, status, total_cents, currency, payment_status, payment_reference
          FROM public.crm_quotes
-         WHERE id = $1`,
+         WHERE id = $1
+         FOR UPDATE`,
         [quoteId],
       );
       if (qRes.rowCount === 0) {
@@ -822,11 +863,22 @@ export class CrmRevenueRepository {
       if (quote.status !== 'accepted') {
         throw new CrmDomainError(409, 'QUOTE_NOT_ACCEPTED', 'Quote must be accepted and e-signed before payment checkout');
       }
-      const paymentStatus = input.payment_method === 'wire_po' ? 'pending' : 'paid';
+      if (quote.payment_status !== 'unpaid') {
+        return {
+          quote: { ...quote, total_cents: Number(quote.total_cents) },
+          dealId: quote.deal_id,
+          paymentReference: quote.payment_reference ?? 'existing_settlement',
+          paymentStatus: quote.payment_status,
+          alreadyProcessed: true,
+        };
+      }
+      // Buyer portal submissions always enter 'pending' until verified server-side payment/AP settlement confirms 'paid'
+      const paymentStatus = 'pending';
       const paymentReference = input.po_number
         ? `PO:${input.po_number}`
-        : `pay_${input.payment_method}_${randomBytes(6).toString('hex')}`;
-      const checkoutUrl = `https://commerce.archwayai.com/checkout/receipt/${encodeURIComponent(paymentReference)}`;
+        : `intent_${input.payment_method}_${randomBytes(6).toString('hex')}`;
+      const checkoutUrl = `https://commerce.archwayai.com/checkout/intent/${encodeURIComponent(paymentReference)}`;
+      const portalActorId = `portal_quote_room:${portalId.slice(0, 8)}`;
 
       const upd = await client.query(
         `UPDATE public.crm_quotes
@@ -841,29 +893,30 @@ export class CrmRevenueRepository {
 
       await client.query(
         `INSERT INTO public.crm_activities
-          (org_id, object_slug, record_id, kind, summary, body_text, actor_id, visibility_level)
-         VALUES ($1, 'deal', $2, 'note', $3, $4, $5, 'workspace')`,
+          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id, visibility_level)
+         VALUES ($1, 'deal', $2, 'note', $3, $4, 'flow', $5, 'workspace')`,
         [
           orgId,
           quote.deal_id,
-          `Quote payment ${paymentStatus} (${input.payment_method}) · ${paymentReference}`,
-          `Payer: ${input.payer_email} · Amount: ${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}`,
-          input.payer_email,
+          `Quote settlement initiated (${input.payment_method}, pending verification) · ${paymentReference}`,
+          `Payer email (buyer-supplied): ${input.payer_email} · Amount: ${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}`,
+          portalActorId,
         ],
       );
 
       await client.query(
         `INSERT INTO public.crm_audit_events
           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
-         VALUES ($1, 'quote', $2, 'payment_checkout', 'ui', 'person', $3, $4::jsonb)`,
+         VALUES ($1, 'quote', $2, 'payment_checkout_initiated', 'ui', 'flow', $3, $4::jsonb)`,
         [
           orgId,
           quoteId,
-          input.payer_email,
+          portalActorId,
           JSON.stringify({
             payment_status: paymentStatus,
             payment_method: input.payment_method,
             payment_reference: paymentReference,
+            payer_email: input.payer_email,
             total_cents: Number(quote.total_cents),
           }),
         ],
@@ -874,6 +927,7 @@ export class CrmRevenueRepository {
         dealId: quote.deal_id,
         paymentReference,
         paymentStatus,
+        alreadyProcessed: false,
       };
     });
   }

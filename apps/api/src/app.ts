@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   acceptPublicQuoteSchema,
@@ -337,32 +338,90 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer token' } }, 401);
     }
 
-    // Per-agent hourly mutation budget guard (excludes pure GET/HEAD reads)
-    if (actor.agentPrincipal && c.req.method !== 'GET' && c.req.method !== 'HEAD') {
-      const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
-      const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
-      let ab = agentMutationBuckets.get(bucketKey);
-      if (!ab || ab.windowStart !== hourStart) {
-        if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
-          const oldest = agentMutationBuckets.keys().next().value;
-          if (oldest !== undefined) agentMutationBuckets.delete(oldest);
-        }
-        ab = { windowStart: hourStart, count: 0 };
-        agentMutationBuckets.set(bucketKey, ab);
-      }
-      if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+    // Agent principal defense-in-depth guards across REST + MCP
+    if (actor.agentPrincipal) {
+      const p = c.req.path;
+      const isMutationMethod = c.req.method !== 'GET' && c.req.method !== 'HEAD';
+      const isGovernanceAdminPath =
+        p.startsWith('/v1/webhooks') ||
+        p.startsWith('/v1/agents/principals') ||
+        p === '/v1/agents/kill-switch' ||
+        p.startsWith('/v1/admin') ||
+        p === '/v1/config';
+      if (isGovernanceAdminPath) {
         return c.json(
           {
             ok: false,
             error: {
-              code: 'AGENT_BUDGET_EXCEEDED',
-              message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
+              code: 'AGENT_ADMIN_FORBIDDEN',
+              message: 'Agent principals cannot manage webhooks, agent keys, kill switch, or org admin settings',
             },
           },
-          429,
+          403,
         );
       }
-      ab.count += 1;
+
+      const isReadOnlyPost =
+        p === '/v1/mcp' ||
+        p === '/v1/agents/simulate' ||
+        p === '/v1/search/hybrid' ||
+        p === '/v1/nl-filter' ||
+        p === '/v1/quotes/price-preview' ||
+        p.endsWith('/query');
+
+      if (actor.agentPrincipal.autonomyRung === 'shadow_mode' && isMutationMethod && !isReadOnlyPost) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'SHADOW_MODE_ONLY',
+              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate or graduate autonomy_rung`,
+            },
+          },
+          403,
+        );
+      }
+
+      if (!actor.agentPrincipal.allowedTools.includes('*') && isMutationMethod && !isReadOnlyPost) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'AGENT_SCOPED_TO_MCP',
+              message: `Tool-restricted agent '${actor.agentPrincipal.slug}' must execute mutations through /v1/mcp`,
+            },
+          },
+          403,
+        );
+      }
+
+      // Per-agent hourly mutation budget guard (excludes pure GET/HEAD reads)
+      if (isMutationMethod) {
+        const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
+        const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
+        let ab = agentMutationBuckets.get(bucketKey);
+        if (!ab || ab.windowStart !== hourStart) {
+          if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+            const oldest = agentMutationBuckets.keys().next().value;
+            if (oldest !== undefined) agentMutationBuckets.delete(oldest);
+          }
+          ab = { windowStart: hourStart, count: 0 };
+          agentMutationBuckets.set(bucketKey, ab);
+        }
+        if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'AGENT_BUDGET_EXCEEDED',
+                message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
+              },
+            },
+            429,
+          );
+        }
+        ab.count += 1;
+      }
     }
 
     // Per-org O(1) bounded two-window sliding rate limit (60s window backed by cached crm_org_quotas.api_rpm_limit)
@@ -1477,15 +1536,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const parsed = publicQuoteCheckoutSchema.parse(await c.req.json());
     const out = await revenue.recordPublicQuoteCheckout(verified.orgId, verified.tokenSha256, parsed);
-    await events.emit(verified.orgId, 'crm_quote_paid', {
-      quote_id: String(out.quote.id),
-      deal_id: out.dealId,
-      payment_status: out.paymentStatus,
-      payment_reference: out.paymentReference,
-      amount_cents: Number(out.quote.total_cents),
-      currency: String(out.quote.currency),
-      occurred_at: new Date().toISOString(),
-    });
+    if (!out.alreadyProcessed) {
+      await events.emit(verified.orgId, 'crm_quote_paid', {
+        quote_id: String(out.quote.id),
+        deal_id: out.dealId,
+        payment_status: out.paymentStatus,
+        payment_reference: out.paymentReference,
+        amount_cents: Number(out.quote.total_cents),
+        currency: String(out.quote.currency),
+        occurred_at: new Date().toISOString(),
+      });
+    }
     return c.json({ ok: true, ...out });
   });
 
@@ -2243,9 +2304,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send email');
     }
+    if (actor.actorKind === 'agent' || actor.agentPrincipal) {
+      throw new CrmDomainError(
+        403,
+        'WARRANT_REQUIRED',
+        'Agents cannot send external 1:1 email directly; queue an approval proposal or use governed workflows',
+      );
+    }
     const slug = c.req.param('slug');
     const recordId = c.req.param('id');
     const parsed = composeRecordEmailSchema.parse(await c.req.json());
+
+    // Validate target record exists under FORCE RLS before any external mail send
+    await cfg.repo.getRecord(actor, slug, recordId);
 
     // Fail closed if recipient has withdrawn consent in this org
     const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
@@ -2261,6 +2332,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cfg.replyToDomain,
       cfg.replySigningSecret,
     );
+    const stableKey =
+      c.req.header('idempotency-key')?.trim() ||
+      `compose_${createHash('sha256')
+        .update(`${actor.orgId}:${recordId}:${parsed.to_email.toLowerCase()}:${parsed.subject}:${parsed.text}`)
+        .digest('hex')
+        .slice(0, 32)}`;
     const sent = await cfg.mail.send({
       to: [parsed.to_email],
       from: cfg.mailFrom,
@@ -2268,7 +2345,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       subject: parsed.subject,
       text: parsed.text,
       category: 'quote_proposal',
-      idempotencyKey: `compose_${recordId}_${Date.now()}`,
+      idempotencyKey: stableKey,
       tags: { object_slug: slug, record_id: recordId },
     });
 
@@ -2360,8 +2437,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
   });
 
   app.post('/v1/agents/eval', async (c) => {
+    const actor = c.get('actor');
     const raw = await c.req.json().catch(() => ({}));
     const parsed = runShadowEvalSchema.parse(raw);
+    if (parsed.mode !== 'deterministic' && (actor.role !== 'admin' || actor.agentPrincipal)) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only human admins can run live AI Gateway shadow-eval suites');
+    }
     const report = await runReplyIntentShadowEval(cfg.ai, {
       cases: parsed.cases,
       mode: parsed.mode,
