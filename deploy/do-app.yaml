@@ -8,6 +8,12 @@ ingress:
   rules:
     - match:
         path:
+          prefix: /.well-known/agent-card.json
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
           prefix: /v1
       component:
         name: crm-api

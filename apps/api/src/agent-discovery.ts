@@ -1,0 +1,271 @@
+export function buildAgentCard(baseUrl: string): Record<string, unknown> {
+  const origin = baseUrl.replace(/\/+$/, '');
+  return {
+    schema: 'archway.agent-card.v1',
+    protocol: 'a2a-mcp-hybrid',
+    name: 'Archway CRM',
+    version: '0.9.0',
+    license: 'Apache-2.0',
+    description:
+      'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',
+    endpoints: {
+      mcp: `${origin}/v1/mcp`,
+      openapi: `${origin}/v1/openapi.json`,
+      docs: `${origin}/v1/docs`,
+      llms_txt: `${origin}/v1/llms.txt`,
+      events_sse: `${origin}/v1/events/stream`,
+      simulate: `${origin}/v1/agents/simulate`,
+      proposals: `${origin}/v1/agent-proposals`,
+      eval: `${origin}/v1/agents/eval`,
+      health: `${origin}/healthz`,
+    },
+    authentication: {
+      schemes: [
+        {
+          type: 'http',
+          scheme: 'bearer',
+          kind: 'scoped_agent_key',
+          format: 'acrm_ag.<org_id>.<hex>',
+          mint_ui: 'https://crm.archwayai.com/governance',
+        },
+        {
+          type: 'http',
+          scheme: 'bearer',
+          kind: 'archway_console_oidc_jwt',
+        },
+        {
+          type: 'http',
+          scheme: 'bearer',
+          kind: 'standalone_operator_token',
+          optional_headers: ['x-archway-org-id', 'x-archway-role', 'x-archway-actor-id'],
+        },
+      ],
+      headers: {
+        idempotency: 'Idempotency-Key',
+        budget_limit: 'X-Agent-Mutations-Limit',
+        budget_remaining: 'X-Agent-Mutations-Remaining',
+        autonomy_rung: 'X-Agent-Autonomy-Rung',
+      },
+    },
+    capabilities: {
+      mcp_protocol_version: '2026-07-28',
+      mcp_transport: 'streamable-http',
+      mcp_tools: 30,
+      mcp_resources: 5,
+      mcp_prompts: 4,
+      streaming_sse: true,
+      signed_webhooks: true,
+      idempotency_keys: true,
+      compact_projections: true,
+      zero_write_simulation: true,
+      human_approval_inbox: true,
+      action_ledger_governance: true,
+    },
+    autonomy_rungs: {
+      shadow_mode: 'Read-only queries, zero-write simulation, and queueing human proposals to /today.',
+      human_approved: 'Scoped reads and audited low-risk writes; high-risk actions require Action Ledger warrants.',
+      bounded_autonomous: 'Scoped reads and audited writes within hourly mutation budget; Action Ledger enforces risk ceilings.',
+    },
+    client_profiles: {
+      openclaw: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, discovery: `${origin}/v1/llms.txt` },
+      hermes: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, discovery: `${origin}/v1/agent-card.json` },
+      grok_bot: { transport: 'openapi_rest', openapi: `${origin}/v1/openapi.json`, mcp: `${origin}/v1/mcp` },
+      eve: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, human_inbox: `${origin}/v1/agent-proposals` },
+      archway_estate: { transport: 'mcp', auth: 'oidc_jwt_v1', manifest: 'console-app.manifest.json' },
+    },
+    safety_invariants: [
+      'Never generate raw SQL; compile filters via crm-kernel Filter AST or /v1/nl-filter.',
+      'Run /v1/agents/simulate or crm_simulate_action before high-risk stage moves, quote sends, or merges.',
+      'Never self-approve Action Ledger warrants; surface approvalUrl to human operators.',
+      'Pass Idempotency-Key on write retries to prevent duplicate records or quotes.',
+      'Keep cold outbound mail off Lane 2 transactional endpoints.',
+    ],
+  };
+}
+
+export function buildLlmsTxt(baseUrl: string): string {
+  const origin = baseUrl.replace(/\/+$/, '');
+  return [
+    '# Archway CRM',
+    '',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (44 tables), 30-tool MCP, signed webhooks, CPQ, and Action Ledger governance.',
+    '',
+    '## Quick connect',
+    `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,
+    `- OpenAPI 3.1 JSON: ${origin}/v1/openapi.json`,
+    `- Interactive API Explorer: ${origin}/v1/docs`,
+    `- Agent Card (A2A): ${origin}/v1/agent-card.json`,
+    `- Org SSE Event Stream: ${origin}/v1/events/stream`,
+    '',
+    '## Authentication',
+    '- Header: Authorization: Bearer acrm_ag.<org_id>.<hex> (scoped agent key minted at /governance), Console OIDC JWT, or standalone token.',
+    '- Budget headers returned for scoped agents: X-Agent-Slug, X-Agent-Autonomy-Rung, X-Agent-Mutations-Limit, X-Agent-Mutations-Remaining.',
+    '- Retry safety: pass Idempotency-Key on POST/PUT/PATCH/DELETE writes (15-minute org-scoped replay cache).',
+    '',
+    '## Token-efficient reads',
+    '- POST /v1/objects/{slug}/query supports { "compact": true } or { "fields": ["id", "title", "stage_slug", "amount_cents"] }.',
+    '- GET /v1/objects/{slug}/records/{id}/360?compact=1 caps activities and history for fast agent context loading.',
+    '- POST /v1/search/hybrid searches deals, companies, people, activities, quotes, and institutional memories in one call.',
+    '',
+    '## Governance and human-in-the-loop',
+    '- Call crm_simulate_action (or POST /v1/agents/simulate) before stage moves, quote issuance, or merges.',
+    '- Call crm_queue_proposal (or POST /v1/agent-proposals) to drop structured approval cards directly into the operator /today inbox (allowed even in shadow_mode).',
+    '- High-risk tools (crm_issue_quote, crm_advance_deal_stage, crm_propose_merge) fail closed without a verified Archway Action Ledger warrant.',
+    '- Records cannot be archived by autonomous agents directly; queue a proposal for human review.',
+    '',
+  ].join('\n');
+}
+
+const COMPACT_FIELDS_BY_SLUG: Record<string, string[]> = {
+  deal: ['id', 'title', 'pipeline_slug', 'stage_slug', 'status', 'amount_cents', 'currency', 'probability_bps', 'close_date', 'company_id', 'primary_person_id', 'owner_id', 'updated_at'],
+  company: ['id', 'name', 'domain_norm', 'industry', 'arr_cents', 'currency', 'lifecycle_stage', 'owner_id', 'updated_at'],
+  person: ['id', 'first_name', 'last_name', 'primary_email_norm', 'title', 'company_id', 'relationship_score', 'consent_state', 'owner_id', 'updated_at'],
+};
+
+export function projectQueryRows(
+  slug: string,
+  rows: Array<Record<string, unknown>>,
+  opts: { compact?: boolean; fields?: string[] },
+): Array<Record<string, unknown>> {
+  const requested = Array.isArray(opts.fields)
+    ? opts.fields.filter((f): f is string => typeof f === 'string' && f.length > 0 && f.length <= 64)
+    : null;
+
+  if (requested && requested.length > 0) {
+    const keep = new Set(['id', ...requested]);
+    return rows.map((row) => {
+      const projected: Record<string, unknown> = {};
+      for (const k of keep) {
+        if (k in row) projected[k] = row[k];
+      }
+      return projected;
+    });
+  }
+
+  if (!opts.compact) return rows;
+
+  const defaults = COMPACT_FIELDS_BY_SLUG[slug];
+  if (!defaults) {
+    return rows.map((row) => ({
+      id: row.id,
+      display_name: row.display_name,
+      owner_id: row.owner_id,
+      values_json: row.values_json,
+      updated_at: row.updated_at,
+    }));
+  }
+
+  return rows.map((row) => {
+    const projected: Record<string, unknown> = {};
+    for (const k of defaults) {
+      if (k in row) projected[k] = row[k];
+    }
+    return projected;
+  });
+}
+
+export function compactRecordContext(ctxOut: {
+  object: Record<string, unknown>;
+  record: Record<string, unknown>;
+  redirectedFrom: string | null;
+  links: Array<Record<string, unknown>>;
+  related: {
+    company: Record<string, unknown> | null;
+    people: Array<Record<string, unknown>>;
+    deals: Array<Record<string, unknown>>;
+    quotes: Array<Record<string, unknown>>;
+  };
+  activities: Array<Record<string, unknown>>;
+  tasks: Array<Record<string, unknown>>;
+  history: Array<Record<string, unknown>>;
+  relationshipBreakdown: { score: number; band: string } | null;
+}): Record<string, unknown> {
+  return {
+    compact: true,
+    object: {
+      slug: ctxOut.object.slug,
+      singular_name: ctxOut.object.singular_name,
+      kind: ctxOut.object.kind,
+    },
+    record: ctxOut.record,
+    redirectedFrom: ctxOut.redirectedFrom,
+    relationshipBreakdown: ctxOut.relationshipBreakdown,
+    links: ctxOut.links.slice(0, 15),
+    related: {
+      company: ctxOut.related.company,
+      people: ctxOut.related.people.slice(0, 12),
+      deals: ctxOut.related.deals.slice(0, 12),
+      quotes: ctxOut.related.quotes.slice(0, 5),
+    },
+    activities: ctxOut.activities.slice(0, 10).map((a) => ({
+      id: a.id,
+      kind: a.kind,
+      summary: a.summary,
+      actor_kind: a.actor_kind,
+      occurred_at: a.occurred_at,
+    })),
+    tasks: ctxOut.tasks.slice(0, 10),
+    history: ctxOut.history.slice(0, 10),
+  };
+}
+
+export interface AgentErrorRemediation {
+  action: string;
+  suggested_tool?: string;
+  hint: string;
+}
+
+export function buildErrorRemediation(code: string, details?: unknown): AgentErrorRemediation | undefined {
+  switch (code) {
+    case 'STAGE_GATE_FAILED':
+      return {
+        action: 'fill_required_fields_and_simulate',
+        suggested_tool: 'crm_simulate_action',
+        hint: 'Populate the missing fields listed in error.details, run crm_simulate_action to verify zero violations, then retry the stage move.',
+      };
+    case 'APPROVAL_REQUIRED':
+    case 'WARRANT_REQUIRED':
+      return {
+        action: 'request_human_approval',
+        suggested_tool: 'crm_queue_proposal',
+        hint: 'This action requires human approval. Call crm_advance_deal_stage / crm_issue_quote with Action Ledger or queue a /today approval card via crm_queue_proposal.',
+      };
+    case 'DUPLICATE_RECORD':
+      return {
+        action: 'lookup_and_update_existing',
+        suggested_tool: 'crm_hybrid_search',
+        hint: 'A record with this unique email or domain already exists. Locate it via crm_hybrid_search and update it via crm_update_record instead of creating a duplicate.',
+      };
+    case 'SHADOW_MODE_ONLY':
+      return {
+        action: 'simulate_or_queue_proposal',
+        suggested_tool: 'crm_queue_proposal',
+        hint: 'This agent is in shadow_mode. Use crm_simulate_action to preview impact or crm_queue_proposal to send a reviewable card to the operator /today inbox.',
+      };
+    case 'AGENT_BUDGET_EXCEEDED':
+      return {
+        action: 'backoff_until_next_hour',
+        hint: 'Hourly mutation quota reached. Inspect X-Agent-Mutations-Remaining and resume reads or wait for the next hourly window.',
+      };
+    case 'TOOL_NOT_ALLOWED':
+    case 'AGENT_SCOPED_TO_MCP':
+      return {
+        action: 'use_allowed_mcp_tools',
+        suggested_tool: 'tools/list',
+        hint: 'Call POST /v1/mcp with method "tools/list" to inspect the exact tools permitted for this scoped agent key.',
+      };
+    case 'IDEMPOTENCY_KEY_REUSED':
+      return {
+        action: 'generate_fresh_idempotency_key',
+        hint: 'Idempotency-Key was already used with a different request payload. Generate a new UUID key for distinct writes.',
+      };
+    default:
+      if (details && typeof details === 'object' && 'violations' in details) {
+        return {
+          action: 'fix_validation_errors',
+          hint: 'Inspect error.details.violations and retry with valid field values.',
+        };
+      }
+      return undefined;
+  }
+}

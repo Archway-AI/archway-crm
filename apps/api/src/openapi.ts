@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '0.8.3',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, 25-tool MCP server, signed webhooks, CPQ, and Action Ledger governance.',
+      version: '0.9.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, 30-tool MCP server, A2A Agent Card, llms.txt, signed webhooks, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -48,6 +48,25 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
             '200': {
               description: 'Interactive HTML API explorer',
               content: { 'text/html': { schema: { type: 'string' } } },
+            },
+          },
+        },
+      },
+      '/v1/agent-card.json': {
+        get: {
+          tags: ['Agent Discovery'],
+          summary: 'A2A-compatible Agent Card describing MCP, auth schemes, budget headers, client profiles, and safety invariants',
+          responses: okResponse('Agent Card JSON'),
+        },
+      },
+      '/v1/llms.txt': {
+        get: {
+          tags: ['Agent Discovery'],
+          summary: 'Plain-text quick-connect specification for autonomous bots (OpenClaw, Hermes, Grok Bot, Eve, and Estate agents)',
+          responses: {
+            '200': {
+              description: 'Plain-text llms.txt specification',
+              content: { 'text/plain': { schema: { type: 'string' } } },
             },
           },
         },
@@ -284,6 +303,24 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Simulation result'),
         },
       },
+      '/v1/agent-proposals': {
+        get: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'List pending or decided human-approval proposals queued for the operator /today inbox',
+          responses: okResponse('Agent proposals'),
+        },
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Queue a structured human-approval proposal into /today (permitted even for shadow_mode agents)',
+          requestBody: jsonBody('Agent proposal', {
+            type: 'object',
+            required: ['kind', 'object_slug', 'record_id', 'headline', 'rationale'],
+          }),
+          responses: okResponse('Queued proposal'),
+        },
+      },
       '/v1/agents/eval': {
         post: {
           tags: ['Agent Governance'],
@@ -350,7 +387,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (25 tools, 5 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (30 tools, 5 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

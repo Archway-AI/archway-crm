@@ -44,6 +44,7 @@ import {
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
   publicQuoteCheckoutSchema,
+  queueAgentProposalRequestSchema,
   runShadowEvalSchema,
   sendMailboxEmailRequestSchema,
   simulateActionRequestSchema,
@@ -127,6 +128,13 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import {
+  buildAgentCard,
+  buildErrorRemediation,
+  buildLlmsTxt,
+  compactRecordContext,
+  projectQueryRows,
+} from './agent-discovery.js';
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 
@@ -174,8 +182,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const MAX_RATE_BUCKET_ORGS = 10_000;
   const RATE_WINDOW_MS = 60_000;
   const AGENT_HOUR_MS = 3_600_000;
+  const IDEMPOTENCY_TTL_MS = 15 * 60_000;
+  const MAX_IDEMPOTENCY_ENTRIES = 2_000;
   const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const agentMutationBuckets = new Map<string, { windowStart: number; count: number }>();
+  const idempotencyCache = new Map<
+    string,
+    { bodyHash: string; status: number; contentType: string; responseText: string; expiresAt: number }
+  >();
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   if (events instanceof ConnectionsEventEmitter) {
     events.addOnEmitHook(async (ev) => {
@@ -231,16 +245,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
       input: { domain?: string; email?: string; apply_fields: boolean },
     ) => enrichRecordWaterfall(workerDeps, ctx, objectSlug, recordId, input),
     listAgentPrincipals: (ctx: ActorContext) => enterprise.listAgentPrincipals(ctx),
+    priceQuotePreview: (
+      ctx: ActorContext,
+      input: Parameters<CrmRevenueRepository['previewQuotePricing']>[1],
+    ) => revenue.previewQuotePricing(ctx, input),
+    listPlaybooks: async (ctx: ActorContext, limit = 25) => ({
+      playbooks: CRM_BUILTIN_PLAYBOOKS,
+      runs: await listPlaybookRuns(cfg.repo.pool, ctx.orgId, limit),
+    }),
+    queueProposal: (
+      ctx: ActorContext,
+      input: Parameters<CrmWave6Repository['createAgentProposal']>[1],
+    ) => wave6.createAgentProposal(ctx, input),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
   };
 
-  // Global error handler translating domain/kernel/mail/Zod errors cleanly
+  // Global error handler translating domain/kernel/mail/Zod errors cleanly with agent remediation hints
   app.onError((err, c) => {
     if (err instanceof CrmDomainError) {
+      const remediation = buildErrorRemediation(err.code, err.details);
       return c.json(
-        { ok: false, error: { code: err.code, message: err.message, details: err.details } },
+        {
+          ok: false,
+          error: {
+            code: err.code,
+            message: err.message,
+            details: err.details,
+            ...(remediation ? { remediation } : {}),
+          },
+        },
         err.status as 400 | 403 | 404 | 409 | 422 | 429,
       );
     }
@@ -254,12 +289,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return c.json({ ok: false, error: { code: 'INVALID_REQUEST', message: err.message } }, 422);
     }
     if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === '23505') {
+      const remediation = buildErrorRemediation('DUPLICATE_RECORD');
       return c.json(
         {
           ok: false,
           error: {
             code: 'DUPLICATE_RECORD',
             message: 'A record with that unique email or domain already exists in this organization.',
+            ...(remediation ? { remediation } : {}),
           },
         },
         409,
@@ -275,7 +312,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '0.8.3',
+      version: '0.9.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -284,10 +321,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }),
   );
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
-  app.get('/v1/openapi.json', (c) => {
-    const reqUrl = new URL(c.req.url);
-    return c.json(buildCrmOpenApiSpec(cfg.publicBaseUrl ?? `${reqUrl.protocol}//${reqUrl.host}`));
-  });
+  const resolveOrigin = (rawUrl: string) => {
+    const reqUrl = new URL(rawUrl);
+    return cfg.publicBaseUrl ?? `${reqUrl.protocol}//${reqUrl.host}`;
+  };
+  app.get('/v1/openapi.json', (c) => c.json(buildCrmOpenApiSpec(resolveOrigin(c.req.url))));
+  app.get('/v1/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url))));
+  app.get('/.well-known/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url))));
+  app.get('/v1/llms.txt', (c) =>
+    new Response(buildLlmsTxt(resolveOrigin(c.req.url)), {
+      status: 200,
+      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' },
+    }),
+  );
   const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
   const sendDocsHtml = () =>
     new Response(docsHtml, {
@@ -311,6 +357,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.use('/v1/*', async (c, next) => {
     if (
       c.req.path === '/v1/openapi.json' ||
+      c.req.path === '/v1/agent-card.json' ||
+      c.req.path === '/v1/llms.txt' ||
       c.req.path === '/v1/docs' ||
       c.req.path === '/v1/extensions/manifest' ||
       c.req.path === '/v1/extensions/templates' ||
@@ -398,6 +446,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const isReadOnlyPost =
         p === '/v1/mcp' ||
         p === '/v1/agents/simulate' ||
+        p === '/v1/agent-proposals' ||
         p === '/v1/search/hybrid' ||
         p === '/v1/nl-filter' ||
         p === '/v1/quotes/price-preview' ||
@@ -409,7 +458,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
             ok: false,
             error: {
               code: 'SHADOW_MODE_ONLY',
-              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate or graduate autonomy_rung`,
+              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate, /v1/agent-proposals, or graduate autonomy_rung`,
+              remediation: buildErrorRemediation('SHADOW_MODE_ONLY'),
             },
           },
           403,
@@ -423,32 +473,38 @@ export function createCrmApp(cfg: CrmApiConfig) {
             error: {
               code: 'AGENT_SCOPED_TO_MCP',
               message: `Tool-restricted agent '${actor.agentPrincipal.slug}' must execute mutations through /v1/mcp`,
+              remediation: buildErrorRemediation('AGENT_SCOPED_TO_MCP'),
             },
           },
           403,
         );
       }
 
-      // Per-agent hourly mutation budget guard (excludes pure GET/HEAD reads)
-      if (isMutationMethod) {
-        const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
-        const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
-        let ab = agentMutationBuckets.get(bucketKey);
-        if (!ab || ab.windowStart !== hourStart) {
-          if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
-            const oldest = agentMutationBuckets.keys().next().value;
-            if (oldest !== undefined) agentMutationBuckets.delete(oldest);
-          }
-          ab = { windowStart: hourStart, count: 0 };
-          agentMutationBuckets.set(bucketKey, ab);
+      // Per-agent hourly mutation budget guard + live observability headers
+      const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
+      const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
+      let ab = agentMutationBuckets.get(bucketKey);
+      if (!ab || ab.windowStart !== hourStart) {
+        if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+          const oldest = agentMutationBuckets.keys().next().value;
+          if (oldest !== undefined) agentMutationBuckets.delete(oldest);
         }
+        ab = { windowStart: hourStart, count: 0 };
+        agentMutationBuckets.set(bucketKey, ab);
+      }
+      if (isMutationMethod) {
         if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+          c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+          c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+          c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
+          c.header('X-Agent-Mutations-Remaining', '0');
           return c.json(
             {
               ok: false,
               error: {
                 code: 'AGENT_BUDGET_EXCEEDED',
                 message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
+                remediation: buildErrorRemediation('AGENT_BUDGET_EXCEEDED'),
               },
             },
             429,
@@ -456,6 +512,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
         }
         ab.count += 1;
       }
+      c.header('X-Agent-Slug', actor.agentPrincipal.slug);
+      c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
+      c.header('X-Agent-Mutations-Limit', String(actor.agentPrincipal.maxMutationsPerHour));
+      c.header(
+        'X-Agent-Mutations-Remaining',
+        String(Math.max(0, actor.agentPrincipal.maxMutationsPerHour - ab.count)),
+      );
     }
 
     // Per-org O(1) bounded two-window sliding rate limit (60s window backed by cached crm_org_quotas.api_rpm_limit)
@@ -492,6 +555,65 @@ export function createCrmApp(cfg: CrmApiConfig) {
     bucket.count += 1;
 
     c.set('actor', actor);
+
+    const idemKey = c.req.header('idempotency-key')?.trim();
+    const isIdempotentWrite =
+      Boolean(idemKey && idemKey.length <= 128) &&
+      (c.req.method === 'POST' || c.req.method === 'PUT' || c.req.method === 'PATCH' || c.req.method === 'DELETE') &&
+      c.req.path !== '/v1/mcp' &&
+      !c.req.path.endsWith('/query') &&
+      c.req.path !== '/v1/search/hybrid' &&
+      c.req.path !== '/v1/nl-filter' &&
+      c.req.path !== '/v1/agents/simulate';
+
+    if (isIdempotentWrite && idemKey) {
+      const rawBody = await c.req.raw.clone().text().catch(() => '');
+      const bodyHash = createHash('sha256').update(rawBody).digest('hex');
+      const cacheKey = `${actor.orgId}:${c.req.method}:${c.req.path}:${idemKey}`;
+      const existing = idempotencyCache.get(cacheKey);
+      if (existing && existing.expiresAt > nowMs) {
+        if (existing.bodyHash !== bodyHash) {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'IDEMPOTENCY_KEY_REUSED',
+                message: 'Idempotency-Key was already used with a different request payload.',
+                remediation: buildErrorRemediation('IDEMPOTENCY_KEY_REUSED'),
+              },
+            },
+            409,
+          );
+        }
+        return new Response(existing.responseText, {
+          status: existing.status,
+          headers: {
+            'content-type': existing.contentType,
+            'x-idempotent-replayed': 'true',
+            'x-idempotency-key': idemKey,
+          },
+        });
+      }
+
+      await next();
+      if (c.res.status >= 200 && c.res.status < 300) {
+        const resText = await c.res.clone().text().catch(() => '');
+        if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+          const oldest = idempotencyCache.keys().next().value;
+          if (oldest !== undefined) idempotencyCache.delete(oldest);
+        }
+        idempotencyCache.set(cacheKey, {
+          bodyHash,
+          status: c.res.status,
+          contentType: c.res.headers.get('content-type') ?? 'application/json; charset=utf-8',
+          responseText: resText,
+          expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
+        });
+        c.header('X-Idempotency-Key', idemKey);
+      }
+      return;
+    }
+
     await next();
   });
 
@@ -621,6 +743,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       sort?: SortSpec | null;
       cursor?: CursorSpec | null;
       limit?: number;
+      compact?: boolean;
+      fields?: string[];
     };
     const out = await cfg.repo.queryRecords(actor, slug, {
       filter: body.filter ?? null,
@@ -628,7 +752,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cursor: body.cursor ?? null,
       limit: body.limit ?? 50,
     });
-    return c.json({ ok: true, rows: out.rows, nextCursor: out.nextCursor });
+    const rows = projectQueryRows(slug, out.rows, { compact: body.compact, fields: body.fields });
+    return c.json({ ok: true, rows, nextCursor: out.nextCursor });
   });
 
   app.post('/v1/objects/:slug/records', async (c) => {
@@ -1163,13 +1288,25 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...board });
   });
 
+  const buildContextPayload = async (actor: ActorContext, slug: string, id: string, compact: boolean) => {
+    const ctxOut = await cfg.repo.getRecordContext(actor, slug, id);
+    return {
+      redirectedFrom: ctxOut.redirectedFrom,
+      redirectTargetId: String(ctxOut.record.id),
+      body: compact ? { ok: true, ...compactRecordContext(ctxOut) } : { ok: true, ...ctxOut },
+    };
+  };
   app.get('/v1/objects/:slug/records/:id/context', async (c) => {
-    const actor = c.get('actor');
-    const ctxOut = await cfg.repo.getRecordContext(actor, c.req.param('slug'), c.req.param('id'));
-    if (ctxOut.redirectedFrom) {
-      c.header('X-Merged-Into', String(ctxOut.record.id));
-    }
-    return c.json({ ok: true, ...ctxOut });
+    const compact = c.req.query('compact') === '1' || c.req.query('compact') === 'true';
+    const out = await buildContextPayload(c.get('actor'), c.req.param('slug'), c.req.param('id'), compact);
+    if (out.redirectedFrom) c.header('X-Merged-Into', out.redirectTargetId);
+    return c.json(out.body);
+  });
+  app.get('/v1/objects/:slug/records/:id/360', async (c) => {
+    const compact = c.req.query('compact') === '1' || c.req.query('compact') === 'true';
+    const out = await buildContextPayload(c.get('actor'), c.req.param('slug'), c.req.param('id'), compact);
+    if (out.redirectedFrom) c.header('X-Merged-Into', out.redirectTargetId);
+    return c.json(out.body);
   });
 
   app.post('/v1/nl-filter', async (c) => {
@@ -2031,6 +2168,40 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 20;
     const proposals = await wave6.listAgentProposals(actor, { status, limit });
     return c.json({ ok: true, proposals });
+  });
+
+  app.post('/v1/agent-proposals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue proposals');
+    }
+    const parsed = queueAgentProposalRequestSchema.parse(await c.req.json());
+    const proposal = await wave6.createAgentProposal(actor, {
+      kind: parsed.kind,
+      intent: parsed.intent,
+      confidenceBps: parsed.confidence_bps,
+      risk: parsed.risk,
+      status: 'pending',
+      objectSlug: parsed.object_slug,
+      recordId: parsed.record_id,
+      dealId: parsed.deal_id,
+      personId: parsed.person_id,
+      headline: parsed.headline,
+      rationale: parsed.rationale,
+      draftReplySubject: parsed.draft_reply_subject,
+      draftReplyText: parsed.draft_reply_text,
+      payload: parsed.payload,
+    });
+    await events.emit(actor.orgId, 'crm_agent_proposal_created', {
+      proposal_id: String(proposal.id),
+      kind: parsed.kind,
+      risk: parsed.risk,
+      object_slug: parsed.object_slug,
+      record_id: parsed.record_id,
+      headline: parsed.headline,
+      created_by: actor.agentPrincipal?.slug ?? actor.actorId,
+    });
+    return c.json({ ok: true, proposal }, 201);
   });
 
   app.post('/v1/agent-proposals/:id/decide', async (c) => {

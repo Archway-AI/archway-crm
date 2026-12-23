@@ -333,7 +333,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const updateCall = repo.calls.find((c) => c[0] === 'updateRecord');
     assert.equal(updateCall[4].hasApprovalWarrant, true);
 
-    // MCP tools/list advertises all 25 risk-tiered tools over HTTP
+    // MCP tools/list advertises all 30 risk-tiered tools over HTTP
     const mcpRes = await app.fetch(
       new Request('http://local/v1/mcp', {
         method: 'POST',
@@ -343,7 +343,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = await mcpRes.json();
-    assert.equal(mcpBody.result.tools.length, 25);
+    assert.equal(mcpBody.result.tools.length, 30);
 
     // Reply-intent classification endpoint returns structured classification + SSE event
     const classifyRes = await app.fetch(
@@ -364,11 +364,27 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 0.8.3 and AI provider readiness
+    // /healthz returns version 0.9.0 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '0.8.3');
+    assert.equal(healthBody.version, '0.9.0');
     assert.equal(healthBody.ai.provider, 'deterministic');
+
+    // Public A2A Agent Card and llms.txt discovery endpoints
+    const cardRes = await app.fetch(new Request('http://local/v1/agent-card.json'));
+    assert.equal(cardRes.status, 200);
+    const cardJson = await cardRes.json();
+    assert.equal(cardJson.version, '0.9.0');
+    assert.equal(cardJson.capabilities.mcp_tools, 30);
+
+    const wellKnownCard = await app.fetch(new Request('http://local/.well-known/agent-card.json'));
+    assert.equal(wellKnownCard.status, 200);
+
+    const llmsRes = await app.fetch(new Request('http://local/v1/llms.txt'));
+    assert.equal(llmsRes.status, 200);
+    const llmsTxt = await llmsRes.text();
+    assert.ok(llmsTxt.includes('/v1/mcp'));
+    assert.ok(llmsTxt.includes('Idempotency-Key'));
 
     // Interactive OpenAPI explorer renders without Bearer auth and /docs redirects to /v1/docs
     const docsRes = await app.fetch(new Request('http://local/v1/docs'));
@@ -386,12 +402,89 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '0.8.3');
+    assert.equal(openapiJson.info.version, '0.9.0');
     assert.ok(openapiJson.paths['/v1/docs']);
+    assert.ok(openapiJson.paths['/v1/agent-card.json']);
+    assert.ok(openapiJson.paths['/v1/llms.txt']);
     assert.ok(openapiJson.paths['/v1/objects/{slug}/records/{id}']?.delete);
     assert.ok(openapiJson.paths['/v1/records/links/{id}']?.delete);
 
-    // Postgres 23505 unique constraint maps to clean 409 DUPLICATE_RECORD
+    // Retry-safe Idempotency-Key replays identical writes and blocks payload mismatch with 409 + remediation
+    let createCalls = 0;
+    repo.createRecord = async (_ctx, _slug, body) => {
+      createCalls += 1;
+      return { id: `rec_${createCalls}`, ...body };
+    };
+    const firstIdem = await app.fetch(
+      new Request('http://local/v1/objects/company/records', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok_test',
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-company-001',
+        },
+        body: JSON.stringify({ name: 'Harbor Wholesale' }),
+      }),
+    );
+    assert.equal(firstIdem.status, 201);
+    const replayIdem = await app.fetch(
+      new Request('http://local/v1/objects/company/records', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok_test',
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-company-001',
+        },
+        body: JSON.stringify({ name: 'Harbor Wholesale' }),
+      }),
+    );
+    assert.equal(replayIdem.status, 201);
+    assert.equal(replayIdem.headers.get('x-idempotent-replayed'), 'true');
+    assert.equal(createCalls, 1);
+
+    const mismatchIdem = await app.fetch(
+      new Request('http://local/v1/objects/company/records', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok_test',
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-company-001',
+        },
+        body: JSON.stringify({ name: 'Different Company' }),
+      }),
+    );
+    assert.equal(mismatchIdem.status, 409);
+    const mismatchJson = await mismatchIdem.json();
+    assert.equal(mismatchJson.error.code, 'IDEMPOTENCY_KEY_REUSED');
+    assert.ok(mismatchJson.error.remediation?.action);
+
+    // Compact query projection trims non-essential fields for agent context savings
+    repo.queryRecords = async () => ({
+      rows: [
+        {
+          id: 'd_1',
+          title: 'Northstar Deal',
+          stage_slug: 'proposal',
+          amount_cents: 4800000,
+          custom_fields: { huge_blob: 'omit_me' },
+          external_refs: { legacy: 'omit_me' },
+        },
+      ],
+      nextCursor: null,
+    });
+    const compactRes = await app.fetch(
+      new Request('http://local/v1/objects/deal/query', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_test', 'content-type': 'application/json' },
+        body: JSON.stringify({ compact: true, limit: 10 }),
+      }),
+    );
+    assert.equal(compactRes.status, 200);
+    const compactJson = await compactRes.json();
+    assert.equal(compactJson.rows[0].title, 'Northstar Deal');
+    assert.equal('custom_fields' in compactJson.rows[0], false);
+
+    // Postgres 23505 unique constraint maps to clean 409 DUPLICATE_RECORD with agent remediation hint
     repo.createRecord = async () => {
       const err = new Error('duplicate key value violates unique constraint');
       err.code = '23505';
@@ -407,6 +500,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(dupRes.status, 409);
     const dupJson = await dupRes.json();
     assert.equal(dupJson.error.code, 'DUPLICATE_RECORD');
+    assert.equal(dupJson.error.remediation.suggested_tool, 'crm_hybrid_search');
 
     // Soft-archive and link-delete enforce read_only fail-closed and succeed for operators
     repo.archiveRecord = async (_ctx, slug, id) => ({

@@ -4,12 +4,15 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   Bot,
+  Check,
+  Copy,
   FlaskConical,
   KeyRound,
   OctagonAlert,
   Play,
   RefreshCw,
   ShieldAlert,
+  Terminal,
   Webhook,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
@@ -73,7 +76,7 @@ interface EvalReport {
   disagreements: Array<{ id: string; expected: string; deterministic: string; live_ai: string }>;
 }
 
-export function GovernanceView() {
+export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }: { apiBaseUrl?: string }) {
   const [principals, setPrincipals] = useState<AgentPrincipalRow[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookSubRow[]>([]);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRow[]>([]);
@@ -87,6 +90,8 @@ export function GovernanceView() {
   const [agentName, setAgentName] = useState('');
   const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('human_approved');
   const [mintedKey, setMintedKey] = useState<string | null>(null);
+  const [connectClient, setConnectClient] = useState<'mcp' | 'grok' | 'eve' | 'estate'>('mcp');
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
 
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
@@ -268,6 +273,87 @@ export function GovernanceView() {
     }
   };
 
+  const tokenPlaceholder = mintedKey ?? '$ARCHWAY_CRM_AGENT_KEY';
+  const connectSnippet =
+    connectClient === 'mcp'
+      ? JSON.stringify(
+          {
+            mcpServers: {
+              'archway-crm': {
+                transport: 'streamable-http',
+                url: `${apiBaseUrl}/v1/mcp`,
+                headers: {
+                  Authorization: `Bearer ${tokenPlaceholder}`,
+                },
+              },
+            },
+          },
+          null,
+          2,
+        )
+      : connectClient === 'grok'
+        ? [
+            `# 1. Discover Agent Card, OpenAPI 3.1, and llms.txt (zero auth required)`,
+            `curl -s ${apiBaseUrl}/v1/llms.txt`,
+            `curl -s ${apiBaseUrl}/v1/agent-card.json`,
+            ``,
+            `# 2. Token-efficient compact query with scoped agent key`,
+            `curl -X POST ${apiBaseUrl}/v1/objects/deal/query \\`,
+            `  -H "Authorization: Bearer ${tokenPlaceholder}" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '{"compact":true,"limit":25}'`,
+            ``,
+            `# 3. Retry-safe create with Idempotency-Key`,
+            `curl -X POST ${apiBaseUrl}/v1/objects/person/records \\`,
+            `  -H "Authorization: Bearer ${tokenPlaceholder}" \\`,
+            `  -H "Idempotency-Key: contact-maya-2026-12" \\`,
+            `  -H "Content-Type: application/json" \\`,
+            `  -d '{"first_name":"Maya","last_name":"Chen","primary_email_norm":"maya@northstarroasters.com"}'`,
+          ].join('\n')
+        : connectClient === 'eve'
+          ? JSON.stringify(
+              {
+                jsonrpc: '2.0',
+                id: 1,
+                method: 'tools/call',
+                params: {
+                  name: 'crm_queue_proposal',
+                  arguments: {
+                    kind: 'quote_revision',
+                    risk: 'standard',
+                    object_slug: 'deal',
+                    record_id: '<deal_uuid>',
+                    headline: 'Propose Net-30 terms and 5% annual volume tier',
+                    rationale: 'Buyer confirmed budget in email thread; queued for operator review on /today.',
+                  },
+                },
+              },
+              null,
+              2,
+            )
+          : JSON.stringify(
+              {
+                appSlug: 'crm',
+                mcpUrl: `${apiBaseUrl}/v1/mcp`,
+                agentCardUrl: `${apiBaseUrl}/v1/agent-card.json`,
+                openapiUrl: `${apiBaseUrl}/v1/openapi.json`,
+                auth: 'archway_console_oidc_jwt_v1',
+                governance: 'archway_action_ledger_v2',
+              },
+              null,
+              2,
+            );
+
+  const handleCopyConnect = async () => {
+    try {
+      await navigator.clipboard.writeText(connectSnippet);
+      setCopiedSnippet(true);
+      setTimeout(() => setCopiedSnippet(false), 1600);
+    } catch {
+      setBanner({ tone: 'warn', text: 'Clipboard unavailable; copy the snippet text directly.' });
+    }
+  };
+
   return (
     <div className="crm-page">
       <div className="crm-section-head">
@@ -356,6 +442,81 @@ export function GovernanceView() {
             <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{mintedKey}</code>
           </div>
         )}
+
+        <div
+          style={{
+            border: '1px solid var(--ds-line)',
+            borderRadius: '10px',
+            padding: '0.875rem',
+            backgroundColor: 'var(--ds-ground)',
+            display: 'grid',
+            gap: '0.625rem',
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
+              <Terminal size={14} /> Connect Any Agent (30-tool MCP · A2A Agent Card · REST)
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
+              <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">
+                agent-card.json
+              </a>
+              <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/llms.txt`} target="_blank" rel="noreferrer">
+                llms.txt
+              </a>
+              <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/docs`} target="_blank" rel="noreferrer">
+                /v1/docs
+              </a>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Agent client templates">
+              {(
+                [
+                  ['mcp', 'OpenClaw / Hermes / MCP'],
+                  ['grok', 'Grok Bot / REST'],
+                  ['eve', 'Eve / Proposal Inbox'],
+                  ['estate', 'Archway Estate'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  className={`crm-btn crm-btn-sm ${connectClient === key ? 'crm-btn-primary' : ''}`}
+                  onClick={() => {
+                    setConnectClient(key);
+                    setCopiedSnippet(false);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={handleCopyConnect}>
+              {copiedSnippet ? <Check size={13} /> : <Copy size={13} />}
+              {copiedSnippet ? 'Copied' : 'Copy snippet'}
+            </button>
+          </div>
+
+          <pre
+            className="crm-mono"
+            style={{
+              margin: 0,
+              padding: '0.75rem',
+              borderRadius: '8px',
+              backgroundColor: 'var(--ds-card)',
+              border: '1px solid var(--ds-line)',
+              fontSize: '0.75rem',
+              lineHeight: 1.5,
+              overflowX: 'auto',
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+            }}
+          >
+            {connectSnippet}
+          </pre>
+        </div>
 
         <div className="crm-table-wrap">
           <table className="crm-table">

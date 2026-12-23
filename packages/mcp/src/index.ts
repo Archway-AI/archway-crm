@@ -10,6 +10,8 @@ import {
   enrichRecordRequestSchema,
   hybridSearchRequestSchema,
   parseNaturalLanguageFilter,
+  priceQuotePreviewSchema,
+  queueAgentProposalRequestSchema,
   simulateActionRequestSchema,
 } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
@@ -45,7 +47,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   // =========================================================================
   {
     name: 'crm_query_records',
-    description: 'Query standard or custom CRM objects using a validated crm-kernel Filter AST (zero raw SQL).',
+    description: 'Query standard or custom CRM objects using a validated crm-kernel Filter AST (zero raw SQL). Supports compact=true or fields=[...] to minimize context tokens.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
@@ -54,6 +56,8 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
         filter: { type: 'object' },
         sort: { type: 'object' },
         limit: { type: 'integer', minimum: 1, maximum: 200 },
+        compact: { type: 'boolean' },
+        fields: { type: 'array', items: { type: 'string' } },
       },
       required: ['object'],
     },
@@ -223,10 +227,100 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'crm_price_quote_preview',
+    description: 'Compute deterministic integer-cents CPQ quote pricing using org product catalog, price books, volume tiers, and BigInt FX conversion (zero writes).',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        price_book_slug: { type: 'string' },
+        target_currency: { type: 'string' },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              sku: { type: 'string' },
+              quantity: { type: 'integer', minimum: 1 },
+              extra_discount_bps: { type: 'integer', minimum: 0, maximum: 9000 },
+            },
+            required: ['sku', 'quantity'],
+          },
+        },
+      },
+      required: ['items'],
+    },
+  },
+  {
+    name: 'crm_list_playbooks',
+    description: 'List active declarative CRM playbooks and recent idempotent execution runs.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+  },
 
   // =========================================================================
-  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (9)
+  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (12)
   // =========================================================================
+  {
+    name: 'crm_create_record',
+    description: 'Create a single Contact (person), Company (company), Deal (deal), or Custom Object record with crm-kernel validation and immutable audit trail.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string' },
+        data: { type: 'object' },
+      },
+      required: ['object', 'data'],
+    },
+  },
+  {
+    name: 'crm_update_record',
+    description: 'Update fields on a Contact, Company, Deal, or Custom Object with immutable field diff logging. Use crm_advance_deal_stage for approval-gated stage moves.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string' },
+        id: { type: 'string' },
+        patch: { type: 'object' },
+      },
+      required: ['object', 'id', 'patch'],
+    },
+  },
+  {
+    name: 'crm_queue_proposal',
+    description: 'Queue a structured human-review proposal card directly into the operator /today inbox (allowed even in shadow_mode; performs zero CRM record mutations).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: {
+          type: 'string',
+          enum: ['reply_response', 'quote_revision', 'stage_move', 'buying_committee_add', 'opt_out_compliance', 'portal_link_send'],
+        },
+        intent: { type: 'string' },
+        risk: { type: 'string', enum: ['low', 'standard', 'high'] },
+        confidence_bps: { type: 'integer', minimum: 0, maximum: 10000 },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        deal_id: { type: 'string' },
+        person_id: { type: 'string' },
+        headline: { type: 'string' },
+        rationale: { type: 'string' },
+        draft_reply_subject: { type: 'string' },
+        draft_reply_text: { type: 'string' },
+        payload: { type: 'object' },
+      },
+      required: ['kind', 'object_slug', 'record_id', 'headline', 'rationale'],
+    },
+  },
   {
     name: 'crm_composite',
     description: 'Execute up to 25 dependent create/upsert/update/link operations atomically in one Postgres transaction with @refId references.',
@@ -562,6 +656,33 @@ export interface CrmMcpRuntime {
     input: { domain?: string; email?: string; apply_fields: boolean },
   ) => Promise<unknown>;
   listAgentPrincipals?: (ctx: ActorContext) => Promise<unknown>;
+  priceQuotePreview?: (
+    ctx: ActorContext,
+    input: {
+      price_book_slug?: string;
+      target_currency?: string;
+      items: Array<{ sku: string; quantity: number; extra_discount_bps?: number }>;
+    },
+  ) => Promise<unknown>;
+  listPlaybooks?: (ctx: ActorContext, limit?: number) => Promise<unknown>;
+  queueProposal?: (
+    ctx: ActorContext,
+    input: {
+      kind: 'reply_response' | 'quote_revision' | 'stage_move' | 'buying_committee_add' | 'opt_out_compliance' | 'portal_link_send';
+      intent: string;
+      confidenceBps: number;
+      risk: 'low' | 'standard' | 'high';
+      objectSlug: string;
+      recordId: string;
+      dealId?: string;
+      personId?: string;
+      headline: string;
+      rationale: string;
+      draftReplySubject?: string;
+      draftReplyText?: string;
+      payload: Record<string, unknown>;
+    },
+  ) => Promise<Record<string, unknown>>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -591,11 +712,16 @@ function assertAgentToolPolicy(ctx: ActorContext, toolName: string): void {
   }
 
   const toolDef = CRM_MCP_TOOLS.find((t) => t.name === toolName);
-  if (principal.autonomyRung === 'shadow_mode' && toolDef && !toolDef.annotations.readOnlyHint) {
+  if (
+    principal.autonomyRung === 'shadow_mode' &&
+    toolDef &&
+    !toolDef.annotations.readOnlyHint &&
+    toolName !== 'crm_queue_proposal'
+  ) {
     throw new CrmDomainError(
       403,
       'SHADOW_MODE_ONLY',
-      `Agent principal '${principal.slug}' is in shadow_mode and cannot execute mutating tool '${toolName}'. Invoke crm_simulate_action instead or graduate autonomy_rung.`,
+      `Agent principal '${principal.slug}' is in shadow_mode and cannot execute mutating tool '${toolName}'. Invoke crm_simulate_action or crm_queue_proposal instead, or graduate autonomy_rung.`,
     );
   }
 }
@@ -613,7 +739,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '0.8.3' },
+        serverInfo: { name: 'archway-crm', version: '0.9.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -797,11 +923,62 @@ async function dispatchTool(
 ): Promise<unknown> {
   // === READ-ONLY TOOLS ===
   if (name === 'crm_query_records') {
-    return runtime.repo.queryRecords(ctx, String(args.object), {
+    const slug = String(args.object);
+    const out = await runtime.repo.queryRecords(ctx, slug, {
       filter: (args.filter as FilterNode | undefined) ?? null,
       sort: (args.sort as SortSpec | undefined) ?? null,
       limit: args.limit ? Number(args.limit) : 50,
     });
+    const requested = Array.isArray(args.fields)
+      ? (args.fields as unknown[]).filter((f): f is string => typeof f === 'string' && f.length > 0)
+      : null;
+    if (requested && requested.length > 0) {
+      const keep = new Set(['id', ...requested]);
+      return {
+        ...out,
+        rows: out.rows.map((r) => {
+          const obj: Record<string, unknown> = {};
+          for (const k of keep) if (k in r) obj[k] = r[k];
+          return obj;
+        }),
+      };
+    }
+    if (args.compact === true) {
+      const keepBySlug: Record<string, string[]> = {
+        deal: ['id', 'title', 'pipeline_slug', 'stage_slug', 'status', 'amount_cents', 'currency', 'close_date', 'company_id', 'owner_id'],
+        company: ['id', 'name', 'domain_norm', 'industry', 'arr_cents', 'currency', 'lifecycle_stage', 'owner_id'],
+        person: ['id', 'first_name', 'last_name', 'primary_email_norm', 'title', 'company_id', 'relationship_score', 'consent_state'],
+      };
+      const keys = keepBySlug[slug];
+      if (keys) {
+        return {
+          ...out,
+          rows: out.rows.map((r) => {
+            const obj: Record<string, unknown> = {};
+            for (const k of keys) if (k in r) obj[k] = r[k];
+            return obj;
+          }),
+        };
+      }
+    }
+    return out;
+  }
+
+  if (name === 'crm_price_quote_preview') {
+    if (!runtime.priceQuotePreview) {
+      throw new CrmDomainError(501, 'CPQ_NOT_CONFIGURED', 'CPQ quote pricing preview is not enabled on this server');
+    }
+    const parsed = priceQuotePreviewSchema.parse(args);
+    const pricing = await runtime.priceQuotePreview(ctx, parsed);
+    return { pricing };
+  }
+
+  if (name === 'crm_list_playbooks') {
+    if (!runtime.listPlaybooks) {
+      throw new CrmDomainError(501, 'PLAYBOOKS_NOT_CONFIGURED', 'Playbooks listing is not enabled on this server');
+    }
+    const limit = args.limit ? Math.min(Math.max(Number(args.limit), 1), 100) : 25;
+    return runtime.listPlaybooks(ctx, limit);
   }
 
   if (name === 'crm_get_record') {
@@ -1045,6 +1222,61 @@ async function dispatchTool(
   }
 
   // === HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS ===
+  if (name === 'crm_create_record') {
+    const objectSlug = String(args.object ?? '');
+    const data = (args.data && typeof args.data === 'object' ? args.data : {}) as Record<string, unknown>;
+    const record = await runtime.repo.createRecord(ctx, objectSlug, data);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_record_created', {
+      object_slug: objectSlug,
+      record_id: String(record.id),
+      title: String(record.title ?? record.name ?? record.primary_email_norm ?? record.id),
+    });
+    return { record };
+  }
+
+  if (name === 'crm_update_record') {
+    const objectSlug = String(args.object ?? '');
+    const recordId = String(args.id ?? '');
+    const patch = (args.patch && typeof args.patch === 'object' ? args.patch : {}) as Record<string, unknown>;
+    const record = await runtime.repo.updateRecord(ctx, objectSlug, recordId, patch);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_record_updated', {
+      object_slug: objectSlug,
+      record_id: String(record.id),
+    });
+    return { record };
+  }
+
+  if (name === 'crm_queue_proposal') {
+    if (!runtime.queueProposal) {
+      throw new CrmDomainError(501, 'PROPOSALS_NOT_CONFIGURED', 'Agent proposal inbox is not enabled on this server');
+    }
+    const parsed = queueAgentProposalRequestSchema.parse(args);
+    const proposal = await runtime.queueProposal(ctx, {
+      kind: parsed.kind,
+      intent: parsed.intent,
+      confidenceBps: parsed.confidence_bps,
+      risk: parsed.risk,
+      objectSlug: parsed.object_slug,
+      recordId: parsed.record_id,
+      dealId: parsed.deal_id,
+      personId: parsed.person_id,
+      headline: parsed.headline,
+      rationale: parsed.rationale,
+      draftReplySubject: parsed.draft_reply_subject,
+      draftReplyText: parsed.draft_reply_text,
+      payload: parsed.payload,
+    });
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_agent_proposal_created', {
+      proposal_id: String(proposal.id),
+      kind: parsed.kind,
+      risk: parsed.risk,
+      object_slug: parsed.object_slug,
+      record_id: parsed.record_id,
+      headline: parsed.headline,
+    });
+    return { proposal, inbox_url: '/today' };
+  }
+
   if (name === 'crm_issue_quote') {
     const quoteId = String(args.quote_id ?? '');
     const recipientEmail = String(args.recipient_email ?? '');

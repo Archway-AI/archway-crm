@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.9.0] - 2026-12-23
+
+### Universal agent connectivity for OpenClaw, Hermes, Grok Bot, Eve, and the Archway Estate
+
+- **Zero-config agent discovery.** Added `apps/api/src/agent-discovery.ts` serving A2A Agent Cards at `GET /v1/agent-card.json` and `GET /.well-known/agent-card.json`, plus plain-text `GET /v1/llms.txt` advertising MCP endpoints, auth schemes, client profiles, budget headers, and safety invariants.
+- **30-tool MCP server and shadow-mode proposal inbox.** Expanded `/v1/mcp` from 25 to 30 tools with `crm_create_record`, `crm_update_record`, `crm_queue_proposal`, `crm_price_quote_preview`, and `crm_list_playbooks`, plus `POST /v1/agent-proposals` so external agents (even in `shadow_mode`) can push reviewable approval cards straight into the operator `/today` inbox.
+- **Retry-safe idempotency, budget headers, compact projections, and self-healing errors.** Added per-org `Idempotency-Key` replay protection (`X-Idempotent-Replayed`, `409 IDEMPOTENCY_KEY_REUSED`), live `X-Agent-Mutations-Limit` and `X-Agent-Mutations-Remaining` response headers, `compact: true` and `fields` query projections, `GET /v1/objects/:slug/records/:id/360?compact=1`, and structured `error.remediation` hints.
+- **One-click Connect Agent templates on `/governance`.** Added copy-ready client setup snippets (`OpenClaw / Hermes / MCP`, `Grok Bot / REST`, `Eve / Proposal Inbox`, and `Archway Estate`) on `/governance`, synced `agent-pack/permissions.json`, `agent-pack/AGENTS.md`, `agent-pack/archway.manifest.json`, `console-app.manifest.json`, and OpenAPI 3.1 to `0.9.0`.
+
 ## [0.8.3] - 2026-12-23
 
 ### Full Record 360 CRUD, linking, and soft-archive

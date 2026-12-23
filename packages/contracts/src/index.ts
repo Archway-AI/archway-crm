@@ -534,8 +534,32 @@ export const simulateActionRequestSchema = z.discriminatedUnion('kind', [
   }).strict(),
 ]);
 
+export const queueAgentProposalRequestSchema = z.object({
+  kind: z.enum([
+    'reply_response',
+    'quote_revision',
+    'stage_move',
+    'buying_committee_add',
+    'opt_out_compliance',
+    'portal_link_send',
+  ]),
+  intent: z.string().min(1).max(80).default('agent_recommendation'),
+  risk: z.enum(['low', 'standard', 'high']).default('standard'),
+  confidence_bps: z.number().int().min(0).max(10000).default(8500),
+  object_slug: slugSchema,
+  record_id: z.string().uuid(),
+  deal_id: z.string().uuid().optional(),
+  person_id: z.string().uuid().optional(),
+  headline: z.string().min(1).max(200),
+  rationale: z.string().min(1).max(4000),
+  draft_reply_subject: z.string().max(300).optional(),
+  draft_reply_text: z.string().max(16000).optional(),
+  payload: z.record(z.unknown()).default({}),
+}).strict();
+
 export type ClassifyReplyRequest = z.infer<typeof classifyReplyRequestSchema>;
 export type DecideAgentProposalRequest = z.infer<typeof decideAgentProposalRequestSchema>;
+export type QueueAgentProposalRequest = z.infer<typeof queueAgentProposalRequestSchema>;
 export type HybridSearchRequest = z.infer<typeof hybridSearchRequestSchema>;
 export type SimulateActionRequest = z.infer<typeof simulateActionRequestSchema>;
 

@@ -5,16 +5,17 @@ Archway CRM is an Apache-2.0 B2B CRM for the Archway Estate and standalone self-
 ## Production URLs
 
 - Workspace app at `https://crm.archwayai.com`
-- Control plane API, interactive OpenAPI explorer (`/v1/docs`), OpenAPI 3.1 JSON (`/v1/openapi.json`), SSE, and 25-tool MCP at `https://api.crm.archwayai.com`
+- Control plane API, A2A Agent Card (`/v1/agent-card.json`), `llms.txt` (`/v1/llms.txt`), interactive OpenAPI explorer (`/v1/docs`), OpenAPI 3.1 JSON (`/v1/openapi.json`), SSE, and 30-tool MCP at `https://api.crm.archwayai.com`
 - Public buyer portals at `https://portals.crm.archwayai.com`
 
-## Capabilities in v0.8.3
+## Capabilities in v0.9.0
 
+- **Universal agent connectivity (OpenClaw, Hermes, Grok Bot, Eve, and Archway Estate).** Discover capabilities via `GET /v1/agent-card.json`, `GET /.well-known/agent-card.json`, and `GET /v1/llms.txt`, copy ready-to-paste client configs on `/governance`, track live hourly quota via `X-Agent-Mutations-Remaining`, retry writes safely with `Idempotency-Key`, trim payloads with `compact: true` or `fields` projections, and act on structured error `remediation` hints.
 - **Full record CRUD and associations in the UI.** Create Contacts, Companies, Deals, and Custom Objects from the global `+ New` action, Directory, `/pipeline`, or `Cmd+K`; edit any record inline from Record 360 with immutable audit diffs; link and unlink Buying Committee stakeholders, accounts, and deals; and soft-archive records (`DELETE /v1/objects/:slug/records/:id`) under Postgres 18 `FORCE RLS`.
 - **Interactive OpenAPI explorer and one-command self-hosting.** Browse, filter, copy `curl`, and test live endpoints at `GET /v1/docs` with zero external CDNs. Run `./deploy/single-host/up.sh --seed` to boot Postgres 18, `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal` locally.
 - **Outbound signed webhooks and OpenAPI 3.1.** Subscribe to CRM events with HMAC-SHA256 signatures (`whsec_...`), SSRF and redirect blocking, retries, dead-letter storage, and 1-click replay. Machine-readable API docs publish at `GET /v1/openapi.json`.
 - **Scoped agent principals and kill switch.** Issue org-scoped agent keys (`acrm_ag.<org>.<hex>`) verified under `FORCE RLS` with tool allowlists, hourly mutation budgets, `shadow_mode` read-only enforcement, graduation readiness counters, and an emergency org-wide kill switch on `/governance`.
-- **25-tool MCP server with resources and prompts.** `/v1/mcp` provides 13 read-only tools, 9 audited write tools, 3 Action-Ledger-gated tools (`crm_issue_quote`, `crm_advance_deal_stage`, `crm_propose_merge`), 5 `crm://*` resources, and 4 workflow prompts.
+- **30-tool MCP server with resources and prompts.** `/v1/mcp` provides 15 read-only tools, 12 audited write and proposal-inbox tools (including `crm_create_record`, `crm_update_record`, `crm_queue_proposal`, `crm_price_quote_preview`, and `crm_list_playbooks`), 3 Action-Ledger-gated tools (`crm_issue_quote`, `crm_advance_deal_stage`, `crm_propose_merge`), 5 `crm://*` resources, and 4 workflow prompts.
 - **Forecasting, attribution, CPQ, FX, and verified settlement.** Roll up Commit, Best Case, Pipeline, and Closed Won by fiscal quarter (`Forecast` tab on `/pipeline`), track rep quotas and manager commit overrides, compute largest-remainder multi-touch attribution, price quotes from product catalogs and price books with BigInt FX conversion, and settle accepted quotes through an HMAC-verified webhook (`POST /v1/commerce/payments/webhook`).
 - **Calendars, inline email, document vault, memory, and enrichment.** Serve DST-aware free-busy booking slots (`GET /v1/public/bookings/:token/slots`), send consent-checked 1:1 email from Record 360, attach deal documents shared to the Buyer Quote Room, search institutional account memories in Hybrid RRF Search, and run waterfall domain and AI enrichment.
 - **AI gateway, durable worker, playbooks, evals, and BCC capture.** Route agents across Neon AI Gateway, OpenAI-compatible gateways, Gemini, and Anthropic with deterministic fallback. Run periodic webhook retries, rotting-deal sweeps, mailbox syncs, and cadences in `crm-worker` (`deploy/Dockerfile.worker`). Run idempotent event playbooks, deterministic versus live AI reply evaluations (`POST /v1/agents/eval` with a 100% opt-out safety gate), and signed BCC email capture in `workers/bcc-router`.
@@ -36,7 +37,7 @@ Archway CRM is an Apache-2.0 B2B CRM for the Archway Estate and standalone self-
 - `packages/mail` implements 4 Lane 1 rep email adapters (Gmail, Microsoft 365, IMAP/SMTP, Cloudflare BCC) and 2 Lane 2 transactional transports (Resend, Amazon SES) with cold-outbound blocking.
 - `packages/semantic-layer` exports the `crm_revenue` metrics group and integer-cents Pipeline Waterfall analytics.
 - `packages/flow-extension` ships the Archway Flows extension manifest and 3 starter templates.
-- `packages/mcp` runs the 25-tool JSON-RPC 2.0 MCP server and Action Ledger v2 client.
+- `packages/mcp` runs the 30-tool JSON-RPC 2.0 MCP server and Action Ledger v2 client.
 - `packages/cli` provides `archway-crm` commands (`migrate`, `seed`, `import`, `validate`, `plan`, `apply`, `export`, `query`, `eval`).
 - `packages/workers` runs the durable worker loop, Temporal workflow specs, playbooks, waterfall enrichment, reply-intent classification, transcript extraction, meeting briefs, and AI shadow evaluations.
 - `workers/bcc-router` forwards signed BCC mail from Cloudflare Email Routing to `/v1/mail/inbound/bcc`.
