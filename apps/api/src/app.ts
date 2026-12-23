@@ -318,21 +318,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
         (mailbox.connect_binding_ref
           ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
           : undefined);
-      const adapterRes = await mailboxAdapters[provider]!.sync(
-        (mailbox.cursor_json as Record<string, unknown>) ?? {},
-        { accessToken: resolvedToken },
-      );
-      rawMessages = adapterRes.messages.map((m) => ({
-        externalMessageId: m.externalMessageId,
-        threadId: m.threadId ?? null,
-        direction: m.direction,
-        fromEmail: m.fromEmail,
-        toEmails: m.toEmails,
-        subject: m.subject,
-        bodyText: m.bodyText ?? null,
-        occurredAt: m.occurredAt,
-      }));
-      nextCursor = adapterRes.nextCursor;
+      if (cfg.mailboxAdapters?.[provider] || resolvedToken || provider === 'bcc' || provider === 'imap_smtp') {
+        const adapterRes = await mailboxAdapters[provider]!.sync(
+          (mailbox.cursor_json as Record<string, unknown>) ?? {},
+          { accessToken: resolvedToken },
+        );
+        rawMessages = adapterRes.messages.map((m) => ({
+          externalMessageId: m.externalMessageId,
+          threadId: m.threadId ?? null,
+          direction: m.direction,
+          fromEmail: m.fromEmail,
+          toEmails: m.toEmails,
+          subject: m.subject,
+          bodyText: m.bodyText ?? null,
+          occurredAt: m.occurredAt,
+        }));
+        nextCursor = adapterRes.nextCursor;
+      }
     }
 
     const redacted = rawMessages.map((m) => applyPrivacyTier(m, tier));

@@ -200,11 +200,12 @@ export async function runOrgMailboxSyncSweep(
     const adapter = deps.adapters?.[provider];
     if (!adapter || provider === 'bcc') continue;
 
-    mailboxesPolled += 1;
     const accessToken =
       mb.connect_binding_ref && deps.resolveConnectToken
         ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
         : undefined;
+    if ((provider === 'gmail' || provider === 'm365') && !accessToken) continue;
+    mailboxesPolled += 1;
     const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, { accessToken });
     const tier = String(mb.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
     const redacted = syncOut.messages.map((m) => applyPrivacyTier(m, tier));
@@ -406,19 +407,21 @@ export async function advanceRepCadenceStep(
   if (deps.adapters?.[provider]) {
     const accessToken =
       state.mailbox.connect_binding_ref && deps.resolveConnectToken
-        ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref))
+        ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref), ctx.orgId)
         : undefined;
-    const sent = await deps.adapters[provider]!.send(
-      {
-        fromEmail: String(state.mailbox.email_address),
-        toEmail,
-        subject: step.subject,
-        text: step.body_text,
-        idempotencyKey,
-      },
-      { accessToken },
-    );
-    externalMessageId = sent.externalMessageId;
+    if (accessToken || provider === 'imap_smtp') {
+      const sent = await deps.adapters[provider]!.send(
+        {
+          fromEmail: String(state.mailbox.email_address),
+          toEmail,
+          subject: step.subject,
+          text: step.body_text,
+          idempotencyKey,
+        },
+        { accessToken },
+      );
+      externalMessageId = sent.externalMessageId;
+    }
   }
 
   const tier = String(state.mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
