@@ -23,7 +23,7 @@ export type AskProposedActionKind =
  *   - `stage_move`: `{ deal_id, target_stage }` for `/v1/deals/:dealId/request-stage-approval`
  *   - `pause_cadence`: `{ cadence_run_id, reason }`; `record_id` is the cadence run id
  *   - `queue_autopilot_proposal`: `{ recipe, deal_id, days_since_activity }`
- *   - `assign_thread`: `{ thread_key, object_slug, record_id, assignee_id? }`; `record_id` is the thread's parent record
+ *   - `assign_thread`: `{ thread_key, object_slug, record_id, assignee_actor_id? }`; `record_id` is the thread's parent record
  */
 export interface AskProposedAction {
   id: string;
@@ -752,7 +752,7 @@ function assignAction(scope: AskScope, thread: Row): AskProposedAction | null {
       ? 'The buyer sent the last message, and this person owns the record.'
       : 'The buyer sent the last message, and the record has no owner to pick it up.',
     target,
-    payload: { thread_key: threadKey(thread), ...target, ...(owner ? { assignee_id: owner } : {}) },
+    payload: { thread_key: threadKey(thread), ...target, ...(owner ? { assignee_actor_id: owner } : {}) },
   });
 }
 

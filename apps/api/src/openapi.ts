@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '2.1.0',
+      version: '2.2.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -824,11 +824,111 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Worker status'),
         },
       },
+      '/v1/agent/ask': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Run the grounded Ask & Act Revenue Agent across live CRM data with verified citations and proposed actions',
+          responses: okResponse('Grounded Ask session'),
+        },
+      },
+      '/v1/agent/ask/execute': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Execute or queue in Autopilot an approved proposed action from a saved Ask session',
+          responses: okResponse('Executed Ask action receipt'),
+        },
+      },
+      '/v1/agent/ask/history': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List recent grounded Ask & Act sessions for the current actor (or org for admins)',
+          responses: okResponse('Ask history'),
+        },
+      },
+      '/v1/capture/suggestions': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List zero-entry auto-captured contact and company suggestions from synced emails, bookings, and transcripts',
+          responses: okResponse('Capture suggestions'),
+        },
+      },
+      '/v1/capture/scan': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Scan recent synced activity for uncaptured external contacts and companies',
+          responses: okResponse('Capture scan summary'),
+        },
+      },
+      '/v1/capture/suggestions/accept-batch': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Accept multiple high-confidence auto-capture suggestions atomically',
+          responses: okResponse('Batch capture acceptance'),
+        },
+      },
+      '/v1/capture/suggestions/{id}/accept': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Accept an auto-capture suggestion, creating or enriching company and contact records atomically',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Accepted capture suggestion'),
+        },
+      },
+      '/v1/capture/suggestions/{id}/dismiss': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Dismiss an auto-capture suggestion permanently so future scans do not resurrect it',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Dismissed capture suggestion'),
+        },
+      },
+      '/v1/inbox/threads/{threadKey}/state': {
+        patch: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Assign, snooze, close, reopen, tag, or reprioritize a shared inbox thread',
+          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Updated inbox thread state'),
+        },
+      },
+      '/v1/inbox/threads/{threadKey}/notes': {
+        get: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'List private internal team notes on an inbox thread',
+          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Internal team notes'),
+        },
+        post: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Post a private internal team note with @mentions on an inbox thread',
+          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Created internal note'),
+        },
+      },
+      '/v1/inbox/threads/{threadKey}/copilot-draft': {
+        post: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Draft a context-grounded buyer reply using Inbox AI Copilot without leaking internal team notes',
+          parameters: [{ name: 'threadKey', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Inbox Copilot draft'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (57 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (64 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

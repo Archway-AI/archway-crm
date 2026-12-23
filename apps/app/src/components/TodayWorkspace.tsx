@@ -12,7 +12,7 @@ import {
   type DeclineReasonCode,
   type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, Plus, Radio } from 'lucide-react';
+import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, Plus, Radio, Sparkles } from 'lucide-react';
 import {
   formatBookingSlot,
   formatCurrencyCents,
@@ -21,7 +21,9 @@ import {
   formatShortDate,
 } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
+import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
+import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
 import { TodayOnboardingChecklist } from './TodayOnboardingChecklist';
 
 interface TodayData {
@@ -526,9 +528,23 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 </span>
               )}
             </div>
-            <Link href="/pipeline" className="crm-btn crm-btn-sm">
-              Open Pipeline →
-            </Link>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                onClick={() =>
+                  dispatchRevenueAgentAsk({
+                    question: 'What should I focus on today?',
+                    routeContext: '/today',
+                  })
+                }
+              >
+                <Sparkles size={13} /> Ask Agent
+              </button>
+              <Link href="/pipeline" className="crm-btn crm-btn-sm">
+                Open Pipeline →
+              </Link>
+            </div>
           </div>
 
           {quotes.length === 0 && proposals.length === 0 && rottingDeals.length === 0 ? (
@@ -753,8 +769,9 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           )}
         </section>
 
-        {/* Right: Open Tasks + Upcoming Bookings + Executive Awareness Log */}
+        {/* Right: Auto-Capture Queue + Open Tasks + Upcoming Bookings + Executive Awareness Log */}
         <div style={{ display: 'grid', gap: '1.25rem' }}>
+          <AutoCaptureQueueCard compact={true} onAccepted={() => router.refresh()} />
           <section className="crm-section" aria-label="Open tasks">
             <div className="crm-card">
               <div className="crm-section-head">
@@ -762,15 +779,15 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 <span className="crm-pill crm-mono">{tasks.length}</span>
               </div>
 
-              <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem' }}>
+              <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem', minWidth: 0 }}>
                 <input
                   className="crm-input"
-                  style={{ flex: 1 }}
+                  style={{ flex: 1, minWidth: 0 }}
                   placeholder="Add a quick follow-up task..."
                   value={newTaskTitle}
                   onChange={(e) => setNewTaskTitle(e.target.value)}
                 />
-                <button type="submit" className="crm-btn">
+                <button type="submit" className="crm-btn" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
                   <Plus size={14} /> Add
                 </button>
               </form>

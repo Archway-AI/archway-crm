@@ -3,11 +3,12 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertical, Kanban, List, Lock, Plus, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertical, Kanban, List, Lock, Plus, Radio, ShieldCheck, Sparkles, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
+import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
 
 interface StageColumn {
   stage: Record<string, unknown>;
@@ -503,6 +504,18 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               Forecast
             </button>
           </div>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            onClick={() =>
+              dispatchRevenueAgentAsk({
+                question: 'Which deals are most likely to slip this month?',
+                routeContext: '/pipeline',
+              })
+            }
+          >
+            <Sparkles size={13} /> Ask Agent
+          </button>
           <button
             type="button"
             className="crm-btn crm-btn-primary crm-btn-sm"

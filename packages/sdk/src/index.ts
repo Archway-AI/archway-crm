@@ -378,6 +378,51 @@ export function createCrmClient(cfg: CrmClientConfig) {
       request('POST', `/v1/cadences/${encodeURIComponent(cadenceRunId)}/cancel`, { body: reason ? { reason } : {} }),
     getWorkerStatus: () => request('GET', '/v1/workers/status'),
 
+    askRevenueAgent: (input: {
+      question: string;
+      route_context?: string;
+      record_object_slug?: string;
+      record_id?: string;
+    }) => request('POST', '/v1/agent/ask', { body: input }),
+    executeAskAction: (input: { session_id: string; action_id: string; mode?: 'execute' | 'queue_autopilot' }) =>
+      request('POST', '/v1/agent/ask/execute', { body: input }),
+    listAskHistory: (limit = 15) => request('GET', `/v1/agent/ask/history?limit=${limit}`),
+
+    listCaptureSuggestions: (opts: { status?: 'pending' | 'accepted' | 'dismissed' | 'all'; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.status) qs.set('status', opts.status);
+      if (opts.limit) qs.set('limit', String(opts.limit));
+      const q = qs.toString();
+      return request('GET', `/v1/capture/suggestions${q ? `?${q}` : ''}`);
+    },
+    scanAutoCapture: (input: { lookback_days?: number; limit?: number } = {}) =>
+      request('POST', '/v1/capture/scan', { body: input }),
+    acceptCaptureSuggestion: (id: string) =>
+      request('POST', `/v1/capture/suggestions/${encodeURIComponent(id)}/accept`, { body: {} }),
+    dismissCaptureSuggestion: (id: string) =>
+      request('POST', `/v1/capture/suggestions/${encodeURIComponent(id)}/dismiss`, { body: {} }),
+    acceptCaptureSuggestionsBatch: (input: { ids?: string[]; min_confidence?: number }) =>
+      request('POST', '/v1/capture/suggestions/accept-batch', { body: input }),
+
+    updateInboxThreadState: (
+      threadKey: string,
+      input: {
+        status?: 'open' | 'snoozed' | 'closed';
+        assignee_actor_id?: string | null;
+        priority?: 'normal' | 'high' | 'urgent';
+        snoozed_until?: string | null;
+        tags?: string[];
+      },
+    ) => request('PATCH', `/v1/inbox/threads/${encodeURIComponent(threadKey)}/state`, { body: input }),
+    listInboxThreadNotes: (threadKey: string) =>
+      request('GET', `/v1/inbox/threads/${encodeURIComponent(threadKey)}/notes`),
+    addInboxThreadNote: (threadKey: string, input: { body_text: string; author_name?: string }) =>
+      request('POST', `/v1/inbox/threads/${encodeURIComponent(threadKey)}/notes`, { body: input }),
+    draftInboxCopilotReply: (
+      threadKey: string,
+      input: { tone?: 'concise' | 'warm' | 'executive' | 'objection_handle'; instruction?: string } = {},
+    ) => request('POST', `/v1/inbox/threads/${encodeURIComponent(threadKey)}/copilot-draft`, { body: input }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

@@ -1937,6 +1937,212 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'agent/ask' && req.method === 'POST') {
+    const question = String(parsedBody.question ?? 'What should I focus on today?');
+    const topDeal = DEMO_DEALS[0]!;
+    const topCompany = DEMO_COMPANIES[0]!;
+    const topPerson = DEMO_PEOPLE[0]!;
+    const sessionId = `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      session_id: sessionId,
+      question,
+      answer_markdown: `### Grounded Pipeline Brief\n\n- **${String(topDeal.title)}** (${String(topCompany.name)}) is your highest-priority active wholesale opportunity at **$48,000** in **${String(topDeal.stage_slug)}**.\n- Primary buyer **${String(topPerson.first_name)} ${String(topPerson.last_name)}** requested Net-30 terms before Friday close.\n- Recommend creating a 24h follow-up task and queuing a Deal Desk Autopilot review.`,
+      citations: [
+        { id: String(topDeal.id), object_slug: 'deal', title: String(topDeal.title), href: `/records/deal/${String(topDeal.id)}` },
+        { id: String(topCompany.id), object_slug: 'company', title: String(topCompany.name), href: `/records/company/${String(topCompany.id)}` },
+        { id: String(topPerson.id), object_slug: 'person', title: `${String(topPerson.first_name)} ${String(topPerson.last_name)}`, href: `/records/person/${String(topPerson.id)}` },
+      ],
+      proposed_actions: [
+        {
+          id: 'act_preview_task_1',
+          kind: 'create_task',
+          title: `Follow up with ${String(topPerson.first_name)} on ${String(topDeal.title)}`,
+          rationale: 'Keep the Q1 wholesale rollout moving ahead of the stage SLA.',
+          risk: 'standard',
+          requires_approval: true,
+          object_slug: 'deal',
+          record_id: String(topDeal.id),
+          payload: { object_slug: 'deal', record_id: String(topDeal.id), title: `Follow up on ${String(topDeal.title)}`, priority: 'high' },
+        },
+        {
+          id: 'act_preview_autopilot_2',
+          kind: 'queue_autopilot_proposal',
+          title: `Queue Deal Desk rescue brief for ${String(topDeal.title)}`,
+          rationale: 'Draft a Net-30 counter-offer for operator approval in /today.',
+          risk: 'high',
+          requires_approval: true,
+          object_slug: 'deal',
+          record_id: String(topDeal.id),
+          payload: { recipe: 'stale_deal_rescue', deal_id: String(topDeal.id) },
+        },
+      ],
+      ai_meta: { provider: 'deterministic', model: 'preview-grounded-v1', usedLlm: false, latencyMs: 14 },
+      created_at: new Date().toISOString(),
+    });
+  }
+
+  if (joined === 'agent/ask/execute' && req.method === 'POST') {
+    const mode = parsedBody.mode === 'queue_autopilot' ? 'queue_autopilot' : 'execute';
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      action_id: String(parsedBody.action_id ?? 'act_preview_task_1'),
+      mode,
+      status: mode === 'queue_autopilot' ? 'queued_autopilot' : 'executed',
+      summary: mode === 'queue_autopilot' ? 'Queued in Today approvals (preview)' : 'Created follow-up task (preview)',
+      result: {},
+    });
+  }
+
+  if (joined === 'agent/ask/history' && req.method === 'GET') {
+    const topDeal = DEMO_DEALS[0]!;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      sessions: [
+        {
+          id: '01890000-0000-7000-8000-000000000901',
+          question: 'Which deals are at risk and why?',
+          answer_markdown: `**${String(topDeal.title)}** needs a follow-up before Friday to protect the $48,000 Q1 rollout.`,
+          citations_json: [{ id: String(topDeal.id), object_slug: 'deal', title: String(topDeal.title), href: `/records/deal/${String(topDeal.id)}` }],
+          proposed_actions_json: [],
+          executed_actions_json: [],
+          ai_provider: 'deterministic',
+          latency_ms: 12,
+          created_at: new Date(Date.now() - 3600_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (joined === 'capture/suggestions' && req.method === 'GET') {
+    const suggestions = [
+      {
+        id: '01890000-0000-7000-8000-000000000801',
+        entity_kind: 'person_and_company',
+        action_kind: 'create',
+        source_kind: 'email',
+        source_snippet: 'From: Elena Vance <elena@cascadefoods.co> — "Looping in our regional ops lead for the Q1 cold-chain rollout."',
+        email_norm: 'elena@cascadefoods.co',
+        full_name: 'Elena Vance',
+        job_title: 'Director of Regional Ops',
+        company_name: 'Cascade Foods',
+        company_domain: 'cascadefoods.co',
+        confidence: 0.94,
+        status: 'pending',
+      },
+      {
+        id: '01890000-0000-7000-8000-000000000802',
+        entity_kind: 'person_and_company',
+        action_kind: 'create',
+        source_kind: 'calendar',
+        source_snippet: 'Attendee on "Wholesale Pricing Walkthrough": Marcus Lin <mlin@pacificroast.io>',
+        email_norm: 'mlin@pacificroast.io',
+        full_name: 'Marcus Lin',
+        job_title: 'Head of Procurement',
+        company_name: 'Pacific Roast',
+        company_domain: 'pacificroast.io',
+        confidence: 0.87,
+        status: 'pending',
+      },
+    ];
+    return NextResponse.json({ ok: true, previewMode: true, suggestions, pending_count: suggestions.length });
+  }
+
+  if (joined === 'capture/scan' && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      scanned_activities: 18,
+      scanned_bookings: 4,
+      scanned_sync_events: 9,
+      suggestions_created: 2,
+      suggestions_updated: 0,
+      suggestions: [],
+    });
+  }
+
+  if (joined === 'capture/suggestions/accept-batch' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, accepted_count: 2, accepted: [], skipped_ids: [] });
+  }
+
+  const captureActionMatch = joined.match(/^capture\/suggestions\/([^/]+)\/(accept|dismiss)$/);
+  if (captureActionMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      suggestion: { id: captureActionMatch[1]!, status: captureActionMatch[2] === 'accept' ? 'accepted' : 'dismissed' },
+      created_company_id: captureActionMatch[2] === 'accept' ? '01890000-0000-7000-8000-000000000811' : null,
+      created_person_id: captureActionMatch[2] === 'accept' ? '01890000-0000-7000-8000-000000000812' : null,
+      merged_existing: false,
+    });
+  }
+
+  const threadStateMatch = joined.match(/^inbox\/threads\/([^/]+)\/state$/);
+  if (threadStateMatch && req.method === 'PATCH') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      state: {
+        thread_key: decodeURIComponent(threadStateMatch[1]!),
+        status: String(parsedBody.status ?? 'open'),
+        assignee_actor_id: parsedBody.assignee_actor_id ?? null,
+        priority: String(parsedBody.priority ?? 'normal'),
+        snoozed_until: parsedBody.snoozed_until ?? null,
+        tags_json: Array.isArray(parsedBody.tags) ? parsedBody.tags : [],
+        updated_at: new Date().toISOString(),
+      },
+    });
+  }
+
+  const threadNotesMatch = joined.match(/^inbox\/threads\/([^/]+)\/notes$/);
+  if (threadNotesMatch && req.method === 'GET') {
+    return NextResponse.json({ ok: true, previewMode: true, notes: [] });
+  }
+  if (threadNotesMatch && req.method === 'POST') {
+    const bodyText = String(parsedBody.body_text ?? '');
+    const mentions = Array.from(new Set(Array.from(bodyText.matchAll(/(?:^|\s)@([a-z0-9._-]{2,40})/gi)).map((m) => m[1]!.toLowerCase())));
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        note: {
+          id: `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`,
+          thread_key: decodeURIComponent(threadNotesMatch[1]!),
+          author_actor_id: 'operator',
+          author_name: String(parsedBody.author_name ?? 'operator'),
+          body_text: bodyText,
+          mentions_json: mentions,
+          mentions,
+          created_at: new Date().toISOString(),
+        },
+        mentions,
+      },
+      { status: 201 },
+    );
+  }
+
+  const copilotMatch = joined.match(/^inbox\/threads\/([^/]+)\/copilot-draft$/);
+  if (copilotMatch && req.method === 'POST') {
+    const tone = String(parsedBody.tone ?? 'concise');
+    const topDeal = DEMO_DEALS[0]!;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      draft: {
+        subject: `Re: ${String(topDeal.title)}`,
+        body_text: `Hi Maya,\n\nThanks for confirming the Net-30 requirement. We have locked in the 20-pallet Q1 tier pricing and updated the Deal Room quote so your finance team can review and e-sign directly.\n\nHappy to jump on a quick 10-minute call tomorrow if legal needs any final clarifications.\n\nBest,\nArchway Team`,
+        rationale: `Grounded in the buyer thread and ${String(topDeal.title)} ($48,000, ${tone} tone). Private team notes were kept internal.`,
+        suggested_next_step: 'Send reply and confirm Friday e-sign target.',
+        citations: [{ id: String(topDeal.id), object_slug: 'deal', title: String(topDeal.title), href: `/records/deal/${String(topDeal.id)}` }],
+        confidence: 0.91,
+        ai_meta: { provider: 'deterministic', model: 'preview-copilot-v1', usedLlm: false, latencyMs: 11 },
+      },
+    });
+  }
+
   return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });
 }
 

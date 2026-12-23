@@ -100,8 +100,10 @@ import {
   CrmV17Repository,
   CrmV20Repository,
   CrmV21WorkerRepository,
+  CrmV22Repository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
+  normalizeThreadKey,
   simulateCrmAction,
   verifySignedWebhookSignature,
   type ActorContext,
@@ -154,11 +156,13 @@ import {
 } from '@archwayai/crm-mcp';
 import {
   advanceRepCadenceStep,
+  askRevenueAgent,
   assembleMeetingBrief,
   cancelRepCadenceRun,
   CRM_BUILTIN_PLAYBOOKS,
   CRM_WORKFLOW_SPECS,
   deriveOrgTranscriptWebhookSecret,
+  draftInboxCopilotReply,
   enrichRecordWaterfall,
   enrollRepCadence,
   evaluateAiMagicFields,
@@ -180,13 +184,17 @@ import {
   runReplyIntentShadowEval,
   runRottingDealSweep,
   runStaleDealRescueAutopilot,
+  scanOrgAutoCaptureSuggestions,
   sendViaSealedImapSmtp,
   syncSealedImapMailbox,
   TRANSCRIPT_PROVIDERS,
   verifyPublicTranscriptWebhook,
   verifyTranscriptWebhookSignature,
+  type AskProposedAction,
+  type AskRevenueContextSnapshot,
   type CrmAiClient,
   type CrmWorkerDeps,
+  type InboxCopilotTone,
   type TranscriptProvider,
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
@@ -262,6 +270,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const v17 = new CrmV17Repository(cfg.repo.pool);
   const v20 = new CrmV20Repository(cfg.repo.pool);
   const v21Worker = new CrmV21WorkerRepository(cfg.repo.pool);
+  const v22 = new CrmV22Repository(cfg.repo.pool);
+  const captureInternalDomains = Array.from(
+    new Set(
+      [
+        cfg.mailFrom?.split('@')[1]?.trim().toLowerCase(),
+        cfg.replyToDomain?.trim().toLowerCase(),
+      ].filter((d): d is string => Boolean(d)),
+    ),
+  );
   const dealRoom = new CrmDealRoomRepository(cfg.repo.pool);
   const estateEvals = new CrmEstateEvalRepository(cfg.repo.pool);
   const oauthVault = new CrmOAuthVaultRepository(cfg.repo.pool);
@@ -692,12 +709,68 @@ export function createCrmApp(cfg: CrmApiConfig) {
     listViews: (ctx: ActorContext, objectSlug?: string) => cfg.repo.listViews(ctx, objectSlug),
     scanDuplicates: (ctx: ActorContext, objectSlug: string, opts?: { minScoreBps?: number; limit?: number }) =>
       cfg.repo.findDuplicateCandidates(ctx, objectSlug, opts),
-    listInboxThreads: async (ctx: ActorContext, opts?: { limit?: number }) => {
+    listInboxThreads: async (
+      ctx: ActorContext,
+      opts?: { limit?: number; status?: string; assignee?: string },
+    ) => {
       const [rawThreads, policy] = await Promise.all([
-        workspace.listInboxThreads(ctx, opts),
+        workspace.listInboxThreads(ctx, { limit: opts?.limit }),
         resolveActorPolicy(ctx),
       ]);
-      return filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
+      const visible = filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
+      const keys = visible.map((t) => String(t.thread_key ?? '')).filter(Boolean);
+      const [states, notes] =
+        keys.length > 0
+          ? await Promise.all([
+              v22.getThreadStatesByKeys(ctx, keys).catch(() => []),
+              v22.listThreadNotesByKeys(ctx, keys).catch(() => []),
+            ])
+          : [[], []];
+      const stateByKey = new Map(states.map((s) => [s.thread_key, s]));
+      const notesByKey = new Map<string, typeof notes>();
+      for (const n of notes) {
+        const list = notesByKey.get(n.thread_key) ?? [];
+        list.push(n);
+        notesByKey.set(n.thread_key, list);
+      }
+      let enriched = visible.map((t) => {
+        const key = String(t.thread_key ?? '');
+        const st = stateByKey.get(key);
+        const threadNotes = notesByKey.get(key) ?? [];
+        return {
+          ...t,
+          triage_state: {
+            status: st?.status ?? 'open',
+            assignee_actor_id: st?.assignee_actor_id ?? null,
+            priority: st?.priority ?? 'normal',
+            snoozed_until: st?.snoozed_until ? new Date(st.snoozed_until).toISOString() : null,
+            tags: Array.isArray(st?.tags_json) ? st.tags_json : [],
+            updated_at: st?.updated_at ? new Date(st.updated_at).toISOString() : null,
+          },
+          internal_notes: threadNotes.map((n) => ({
+            id: n.id,
+            author_actor_id: n.author_actor_id,
+            author_name: n.author_name,
+            body_text: n.body_text,
+            mentions: Array.isArray(n.mentions_json) ? n.mentions_json : [],
+            created_at: new Date(n.created_at).toISOString(),
+          })),
+          internal_note_count: threadNotes.length,
+        };
+      });
+      if (opts?.status && opts.status !== 'all') {
+        enriched = enriched.filter((t) => t.triage_state.status === opts.status);
+      }
+      if (opts?.assignee) {
+        if (opts.assignee === 'unassigned') {
+          enriched = enriched.filter((t) => !t.triage_state.assignee_actor_id);
+        } else if (opts.assignee === 'mine') {
+          enriched = enriched.filter((t) => t.triage_state.assignee_actor_id === ctx.actorId);
+        } else {
+          enriched = enriched.filter((t) => t.triage_state.assignee_actor_id === opts.assignee);
+        }
+      }
+      return enriched;
     },
     listEmailTemplates: async (ctx: ActorContext, category?: string) => {
       const all = await workspace.listEmailTemplates(ctx);
@@ -935,9 +1008,375 @@ export function createCrmApp(cfg: CrmApiConfig) {
         workflows: CRM_WORKFLOW_SPECS,
       };
     },
+    askRevenueAgent: async (
+      ctx: ActorContext,
+      input: { question: string; route_context?: string; record_object_slug?: string; record_id?: string },
+    ) => runGroundedAskForActor(ctx, input),
+    listCaptureSuggestions: async (
+      ctx: ActorContext,
+      opts?: { status?: 'pending' | 'accepted' | 'dismissed' | 'all'; limit?: number },
+    ) => {
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, 'person', 'read');
+      const [suggestions, pending] = await Promise.all([
+        v22.listCaptureSuggestions(ctx, opts),
+        opts?.status === 'pending' || !opts?.status
+          ? Promise.resolve(null)
+          : v22.listCaptureSuggestions(ctx, { status: 'pending', limit: 200 }),
+      ]);
+      return {
+        suggestions,
+        pending_count: pending ? pending.length : suggestions.length,
+      };
+    },
+    scanAutoCapture: async (ctx: ActorContext, opts?: { lookback_days?: number; limit?: number }) => {
+      if (ctx.role === 'read_only') {
+        throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot scan auto-capture sources');
+      }
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, 'person', 'read');
+      const res = await scanOrgAutoCaptureSuggestions(cfg.repo.pool, ctx.orgId, {
+        internalDomains: captureInternalDomains,
+        lookbackDays: opts?.lookback_days,
+        limit: opts?.limit,
+      });
+      await events.emit(ctx.orgId, 'crm_capture_scan_completed', {
+        scanned_activities: res.scannedActivities,
+        scanned_bookings: res.scannedBookings,
+        suggestions_created: res.suggestionsCreated,
+        suggestions_updated: res.suggestionsUpdated,
+      });
+      return {
+        scanned_activities: res.scannedActivities,
+        scanned_bookings: res.scannedBookings,
+        scanned_sync_events: res.scannedSyncEvents,
+        suggestions_created: res.suggestionsCreated,
+        suggestions_updated: res.suggestionsUpdated,
+        suggestions: res.suggestions,
+      };
+    },
+    resolveCaptureSuggestion: async (
+      ctx: ActorContext,
+      input: { action: 'accept' | 'dismiss' | 'accept_batch'; suggestion_id?: string; ids?: string[]; min_confidence?: number },
+    ) => {
+      if (ctx.role === 'read_only') {
+        throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot resolve auto-capture suggestions');
+      }
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, 'person', 'create');
+      assertObjectAccess(policy, 'company', 'create');
+      if (input.action === 'dismiss') {
+        if (!input.suggestion_id) throw new CrmDomainError(422, 'INVALID_REQUEST', 'suggestion_id is required');
+        return { suggestion: await v22.dismissCaptureSuggestion(ctx, input.suggestion_id) };
+      }
+      if (input.action === 'accept_batch') {
+        const batch = await v22.acceptCaptureSuggestionsBatch(ctx, {
+          ids: input.ids,
+          minConfidence: input.min_confidence,
+        });
+        return {
+          accepted_count: batch.accepted.length,
+          accepted: batch.accepted,
+          skipped_ids: batch.skipped_ids,
+        };
+      }
+      if (!input.suggestion_id) throw new CrmDomainError(422, 'INVALID_REQUEST', 'suggestion_id is required');
+      const accepted = await v22.acceptCaptureSuggestion(ctx, input.suggestion_id);
+      await events.emit(ctx.orgId, 'crm_record_created', {
+        source: 'auto_capture',
+        person_id: accepted.created_person_id,
+        company_id: accepted.created_company_id,
+        merged_existing: accepted.merged_existing,
+      });
+      return accepted;
+    },
+    updateInboxThreadState: async (
+      ctx: ActorContext,
+      threadKey: string,
+      input: { status?: 'open' | 'snoozed' | 'closed'; assignee_actor_id?: string | null; priority?: 'normal' | 'high' | 'urgent'; snoozed_until?: string | null; tags?: string[] },
+    ) => updateInboxThreadStateForActor(ctx, threadKey, input),
+    addInboxThreadNote: async (
+      ctx: ActorContext,
+      threadKey: string,
+      input: { body_text: string; author_name?: string },
+    ) => addInboxThreadNoteForActor(ctx, threadKey, input),
+    draftInboxCopilotReply: async (
+      ctx: ActorContext,
+      threadKey: string,
+      input: { tone?: InboxCopilotTone; instruction?: string },
+    ) => draftInboxCopilotForActor(ctx, threadKey, input),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
+  };
+
+  const runGroundedAskForActor = async (
+    ctx: ActorContext,
+    input: { question: string; route_context?: string; record_object_slug?: string; record_id?: string },
+  ) => {
+    const question = input.question.trim();
+    if (!question) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'question is required');
+    }
+    const policy = await resolveActorPolicy(ctx);
+    const [briefingRaw, dealsRes, peopleRes, companiesRes, threads, cadences, forecastRaw] = await Promise.all([
+      cfg.repo.getTodayBriefing(ctx).catch(() => null),
+      cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+      cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+      cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+      mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
+      listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
+      revenue.getQuarterlyForecast(ctx).catch(() => null),
+    ]);
+
+    const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
+      const rule = getObjectRule(policy, slug);
+      if (!rule.object_access.read) return [];
+      return rows
+        .filter((row) => matchesRowScope(row, policy, slug, ctx.actorId, ctx.teamIds ?? []))
+        .map((row) => applyReadFieldMask(row, policy, slug));
+    };
+
+    const briefing = briefingRaw
+      ? filterAndMaskTodayBriefing(briefingRaw as Parameters<typeof filterAndMaskTodayBriefing>[0], policy, ctx.actorId, ctx.teamIds ?? [])
+      : null;
+
+    let focusedRecord: AskRevenueContextSnapshot['focusedRecord'] = null;
+    if (input.record_object_slug && input.record_id) {
+      try {
+        assertObjectAccess(policy, input.record_object_slug, 'read');
+        const raw360 = await cfg.repo.getRecordContext(ctx, input.record_object_slug, input.record_id);
+        const masked360 = filterAndMaskRecordContext(
+          raw360 as Parameters<typeof filterAndMaskRecordContext>[0],
+          input.record_object_slug,
+          policy,
+          ctx.actorId,
+          ctx.teamIds ?? [],
+        );
+        const rec = masked360.record as Record<string, unknown>;
+        const title =
+          String(
+            rec.title ??
+              rec.name ??
+              (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || rec.primary_email_norm || input.record_id),
+          );
+        focusedRecord = {
+          object_slug: input.record_object_slug,
+          id: String(rec.id ?? input.record_id),
+          title,
+          record: rec,
+          activities: masked360.activities as Array<Record<string, unknown>>,
+          tasks: masked360.tasks as Array<Record<string, unknown>>,
+          related: masked360.related as Record<string, unknown>,
+        };
+      } catch {
+        focusedRecord = null;
+      }
+    }
+
+    const dealRule = getObjectRule(policy, 'deal');
+    const forecastSummary =
+      dealRule.object_access.read && dealRule.row_scope === 'all' && forecastRaw
+        ? (forecastRaw as unknown as Record<string, unknown>)
+        : null;
+
+    const snapshot: AskRevenueContextSnapshot = {
+      deals: filterRowsByPolicy('deal', dealsRes.rows),
+      rottingDeals: (briefing?.rottingDeals ?? []) as Array<Record<string, unknown>>,
+      pendingQuotes: (briefing?.pendingQuotes ?? []) as Array<Record<string, unknown>>,
+      openTasks: (briefing?.openTasks ?? []) as Array<Record<string, unknown>>,
+      people: filterRowsByPolicy('person', peopleRes.rows),
+      companies: filterRowsByPolicy('company', companiesRes.rows),
+      inboxThreads: threads as Array<Record<string, unknown>>,
+      activeCadences: cadences.filter((c) => String(c.status) === 'active' || String(c.status) === 'paused'),
+      recentActivities: (briefing?.recentActivities ?? []) as Array<Record<string, unknown>>,
+      forecastSummary,
+      focusedRecord,
+    };
+
+    const askResult = await askRevenueAgent(
+      cfg.ai,
+      {
+        question,
+        routeContext: input.route_context ?? null,
+        recordObjectSlug: input.record_object_slug ?? null,
+        recordId: input.record_id ?? null,
+      },
+      snapshot,
+    );
+
+    const saved = await v22.recordAskSession(ctx, {
+      question,
+      route_context: input.route_context ?? null,
+      record_object_slug: input.record_object_slug ?? null,
+      record_id: input.record_id ?? null,
+      answer_markdown: askResult.answer_markdown,
+      citations: askResult.citations as unknown as Array<Record<string, unknown>>,
+      proposed_actions: askResult.proposed_actions as unknown as Array<Record<string, unknown>>,
+      ai_provider: askResult.ai_meta.provider,
+      ai_model: askResult.ai_meta.model,
+      latency_ms: askResult.ai_meta.latencyMs ?? 0,
+    });
+
+    return {
+      session_id: saved.id,
+      question: saved.question,
+      answer_markdown: askResult.answer_markdown,
+      citations: askResult.citations,
+      proposed_actions: askResult.proposed_actions,
+      ai_meta: askResult.ai_meta,
+      created_at: saved.created_at,
+    };
+  };
+
+  const assertThreadReadable = async (ctx: ActorContext, rawThreadKey: string) => {
+    const parsed = normalizeThreadKey(rawThreadKey);
+    if (!parsed) {
+      throw new CrmDomainError(422, 'INVALID_THREAD_KEY', "threadKey must be formatted as '<object_slug>:<record_uuid>'");
+    }
+    const policy = await resolveActorPolicy(ctx);
+    assertObjectAccess(policy, parsed.objectSlug, 'read');
+    const rec = await cfg.repo.getRecord(ctx, parsed.objectSlug, parsed.recordId);
+    if (!matchesRowScope(rec.record, policy, parsed.objectSlug, ctx.actorId, ctx.teamIds ?? [])) {
+      throw new CrmDomainError(403, 'RBAC_DENIED', 'You do not have access to this inbox thread');
+    }
+    return { parsed, policy, record: rec.record };
+  };
+
+  const updateInboxThreadStateForActor = async (
+    ctx: ActorContext,
+    rawThreadKey: string,
+    input: {
+      status?: 'open' | 'snoozed' | 'closed';
+      assignee_actor_id?: string | null;
+      priority?: 'normal' | 'high' | 'urgent';
+      snoozed_until?: string | null;
+      tags?: string[];
+    },
+  ) => {
+    if (ctx.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update inbox thread state');
+    }
+    const { parsed } = await assertThreadReadable(ctx, rawThreadKey);
+    const state = await v22.upsertThreadState(ctx, {
+      thread_key: parsed.threadKey,
+      object_slug: parsed.objectSlug,
+      record_id: parsed.recordId,
+      status: input.status,
+      assignee_actor_id: input.assignee_actor_id,
+      priority: input.priority,
+      snoozed_until: input.snoozed_until,
+      tags: input.tags,
+    });
+    if (input.assignee_actor_id && input.assignee_actor_id !== ctx.actorId) {
+      await notifyAndBroadcast(ctx, {
+        recipient_actor_id: input.assignee_actor_id,
+        kind: 'mention',
+        title: `Inbox thread assigned to you`,
+        body: `${ctx.actorId} assigned ${parsed.threadKey} to you (${state.status}, ${state.priority} priority).`,
+        object_slug: parsed.objectSlug,
+        record_id: parsed.recordId,
+        href: '/inbox',
+      });
+    }
+    await events.emit(ctx.orgId, 'crm_inbox_thread_updated', {
+      thread_key: parsed.threadKey,
+      status: state.status,
+      assignee_actor_id: state.assignee_actor_id,
+      priority: state.priority,
+    });
+    return { state };
+  };
+
+  const addInboxThreadNoteForActor = async (
+    ctx: ActorContext,
+    rawThreadKey: string,
+    input: { body_text: string; author_name?: string },
+  ) => {
+    if (ctx.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot add internal inbox notes');
+    }
+    const { parsed } = await assertThreadReadable(ctx, rawThreadKey);
+    const note = await v22.addThreadNote(ctx, {
+      thread_key: parsed.threadKey,
+      body_text: input.body_text,
+      author_name: input.author_name ?? ctx.actorId,
+    });
+    const mentions = Array.isArray(note.mentions_json) ? note.mentions_json : [];
+    for (const handle of mentions) {
+      if (handle !== ctx.actorId.toLowerCase()) {
+        await notifyAndBroadcast(ctx, {
+          recipient_actor_id: handle,
+          kind: 'mention',
+          title: `${input.author_name ?? ctx.actorId} mentioned you in an internal inbox note`,
+          body: input.body_text.slice(0, 220),
+          object_slug: parsed.objectSlug,
+          record_id: parsed.recordId,
+          href: '/inbox',
+        });
+      }
+    }
+    return { note, mentions };
+  };
+
+  const draftInboxCopilotForActor = async (
+    ctx: ActorContext,
+    rawThreadKey: string,
+    input: { tone?: InboxCopilotTone; instruction?: string },
+  ) => {
+    const { parsed, record } = await assertThreadReadable(ctx, rawThreadKey);
+    const [threads, notes] = await Promise.all([
+      mcpRuntime.listInboxThreads(ctx, { limit: 100 }),
+      v22.listThreadNotes(ctx, parsed.threadKey),
+    ]);
+    const thread = threads.find((t) => t.thread_key === parsed.threadKey);
+    let companyName: string | null = null;
+    if (parsed.objectSlug === 'company') {
+      companyName = String(record.name ?? '') || null;
+    } else if (record.company_id) {
+      const comp = await cfg.repo.getRecord(ctx, 'company', String(record.company_id)).catch(() => null);
+      companyName = comp ? String(comp.record.name ?? '') || null : null;
+    }
+    const draft = await draftInboxCopilotReply(cfg.ai, {
+      threadKey: parsed.threadKey,
+      objectSlug: parsed.objectSlug,
+      recordId: parsed.recordId,
+      recordTitle:
+        thread?.record_title ??
+        String(
+          record.title ??
+            record.name ??
+            (`${String(record.first_name ?? '')} ${String(record.last_name ?? '')}`.trim() || parsed.threadKey),
+        ),
+      contactEmail: thread?.contact_email ?? (typeof record.primary_email_norm === 'string' ? record.primary_email_norm : null),
+      contactName:
+        parsed.objectSlug === 'person'
+          ? `${String(record.first_name ?? '')} ${String(record.last_name ?? '')}`.trim() || null
+          : null,
+      companyName,
+      dealStage: parsed.objectSlug === 'deal' && typeof record.stage_slug === 'string' ? record.stage_slug : null,
+      dealAmountCents:
+        parsed.objectSlug === 'deal' && Number.isFinite(Number(record.amount_cents))
+          ? Number(record.amount_cents)
+          : null,
+      latestSubject: thread?.latest_subject ?? `Update on ${String(record.title ?? record.name ?? parsed.objectSlug)}`,
+      messages: (thread?.messages ?? []).map((m) => ({
+        direction: m.direction,
+        summary: m.summary,
+        body_text: m.body_text ?? null,
+        occurred_at: String(m.occurred_at),
+      })),
+      internalNotes: notes.map((n) => ({
+        author_actor_id: n.author_actor_id,
+        author_name: n.author_name,
+        body_text: n.body_text,
+        created_at: new Date(n.created_at).toISOString(),
+      })),
+      tone: input.tone,
+      instruction: input.instruction ?? null,
+      senderName: ctx.actorId,
+    });
+    return { draft };
   };
 
   // Global error handler translating domain/kernel/mail/Zod errors cleanly with agent remediation hints
@@ -999,7 +1438,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.1.0',
+      version: '2.2.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -4397,8 +4836,272 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/inbox/threads', async (c) => {
     const actor = c.get('actor');
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
-    const threads = await mcpRuntime.listInboxThreads(actor, { limit });
+    const status = c.req.query('status') || undefined;
+    const assignee = c.req.query('assignee') || undefined;
+    const threads = await mcpRuntime.listInboxThreads(actor, { limit, status, assignee });
     return c.json({ ok: true, threads });
+  });
+
+  app.patch('/v1/inbox/threads/:threadKey/state', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      status?: 'open' | 'snoozed' | 'closed';
+      assignee_actor_id?: string | null;
+      priority?: 'normal' | 'high' | 'urgent';
+      snoozed_until?: string | null;
+      tags?: string[];
+    };
+    const out = await updateInboxThreadStateForActor(actor, c.req.param('threadKey'), body);
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/inbox/threads/:threadKey/notes', async (c) => {
+    const actor = c.get('actor');
+    const { parsed } = await assertThreadReadable(actor, c.req.param('threadKey'));
+    const notes = await v22.listThreadNotes(actor, parsed.threadKey);
+    return c.json({ ok: true, notes });
+  });
+
+  app.post('/v1/inbox/threads/:threadKey/notes', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { body_text?: string; author_name?: string };
+    if (!body.body_text?.trim()) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'body_text is required');
+    }
+    const out = await addInboxThreadNoteForActor(actor, c.req.param('threadKey'), {
+      body_text: body.body_text,
+      author_name: body.author_name,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.post('/v1/inbox/threads/:threadKey/copilot-draft', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { tone?: InboxCopilotTone; instruction?: string };
+    const out = await draftInboxCopilotForActor(actor, c.req.param('threadKey'), body);
+    return c.json({ ok: true, ...out });
+  });
+
+  // =========================================================================
+  // V2.2.0: GROUNDED ASK & ACT REVENUE AGENT + ZERO-ENTRY AUTO-CAPTURE
+  // =========================================================================
+
+  app.post('/v1/agent/ask', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      question?: string;
+      route_context?: string;
+      record_object_slug?: string;
+      record_id?: string;
+    };
+    const out = await runGroundedAskForActor(actor, {
+      question: String(body.question ?? ''),
+      route_context: body.route_context,
+      record_object_slug: body.record_object_slug,
+      record_id: body.record_id,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/agent/ask/history', async (c) => {
+    const actor = c.get('actor');
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 15;
+    const actorId = c.req.query('actor_id') || undefined;
+    const sessions = await v22.listAskSessions(actor, { limit, actorId });
+    return c.json({ ok: true, sessions });
+  });
+
+  app.post('/v1/agent/ask/execute', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot execute Ask agent actions');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      session_id?: string;
+      action_id?: string;
+      mode?: 'execute' | 'queue_autopilot';
+    };
+    const sessionId = String(body.session_id ?? '').trim();
+    const actionId = String(body.action_id ?? '').trim();
+    const mode = body.mode === 'queue_autopilot' ? 'queue_autopilot' : 'execute';
+    if (!sessionId || !actionId) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'session_id and action_id are required');
+    }
+
+    const session = await v22.getAskSession(actor, sessionId);
+    if (!session) {
+      throw new CrmDomainError(404, 'ASK_SESSION_NOT_FOUND', 'Ask session not found or not accessible');
+    }
+    const proposed = (Array.isArray(session.proposed_actions_json) ? session.proposed_actions_json : []) as unknown as AskProposedAction[];
+    const action = proposed.find((a) => a.id === actionId);
+    if (!action) {
+      throw new CrmDomainError(404, 'ASK_ACTION_NOT_FOUND', `Action '${actionId}' not found on Ask session`);
+    }
+
+    const policy = await resolveActorPolicy(actor);
+    const shouldQueue =
+      mode === 'queue_autopilot' ||
+      action.kind === 'queue_autopilot_proposal' ||
+      action.kind === 'stage_move';
+
+    let status: 'executed' | 'queued_autopilot' = 'executed';
+    let summary = action.title;
+    let result: Record<string, unknown> = {};
+
+    if (shouldQueue) {
+      const targetSlug = action.object_slug || 'deal';
+      const targetId =
+        action.record_id ||
+        (typeof action.payload.deal_id === 'string' ? action.payload.deal_id : null) ||
+        session.record_id ||
+        '00000000-0000-0000-0000-000000000000';
+      const proposal = await wave6.createAgentProposal(actor, {
+        kind: action.kind === 'stage_move' ? 'stage_move' : 'reply_response',
+        intent: `ask_agent_${action.kind}`,
+        confidenceBps: 8500,
+        risk: action.risk === 'high' ? 'high' : 'standard',
+        objectSlug: targetSlug,
+        recordId: targetId,
+        dealId: targetSlug === 'deal' ? targetId : undefined,
+        headline: action.title,
+        rationale: action.rationale,
+        payload: { ...action.payload, ask_session_id: session.id, ask_action_id: action.id },
+      });
+      await notifyAndBroadcast(actor, {
+        recipient_actor_id: actor.actorId,
+        kind: 'autopilot_queued',
+        title: `Revenue Agent queued: ${action.title}`,
+        body: action.rationale,
+        object_slug: targetSlug,
+        record_id: targetId === '00000000-0000-0000-0000-000000000000' ? null : targetId,
+        href: '/today',
+      });
+      status = 'queued_autopilot';
+      summary = `Queued in Today approvals (${String(proposal.id)})`;
+      result = { proposal };
+    } else if (action.kind === 'create_task') {
+      const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
+      const targetId = String(action.payload.record_id ?? action.record_id ?? '');
+      if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Task action requires record_id');
+      assertObjectAccess(policy, targetSlug, 'update');
+      const task = await cfg.repo.createTask(actor, {
+        object_slug: targetSlug,
+        record_id: targetId,
+        title: String(action.payload.title ?? action.title),
+        priority: (action.payload.priority === 'urgent' || action.payload.priority === 'high' ? action.payload.priority : 'normal'),
+        due_at: typeof action.payload.due_at === 'string' ? action.payload.due_at : undefined,
+        assignee_id: typeof action.payload.assignee_id === 'string' ? action.payload.assignee_id : actor.actorId,
+      });
+      summary = `Created task: ${String(task.title ?? action.title)}`;
+      result = { task };
+    } else if (action.kind === 'log_note') {
+      const targetSlug = String(action.payload.object_slug ?? action.object_slug ?? 'deal');
+      const targetId = String(action.payload.record_id ?? action.record_id ?? '');
+      if (!targetId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Note action requires record_id');
+      assertObjectAccess(policy, targetSlug, 'update');
+      const activity = await cfg.repo.createActivity(actor, {
+        object_slug: targetSlug,
+        record_id: targetId,
+        kind: 'note',
+        summary: String(action.payload.summary ?? action.title),
+        body_text: String(action.payload.body_text ?? action.rationale),
+      });
+      summary = `Logged note on ${targetSlug}`;
+      result = { activity };
+    } else if (action.kind === 'pause_cadence') {
+      const cadenceRunId = String(action.payload.cadence_run_id ?? action.record_id ?? '');
+      if (!cadenceRunId) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Cadence action requires cadence_run_id');
+      const paused = await mcpRuntime.manageCadenceRun(actor, {
+        cadence_run_id: cadenceRunId,
+        action: 'pause',
+        reason: typeof action.payload.reason === 'string' ? action.payload.reason : 'Paused via Revenue Agent Ask',
+      });
+      summary = `Paused sequence run ${cadenceRunId.slice(0, 8)}`;
+      result = paused as Record<string, unknown>;
+    } else if (action.kind === 'assign_thread') {
+      const threadKey =
+        typeof action.payload.thread_key === 'string'
+          ? action.payload.thread_key
+          : action.object_slug && action.record_id
+            ? `${action.object_slug}:${action.record_id}`
+            : '';
+      if (!threadKey) throw new CrmDomainError(422, 'INVALID_ACTION_PAYLOAD', 'Thread action requires thread_key');
+      const assignee =
+        typeof action.payload.assignee_actor_id === 'string' && action.payload.assignee_actor_id.trim()
+          ? action.payload.assignee_actor_id.trim()
+          : actor.actorId;
+      const updated = await updateInboxThreadStateForActor(actor, threadKey, { assignee_actor_id: assignee });
+      summary = `Assigned thread ${threadKey} to ${assignee}`;
+      result = updated as Record<string, unknown>;
+    } else {
+      throw new CrmDomainError(422, 'UNSUPPORTED_ACTION', `Unsupported Ask action kind '${String(action.kind)}'`);
+    }
+
+    const receipt = {
+      action_id: action.id,
+      kind: action.kind,
+      mode,
+      status,
+      summary,
+      executed_by: actor.actorId,
+      executed_at: new Date().toISOString(),
+    };
+    await v22.appendExecutedAskAction(actor, session.id, receipt);
+
+    return c.json({
+      ok: true,
+      action_id: action.id,
+      mode,
+      status,
+      summary,
+      result,
+    });
+  });
+
+  app.get('/v1/capture/suggestions', async (c) => {
+    const actor = c.get('actor');
+    const rawStatus = c.req.query('status') || 'pending';
+    const status =
+      rawStatus === 'accepted' || rawStatus === 'dismissed' || rawStatus === 'all' ? rawStatus : 'pending';
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 40;
+    const out = await mcpRuntime.listCaptureSuggestions(actor, { status, limit });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/capture/scan', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { lookback_days?: number; limit?: number };
+    const out = await mcpRuntime.scanAutoCapture(actor, body);
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/capture/suggestions/accept-batch', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { ids?: string[]; min_confidence?: number };
+    const out = await mcpRuntime.resolveCaptureSuggestion(actor, {
+      action: 'accept_batch',
+      ids: body.ids,
+      min_confidence: body.min_confidence,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/capture/suggestions/:id/accept', async (c) => {
+    const actor = c.get('actor');
+    const out = await mcpRuntime.resolveCaptureSuggestion(actor, {
+      action: 'accept',
+      suggestion_id: c.req.param('id'),
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/capture/suggestions/:id/dismiss', async (c) => {
+    const actor = c.get('actor');
+    const out = await mcpRuntime.resolveCaptureSuggestion(actor, {
+      action: 'dismiss',
+      suggestion_id: c.req.param('id'),
+    });
+    return c.json({ ok: true, ...out });
   });
 
   app.post('/v1/agents/eval', async (c) => {

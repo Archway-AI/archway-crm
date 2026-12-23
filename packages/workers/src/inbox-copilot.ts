@@ -55,6 +55,8 @@ const MAX_BODY = 4000;
 const MIN_BODY = 20;
 /** A shared run of this many words is treated as copied from a note rather than coincidence. */
 const VERBATIM_RUN = 6;
+/** Shorter notes ("Send the quote.") overlap ordinary replies, so they only match a whole sentence. */
+const MIN_NOTE_PHRASE = 5;
 const TONES: ReadonlySet<string> = new Set<InboxCopilotTone>(['concise', 'warm', 'executive', 'objection_handle']);
 
 const DETERMINISTIC_META: CrmAiExecutionMeta = {
@@ -68,7 +70,7 @@ const DETERMINISTIC_META: CrmAiExecutionMeta = {
 // ---------------------------------------------------------------------------
 
 const INTERNAL_LABEL_RE =
-  /[[(]\s*(?:internal|private|team)\b[^\])\n]{0,60}[\])]|\b(?:internal|private|team)[ -](?:only|notes?)\s*:/i;
+  /[[(]\s*(?:internal|(?:internal|private|team)[ -]+(?:only|notes?)\b[^\])\n]{0,60})\s*[\])]|\b(?:internal|private|team)[ -](?:only|notes?)\s*:/i;
 
 const normalizeWords = (value: string) =>
   value
@@ -87,7 +89,8 @@ const splitSentences = (value: string) => value.split(/(?<=[.!?])\s+/);
  */
 export function stripLeakedInternalNoteMarkers(bodyText: string, internalNotes: InternalNotes): string {
   const handles = new Set(internalNotes.flatMap((note) => extractMentionedHandles(note.body_text)));
-  const noteSentences: string[] = [];
+  const notePhrases: string[] = [];
+  const shortNotes = new Set<string>();
   const noteRuns = new Set<string>();
   for (const note of internalNotes) {
     const noteWords = normalizeWords(note.body_text);
@@ -96,7 +99,9 @@ export function stripLeakedInternalNoteMarkers(bodyText: string, internalNotes: 
     }
     for (const sentence of note.body_text.split(/\n+/).flatMap(splitSentences)) {
       const sentenceWords = normalizeWords(sentence);
-      if (sentenceWords.length >= 3) noteSentences.push(` ${sentenceWords.join(' ')} `);
+      const phrase = ` ${sentenceWords.join(' ')} `;
+      if (sentenceWords.length >= MIN_NOTE_PHRASE) notePhrases.push(phrase);
+      else if (sentenceWords.length >= 3) shortNotes.add(phrase);
     }
   }
 
@@ -104,7 +109,7 @@ export function stripLeakedInternalNoteMarkers(bodyText: string, internalNotes: 
     if (extractMentionedHandles(sentence).some((handle) => handles.has(handle))) return true;
     const sentenceWords = normalizeWords(sentence);
     const phrase = ` ${sentenceWords.join(' ')} `;
-    if (noteSentences.some((note) => phrase.includes(note))) return true;
+    if (shortNotes.has(phrase) || notePhrases.some((note) => phrase.includes(note))) return true;
     return sentenceWords.some((_, i) => noteRuns.has(sentenceWords.slice(i, i + VERBATIM_RUN).join(' ')));
   };
 

@@ -844,11 +844,110 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'crm_get_worker_status',
-    description: 'Inspect the latest durable worker heartbeat (last tick timestamp, shadow mode, cadences sent, mailboxes polled, webhooks delivered, rotting deals escalated) and registered workflow specs.',
+    description: 'Inspect the latest durable worker heartbeat (last tick timestamp, shadow mode, cadences sent, mailboxes polled, webhooks delivered, rotting deals escalated, snoozed threads reopened, auto-capture suggestions discovered) and registered workflow specs.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: {
       type: 'object',
       properties: {},
+    },
+  },
+  {
+    name: 'crm_ask_revenue_agent',
+    description: 'Ask a grounded natural-language question across live CRM deals, contacts, companies, quotes, inbox threads, tasks, cadences, and forecast. Returns verified citations with canonical record links and structured proposed actions.',
+    annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        question: { type: 'string' },
+        route_context: { type: 'string' },
+        record_object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+      },
+      required: ['question'],
+    },
+  },
+  {
+    name: 'crm_list_capture_suggestions',
+    description: 'List zero-entry auto-captured contact and company suggestions discovered from synced emails, calendar events, bookings, and call transcripts.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        status: { type: 'string', enum: ['pending', 'accepted', 'dismissed', 'all'] },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: 'crm_scan_auto_capture',
+    description: 'Scan recent synced email, calendar, booking, and transcript activity to discover uncaptured external contacts and companies without polluting existing records.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lookback_days: { type: 'integer', minimum: 1, maximum: 365 },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+    },
+  },
+  {
+    name: 'crm_resolve_capture_suggestion',
+    description: 'Accept (creating or enriching the linked company and contact atomically) or dismiss a pending auto-capture suggestion, or batch-accept high-confidence suggestions.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['accept', 'dismiss', 'accept_batch'] },
+        suggestion_id: { type: 'string' },
+        ids: { type: 'array', items: { type: 'string' } },
+        min_confidence: { type: 'number', minimum: 0, maximum: 1 },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_update_inbox_thread_state',
+    description: 'Assign, snooze, close, reopen, tag, or reprioritize a shared CRM inbox thread.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_key: { type: 'string' },
+        status: { type: 'string', enum: ['open', 'snoozed', 'closed'] },
+        assignee_actor_id: { type: ['string', 'null'] },
+        priority: { type: 'string', enum: ['normal', 'high', 'urgent'] },
+        snoozed_until: { type: ['string', 'null'] },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['thread_key'],
+    },
+  },
+  {
+    name: 'crm_add_inbox_thread_note',
+    description: 'Add a private internal team note with optional @mentions to a shared CRM inbox thread (never sent to external buyers).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_key: { type: 'string' },
+        body_text: { type: 'string' },
+        author_name: { type: 'string' },
+      },
+      required: ['thread_key', 'body_text'],
+    },
+  },
+  {
+    name: 'crm_draft_inbox_copilot_reply',
+    description: 'Generate a grounded buyer reply draft for a shared inbox thread using thread messages, private team notes (never leaked verbatim), and linked CRM deal context.',
+    annotations: { readOnlyHint: true, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        thread_key: { type: 'string' },
+        tone: { type: 'string', enum: ['concise', 'warm', 'executive', 'objection_handle'] },
+        instruction: { type: 'string' },
+      },
+      required: ['thread_key'],
     },
   },
 
@@ -1154,6 +1253,37 @@ export interface CrmMcpRuntime {
     input: { cadence_run_id: string; action: 'pause' | 'resume' | 'cancel'; reason?: string },
   ) => Promise<unknown>;
   getWorkerStatus?: (ctx: ActorContext) => Promise<unknown>;
+  askRevenueAgent?: (
+    ctx: ActorContext,
+    input: { question: string; route_context?: string; record_object_slug?: string; record_id?: string },
+  ) => Promise<unknown>;
+  listCaptureSuggestions?: (
+    ctx: ActorContext,
+    opts?: { status?: 'pending' | 'accepted' | 'dismissed' | 'all'; limit?: number },
+  ) => Promise<unknown>;
+  scanAutoCapture?: (
+    ctx: ActorContext,
+    opts?: { lookback_days?: number; limit?: number },
+  ) => Promise<unknown>;
+  resolveCaptureSuggestion?: (
+    ctx: ActorContext,
+    input: { action: 'accept' | 'dismiss' | 'accept_batch'; suggestion_id?: string; ids?: string[]; min_confidence?: number },
+  ) => Promise<unknown>;
+  updateInboxThreadState?: (
+    ctx: ActorContext,
+    threadKey: string,
+    input: { status?: 'open' | 'snoozed' | 'closed'; assignee_actor_id?: string | null; priority?: 'normal' | 'high' | 'urgent'; snoozed_until?: string | null; tags?: string[] },
+  ) => Promise<unknown>;
+  addInboxThreadNote?: (
+    ctx: ActorContext,
+    threadKey: string,
+    input: { body_text: string; author_name?: string },
+  ) => Promise<unknown>;
+  draftInboxCopilotReply?: (
+    ctx: ActorContext,
+    threadKey: string,
+    input: { tone?: 'concise' | 'warm' | 'executive' | 'objection_handle'; instruction?: string },
+  ) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -1216,7 +1346,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '2.1.0' },
+        serverInfo: { name: 'archway-crm', version: '2.2.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -2089,6 +2219,112 @@ async function dispatchTool(
       throw new CrmDomainError(501, 'WORKERS_NOT_CONFIGURED', 'Durable worker status is not enabled on this server');
     }
     return runtime.getWorkerStatus(ctx);
+  }
+
+  if (name === 'crm_ask_revenue_agent') {
+    if (!runtime.askRevenueAgent) {
+      throw new CrmDomainError(501, 'ASK_AGENT_NOT_CONFIGURED', 'Grounded Ask & Act Revenue Agent is not enabled on this server');
+    }
+    const question = String(args.question ?? '').trim();
+    if (!question) throw new CrmDomainError(422, 'INVALID_REQUEST', 'question is required');
+    return runtime.askRevenueAgent(ctx, {
+      question,
+      route_context: typeof args.route_context === 'string' ? args.route_context : undefined,
+      record_object_slug: typeof args.record_object_slug === 'string' ? args.record_object_slug : undefined,
+      record_id: typeof args.record_id === 'string' ? args.record_id : undefined,
+    });
+  }
+
+  if (name === 'crm_list_capture_suggestions') {
+    if (!runtime.listCaptureSuggestions) {
+      throw new CrmDomainError(501, 'CAPTURE_NOT_CONFIGURED', 'Auto-capture suggestions are not enabled on this server');
+    }
+    const status = typeof args.status === 'string' ? (args.status as 'pending' | 'accepted' | 'dismissed' | 'all') : 'pending';
+    return runtime.listCaptureSuggestions(ctx, {
+      status,
+      limit: typeof args.limit === 'number' ? args.limit : undefined,
+    });
+  }
+
+  if (name === 'crm_scan_auto_capture') {
+    if (!runtime.scanAutoCapture) {
+      throw new CrmDomainError(501, 'CAPTURE_NOT_CONFIGURED', 'Auto-capture scanning is not enabled on this server');
+    }
+    return runtime.scanAutoCapture(ctx, {
+      lookback_days: typeof args.lookback_days === 'number' ? args.lookback_days : undefined,
+      limit: typeof args.limit === 'number' ? args.limit : undefined,
+    });
+  }
+
+  if (name === 'crm_resolve_capture_suggestion') {
+    if (!runtime.resolveCaptureSuggestion) {
+      throw new CrmDomainError(501, 'CAPTURE_NOT_CONFIGURED', 'Auto-capture resolution is not enabled on this server');
+    }
+    const action = String(args.action ?? '');
+    if (action !== 'accept' && action !== 'dismiss' && action !== 'accept_batch') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'accept', 'dismiss', or 'accept_batch'");
+    }
+    return runtime.resolveCaptureSuggestion(ctx, {
+      action,
+      suggestion_id: typeof args.suggestion_id === 'string' ? args.suggestion_id : undefined,
+      ids: Array.isArray(args.ids) ? args.ids.map(String) : undefined,
+      min_confidence: typeof args.min_confidence === 'number' ? args.min_confidence : undefined,
+    });
+  }
+
+  if (name === 'crm_update_inbox_thread_state') {
+    if (!runtime.updateInboxThreadState) {
+      throw new CrmDomainError(501, 'INBOX_COLLAB_NOT_CONFIGURED', 'Shared inbox thread collaboration is not enabled on this server');
+    }
+    const threadKey = String(args.thread_key ?? '').trim();
+    if (!threadKey) throw new CrmDomainError(422, 'INVALID_REQUEST', 'thread_key is required');
+    return runtime.updateInboxThreadState(ctx, threadKey, {
+      status: typeof args.status === 'string' ? (args.status as 'open' | 'snoozed' | 'closed') : undefined,
+      assignee_actor_id:
+        args.assignee_actor_id === null
+          ? null
+          : typeof args.assignee_actor_id === 'string'
+            ? args.assignee_actor_id
+            : undefined,
+      priority: typeof args.priority === 'string' ? (args.priority as 'normal' | 'high' | 'urgent') : undefined,
+      snoozed_until:
+        args.snoozed_until === null
+          ? null
+          : typeof args.snoozed_until === 'string'
+            ? args.snoozed_until
+            : undefined,
+      tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+    });
+  }
+
+  if (name === 'crm_add_inbox_thread_note') {
+    if (!runtime.addInboxThreadNote) {
+      throw new CrmDomainError(501, 'INBOX_COLLAB_NOT_CONFIGURED', 'Shared inbox notes are not enabled on this server');
+    }
+    const threadKey = String(args.thread_key ?? '').trim();
+    const bodyText = String(args.body_text ?? '').trim();
+    if (!threadKey || !bodyText) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'thread_key and body_text are required');
+    }
+    return runtime.addInboxThreadNote(ctx, threadKey, {
+      body_text: bodyText,
+      author_name: typeof args.author_name === 'string' ? args.author_name : undefined,
+    });
+  }
+
+  if (name === 'crm_draft_inbox_copilot_reply') {
+    if (!runtime.draftInboxCopilotReply) {
+      throw new CrmDomainError(501, 'INBOX_COPILOT_NOT_CONFIGURED', 'Inbox Copilot drafting is not enabled on this server');
+    }
+    const threadKey = String(args.thread_key ?? '').trim();
+    if (!threadKey) throw new CrmDomainError(422, 'INVALID_REQUEST', 'thread_key is required');
+    return runtime.draftInboxCopilotReply(ctx, threadKey, {
+      tone:
+        typeof args.tone === 'string'
+          ? (args.tone as 'concise' | 'warm' | 'executive' | 'objection_handle')
+          : undefined,
+      instruction: typeof args.instruction === 'string' ? args.instruction : undefined,
+    });
   }
 
   if (name === 'crm_issue_quote') {

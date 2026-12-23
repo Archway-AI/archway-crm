@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.2.0] - 2026-12-23
+
+### Agent-Native Daily Driver Release: Grounded Ask & Act Revenue Agent, Zero-Entry Auto-Capture, Collaborative Inbox 2.0 with AI Copilot, SQL 0016 (66 FORCE RLS tables), and 64-Tool MCP
+
+- **Grounded Ask & Act Revenue Agent (`packages/workers/src/revenue-agent-ask.ts`, `RevenueAgentDrawer.tsx`, `CrmAppFrame.tsx`, `apps/api/src/app.ts`).** Upgraded the AppFrame Revenue Agent drawer (`⌘J` shortcut plus contextual Ask buttons in `/today`, `/pipeline`, and `/records/[slug]/[id]`) to run `POST /v1/agent/ask`, `POST /v1/agent/ask/execute`, and `GET /v1/agent/ask/history` across RBAC-scoped live CRM data with anti-hallucination citation verification, canonical record links, and governed proposed actions (direct execution or queueing into `/today` Autopilot approvals).
+- **Zero-Entry Contact & Company Auto-Capture (`packages/workers/src/auto-capture.ts`, `AutoCaptureQueueCard.tsx`, `TodayWorkspace.tsx`, `DirectoryView.tsx`).** Scans synced email, call, meeting, and booking activity to discover uncaptured external participants and domains while excluding internal domains and automated senders, scoring confidence (`0.70` to `0.96`), deduplicating against existing records, and letting operators accept singly or in high-confidence batches (`POST /v1/capture/suggestions/:id/accept`, `accept-batch`, `dismiss`) without resurrecting dismissed rows.
+- **Collaborative Inbox 2.0 & 1-Click AI Copilot (`packages/workers/src/inbox-copilot.ts`, `InboxWorkspace.tsx`, `apps/api/src/app.ts`).** Added shared thread triage (`Open`, `Snoozed`, `Closed`, assignee routing, priority, and automatic durable-worker snooze wake-up), private internal team notes with `@mention` SSE notifications (`GET/POST /v1/inbox/threads/:threadKey/notes`), and one-click AI Copilot reply drafting (`POST /v1/inbox/threads/:threadKey/copilot-draft`) across four tones with strict internal-note non-leakage sanitization.
+- **SQL Migration `0016_v22_ask_capture_inbox_collab.sql` (66 `FORCE RLS` tables), 64-Tool MCP & SDK v2.2.0.** Added `crm_agent_ask_sessions`, `crm_capture_suggestions`, `crm_inbox_thread_states`, and `crm_inbox_thread_notes` under fail-closed `FORCE ROW LEVEL SECURITY` with `crm_app` grants, expanded `crm_worker_heartbeats` with `snoozed_reopened` and `captures_found`, exposed seven new MCP tools (64 total), 103 OpenAPI paths, matching `@archwayai/crm-sdk` v2.2.0 methods, and the Wave 13 live Postgres 18 E2E suite.
+
 ## [2.1.0] - 2026-12-23
 
 ### Real-Time Operations & Sequence Control Release: Cadence Pause/Resume/Cancel, Template-Backed Enrollment, Live SSE Notifications, Complete RBAC Enforcement, Buyer Deal Room Live Sync, and Multi-Org Worker Heartbeats

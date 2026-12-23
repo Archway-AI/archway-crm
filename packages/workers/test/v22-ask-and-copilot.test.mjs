@@ -312,7 +312,7 @@ describe('v2.2 deterministic Ask', () => {
     assert.match(out.answer_markdown, /1 thread is waiting on a reply/);
     assert.deepEqual(out.citations.map((c) => [c.id, c.href]), [[THREAD, '/inbox']]);
     assert.equal(out.proposed_actions[0].kind, 'assign_thread');
-    assert.deepEqual(out.proposed_actions[0].payload, { thread_key: THREAD, object_slug: 'deal', record_id: ACME_DEAL, assignee_id: 'maya' });
+    assert.deepEqual(out.proposed_actions[0].payload, { thread_key: THREAD, object_slug: 'deal', record_id: ACME_DEAL, assignee_actor_id: 'maya' });
   });
 
   it('pauses only the sequence whose buyer has replied', () => {
@@ -513,6 +513,19 @@ describe('v2.2 internal note sanitizer', () => {
       notes,
     );
     assert.equal(out, 'Thanks for writing. Write to help@priya.test any time.');
+  });
+
+  it('keeps ordinary copy that only resembles a label or a short note', () => {
+    const plans = 'We have two tiers (Team plan) and a (private beta). Which fits best?';
+    assert.equal(stripLeakedInternalNoteMarkers(plans, notes), plans);
+    const promise = 'I will send the quote by Friday.';
+    assert.equal(stripLeakedInternalNoteMarkers(promise, [{ body_text: 'Send the quote.' }]), promise);
+  });
+
+  it('recognizes each label form', () => {
+    for (const label of ['[INTERNAL NOTE]', '[internal]', '(internal only)', '[Team note: Maya]', 'Internal note:']) {
+      assert.equal(stripLeakedInternalNoteMarkers(`Hello there. ${label} secret`, []), 'Hello there.', label);
+    }
   });
 
   it('leaves a clean draft unchanged', () => {

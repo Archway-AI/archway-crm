@@ -20,10 +20,14 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 import { CommandBar } from './CommandBar';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { NotificationBell } from './NotificationBell';
+import {
+  REVENUE_AGENT_ASK_EVENT,
+  RevenueAgentDrawer,
+  type RevenueAgentAskDetail,
+} from './RevenueAgentDrawer';
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
   { href, ...rest },
@@ -78,7 +82,12 @@ export function CrmAppFrame({
   const [createOpen, setCreateOpen] = useState(false);
   const [createSlug, setCreateSlug] = useState<string>('person');
   const [assistantOpen, setAssistantOpen] = useState(false);
-  const [assistantLog, setAssistantLog] = useState<Array<{ q: string; summary: string; href: string }>>([]);
+  const [pendingAskQuestion, setPendingAskQuestion] = useState<string | null>(null);
+  const [askScopeOverride, setAskScopeOverride] = useState<{
+    recordObjectSlug?: string;
+    recordId?: string;
+    recordTitle?: string;
+  } | null>(null);
 
   useEffect(() => {
     const saved = sessionStorage.getItem('archway-crm-mode');
@@ -93,11 +102,37 @@ export function CrmAppFrame({
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdOpen((open) => !open);
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setAssistantOpen((open) => !open);
       }
     };
+    const onAskAgent = (e: Event) => {
+      const detail = (e as CustomEvent<RevenueAgentAskDetail>).detail;
+      if (!detail?.question) return;
+      setAskScopeOverride(
+        detail.recordObjectSlug
+          ? {
+              recordObjectSlug: detail.recordObjectSlug,
+              recordId: detail.recordId,
+              recordTitle: detail.recordTitle,
+            }
+          : null,
+      );
+      setPendingAskQuestion(detail.question);
+      setAssistantOpen(true);
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener(REVENUE_AGENT_ASK_EVENT, onAskAgent);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener(REVENUE_AGENT_ASK_EVENT, onAskAgent);
+    };
   }, []);
+
+  useEffect(() => {
+    setAskScopeOverride(null);
+  }, [pathname]);
 
   const toggleMode = useCallback(() => {
     setMode((cur) => {
@@ -228,6 +263,10 @@ export function CrmAppFrame({
           label: 'Command bar (⌘K)',
           onSelect: () => setCmdOpen(true),
         },
+        {
+          label: 'Ask Revenue Agent (⌘J)',
+          onSelect: () => setAssistantOpen(true),
+        },
         ...(consoleConfigured && signedIn
           ? [{ label: 'Sign out', onSelect: () => signOutRef.current?.requestSubmit() }]
           : consoleConfigured
@@ -238,85 +277,55 @@ export function CrmAppFrame({
     [accountName, consoleConfigured, dataSource, mode, pathname, signedIn, toggleMode],
   );
 
-  const handleAssistantAsk = useCallback(
-    (question: string) => {
-      const q = question.trim();
-      if (!q) return;
-      const targetSlug = /\b(people|person|contact|intro|warm)\b/i.test(q)
-        ? 'person'
-        : /\b(company|companies|account|arr)\b/i.test(q)
-          ? 'company'
-          : 'deal';
-      const parsed = parseNaturalLanguageFilter(targetSlug, q);
-      const chipLabels = parsed.chips.map((c) => c.label).join(' · ') || 'All matching records';
-      const href = `/directory/${targetSlug}?q=${encodeURIComponent(q)}`;
-      setAssistantLog((prev) => [{ q, summary: `${targetSlug}: ${chipLabels}`, href }, ...prev].slice(0, 6));
-      router.push(href);
-    },
-    [router],
-  );
+  const routeRecordScope = useMemo(() => {
+    const match = pathname.match(/^\/records\/([^/]+)\/([^/?#]+)/);
+    if (!match) return null;
+    return {
+      recordObjectSlug: decodeURIComponent(match[1]!),
+      recordId: decodeURIComponent(match[2]!),
+    };
+  }, [pathname]);
+
+  const effectiveScope = askScopeOverride ?? routeRecordScope;
+
+  const handleConsumedPendingQuestion = useCallback(() => {
+    setPendingAskQuestion(null);
+  }, []);
+
+  const handleExecutedAgentAction = useCallback(() => {
+    router.refresh();
+  }, [router]);
 
   const assistant: FrameAssistant = useMemo(
     () => ({
       name: 'Revenue Agent',
-      context: `Viewing ${meta.title}${pendingDecisions > 0 ? ` · ${pendingDecisions} pending` : ''}`,
+      context: `Viewing ${meta.title}${pendingDecisions > 0 ? ` · ${pendingDecisions} pending` : ''} · ⌘J`,
       open: assistantOpen,
       onOpenChange: setAssistantOpen,
-      ask: {
-        placeholder: 'Ask about deals, quotes, or accounts...',
-        onAsk: handleAssistantAsk,
-      },
       content: (
-        <div style={{ display: 'grid', gap: '0.875rem', fontSize: '0.8125rem' }}>
-          <div style={{ display: 'grid', gap: '0.5rem' }}>
-            <span className="crm-dim">Prompt starters</span>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-              {[
-                'open deals > $25k in proposal',
-                'warm intros warmest',
-                'customer companies',
-              ].map((sample) => (
-                <button
-                  key={sample}
-                  type="button"
-                  className="crm-chip"
-                  style={{ cursor: 'pointer' }}
-                  onClick={() => handleAssistantAsk(sample)}
-                >
-                  {sample}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-            Natural language compiles deterministically into a <span className="crm-mono">crm-kernel</span> Filter AST
-            with zero raw SQL. Governed writes route through Action Ledger warrants.
-          </p>
-
-          {assistantLog.length > 0 && (
-            <div style={{ display: 'grid', gap: '0.625rem' }}>
-              {assistantLog.map((item, idx) => (
-                <div key={`${item.q}-${idx}`} className="crm-card crm-card-agent" style={{ padding: '0.75rem', gap: '0.375rem' }}>
-                  <div style={{ fontWeight: 600 }}>{item.q}</div>
-                  <div className="crm-mono crm-muted" style={{ fontSize: '0.75rem' }}>{item.summary}</div>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.125rem' }}>
-                    <NextLink
-                      href={item.href}
-                      style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-info)', textDecoration: 'none' }}
-                    >
-                      Open filtered Directory →
-                    </NextLink>
-                    <span className="crm-dim">Read-only</span>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
+        <RevenueAgentDrawer
+          pathname={pathname}
+          recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
+          recordId={effectiveScope?.recordId ?? null}
+          recordTitle={askScopeOverride?.recordTitle ?? null}
+          pendingQuestion={pendingAskQuestion}
+          onConsumedPendingQuestion={handleConsumedPendingQuestion}
+          onExecutedAction={handleExecutedAgentAction}
+        />
       ),
     }),
-    [assistantLog, assistantOpen, handleAssistantAsk, meta.title, pendingDecisions],
+    [
+      askScopeOverride?.recordTitle,
+      assistantOpen,
+      effectiveScope?.recordId,
+      effectiveScope?.recordObjectSlug,
+      handleConsumedPendingQuestion,
+      handleExecutedAgentAction,
+      meta.title,
+      pathname,
+      pendingAskQuestion,
+      pendingDecisions,
+    ],
   );
 
   return (

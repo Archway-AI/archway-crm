@@ -16,6 +16,8 @@ export interface WorkerHeartbeatRow {
   rotting_escalated: number;
   mailboxes_polled: number;
   cadences_advanced: number;
+  snoozed_reopened?: number;
+  captures_found?: number;
   last_error: string | null;
   updated_at: Date;
 }
@@ -29,6 +31,8 @@ export interface WorkerHeartbeatSummary {
   rottingEscalated: number;
   mailboxesPolled: number;
   cadencesAdvanced: number;
+  snoozedReopened?: number;
+  capturesFound?: number;
   lastError?: string | null;
 }
 
@@ -50,8 +54,8 @@ export class CrmV21WorkerRepository {
       const res = await client.query<WorkerHeartbeatRow>(
         `INSERT INTO public.crm_worker_heartbeats
           (org_id, status, worker_version, shadow_mode, webhooks_retried, webhooks_delivered,
-           rotting_escalated, mailboxes_polled, cadences_advanced, last_error)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+           rotting_escalated, mailboxes_polled, cadences_advanced, snoozed_reopened, captures_found, last_error)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (org_id) DO UPDATE SET
            status = EXCLUDED.status,
            worker_version = EXCLUDED.worker_version,
@@ -62,6 +66,8 @@ export class CrmV21WorkerRepository {
            rotting_escalated = EXCLUDED.rotting_escalated,
            mailboxes_polled = EXCLUDED.mailboxes_polled,
            cadences_advanced = EXCLUDED.cadences_advanced,
+           snoozed_reopened = EXCLUDED.snoozed_reopened,
+           captures_found = EXCLUDED.captures_found,
            last_error = EXCLUDED.last_error,
            updated_at = now()
          RETURNING *`,
@@ -75,6 +81,8 @@ export class CrmV21WorkerRepository {
           summary.rottingEscalated,
           summary.mailboxesPolled,
           summary.cadencesAdvanced,
+          summary.snoozedReopened ?? 0,
+          summary.capturesFound ?? 0,
           summary.lastError?.slice(0, MAX_ERROR) || null,
         ],
       );

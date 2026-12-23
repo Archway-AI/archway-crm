@@ -5,6 +5,7 @@ import {
   CrmPhase2Repository,
   CrmRepository,
   CrmV21WorkerRepository,
+  CrmV22Repository,
   withOrgRead,
   type ActorContext,
 } from '@archwayai/crm-db';
@@ -18,6 +19,7 @@ import {
   type CrmShadowConfig,
 } from '@archwayai/crm-mail';
 import { resolveCrmAiClientFromEnv } from './ai-gateway.js';
+import { scanOrgAutoCaptureSuggestions } from './auto-capture.js';
 import {
   advanceRepCadenceStep,
   runOrgMailboxSyncSweep,
@@ -34,6 +36,8 @@ export interface WorkerTickSummary {
   rottingEscalated: number;
   mailboxesPolled: number;
   cadencesAdvanced: number;
+  snoozedReopened: number;
+  capturesFound: number;
 }
 
 export async function runWorkerTickForOrg(
@@ -89,6 +93,29 @@ export async function runWorkerTickForOrg(
     if (res && res.outcome !== 'noop') cadencesAdvanced += 1;
   }
 
+  const v22 = new CrmV22Repository(deps.pool);
+  const reopenedThreads = await v22.reopenExpiredSnoozedThreads(orgId).catch(() => []);
+  for (const reopened of reopenedThreads) {
+    await deps.onEvent?.(orgId, 'crm_inbox_thread_unsnoozed', {
+      thread_key: reopened.thread_key,
+      object_slug: reopened.object_slug,
+      record_id: reopened.record_id,
+      assignee_actor_id: reopened.assignee_actor_id,
+    }).catch(() => {});
+  }
+
+  const captureScan = await scanOrgAutoCaptureSuggestions(deps.pool, orgId, {
+    lookbackDays: 30,
+    limit: 50,
+  }).catch(() => ({
+    scannedActivities: 0,
+    scannedBookings: 0,
+    scannedSyncEvents: 0,
+    suggestionsCreated: 0,
+    suggestionsUpdated: 0,
+    suggestions: [],
+  }));
+
   return {
     orgId,
     webhooksRetried: wh.attempted,
@@ -96,6 +123,8 @@ export async function runWorkerTickForOrg(
     rottingEscalated: rot.escalatedCount,
     mailboxesPolled: mail.mailboxesPolled,
     cadencesAdvanced,
+    snoozedReopened: reopenedThreads.length,
+    capturesFound: captureScan.suggestionsCreated,
   };
 }
 
@@ -147,7 +176,7 @@ async function main() {
   const phase2 = new CrmPhase2Repository(pool, repo);
   const enterprise = new CrmEnterpriseRepository(pool, { shadow });
   const workerHeartbeats = new CrmV21WorkerRepository(pool);
-  const WORKER_VERSION = '2.1.0';
+  const WORKER_VERSION = '2.2.0';
   const ai = resolveCrmAiClientFromEnv();
   const publicBaseUrl =
     process.env.CRM_PUBLIC_BASE_URL ??
@@ -230,6 +259,8 @@ async function main() {
             rottingEscalated: summary.rottingEscalated,
             mailboxesPolled: summary.mailboxesPolled,
             cadencesAdvanced: summary.cadencesAdvanced,
+            snoozedReopened: summary.snoozedReopened,
+            capturesFound: summary.capturesFound,
           })
           .catch(() => null);
         console.log(JSON.stringify({ tick: summary, at: new Date().toISOString() }));
@@ -245,6 +276,8 @@ async function main() {
             rottingEscalated: 0,
             mailboxesPolled: 0,
             cadencesAdvanced: 0,
+            snoozedReopened: 0,
+            capturesFound: 0,
             lastError: message,
           })
           .catch(() => null);

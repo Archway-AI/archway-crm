@@ -45,6 +45,7 @@ import { DealRoomSellerPanel } from './DealRoomSellerPanel';
 import { EstateSignalsCard } from './EstateSignalsCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
+import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
 
 interface RecordContextData {
   source: 'live' | 'preview';
@@ -644,6 +645,21 @@ export function Record360View({
             </span>
           )}
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              onClick={() =>
+                dispatchRevenueAgentAsk({
+                  question: `Summarize the latest activity and next best step for ${title}.`,
+                  routeContext: `/records/${slug}/${recordId}`,
+                  recordObjectSlug: slug,
+                  recordId,
+                  recordTitle: title,
+                })
+              }
+            >
+              <Sparkles size={13} /> Ask Agent
+            </button>
             <button
               type="button"
               className="crm-btn crm-btn-sm"

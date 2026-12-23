@@ -50,6 +50,7 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportDialog } from './CsvImportDialog';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
@@ -1582,6 +1583,10 @@ export function DirectoryView({
             <X size={13} />
           </button>
         </div>
+      )}
+
+      {(activeSlug === 'person' || activeSlug === 'company') && (
+        <AutoCaptureQueueCard onAccepted={() => void runQuery(filterAst)} />
       )}
 
       {activeSlug === 'lists' ? (

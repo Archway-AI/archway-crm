@@ -70,6 +70,10 @@ DECLARE
     'crm_notifications',
     'crm_sequence_templates',
     'crm_worker_heartbeats',
+    'crm_agent_ask_sessions',
+    'crm_capture_suggestions',
+    'crm_inbox_thread_states',
+    'crm_inbox_thread_notes',
     'crm_audit_events',
     'crm_config_revisions'
   ];

@@ -51,7 +51,7 @@ describe('CrmV21WorkerRepository with a mock pool', () => {
     assert.deepEqual(await new CrmV21WorkerRepository(pool).recordHeartbeat('org_a', summary()), { org_id: 'org_a' });
     assert.match(pool.calls[0].text, /^BEGIN; SELECT set_config\('app\.org_id', 'org_a', true\)$/);
     assert.match(pool.calls[1].text, /ON CONFLICT \(org_id\) DO UPDATE/);
-    assert.deepEqual(pool.calls[1].values, ['org_a', 'ok', '2.1.0', false, 1, 2, 3, 4, 5, null]);
+    assert.deepEqual(pool.calls[1].values, ['org_a', 'ok', '2.1.0', false, 1, 2, 3, 4, 5, 0, 0, null]);
     assert.equal(pool.calls[2].text, 'COMMIT');
   });
 

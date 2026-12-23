@@ -4,7 +4,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
     name: 'Archway CRM',
-    version: '2.1.0',
+    version: '2.2.0',
     license: 'Apache-2.0',
     description:
       'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',
@@ -54,9 +54,12 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     capabilities: {
       mcp_protocol_version: '2025-06-18',
       mcp_transport: 'streamable-http',
-      mcp_tools: 57,
+      mcp_tools: 64,
       mcp_resources: 6,
       mcp_prompts: 4,
+      grounded_ask_and_act: true,
+      zero_entry_auto_capture: true,
+      collaborative_inbox_copilot: true,
       streaming_sse: true,
       signed_webhooks: true,
       idempotency_keys: true,
@@ -96,7 +99,7 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (62 tables), 57-tool MCP, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC, direct public HMAC call transcript webhooks, SSRF-hardened live domain enrichment, reusable multi-step sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 rep connectors, CPQ, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (66 tables), 64-tool MCP, grounded Ask & Act Revenue Agent, zero-entry contact and company auto-capture, Collaborative Inbox 2.0 with AI Copilot and private team notes, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC, direct public HMAC call transcript webhooks, SSRF-hardened live domain enrichment, reusable multi-step sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 rep connectors, CPQ, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,
