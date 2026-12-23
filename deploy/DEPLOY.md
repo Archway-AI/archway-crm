@@ -36,7 +36,7 @@ Archway CRM runs equally well as a **standalone open-source self-hosted stack** 
 ## Option 2: Multi-Tenant Cloud (Vercel + Neon + DigitalOcean App Platform)
 
 ### 1. Database — Neon Postgres 18 (`FORCE ROW LEVEL SECURITY`)
-Create a Neon Postgres 18 project and run the fail-closed migration & role bootstrap using your admin connection string (all 4 migrations `sql/0001_init.sql`..`sql/0004_phase4_scale_snapshots.sql` + `sql/setup-app-role.sql` creating least-privilege `crm_app` with `NOSUPERUSER NOBYPASSRLS`):
+Create a Neon Postgres 18 project and run the fail-closed migration & role bootstrap using your admin connection string (all 5 migrations `sql/0001_init.sql`..`sql/0005_agent_proposals_and_search.sql` — 34 tenant-isolated tables + `pg_trgm` / `tsvector` GIN indexes + `sql/setup-app-role.sql` creating least-privilege `crm_app` with `NOSUPERUSER NOBYPASSRLS`):
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
@@ -54,7 +54,7 @@ Deploy [`deploy/do-app.yaml`](./do-app.yaml) (includes `crm-api` with Rust/WASM 
 doctl apps create --spec deploy/do-app.yaml
 ```
 
-Set the encrypted secrets in DigitalOcean App Platform (`DATABASE_URL`, `ADMIN_DATABASE_URL`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `RESEND_API_KEY`, `ARCHWAY_ACTION_LEDGER_API_KEY`) and attach custom domains:
+Set the encrypted secrets in DigitalOcean App Platform (`DATABASE_URL`, `ADMIN_DATABASE_URL`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `RESEND_API_KEY`, `ARCHWAY_ACTION_LEDGER_API_KEY`) and attach custom domains:
 - `api.crm.archwayai.com` → `crm-api`
 - `portals.crm.archwayai.com` → `crm-portals` (or deploy `apps/portals` to Cloudflare Workers via `apps/portals/wrangler.jsonc`)
 

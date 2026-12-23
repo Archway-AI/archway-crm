@@ -6,18 +6,31 @@
     "crm_get_record",
     "crm_get_record_history",
     "crm_score_dedupe",
-    "crm_composite"
+    "crm_get_today_briefing",
+    "crm_get_pipeline_board",
+    "crm_get_360_context",
+    "crm_compile_nl_filter",
+    "crm_get_meeting_brief",
+    "crm_hybrid_search",
+    "crm_simulate_action",
+    "crm_composite",
+    "crm_create_task",
+    "crm_log_activity",
+    "crm_create_link",
+    "crm_create_quote",
+    "crm_mint_portal_link",
+    "crm_classify_reply_intent"
   ],
   "approval_gates": {
     "crm_issue_quote": {
       "require_action_ledger_warrant": true,
       "risk": "high"
     },
-    "crm_move_deal_closed_won": {
+    "crm_advance_deal_stage": {
       "require_action_ledger_warrant": true,
       "risk": "high"
     },
-    "crm_merge_records": {
+    "crm_propose_merge": {
       "require_action_ledger_warrant": true,
       "risk": "high"
     },

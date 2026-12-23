@@ -2,6 +2,14 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.3.1] - 2026-12-23
+
+### Live Production QA Polish, Agent-Pack Sync & Version Alignment
+- **Clean Unauthenticated Console SSO Sign-In View (`apps/app/src/app/layout.tsx`)**: Replaced the wrapped app-shell sign-in gate (which previously showed `"Organization unavailable"` and unauthenticated top-bar controls) with a dedicated full-viewport Warm Stone & Ink sign-in screen displaying `Archway CRM`, OAuth 2.1 PKCE CTA, and Postgres 18 `FORCE RLS` footer.
+- **Console App Manifest Deep Links (`console-app.manifest.json`)**: Aligned `deepLinks` to canonical singular Directory routes (`/directory/deal`, `/directory/company`, `/directory/person`, `/directory/lists`).
+- **Agent-Pack & Docs Sync (`agent-pack/`, `README.md`, `deploy/DEPLOY.md`)**: Updated `agent-pack/permissions.json`, `agent-pack/AGENTS.md`, and `agent-pack/archway.manifest.json` (with recomputed SHA-256 digests) to cover all **21** `v0.3.x` MCP tools and the exact 3 Action-Ledger-gated tools (`crm_issue_quote`, `crm_advance_deal_stage`, `crm_propose_merge`); synced `README.md` and `deploy/DEPLOY.md` to all 34 tenant-isolated tables across `0001..0005` and live production URLs.
+- **Unified Runtime Version Alignment**: Aligned `apps/api` (`/healthz`), `apps/app` (`/api/health`), `apps/portals` (`/api/health`), and `packages/mcp` (`initialize` `serverInfo.version`) to `0.3.1`.
+
 ## [0.3.0] - 2026-12-23
 
 ### Autonomous Reply-Intent Agent, Hybrid Search (RRF) & Zero-Write Simulation Sandbox

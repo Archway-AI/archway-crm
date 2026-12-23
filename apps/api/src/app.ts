@@ -189,7 +189,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
   });
 
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.3.0' }));
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.3.1' }));
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
   app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));

@@ -58,48 +58,99 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       className={`${instrumentSans.variable} ${geistMono.variable}`}
     >
       <body>
-        <CrmAppFrame
-          pendingDecisions={shell.pendingDecisionsCount}
-          customObjects={shell.customObjects}
-          dataSource={shell.source}
-          consoleConfigured={consoleConfigured}
-          consoleState={consoleState}
-          signedIn={signedIn}
-          accountName={accountName}
-        >
-          {requiresSignIn ? (
+        {requiresSignIn ? (
+          <main
+            style={{
+              minHeight: '100dvh',
+              display: 'grid',
+              placeItems: 'center',
+              padding: '2rem 1.25rem',
+              backgroundColor: 'var(--ds-ground)',
+              color: 'var(--ds-foreground)',
+            }}
+          >
             <section
               className="crm-card"
               style={{
-                maxWidth: '28rem',
-                margin: '4rem auto',
-                padding: '1.75rem',
+                width: '100%',
+                maxWidth: '26.5rem',
+                padding: '2rem',
                 display: 'grid',
-                gap: '0.875rem',
+                gap: '1.125rem',
               }}
             >
-              <div style={{ display: 'grid', gap: '0.25rem' }}>
-                <span className="crm-dim">Archway Estate</span>
-                <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600 }}>Sign in to Archway CRM</h1>
-              </div>
-              <p className="crm-muted" style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.5 }}>
-                Authenticate with your Archway Console workspace to access your organization&apos;s accounts,
-                pipeline, quotes, and governed agent actions.
-              </p>
-              <div style={{ paddingTop: '0.25rem' }}>
-                <a
-                  href="/api/auth/sign-in?returnTo=/today"
-                  className="crm-btn crm-btn-primary"
-                  style={{ display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: '2rem',
+                    height: '2rem',
+                    borderRadius: '8px',
+                    backgroundColor: 'var(--ds-brand)',
+                    color: 'var(--ds-on-brand)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    fontWeight: 700,
+                    fontSize: '0.9375rem',
+                    letterSpacing: '-0.02em',
+                  }}
                 >
-                  Sign in with Archway Console
-                </a>
+                  A
+                </span>
+                <div style={{ display: 'grid', lineHeight: 1.2 }}>
+                  <span style={{ fontWeight: 600, fontSize: '0.9375rem' }}>Archway CRM</span>
+                  <span className="crm-dim">Archway Estate Workspace</span>
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gap: '0.375rem' }}>
+                <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
+                  Sign in to continue
+                </h1>
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.55 }}>
+                  Authenticate with Archway Console to access your organization&apos;s pipeline, accounts,
+                  quotes, and Action Ledger governed agents.
+                </p>
+              </div>
+
+              <a
+                href="/api/auth/sign-in?returnTo=/today"
+                className="crm-btn crm-btn-primary"
+                style={{ width: '100%', textDecoration: 'none', minHeight: '2.5rem' }}
+              >
+                Sign in with Archway Console
+              </a>
+
+              <div
+                className="crm-dim crm-mono"
+                style={{
+                  paddingTop: '0.75rem',
+                  borderTop: '1px solid var(--ds-line)',
+                  fontSize: '0.6875rem',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                }}
+              >
+                <span>OAuth 2.1 PKCE</span>
+                <span>Postgres 18 FORCE RLS</span>
               </div>
             </section>
-          ) : (
-            children
-          )}
-        </CrmAppFrame>
+          </main>
+        ) : (
+          <CrmAppFrame
+            pendingDecisions={shell.pendingDecisionsCount}
+            customObjects={shell.customObjects}
+            dataSource={shell.source}
+            consoleConfigured={consoleConfigured}
+            consoleState={consoleState}
+            signedIn={signedIn}
+            accountName={accountName}
+          >
+            {children}
+          </CrmAppFrame>
+        )}
       </body>
     </html>
   );

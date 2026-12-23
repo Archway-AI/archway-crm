@@ -33,8 +33,9 @@
   "deepLinks": {
     "today": "/today",
     "pipeline": "/pipeline",
-    "companies": "/directory/companies",
-    "people": "/directory/people",
+    "deals": "/directory/deal",
+    "companies": "/directory/company",
+    "people": "/directory/person",
     "lists": "/directory/lists"
   },
   "pairedApps": [
