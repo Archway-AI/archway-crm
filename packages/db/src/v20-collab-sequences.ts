@@ -1,0 +1,446 @@
+import type { Pool, PoolClient } from 'pg';
+import { withOrgRead, withOrgTx } from './pool.js';
+import { CrmDomainError, type ActorContext } from './repository.js';
+
+export type NotificationKind =
+  | 'deal_room_question'
+  | 'quote_signed'
+  | 'buyer_reply'
+  | 'mention'
+  | 'booking_created'
+  | 'transcript_review'
+  | 'autopilot_queued';
+export type SequenceTemplateStatus = 'active' | 'paused' | 'archived';
+
+export interface NotificationRow {
+  id: string;
+  org_id: string;
+  recipient_actor_id: string;
+  kind: NotificationKind;
+  title: string;
+  body: string | null;
+  object_slug: string | null;
+  record_id: string | null;
+  href: string | null;
+  actor_id: string | null;
+  read_at: Date | null;
+  created_at: Date;
+}
+
+export interface CreateNotificationInput {
+  recipient_actor_id: string;
+  kind: NotificationKind;
+  title: string;
+  body?: string | null;
+  object_slug?: string | null;
+  record_id?: string | null;
+  /** An app path (`/records/...`) or an http(s) URL. */
+  href?: string | null;
+  /** Who caused the alert. Defaults to the calling actor. */
+  actor_id?: string | null;
+}
+
+export interface SequenceStep {
+  step_number: number;
+  delay_days: number;
+  subject: string;
+  body_template: string;
+}
+
+export interface SequenceMetrics {
+  enrolled: number;
+  active: number;
+  replied: number;
+  completed: number;
+  opted_out: number;
+  reply_rate_bps: number;
+}
+
+export interface SequenceTemplateRow {
+  id: string;
+  org_id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  status: SequenceTemplateStatus;
+  steps_json: SequenceStep[];
+  stop_on_reply: boolean;
+  stop_on_deal_close: boolean;
+  created_by: string;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export type SequenceTemplateWithMetrics = SequenceTemplateRow & { metrics: SequenceMetrics };
+
+/** On update, omitted optional fields keep their stored value. */
+export interface UpsertSequenceTemplateInput {
+  slug: string;
+  name: string;
+  steps: unknown;
+  description?: string | null;
+  status?: SequenceTemplateStatus;
+  stop_on_reply?: boolean;
+  stop_on_deal_close?: boolean;
+}
+
+const NOTIFICATION_KINDS: readonly NotificationKind[] = [
+  'deal_room_question',
+  'quote_signed',
+  'buyer_reply',
+  'mention',
+  'booking_created',
+  'transcript_review',
+  'autopilot_queued',
+];
+const TEMPLATE_STATUSES: readonly SequenceTemplateStatus[] = ['active', 'paused', 'archived'];
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TEMPLATE_SLUG_RE = /^[a-z][a-z0-9_-]{1,62}$/;
+const HREF_RE = /^(\/|https?:\/\/)/i;
+// The lookbehind rejects email addresses. The lookahead rejects handles over 64 characters
+// instead of cutting them down to a different, valid handle.
+const MENTION_RE = /(?<![\p{L}\p{N}_%+@-])@([a-zA-Z][a-zA-Z0-9._-]{1,63})(?![a-zA-Z0-9._-])/gu;
+
+const MAX_ACTOR_ID = 256;
+const MAX_TITLE = 200;
+const MAX_BODY = 2000;
+const MAX_HREF = 2048;
+const MAX_STEPS = 10;
+const MAX_DELAY_DAYS = 90;
+const MAX_SUBJECT = 200;
+const MAX_STEP_BODY = 8000;
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 100;
+
+function invalidNotification(message: string): CrmDomainError {
+  return new CrmDomainError(422, 'INVALID_NOTIFICATION', message);
+}
+
+function invalidSteps(message: string): CrmDomainError {
+  return new CrmDomainError(422, 'INVALID_SEQUENCE_STEPS', message);
+}
+
+function invalidTemplate(message: string): CrmDomainError {
+  return new CrmDomainError(422, 'INVALID_SEQUENCE_TEMPLATE', message);
+}
+
+function trimmed(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/** Display text is shortened rather than refused, so a long subject line never loses an alert. */
+function cap(value: unknown, max: number): string | null {
+  const text = trimmed(value);
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text || null;
+}
+
+/** Finds unique, lowercased `@handle` mentions, in order. Email addresses never match. */
+export function extractMentionedHandles(text: string): string[] {
+  const handles = new Set<string>();
+  for (const match of text.matchAll(MENTION_RE)) {
+    // "Ask @maya." ends a sentence; the dot is not part of the handle.
+    const handle = match[1]!.replace(/[._-]+$/, '').toLowerCase();
+    if (handle.length >= 2) handles.add(handle);
+  }
+  return [...handles];
+}
+
+/** Validates 1 to 10 steps and numbers them 1..N in list order. */
+export function normalizeSequenceSteps(rawSteps: unknown): SequenceStep[] {
+  if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > MAX_STEPS) {
+    throw invalidSteps(`A sequence needs between 1 and ${MAX_STEPS} steps`);
+  }
+  return rawSteps.map((raw: unknown, idx) => {
+    const step = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const label = `Step ${idx + 1}`;
+    const delay = step.delay_days;
+    if (typeof delay !== 'number' || !Number.isInteger(delay) || delay < 0 || delay > MAX_DELAY_DAYS) {
+      throw invalidSteps(`${label}: delay_days must be a whole number from 0 to ${MAX_DELAY_DAYS}`);
+    }
+    const subject = trimmed(step.subject);
+    if (!subject || subject.length > MAX_SUBJECT) {
+      throw invalidSteps(`${label}: subject is required and must be at most ${MAX_SUBJECT} characters`);
+    }
+    const body = trimmed(step.body_template);
+    if (!body || body.length > MAX_STEP_BODY) {
+      throw invalidSteps(`${label}: body_template is required and must be at most ${MAX_STEP_BODY} characters`);
+    }
+    return { step_number: idx + 1, delay_days: delay, subject, body_template: body };
+  });
+}
+
+function emptyMetrics(): SequenceMetrics {
+  return { enrolled: 0, active: 0, replied: 0, completed: 0, opted_out: 0, reply_rate_bps: 0 };
+}
+
+const METRIC_BY_STATUS = new Map<string, 'active' | 'replied' | 'completed' | 'opted_out'>([
+  ['active', 'active'],
+  ['stopped_reply', 'replied'],
+  ['completed', 'completed'],
+  ['stopped_consent', 'opted_out'],
+]);
+
+/**
+ * Aggregates crm_cadence_runs by cadence. Paused, cancelled, and deal-closed runs count as enrolled only.
+ * `count` lets a caller pass rows that SQL has already grouped.
+ */
+export function computeSequenceMetrics(
+  runs: Array<{ cadence_name: string; status: string; count?: number }>,
+): Record<string, SequenceMetrics> {
+  const byName = new Map<string, SequenceMetrics>();
+  for (const { cadence_name, status, count = 1 } of runs) {
+    const metrics = byName.get(cadence_name) ?? emptyMetrics();
+    byName.set(cadence_name, metrics);
+    metrics.enrolled += count;
+    const bucket = METRIC_BY_STATUS.get(status);
+    if (bucket) metrics[bucket] += count;
+  }
+  for (const metrics of byName.values()) {
+    metrics.reply_rate_bps = Math.round((metrics.replied * 10_000) / metrics.enrolled);
+  }
+  return Object.fromEntries(byName);
+}
+
+function assertCanEditTemplates(ctx: ActorContext): void {
+  if (ctx.role === 'read_only') {
+    throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot edit sequence templates');
+  }
+}
+
+function assertCanActFor(ctx: ActorContext, recipient: string): void {
+  if (recipient !== ctx.actorId && ctx.role !== 'admin') {
+    throw new CrmDomainError(403, 'FORBIDDEN', "Only admins can access another member's notifications");
+  }
+}
+
+/**
+ * Mentions store the lowercased handle while actor ids may be mixed case, so both forms match.
+ * Null means the whole org.
+ */
+function recipientKeys(recipient: string): string[] | null {
+  return recipient === '*' ? null : [recipient, recipient.toLowerCase()];
+}
+
+async function insertNotifications(
+  client: PoolClient,
+  ctx: ActorContext,
+  recipients: string[],
+  input: Omit<CreateNotificationInput, 'recipient_actor_id'>,
+): Promise<NotificationRow[]> {
+  if (!NOTIFICATION_KINDS.includes(input.kind)) {
+    throw invalidNotification(`kind must be one of ${NOTIFICATION_KINDS.join(', ')}`);
+  }
+  const title = cap(input.title, MAX_TITLE);
+  if (!title) throw invalidNotification('title is required');
+  if (input.record_id && !UUID_RE.test(input.record_id)) throw invalidNotification('record_id must be a UUID');
+  const href = trimmed(input.href) || null;
+  if (href && (!HREF_RE.test(href) || href.length > MAX_HREF)) {
+    throw invalidNotification('href must be an app path or an http(s) URL');
+  }
+  const res = await client.query<NotificationRow>(
+    `INSERT INTO public.crm_notifications
+      (org_id, recipient_actor_id, kind, title, body, object_slug, record_id, href, actor_id)
+     SELECT $1, recipient, $3, $4, $5, $6, $7::uuid, $8, $9
+     FROM unnest($2::text[]) WITH ORDINALITY AS r(recipient, position)
+     ORDER BY position
+     RETURNING *`,
+    [
+      ctx.orgId,
+      recipients,
+      input.kind,
+      title,
+      cap(input.body, MAX_BODY),
+      cap(input.object_slug, 64),
+      input.record_id || null,
+      href,
+      input.actor_id ?? ctx.actorId,
+    ],
+  );
+  return res.rows;
+}
+
+export class CrmV20Repository {
+  constructor(private readonly pool: Pool) {}
+
+  async createNotification(ctx: ActorContext, input: CreateNotificationInput): Promise<NotificationRow> {
+    const recipient = trimmed(input.recipient_actor_id);
+    if (!recipient || recipient.length > MAX_ACTOR_ID) {
+      throw invalidNotification(`recipient_actor_id is required and must be at most ${MAX_ACTOR_ID} characters`);
+    }
+    const rows = await withOrgTx(this.pool, ctx.orgId, (client) =>
+      insertNotifications(client, ctx, [recipient], input),
+    );
+    return rows[0]!;
+  }
+
+  /** Unread first, then newest first. `unread_count` covers the whole scope, not just the page. */
+  async listNotifications(
+    ctx: ActorContext,
+    opts: { recipientActorId?: string; unreadOnly?: boolean; limit?: number } = {},
+  ): Promise<{ notifications: NotificationRow[]; unread_count: number }> {
+    const recipient = opts.recipientActorId ?? ctx.actorId;
+    assertCanActFor(ctx, recipient);
+    const keys = recipientKeys(recipient);
+    const requested = Math.trunc(Number(opts.limit ?? DEFAULT_LIMIT));
+    const limit = Math.min(MAX_LIMIT, Math.max(1, Number.isNaN(requested) ? DEFAULT_LIMIT : requested));
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const list = await client.query<NotificationRow>(
+        `SELECT * FROM public.crm_notifications
+         WHERE ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[]))
+           AND (NOT $2::boolean OR read_at IS NULL)
+         ORDER BY (read_at IS NULL) DESC, created_at DESC, id DESC
+         LIMIT $3`,
+        [keys, opts.unreadOnly ?? false, limit],
+      );
+      const unread = await client.query<{ count: number }>(
+        `SELECT count(*)::int AS count FROM public.crm_notifications
+         WHERE ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[])) AND read_at IS NULL`,
+        [keys],
+      );
+      return { notifications: list.rows, unread_count: unread.rows[0]!.count };
+    });
+  }
+
+  /**
+   * Members can only mark their own notifications. An admin can mark any notification by id, but
+   * `all` still means the admin's own unless `recipientActorId` names a member or '*'.
+   */
+  async markNotificationsRead(
+    ctx: ActorContext,
+    input: { ids?: string[]; all?: boolean; recipientActorId?: string },
+  ): Promise<{ updated: number }> {
+    const all = input.all === true;
+    if (!all && !Array.isArray(input.ids)) throw invalidNotification('Pass ids or all: true');
+    const ids = all ? null : input.ids!;
+    if (ids?.some((id) => !UUID_RE.test(id))) throw invalidNotification('ids must be UUIDs');
+    const recipient = input.recipientActorId ?? (ctx.role === 'admin' && !all ? '*' : ctx.actorId);
+    assertCanActFor(ctx, recipient);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `UPDATE public.crm_notifications SET read_at = now()
+         WHERE read_at IS NULL
+           AND ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[]))
+           AND ($2::uuid[] IS NULL OR id = ANY($2::uuid[]))`,
+        [recipientKeys(recipient), ids],
+      );
+      return { updated: res.rowCount ?? 0 };
+    });
+  }
+
+  async notifyMentionsInText(
+    ctx: ActorContext,
+    input: { text: string; objectSlug?: string; recordId?: string; href?: string; contextLabel: string },
+  ): Promise<NotificationRow[]> {
+    const self = ctx.actorId.toLowerCase();
+    const recipients = extractMentionedHandles(input.text).filter((handle) => handle !== self);
+    if (recipients.length === 0) return [];
+    return withOrgTx(this.pool, ctx.orgId, (client) =>
+      insertNotifications(client, ctx, recipients, {
+        kind: 'mention',
+        title: `${ctx.actorId} mentioned you in ${input.contextLabel}`,
+        body: input.text,
+        object_slug: input.objectSlug,
+        record_id: input.recordId,
+        href: input.href,
+      }),
+    );
+  }
+
+  /** Runs store the enrolled cadence in `cadence_slug`; some callers enroll by name, so both match. */
+  async listSequenceTemplates(ctx: ActorContext): Promise<SequenceTemplateWithMetrics[]> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const templates = await client.query<SequenceTemplateRow>(
+        `SELECT * FROM public.crm_sequence_templates ORDER BY updated_at DESC, id DESC`,
+      );
+      const runs = await client.query<{ cadence_name: string; status: string; count: number }>(
+        `SELECT r.cadence_slug AS cadence_name, r.status, count(*)::int AS count
+         FROM public.crm_cadence_runs r
+         WHERE EXISTS (
+           SELECT 1 FROM public.crm_sequence_templates t WHERE r.cadence_slug IN (t.slug, t.name)
+         )
+         GROUP BY r.cadence_slug, r.status`,
+      );
+      return templates.rows.map((template) => {
+        const matching = runs.rows
+          .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
+          .map((run) => ({ ...run, cadence_name: template.slug }));
+        return { ...template, metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
+      });
+    });
+  }
+
+  async getSequenceTemplateBySlug(ctx: ActorContext, slug: string): Promise<SequenceTemplateRow | null> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<SequenceTemplateRow>(
+        `SELECT * FROM public.crm_sequence_templates WHERE slug = $1`,
+        [slug],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
+  async upsertSequenceTemplate(ctx: ActorContext, input: UpsertSequenceTemplateInput): Promise<SequenceTemplateRow> {
+    assertCanEditTemplates(ctx);
+    const slug = trimmed(input.slug);
+    if (!TEMPLATE_SLUG_RE.test(slug)) {
+      throw invalidTemplate('slug must be 2 to 63 lowercase letters, digits, "_" or "-", starting with a letter');
+    }
+    const name = trimmed(input.name);
+    if (!name || name.length > 160) throw invalidTemplate('name is required and must be at most 160 characters');
+    const description = trimmed(input.description) || null;
+    if (description && description.length > 1000) {
+      throw invalidTemplate('description must be at most 1000 characters');
+    }
+    if (input.status !== undefined && !TEMPLATE_STATUSES.includes(input.status)) {
+      throw invalidTemplate(`status must be one of ${TEMPLATE_STATUSES.join(', ')}`);
+    }
+    for (const field of ['stop_on_reply', 'stop_on_deal_close'] as const) {
+      if (input[field] !== undefined && typeof input[field] !== 'boolean') {
+        throw invalidTemplate(`${field} must be true or false`);
+      }
+    }
+    const steps = normalizeSequenceSteps(input.steps);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<SequenceTemplateRow>(
+        `INSERT INTO public.crm_sequence_templates AS t
+          (org_id, slug, name, description, status, steps_json, stop_on_reply, stop_on_deal_close, created_by)
+         VALUES ($1, $2, $3, $4, COALESCE($5::text, 'active'), $6::jsonb,
+                 COALESCE($7::boolean, true), COALESCE($8::boolean, true), $9)
+         ON CONFLICT (org_id, slug) DO UPDATE SET
+           name = EXCLUDED.name,
+           description = CASE WHEN $10::boolean THEN EXCLUDED.description ELSE t.description END,
+           status = COALESCE($5::text, t.status),
+           steps_json = EXCLUDED.steps_json,
+           stop_on_reply = COALESCE($7::boolean, t.stop_on_reply),
+           stop_on_deal_close = COALESCE($8::boolean, t.stop_on_deal_close),
+           updated_at = now()
+         RETURNING *`,
+        [
+          ctx.orgId,
+          slug,
+          name,
+          description,
+          input.status ?? null,
+          JSON.stringify(steps),
+          input.stop_on_reply ?? null,
+          input.stop_on_deal_close ?? null,
+          ctx.actorId,
+          input.description !== undefined,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async deleteSequenceTemplate(ctx: ActorContext, slug: string): Promise<{ deleted: true; slug: string }> {
+    assertCanEditTemplates(ctx);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(`DELETE FROM public.crm_sequence_templates WHERE slug = $1`, [slug]);
+      if (!res.rowCount) {
+        throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${slug}' not found`);
+      }
+      return { deleted: true, slug };
+    });
+  }
+}
