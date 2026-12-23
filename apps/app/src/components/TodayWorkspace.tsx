@@ -21,6 +21,8 @@ import {
   formatShortDate,
 } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
+import { StaleDealRescueButton } from './DealDeskAutopilotControls';
+import { TodayOnboardingChecklist } from './TodayOnboardingChecklist';
 
 interface TodayData {
   source: 'live' | 'preview';
@@ -63,7 +65,35 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [onboardingCounts, setOnboardingCounts] = useState<{
+    mailboxCount: number;
+    agentCount: number;
+    evalRunCount: number;
+  } | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([
+      fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/crm/agents/eval/runs').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([mb, ag, ev]) => {
+      if (cancelled) return;
+      const mailboxes = Array.isArray(mb?.mailboxes) ? mb.mailboxes : [];
+      const principals = Array.isArray(ag?.principals) ? ag.principals : [];
+      const runs = Array.isArray(ev?.runs) ? ev.runs : [];
+      const passingEvals = runs.filter((r: Record<string, unknown>) => Boolean(r.passed_promotion_gate)).length;
+      setOnboardingCounts({
+        mailboxCount: mailboxes.length,
+        agentCount: principals.length,
+        evalRunCount: passingEvals,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     setQuotes(initialData.pendingQuotes);
@@ -352,6 +382,14 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
 
   return (
     <div className="crm-page">
+      {onboardingCounts && (
+        <TodayOnboardingChecklist
+          mailboxCount={onboardingCounts.mailboxCount}
+          recordCount={summary.openDealsCount}
+          agentCount={onboardingCounts.agentCount}
+          evalRunCount={onboardingCounts.evalRunCount}
+        />
+      )}
       {initialData.source === 'preview' && (
         <div className="crm-subtle-banner">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -512,14 +550,14 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               </div>
             </div>
           ) : (
-            <div style={{ display: 'grid', gap: '1rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '1rem', minWidth: 0 }}>
               {quotes.map((q) => {
                 const qid = String(q.id);
                 const amount = formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'));
                 const isPendingLedger = String(q.status ?? '') === 'pending_approval';
                 const approvalUrl = typeof q.approval_url === 'string' ? q.approval_url : undefined;
                 return (
-                  <div key={qid} style={{ display: 'grid', gap: '0.625rem' }}>
+                  <div key={qid} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
                     <DecisionCard
                       eyebrow={`Quote v${String(q.version_num)} · ${String(q.company_name ?? 'B2B Account')}`}
                       urgencyLabel={isPendingLedger ? 'Pending Ledger warrant' : 'Action Ledger gate'}
@@ -655,7 +693,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               })}
 
               {rottingDeals.length > 0 && (
-                <div style={{ display: 'grid', gap: '0.5rem', marginTop: quotes.length > 0 ? '0.25rem' : 0 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', minWidth: 0, marginTop: quotes.length > 0 ? '0.25rem' : 0 }}>
                   <div className="crm-section-head">
                     <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Rotting deals watch</h3>
                     <span className="crm-dim">Past configured stage SLA</span>
@@ -665,7 +703,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                     const stageLabel = String(deal.stage_name ?? formatHumanLabel(String(deal.stage_slug ?? '')));
                     return (
                       <div key={String(deal.id)} className="crm-rotting-row">
-                        <div style={{ display: 'grid', gap: '0.25rem', flex: 1, minWidth: '14rem' }}>
+                        <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 12rem', minWidth: 0 }}>
                           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
                             <Link
                               href={`/records/deal/${String(deal.id)}`}
@@ -685,7 +723,12 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                             · Close {formatShortDate(deal.close_date ? String(deal.close_date) : null)}
                           </div>
                         </div>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', flexShrink: 0 }}>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0, maxWidth: '100%' }}>
+                          <StaleDealRescueButton
+                            dealId={String(deal.id)}
+                            dealTitle={String(deal.title)}
+                            compact
+                          />
                           <button
                             type="button"
                             className="crm-btn crm-btn-sm"

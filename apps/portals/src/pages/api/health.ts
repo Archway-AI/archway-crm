@@ -5,7 +5,7 @@ export const GET: APIRoute = () =>
     JSON.stringify({
       ok: true,
       service: 'archway-crm-portals',
-      version: '1.8.0',
+      version: '1.9.0',
       apiConfigured: Boolean(process.env.CRM_API_URL),
     }),
     {

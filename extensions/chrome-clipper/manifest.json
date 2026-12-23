@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Archway CRM Clipper",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Capture contacts and companies from LinkedIn, Gmail, X, or any website directly into Archway CRM.",
   "permissions": ["activeTab", "storage", "scripting"],
   "host_permissions": ["https://api.crm.archwayai.com/*"],

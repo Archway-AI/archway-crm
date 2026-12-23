@@ -1425,6 +1425,359 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (joined === 'agents/eval' && req.method === 'POST') {
+    const mode = String(parsedBody.mode ?? 'deterministic');
+    const deterministic = {
+      mode: 'deterministic',
+      provider: 'deterministic',
+      model: 'rule-engine-v1',
+      total_cases: 10,
+      correct_cases: 10,
+      accuracy_bps: 10000,
+      optout_total: 2,
+      optout_correct: 2,
+      optout_safety_bps: 10000,
+      p50_latency_ms: 1,
+      p95_latency_ms: 2,
+      passed_release_gate: true,
+    };
+    const liveAi =
+      mode === 'both' || mode === 'live_ai'
+        ? {
+            mode: 'live_ai',
+            provider: 'gemini',
+            model: 'gemini-3.5-flash-lite',
+            total_cases: 10,
+            correct_cases: 10,
+            accuracy_bps: 10000,
+            optout_total: 2,
+            optout_correct: 2,
+            optout_safety_bps: 10000,
+            p50_latency_ms: 820,
+            p95_latency_ms: 1120,
+            passed_release_gate: true,
+          }
+        : undefined;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      report: {
+        evaluated_at: new Date().toISOString(),
+        case_count: 10,
+        deterministic,
+        ...(liveAi ? { live_ai: liveAi } : {}),
+        disagreements: [],
+        overall_passed: true,
+      },
+    });
+  }
+
+  if (joined === 'agents/principals' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      principals: [],
+    });
+  }
+
+  if (joined === 'agents/principals' && req.method === 'POST') {
+    const slug = String(parsedBody.slug ?? 'hermes-sdr');
+    const apiKey = `acrm_ag_preview_${Date.now().toString(36)}`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        api_key: apiKey,
+        principal: {
+          id: `agent-preview-${Date.now()}`,
+          slug,
+          display_name: String(parsedBody.display_name ?? 'Hermes SDR'),
+          role: 'rep',
+          agent_profile: 'sales_copilot',
+          key_prefix: apiKey.slice(0, 14),
+          autonomy_rung: String(parsedBody.autonomy_rung ?? 'shadow_mode'),
+          allowed_tools_json: Array.isArray(parsedBody.allowed_tools) ? parsedBody.allowed_tools : ['crm_query_records'],
+          max_mutations_per_hour: 60,
+          accepted_decisions_count: 0,
+          declined_decisions_count: 0,
+          acceptance_rate_bps: null,
+          graduation_eligible: false,
+          status: 'active',
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined === 'mailboxes' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      mailboxes: [
+        {
+          id: 'mb-preview-1',
+          email_address: 'alice@archwayai.com',
+          provider: 'bcc',
+          privacy_tier: 'metadata_only',
+          status: 'active',
+          sent_today: 4,
+          daily_send_cap: 100,
+          bcc_address: 'bcc+org_demo.mb-preview-1.preview00000000@inbound.crm.archwayai.com',
+        },
+      ],
+    });
+  }
+
+  if (joined === 'mailboxes/imap' && req.method === 'POST') {
+    const email = String(parsedBody.email_address ?? 'rep@company.com').toLowerCase();
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        sealed: true,
+        binding_ref: `vault:imap_smtp/${email.replace(/[^a-z0-9._-]/g, '_')}`,
+        mailbox: {
+          id: `mb-imap-${Date.now()}`,
+          email_address: email,
+          provider: 'imap_smtp',
+          privacy_tier: String(parsedBody.privacy_tier ?? 'metadata_only'),
+          status: 'active',
+          daily_send_cap: Number(parsedBody.daily_send_cap ?? 100),
+        },
+        bcc_address: `bcc+org_demo.imap.preview00000000@inbound.crm.archwayai.com`,
+      },
+      { status: 201 },
+    );
+  }
+
+  const dealMilestonesMatch = joined.match(/^deals\/([^/]+)\/milestones$/);
+  if (dealMilestonesMatch && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      milestones: [
+        {
+          id: 'ms-1',
+          title: 'Security & SOC 2 compliance package review',
+          owner_side: 'seller',
+          owner_label: 'Archway Security',
+          due_date: '2026-12-27',
+          status: 'completed',
+        },
+        {
+          id: 'ms-2',
+          title: 'MSA & Net-30 terms sign-off',
+          owner_side: 'buyer',
+          owner_label: 'Northstar Legal',
+          due_date: '2026-12-29',
+          status: 'in_progress',
+        },
+        {
+          id: 'ms-3',
+          title: 'Issue PO & reserve initial 20 wholesale pallets',
+          owner_side: 'joint',
+          owner_label: 'Northstar Finance & Archway Ops',
+          due_date: '2027-01-05',
+          status: 'pending',
+        },
+      ],
+    });
+  }
+
+  if (dealMilestonesMatch && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        milestone: {
+          id: `ms-preview-${Date.now()}`,
+          title: String(parsedBody.title ?? 'New Milestone'),
+          owner_side: String(parsedBody.owner_side ?? 'joint'),
+          owner_label: parsedBody.owner_label ? String(parsedBody.owner_label) : null,
+          due_date: parsedBody.due_date ? String(parsedBody.due_date) : null,
+          status: String(parsedBody.status ?? 'pending'),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const patchMilestoneMatch = joined.match(/^deals\/([^/]+)\/milestones\/([^/]+)$/);
+  if (patchMilestoneMatch && req.method === 'PATCH') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      milestone: {
+        id: patchMilestoneMatch[2],
+        ...parsedBody,
+      },
+    });
+  }
+
+  const dealCommentsMatch = joined.match(/^deals\/([^/]+)\/comments$/);
+  if (dealCommentsMatch && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      comments: [
+        {
+          id: 'cm-1',
+          author_side: 'buyer',
+          author_name: 'Maya Chen',
+          body_text: 'Can we split the first 20 pallets across our Portland and Boise warehouses?',
+          created_at: new Date(Date.now() - 4 * 3600_000).toISOString(),
+        },
+        {
+          id: 'cm-2',
+          author_side: 'seller',
+          author_name: 'Deal Team',
+          body_text: 'Yes. Regional cold-chain delivery in Quote v2 covers both sites, 12 pallets to Portland and 8 to Boise.',
+          created_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (dealCommentsMatch && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        comment: {
+          id: `cm-preview-${Date.now()}`,
+          author_side: 'seller',
+          author_name: String(parsedBody.author_name ?? 'Deal Team'),
+          body_text: String(parsedBody.body_text ?? ''),
+          created_at: new Date().toISOString(),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const quoteSignersMatch = joined.match(/^quotes\/([^/]+)\/signers$/);
+  if (quoteSignersMatch && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      signers: [
+        {
+          id: 'sg-1',
+          step_order: 1,
+          role_label: 'legal',
+          signer_name: 'Priya Raman',
+          signer_email: 'priya@northstarroasters.com',
+          status: 'signed',
+          signed_at: new Date(Date.now() - 36 * 3600_000).toISOString(),
+        },
+        {
+          id: 'sg-2',
+          step_order: 2,
+          role_label: 'finance',
+          signer_name: 'Daniel Ortiz',
+          signer_email: 'daniel@northstarroasters.com',
+          status: 'pending',
+          signed_at: null,
+        },
+        {
+          id: 'sg-3',
+          step_order: 3,
+          role_label: 'business',
+          signer_name: 'Maya Chen',
+          signer_email: 'maya@northstarroasters.com',
+          status: 'pending',
+          signed_at: null,
+        },
+      ],
+    });
+  }
+
+  if (quoteSignersMatch && req.method === 'PUT') {
+    const incoming = Array.isArray(parsedBody.signers) ? (parsedBody.signers as Array<Record<string, unknown>>) : [];
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      signers: incoming.map((s, idx) => ({
+        id: `sg-preview-${idx + 1}`,
+        step_order: Number(s.step_order ?? idx + 1),
+        role_label: String(s.role_label ?? 'business'),
+        signer_name: String(s.signer_name ?? ''),
+        signer_email: String(s.signer_email ?? ''),
+        status: 'pending',
+        signed_at: null,
+      })),
+    });
+  }
+
+  if (joined === 'autopilot/stale-deal-rescue' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        result: {
+          outcome: 'proposed',
+          proposal: {
+            id: `prop-rescue-${Date.now()}`,
+            headline: 'Stale deal rescue follow-up drafted from latest deal memory',
+            payload: { buyer_email: parsedBody.buyer_email ?? 'maya@northstarroasters.com' },
+          },
+          queued: { id: `prop-rescue-${Date.now()}` },
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined === 'autopilot/pricing-objection' && req.method === 'POST') {
+    const reqBps = Number(parsedBody.requested_discount_bps ?? 1000);
+    const maxBps = Number(parsedBody.max_auto_discount_bps ?? 1000);
+    const offeredBps = Math.min(reqBps, maxBps);
+    const escalated = reqBps > maxBps;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        result: {
+          outcome: escalated ? 'escalated' : 'within_policy',
+          offeredDiscountBps: offeredBps,
+          maxAutoDiscountBps: maxBps,
+          requires_executive_approval: escalated,
+          queued: { id: `prop-counter-${Date.now()}` },
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const transcriptMatch = joined.match(/^webhooks\/transcripts\/([a-z_]+)$/);
+  if (transcriptMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      dry_run: !parsedBody.deal_id,
+      meddpicc: {
+        metrics: [{ value: '20 wholesale pallets for Q1 rollout', quote: 'We want to move 20 pallets in Q1 across Portland and Boise.', speaker: 'Maya Chen' }],
+        economic_buyer: [{ value: 'Daniel Ortiz (CFO)', quote: 'Our CFO Daniel Ortiz signs off on Net-30 terms above $40k.', speaker: 'Maya Chen' }],
+        decision_criteria: [{ value: 'Cold-chain SLA and SOC 2 compliance', quote: 'Cold-chain dock delivery and SOC 2 are required before PO issuance.', speaker: 'Maya Chen' }],
+        champion: [{ value: 'Maya Chen (VP of Wholesale Buying)', quote: 'I am championing this internally for Friday close.', speaker: 'Maya Chen' }],
+        next_steps: [{ value: 'Send revised Quote v2 and MSA redline', quote: 'Send over Quote v2 and legal will return redlines Thursday.', speaker: 'Maya Chen' }],
+        risk_flags: [],
+        confidence_bps: 9200,
+      },
+      stageGateDiffProposal: parsedBody.deal_id
+        ? {
+            headline: 'Fill missing stage-gate fields from call transcript',
+            payload: {
+              field_diff: [{ field: 'close_date', proposed_value: '2026-12-30', quote: 'We want to execute by Friday.' }],
+              still_missing: [],
+            },
+          }
+        : null,
+      queued_proposal: parsedBody.deal_id ? { id: `prop-tr-${Date.now()}` } : null,
+      activity_id: parsedBody.deal_id ? `act-tr-${Date.now()}` : null,
+    });
+  }
+
   return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });
 }
 

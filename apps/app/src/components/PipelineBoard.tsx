@@ -7,6 +7,7 @@ import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertic
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
+import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 
 interface StageColumn {
   stage: Record<string, unknown>;
@@ -920,6 +921,15 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                             </span>
                           </div>
                         </div>
+                        {Boolean(deal.is_rotting) && (
+                          <div style={{ display: 'flex', justifyContent: 'flex-start' }}>
+                            <StaleDealRescueButton
+                              dealId={dealId}
+                              dealTitle={String(deal.title)}
+                              compact
+                            />
+                          </div>
+                        )}
 
                         <select
                           aria-label={`Move ${String(deal.title)} stage`}

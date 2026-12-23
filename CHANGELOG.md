@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.9.0] - 2026-12-23
+
+### Daily-Driver UX Release: Seller Deal Room 2.0 Controls, One-Click Deal Desk Autopilot, Inline Directory Grid & CSV Export, Self-Serve Transcript & IMAP/SMTP/CalDAV Setup, Unified Eval Console, and First-Run Checklist
+
+- **Seller Deal Room 2.0 & Two-Way Inbox Q&A (`DealRoomSellerPanel.tsx`, `InboxWorkspace.tsx`, `deal-room-helpers.ts`).** Added a dedicated `Deal Room` tab on Deal Record 360 with one-click Enterprise Mutual Action Plan templates, inline milestone status controls, sequential Legal/Finance/Business multi-signer chain editor, and chronological Buyer/Deal Team Q&A replies. Added a `Deal Room Q&A` filter pill and direct Deal Room reply composer in `/inbox`.
+- **One-Click Deal Desk Autopilot (`DealDeskAutopilotControls.tsx`, `Record360View.tsx`, `PipelineBoard.tsx`, `TodayWorkspace.tsx`).** Mounted `StaleDealRescueButton` directly on rotting deal cards across Pipeline, Today, and Record 360 (surfacing explicit consent-protection or Helpdesk P1 blocks) and `PricingCounterOfferDrawer` inside the Deal Quotes tab with simulated discount ceilings and Action Ledger gate links.
+- **Directory Inline Cell Editing, Filtered CSV Export & Bulk Cadence Enrollment (`DirectoryView.tsx`, `directory-inline-csv.ts`).** Added double-click/pencil inline editing for amount, ARR, close date, stage, owner, lifecycle stage, and title (enforcing RBAC and Rust Stage-Gate rules with clean revert on rejection), RFC-4180 formula-neutralized CSV export of filtered views, and bulk cadence enrollment for contacts with consent/missing-email skip counts.
+- **Self-Serve Transcript Connectors, Sealed IMAP/SMTP/CalDAV Setup & Unified Eval Console (`GovernanceView.tsx`, `AgentEvalBenchPanel.tsx`, `TranscriptConnectorsPanel.tsx`, `ImapCaldavConnectorCard.tsx`, `TodayOnboardingChecklist.tsx`).** Added `sql/0013_imap_caldav_vault_provider.sql` and `POST /v1/mailboxes/imap` sealing generic IMAP/SMTP/CalDAV credentials into the AES-256-GCM vault with SSRF host validation, dry-run MEDDPICC preview on `POST /v1/webhooks/transcripts/:provider` when `deal_id` is omitted, a consolidated Eval and Promotion Console (removing the duplicate Governance eval card and adding starter-agent creation plus live AI vs rules comparison), and a dismissible 3-step onboarding checklist on `/today`.
+
 ## [1.8.0] - 2026-12-23
 
 ### Autonomous Deal Desk Autopilot, 5-Provider Call Transcript MEDDPICC Connectors, Buyer Deal Room 2.0, Live Estate Revenue Graph Signals, and Agent Replay & Promotion Console

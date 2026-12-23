@@ -347,7 +347,7 @@ export class OAuthTokenBroker {
     if (this.vaultMasterKey.length < 16) return undefined;
 
     const row = await this.vault.getSealedBindingByRef(orgId, bindingRef);
-    if (!row || row.status !== 'active' || !row.sealed_ciphertext) return undefined;
+    if (!row || row.status !== 'active' || !row.sealed_ciphertext || row.provider === 'imap_smtp') return undefined;
 
     const aad = bindingAad(orgId, row.binding_ref, row.provider, row.account_email);
     const bundle = unsealJsonEnvelope<SealedOAuthTokenBundle>(
@@ -400,7 +400,13 @@ export class OAuthTokenBroker {
 
   async revokeBinding(ctx: ActorContext, bindingRef: string) {
     const row = await this.vault.getSealedBindingByRef(ctx.orgId, bindingRef);
-    if (row && row.status === 'active' && row.sealed_ciphertext && this.vaultMasterKey.length >= 16) {
+    if (
+      row &&
+      row.status === 'active' &&
+      row.sealed_ciphertext &&
+      row.provider !== 'imap_smtp' &&
+      this.vaultMasterKey.length >= 16
+    ) {
       const providerCfg = this.providers[row.provider];
       if (providerCfg) {
         try {

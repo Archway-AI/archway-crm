@@ -50,6 +50,7 @@ describe('Wave 10 Live Postgres 18 FORCE RLS E2E: Deal Room 2.0, Estate Signals,
       replyToDomain: 'inbound.crm.archwayai.com',
       replySigningSecret: 'wave10_reply_signing_secret_32_bytes_ok',
       portalSigningSecret: 'wave10_portal_signing_secret_32_bytes_ok',
+      vaultMasterKey: 'wave10_vault_master_key_32_bytes_ok_1234',
       portalsBaseUrl: 'https://portals.crm.archwayai.com',
       auth: { standaloneToken: TOKEN, defaultOrgId: ORG_A },
     });
@@ -387,5 +388,72 @@ describe('Wave 10 Live Postgres 18 FORCE RLS E2E: Deal Room 2.0, Estate Signals,
       )
       .then((r) => r.json());
     assert.equal(mcpList.result.tools.length, 52);
+
+    // 6. v1.9.0: Dry-run transcript extraction without deal_id + Sealed IMAP/SMTP/CalDAV Vault
+    const dryTr = await app
+      .fetch(
+        new Request('http://local/v1/webhooks/transcripts/granola', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({
+            payload: {
+              id: 'granola-dry-1',
+              title: 'Discovery Call',
+              transcript: 'Nora Vance: Our CFO Nora Vance holds final budget approval and we are evaluating Sysco.',
+            },
+          }),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(dryTr.ok, true);
+    assert.equal(dryTr.dry_run, true);
+    assert.ok(dryTr.meddpicc);
+
+    const ssrfBlocked = await app.fetch(
+      new Request('http://local/v1/mailboxes/imap', {
+        method: 'POST',
+        headers: authHeaders(ORG_A),
+        body: JSON.stringify({
+          email_address: 'rep@fastmail.example',
+          password: 'app-password-secret',
+          imap_host: '169.254.169.254',
+          imap_port: 993,
+          smtp_host: 'smtp.fastmail.com',
+          smtp_port: 465,
+        }),
+      }),
+    );
+    assert.equal(ssrfBlocked.status, 422);
+
+    const imapOk = await app.fetch(
+      new Request('http://local/v1/mailboxes/imap', {
+        method: 'POST',
+        headers: authHeaders(ORG_A),
+        body: JSON.stringify({
+          email_address: 'rep@fastmail.example',
+          password: 'super-secret-app-password-xyz',
+          imap_host: 'imap.fastmail.com',
+          imap_port: 993,
+          smtp_host: 'smtp.fastmail.com',
+          smtp_port: 465,
+          caldav_url: 'https://caldav.fastmail.com/dav/calendars/user/rep@fastmail.example/',
+          privacy_tier: 'metadata_only',
+          daily_send_cap: 100,
+        }),
+      }),
+    );
+    assert.equal(imapOk.status, 201);
+    const imapJson = await imapOk.json();
+    assert.equal(imapJson.ok, true);
+    assert.equal(imapJson.sealed, true);
+    assert.equal(imapJson.mailbox.provider, 'imap_smtp');
+    assert.equal(imapJson.calendar.provider, 'caldav');
+    assert.ok(!JSON.stringify(imapJson).includes('super-secret-app-password-xyz'));
+
+    // Org B cannot see Org A's sealed IMAP mailbox
+    const mbB = await app
+      .fetch(new Request('http://local/v1/mailboxes', { headers: authHeaders(ORG_B) }))
+      .then((r) => r.json());
+    assert.equal(mbB.mailboxes.length, 0);
   });
 });

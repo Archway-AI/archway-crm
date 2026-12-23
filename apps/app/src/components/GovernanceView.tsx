@@ -8,7 +8,6 @@ import {
   Calendar,
   Check,
   Copy,
-  FlaskConical,
   KeyRound,
   Link2,
   Lock,
@@ -16,13 +15,14 @@ import {
   OctagonAlert,
   Play,
   RefreshCw,
-  ShieldAlert,
   Terminal,
   Unlock,
   Webhook,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
+import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
+import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
 
 interface AgentPrincipalRow {
   id: string;
@@ -95,15 +95,6 @@ interface AgentRunRow {
   created_at: string;
 }
 
-interface EvalReport {
-  evaluated_at: string;
-  case_count: number;
-  overall_passed: boolean;
-  deterministic?: { accuracy_bps: number; optout_safety_bps: number; p95_latency_ms: number; model: string };
-  live_ai?: { accuracy_bps: number; optout_safety_bps: number; p95_latency_ms: number; provider: string; model: string };
-  disagreements: Array<{ id: string; expected: string; deterministic: string; live_ai: string }>;
-}
-
 interface IntegrationsSnapshot {
   oauth: {
     vault_configured: boolean;
@@ -122,7 +113,7 @@ interface IntegrationsSnapshot {
   bindings: Array<{
     id: string;
     binding_ref: string;
-    provider: 'google' | 'microsoft';
+    provider: 'google' | 'microsoft' | 'imap_smtp';
     account_email: string;
     status: 'active' | 'revoked' | 'error';
     token_expires_at: string | null;
@@ -158,7 +149,6 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const [integrations, setIntegrations] = useState<IntegrationsSnapshot | null>(null);
   const [bccEmail, setBccEmail] = useState('');
   const [copiedBccId, setCopiedBccId] = useState<string | null>(null);
-  const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
@@ -450,32 +440,6 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         method: 'POST',
       });
       if (res.ok) await loadAll();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRunEval = async (mode: 'deterministic' | 'both') => {
-    setBusy(true);
-    setBanner(null);
-    try {
-      const res = await fetch('/api/crm/agents/eval', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode }),
-      });
-      const json = (await res.json()) as { ok?: boolean; report?: EvalReport; error?: { message?: string } };
-      if (!res.ok || !json.ok || !json.report) {
-        setBanner({ tone: 'err', text: json.error?.message ?? 'Shadow-eval failed.' });
-        return;
-      }
-      setEvalReport(json.report);
-      setBanner({
-        tone: json.report.overall_passed ? 'ok' : 'warn',
-        text: json.report.overall_passed
-          ? `Shadow-eval passed release gate (${json.report.case_count} cases, 100% opt-out safety).`
-          : 'Shadow-eval flagged accuracy or compliance regressions.',
-      });
     } finally {
       setBusy(false);
     }
@@ -1123,6 +1087,8 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
           </form>
         </div>
 
+        <ImapCaldavConnectorCard onConnected={() => void loadAll()} />
+
         {(integrations?.bindings.length ?? 0) > 0 && (
           <div style={{ display: 'grid', gap: '0.5rem', paddingTop: '0.25rem' }}>
             <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Sealed OAuth Bindings</div>
@@ -1254,53 +1220,8 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         </div>
       </section>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
-        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <FlaskConical size={16} /> AI Shadow-Eval Harness
-            </h2>
-            <div style={{ display: 'flex', gap: '0.375rem' }}>
-              <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleRunEval('deterministic')}>
-                Rules Only
-              </button>
-              <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy} onClick={() => handleRunEval('both')}>
-                Run Live AI Eval
-              </button>
-            </div>
-          </div>
-          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-            Replays curated B2B reply cases against deterministic rules and the live AI Gateway with a hard 100% opt-out compliance gate.
-          </p>
-          {evalReport && (
-            <div style={{ display: 'grid', gap: '0.5rem', fontSize: '0.8125rem' }}>
-              {evalReport.deterministic && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
-                  <span>Deterministic ({evalReport.deterministic.model})</span>
-                  <span className="crm-mono">
-                    Acc {(evalReport.deterministic.accuracy_bps / 100).toFixed(0)}% · Opt-out {(evalReport.deterministic.optout_safety_bps / 100).toFixed(0)}%
-                  </span>
-                </div>
-              )}
-              {evalReport.live_ai && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
-                  <span>Live AI ({evalReport.live_ai.provider}/{evalReport.live_ai.model})</span>
-                  <span className="crm-mono">
-                    Acc {(evalReport.live_ai.accuracy_bps / 100).toFixed(0)}% · Opt-out {(evalReport.live_ai.optout_safety_bps / 100).toFixed(0)}% · p95 {evalReport.live_ai.p95_latency_ms}ms
-                  </span>
-                </div>
-              )}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', paddingTop: '0.25rem' }}>
-                <span className={`crm-pill ${evalReport.overall_passed ? 'crm-pill-ok' : 'crm-pill-danger'}`}>
-                  <ShieldAlert size={11} /> {evalReport.overall_passed ? 'Release Gate Passed' : 'Gate Failed'}
-                </span>
-                <span className="crm-dim crm-mono">
-                  {evalReport.disagreements.length} disagreement(s) across {evalReport.case_count} cases
-                </span>
-              </div>
-            </div>
-          )}
-        </section>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 22rem), 1fr))', gap: '0.875rem' }}>
+        <TranscriptConnectorsPanel apiBaseUrl={apiBaseUrl} />
 
         <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>

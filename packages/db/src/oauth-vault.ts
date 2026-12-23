@@ -23,7 +23,7 @@ export interface SealedOAuthBindingRow {
   org_id: string;
   owner_id: string;
   binding_ref: string;
-  provider: 'google' | 'microsoft';
+  provider: 'google' | 'microsoft' | 'imap_smtp';
   account_email: string;
   scopes_json: string[];
   key_version: string;
@@ -42,7 +42,7 @@ export interface OAuthBindingMetadata {
   id: string;
   owner_id: string;
   binding_ref: string;
-  provider: 'google' | 'microsoft';
+  provider: 'google' | 'microsoft' | 'imap_smtp';
   account_email: string;
   scopes_json: string[];
   token_expires_at: string | null;
@@ -116,7 +116,7 @@ export class CrmOAuthVaultRepository {
     ctx: ActorContext,
     input: {
       bindingRef: string;
-      provider: 'google' | 'microsoft';
+      provider: 'google' | 'microsoft' | 'imap_smtp';
       accountEmail: string;
       scopes: string[];
       keyVersion: string;

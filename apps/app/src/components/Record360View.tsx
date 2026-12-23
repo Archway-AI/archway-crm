@@ -17,6 +17,7 @@ import {
   ExternalLink,
   FileText,
   FolderOpen,
+  Handshake,
   History,
   Link2,
   Lock,
@@ -39,6 +40,8 @@ import {
   recordDisplayTitle,
 } from '@/lib/format';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
+import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
+import { DealRoomSellerPanel } from './DealRoomSellerPanel';
 import { EstateSignalsCard } from './EstateSignalsCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
@@ -81,7 +84,7 @@ export function Record360View({
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [crudNotice, setCrudNotice] = useState<string | null>(null);
-  const [tab, setTab] = useState<'timeline' | 'quotes' | 'documents' | 'tasks' | 'history'>('timeline');
+  const [tab, setTab] = useState<'timeline' | 'quotes' | 'deal_room' | 'documents' | 'tasks' | 'history'>('timeline');
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
   const [tasks, setTasks] = useState(initialContext.tasks ?? []);
@@ -656,6 +659,14 @@ export function Record360View({
             >
               <CalendarPlus size={13} /> Share Booking
             </button>
+            {slug === 'deal' && Boolean(record.is_rotting) && (
+              <StaleDealRescueButton
+                dealId={recordId}
+                dealTitle={title}
+                buyerEmail={emailTo || undefined}
+                compact
+              />
+            )}
             <button type="button" className="crm-btn crm-btn-sm" onClick={() => setEditOpen(true)}>
               <Pencil size={13} /> Edit
             </button>
@@ -1038,6 +1049,12 @@ export function Record360View({
                   Quotes ({quotes.length})
                 </button>
               )}
+              {slug === 'deal' && (
+                <button type="button" className="crm-underline-tab" data-active={tab === 'deal_room'} onClick={() => setTab('deal_room')}>
+                  <Handshake size={13} />
+                  Deal Room
+                </button>
+              )}
               <button type="button" className="crm-underline-tab" data-active={tab === 'documents'} onClick={() => setTab('documents')}>
                 <FolderOpen size={13} />
                 Documents ({documents.length})
@@ -1215,6 +1232,14 @@ export function Record360View({
                 onCreated={(createdQuote) => setQuotes((prev) => [createdQuote, ...prev])}
               />
 
+              <PricingCounterOfferDrawer
+                dealId={recordId}
+                dealTitle={title}
+                defaultBuyerEmail={emailTo || undefined}
+                currentAmountCents={Number(record.amount_cents ?? 0)}
+                currency={String(record.currency ?? 'USD')}
+              />
+
               {quotes.map((q) => {
                 const items = (q.line_items as Array<Record<string, unknown>> | undefined) ?? [];
                 const status = String(q.status ?? 'draft');
@@ -1309,6 +1334,20 @@ export function Record360View({
                 );
               })}
             </div>
+          )}
+
+          {tab === 'deal_room' && slug === 'deal' && (
+            <DealRoomSellerPanel
+              dealId={recordId}
+              dealTitle={title}
+              quotes={quotes}
+              primaryContactEmail={emailTo || undefined}
+              primaryContactName={
+                related.people[0]
+                  ? `${String(related.people[0].first_name ?? '')} ${String(related.people[0].last_name ?? '')}`.trim() || undefined
+                  : undefined
+              }
+            />
           )}
 
           {tab === 'documents' && (

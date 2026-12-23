@@ -86,6 +86,7 @@ import {
   CrmDomainError,
   CrmEnterpriseRepository,
   CrmEstateEvalRepository,
+  CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmPhase4Repository,
   CrmRevenueRepository,
@@ -118,6 +119,8 @@ import {
   GmailWorkspaceAdapter,
   MailPolicyError,
   Microsoft365GraphAdapter,
+  parseImapSmtpConfig,
+  sealImapSmtpCredentials,
   verifySignedBccAddress,
   verifySignedRecordReplyTo,
   type ExternalCalendarAdapter,
@@ -146,8 +149,10 @@ import {
   evaluateAiMagicFields,
   evaluateAndRunPlaybooks,
   evaluateCustomPlaybookRules,
+  extractMeddpiccSignals,
   listCadenceRuns,
   listPlaybookRuns,
+  normalizeCallTranscriptWebhook,
   OAuthTokenBroker,
   processInboundReplyIntent,
   processProviderTranscript,
@@ -226,6 +231,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const v17 = new CrmV17Repository(cfg.repo.pool);
   const dealRoom = new CrmDealRoomRepository(cfg.repo.pool);
   const estateEvals = new CrmEstateEvalRepository(cfg.repo.pool);
+  const oauthVault = new CrmOAuthVaultRepository(cfg.repo.pool);
   const resolveActorPolicy = async (actor: ActorContext) => {
     if (!cfg.repo.pool) {
       return resolveEffectiveRolePolicy([], actor.actorId, actor.role);
@@ -812,7 +818,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.8.0',
+      version: '1.9.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2148,6 +2154,88 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const mailbox = await phase2.createMailbox(actor, parsed);
     const bccAddress = buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
     return c.json({ ok: true, mailbox, bcc_address: bccAddress }, 201);
+  });
+
+  app.post('/v1/mailboxes/imap', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot connect IMAP mailboxes');
+    if (!cfg.vaultMasterKey) {
+      throw new CrmDomainError(
+        503,
+        'VAULT_NOT_CONFIGURED',
+        'CRM_VAULT_MASTER_KEY is required to seal IMAP/SMTP/CalDAV credentials safely.',
+      );
+    }
+    await phase4.assertMailboxQuotaAvailable(actor.orgId);
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const emailAddress = typeof body.email_address === 'string' ? body.email_address.trim().toLowerCase() : '';
+    if (!emailAddress || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress)) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'A valid email_address is required');
+    }
+    const privacyTier =
+      body.privacy_tier === 'subject_and_metadata' || body.privacy_tier === 'full_content'
+        ? body.privacy_tier
+        : 'metadata_only';
+    const dailySendCapRaw = Number(body.daily_send_cap ?? 100);
+    const dailySendCap =
+      Number.isInteger(dailySendCapRaw) && dailySendCapRaw >= 1 && dailySendCapRaw <= 500 ? dailySendCapRaw : 100;
+
+    const creds = parseImapSmtpConfig({
+      imapHost: body.imap_host,
+      imapPort: Number(body.imap_port),
+      smtpHost: body.smtp_host,
+      smtpPort: Number(body.smtp_port),
+      ...(body.caldav_url ? { caldavUrl: body.caldav_url } : {}),
+      username: typeof body.username === 'string' && body.username.trim() ? body.username.trim() : emailAddress,
+      password: body.password,
+      tls: true,
+    });
+
+    const emailSlug = emailAddress.replace(/[^a-z0-9._-]/g, '_').slice(0, 120);
+    const bindingRef = `vault:imap_smtp/${emailSlug}`;
+    const sealed = sealImapSmtpCredentials(creds, `${actor.orgId}:${bindingRef}`, cfg.vaultMasterKey);
+    const binding = await oauthVault.upsertSealedBinding(actor, {
+      bindingRef,
+      provider: 'imap_smtp',
+      accountEmail: emailAddress,
+      scopes: creds.caldavUrl ? ['imap', 'smtp', 'caldav'] : ['imap', 'smtp'],
+      keyVersion: sealed.keyVersion,
+      sealedIv: sealed.iv,
+      sealedTag: sealed.tag,
+      sealedCiphertext: sealed.ciphertext,
+      tokenExpiresAt: new Date(Date.now() + 365 * 86_400_000).toISOString(),
+    });
+
+    const mailbox = await phase2.createMailbox(actor, {
+      email_address: emailAddress,
+      provider: 'imap_smtp',
+      connect_binding_ref: bindingRef,
+      privacy_tier: privacyTier,
+      daily_send_cap: dailySendCap,
+    });
+    const bccAddress = buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
+
+    let calendar: Record<string, unknown> | null = null;
+    if (creds.caldavUrl) {
+      calendar = await workspace.upsertCalendarConnection(actor, {
+        provider: 'caldav',
+        calendar_email: emailAddress,
+        connect_binding_ref: bindingRef,
+        timezone: typeof body.timezone === 'string' && body.timezone.trim() ? body.timezone.trim() : 'America/New_York',
+      });
+    }
+
+    return c.json(
+      {
+        ok: true,
+        sealed: true,
+        binding_ref: binding.binding_ref,
+        mailbox,
+        bcc_address: bccAddress,
+        calendar,
+      },
+      201,
+    );
   });
 
   app.post('/v1/mailboxes/:id/sync', async (c) => {
@@ -4190,8 +4278,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
       target_stage?: string;
       payload?: unknown;
     };
-    const dealId = String(body.deal_id ?? c.req.query('deal_id') ?? '');
-    if (!dealId) throw new CrmDomainError(422, 'INVALID_REQUEST', 'deal_id is required to ingest a call transcript');
+    const dealId = String(body.deal_id ?? c.req.query('deal_id') ?? '').trim();
+    if (!dealId) {
+      const normalized = normalizeCallTranscriptWebhook(provider, body.payload ?? body);
+      const meddpicc = extractMeddpiccSignals(normalized.transcriptText);
+      return c.json({
+        ok: true,
+        dry_run: true,
+        normalized,
+        meddpicc,
+        stageGateDiffProposal: null,
+        queued_proposal: null,
+        activity_id: null,
+      });
+    }
     const out = await mcpRuntime.ingestProviderTranscript(actor, {
       provider,
       deal_id: dealId,

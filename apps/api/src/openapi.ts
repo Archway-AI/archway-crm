@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.8.0',
+      version: '1.9.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (59 tables), 52-tool MCP server, Deal Desk Autopilot, 5-provider MEDDPICC transcript connectors, Buyer Deal Room 2.0 (MAP, Q&A, multi-signer e-sign, Estate handoff), live Estate revenue graph signals, Agent Eval Promotion Bench, custom human RBAC, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -508,6 +508,18 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           summary: 'Revoke a sealed OAuth binding, wipe ciphertext, and pause associated mailboxes and calendars',
           requestBody: jsonBody('Binding reference', { type: 'object', required: ['binding_ref'] }),
           responses: okResponse('Revoked binding'),
+        },
+      },
+      '/v1/mailboxes/imap': {
+        post: {
+          tags: ['Integrations & OAuth'],
+          security: bearerSecurity,
+          summary: 'Seal and connect an SSRF-hardened generic IMAP/SMTP/CalDAV mailbox into the AES-256-GCM vault',
+          requestBody: jsonBody('IMAP/SMTP/CalDAV connector config', {
+            type: 'object',
+            required: ['email_address', 'password', 'imap_host', 'imap_port', 'smtp_host', 'smtp_port'],
+          }),
+          responses: okResponse('Sealed IMAP/SMTP mailbox connected'),
         },
       },
       '/v1/mail/inbound/bcc': {
