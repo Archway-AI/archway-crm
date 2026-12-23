@@ -41,6 +41,7 @@
     "companies": "/directory/company",
     "people": "/directory/person",
     "lists": "/directory/lists",
+    "catalog": "/catalog",
     "governance": "/governance"
   },
   "pairedApps": [

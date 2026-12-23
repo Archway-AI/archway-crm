@@ -1,0 +1,945 @@
+'use client';
+
+import Link from 'next/link';
+import { useCallback, useEffect, useState } from 'react';
+import { BookOpen, CalendarClock, Coins, Package, Plus, RefreshCw } from 'lucide-react';
+import { formatCurrencyCents } from '@/lib/format';
+
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars';
+
+interface VolumeTier {
+  min_qty: number;
+  discount_bps: number;
+}
+
+interface ProductRow {
+  id: string;
+  sku: string;
+  name: string;
+  description?: string | null;
+  billing_interval: 'one_time' | 'monthly' | 'annual';
+  default_unit_price_cents: number;
+  currency: string;
+  volume_tiers_json?: VolumeTier[];
+}
+
+interface PriceBookRow {
+  id: string;
+  slug: string;
+  name: string;
+  currency: string;
+  default_discount_bps: number;
+  is_default?: boolean;
+}
+
+interface FxRateRow {
+  id: string;
+  from_currency: string;
+  to_currency: string;
+  rate_micros: number;
+  as_of_date?: string;
+}
+
+interface WorkingHours {
+  days: number[];
+  startHour: number;
+  endHour: number;
+  slotMinutes: number;
+  bufferMinutes: number;
+}
+
+interface CalendarRow {
+  id: string;
+  provider: 'google_calendar' | 'm365_calendar' | 'caldav' | 'local';
+  calendar_email: string;
+  timezone: string;
+  working_hours_json?: WorkingHours;
+  meeting_link_template?: string | null;
+  status?: string;
+}
+
+const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'JPY'] as const;
+const WEEKDAYS: Array<{ day: number; label: string }> = [
+  { day: 0, label: 'Sun' },
+  { day: 1, label: 'Mon' },
+  { day: 2, label: 'Tue' },
+  { day: 3, label: 'Wed' },
+  { day: 4, label: 'Thu' },
+  { day: 5, label: 'Fri' },
+  { day: 6, label: 'Sat' },
+];
+const TIMEZONES = [
+  'America/New_York',
+  'America/Chicago',
+  'America/Denver',
+  'America/Los_Angeles',
+  'Europe/London',
+  'Europe/Berlin',
+  'UTC',
+] as const;
+
+function normalizeSlug(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+/, '');
+  if (!cleaned) return '';
+  return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `pb_${cleaned}`.slice(0, 62);
+}
+
+export function CatalogSettingsView() {
+  const [tab, setTab] = useState<SettingsTab>('products');
+  const [products, setProducts] = useState<ProductRow[]>([]);
+  const [priceBooks, setPriceBooks] = useState<PriceBookRow[]>([]);
+  const [fxRates, setFxRates] = useState<FxRateRow[]>([]);
+  const [calendars, setCalendars] = useState<CalendarRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const [sku, setSku] = useState('');
+  const [prodName, setProdName] = useState('');
+  const [billingInterval, setBillingInterval] = useState<'one_time' | 'monthly' | 'annual'>('one_time');
+  const [unitDollars, setUnitDollars] = useState('250.00');
+  const [prodCurrency, setProdCurrency] = useState('USD');
+  const [tierMinQty, setTierMinQty] = useState('');
+  const [tierDiscountPct, setTierDiscountPct] = useState('');
+  const [savingProduct, setSavingProduct] = useState(false);
+
+  const [pbName, setPbName] = useState('');
+  const [pbSlug, setPbSlug] = useState('');
+  const [pbCurrency, setPbCurrency] = useState('USD');
+  const [pbDiscountPct, setPbDiscountPct] = useState('0');
+  const [pbDefault, setPbDefault] = useState(false);
+  const [savingBook, setSavingBook] = useState(false);
+
+  const [fxFrom, setFxFrom] = useState('USD');
+  const [fxTo, setFxTo] = useState('EUR');
+  const [fxDecimal, setFxDecimal] = useState('0.9200');
+  const [savingFx, setSavingFx] = useState(false);
+
+  const [calProvider, setCalProvider] = useState<'local' | 'google_calendar' | 'm365_calendar' | 'caldav'>('local');
+  const [calEmail, setCalEmail] = useState('');
+  const [calTimezone, setCalTimezone] = useState('America/New_York');
+  const [calDays, setCalDays] = useState<number[]>([1, 2, 3, 4, 5]);
+  const [calStartHour, setCalStartHour] = useState(9);
+  const [calEndHour, setCalEndHour] = useState(17);
+  const [calSlotMinutes, setCalSlotMinutes] = useState(30);
+  const [calBufferMinutes, setCalBufferMinutes] = useState(15);
+  const [calMeetingLink, setCalMeetingLink] = useState('');
+  const [savingCal, setSavingCal] = useState(false);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [pRes, pbRes, fxRes, calRes] = await Promise.all([
+        fetch('/api/crm/products').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/price-books').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/fx-rates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/calendars').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      if (Array.isArray(pRes?.products)) setProducts(pRes.products);
+      if (Array.isArray(pbRes?.price_books)) setPriceBooks(pbRes.price_books);
+      if (Array.isArray(fxRes?.fx_rates)) setFxRates(fxRes.fx_rates);
+      if (Array.isArray(calRes?.calendars)) {
+        setCalendars(calRes.calendars);
+        const first = calRes.calendars[0] as CalendarRow | undefined;
+        if (first && !calEmail) {
+          setCalProvider(first.provider);
+          setCalEmail(first.calendar_email);
+          setCalTimezone(first.timezone || 'America/New_York');
+          if (first.working_hours_json) {
+            setCalDays(first.working_hours_json.days ?? [1, 2, 3, 4, 5]);
+            setCalStartHour(first.working_hours_json.startHour ?? 9);
+            setCalEndHour(first.working_hours_json.endHour ?? 17);
+            setCalSlotMinutes(first.working_hours_json.slotMinutes ?? 30);
+            setCalBufferMinutes(first.working_hours_json.bufferMinutes ?? 15);
+          }
+          setCalMeetingLink(first.meeting_link_template ?? '');
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load catalog settings.');
+    } finally {
+      setLoading(false);
+    }
+  }, [calEmail]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleCreateProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!sku.trim() || !prodName.trim()) return;
+    setSavingProduct(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const tiers: VolumeTier[] = [];
+      const minQtyNum = Math.round(Number(tierMinQty));
+      const discPctNum = Number(tierDiscountPct);
+      if (minQtyNum >= 1 && discPctNum > 0) {
+        tiers.push({
+          min_qty: minQtyNum,
+          discount_bps: Math.min(10000, Math.round(discPctNum * 100)),
+        });
+      }
+      const res = await fetch('/api/crm/products', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sku: sku.trim(),
+          name: prodName.trim(),
+          billing_interval: billingInterval,
+          default_unit_price_cents: Math.max(0, Math.round((Number(unitDollars) || 0) * 100)),
+          currency: prodCurrency,
+          volume_tiers: tiers,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; product?: ProductRow; error?: { message?: string } };
+      if (!res.ok || !json.ok || !json.product) {
+        setErrorMsg(json.error?.message ?? `Could not save product (${res.status}).`);
+        return;
+      }
+      setProducts((prev) => [json.product!, ...prev.filter((p) => p.sku !== json.product!.sku)]);
+      setSku('');
+      setProdName('');
+      setTierMinQty('');
+      setTierDiscountPct('');
+      setFeedback(`Saved product ${json.product.sku}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error saving product.');
+    } finally {
+      setSavingProduct(false);
+    }
+  };
+
+  const handleCreatePriceBook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const resolvedSlug = normalizeSlug(pbSlug || pbName);
+    if (!pbName.trim() || resolvedSlug.length < 2) {
+      setErrorMsg('Provide a price book name and valid lowercase slug.');
+      return;
+    }
+    setSavingBook(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/crm/price-books', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug: resolvedSlug,
+          name: pbName.trim(),
+          currency: pbCurrency,
+          default_discount_bps: Math.min(10000, Math.max(0, Math.round((Number(pbDiscountPct) || 0) * 100))),
+          entries: [],
+          is_default: pbDefault,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; price_book?: PriceBookRow; error?: { message?: string } };
+      if (!res.ok || !json.ok || !json.price_book) {
+        setErrorMsg(json.error?.message ?? `Could not save price book (${res.status}).`);
+        return;
+      }
+      setPriceBooks((prev) => [json.price_book!, ...prev.filter((b) => b.slug !== json.price_book!.slug)]);
+      setPbName('');
+      setPbSlug('');
+      setPbDiscountPct('0');
+      setPbDefault(false);
+      setFeedback(`Saved price book ${json.price_book.slug}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error saving price book.');
+    } finally {
+      setSavingBook(false);
+    }
+  };
+
+  const handleUpsertFx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const parsedRate = Number(fxDecimal);
+    if (!Number.isFinite(parsedRate) || parsedRate <= 0) {
+      setErrorMsg('FX rate must be a positive decimal.');
+      return;
+    }
+    if (fxFrom === fxTo) {
+      setErrorMsg('Source and target currencies must differ.');
+      return;
+    }
+    setSavingFx(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const rateMicros = Math.max(1, Math.round(parsedRate * 1_000_000));
+      const res = await fetch('/api/crm/fx-rates', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          from_currency: fxFrom,
+          to_currency: fxTo,
+          rate_micros: rateMicros,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; fx_rate?: FxRateRow; error?: { message?: string } };
+      if (!res.ok || !json.ok || !json.fx_rate) {
+        setErrorMsg(json.error?.message ?? `Could not save FX rate (${res.status}).`);
+        return;
+      }
+      setFxRates((prev) => [
+        json.fx_rate!,
+        ...prev.filter((r) => !(r.from_currency === json.fx_rate!.from_currency && r.to_currency === json.fx_rate!.to_currency)),
+      ]);
+      setFeedback(`Updated ${fxFrom} to ${fxTo} at ${parsedRate.toFixed(4)} (${rateMicros} micros).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error updating FX rate.');
+    } finally {
+      setSavingFx(false);
+    }
+  };
+
+  const toggleDay = (day: number) => {
+    setCalDays((prev) => {
+      if (prev.includes(day)) {
+        return prev.length <= 1 ? prev : prev.filter((d) => d !== day);
+      }
+      return [...prev, day].sort((a, b) => a - b);
+    });
+  };
+
+  const handleSaveCalendar = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!calEmail.trim() || calEndHour <= calStartHour) {
+      setErrorMsg('Enter a valid calendar email and ensure end hour is after start hour.');
+      return;
+    }
+    setSavingCal(true);
+    setErrorMsg(null);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/crm/calendars', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          provider: calProvider,
+          calendar_email: calEmail.trim(),
+          timezone: calTimezone,
+          working_hours: {
+            days: calDays,
+            startHour: calStartHour,
+            endHour: calEndHour,
+            slotMinutes: calSlotMinutes,
+            bufferMinutes: calBufferMinutes,
+          },
+          ...(calMeetingLink.trim() ? { meeting_link_template: calMeetingLink.trim() } : {}),
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; calendar?: CalendarRow; error?: { message?: string } };
+      if (!res.ok || !json.ok || !json.calendar) {
+        setErrorMsg(json.error?.message ?? `Could not save calendar (${res.status}).`);
+        return;
+      }
+      setCalendars((prev) => [
+        json.calendar!,
+        ...prev.filter((c) => c.calendar_email !== json.calendar!.calendar_email),
+      ]);
+      setFeedback(`Saved availability for ${json.calendar.calendar_email}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error saving calendar.');
+    } finally {
+      setSavingCal(false);
+    }
+  };
+
+  return (
+    <div style={{ display: 'grid', gap: '1.125rem' }}>
+      <div className="crm-underline-bar">
+        <div className="crm-underline-tabs" role="tablist" aria-label="Catalog and settings sections">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'products'}
+            data-active={tab === 'products'}
+            className="crm-underline-tab"
+            onClick={() => setTab('products')}
+          >
+            <Package size={13} />
+            Products ({products.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'price_books'}
+            data-active={tab === 'price_books'}
+            className="crm-underline-tab"
+            onClick={() => setTab('price_books')}
+          >
+            <BookOpen size={13} />
+            Price Books ({priceBooks.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'fx_rates'}
+            data-active={tab === 'fx_rates'}
+            className="crm-underline-tab"
+            onClick={() => setTab('fx_rates')}
+          >
+            <Coins size={13} />
+            FX Rates ({fxRates.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'calendars'}
+            data-active={tab === 'calendars'}
+            className="crm-underline-tab"
+            onClick={() => setTab('calendars')}
+          >
+            <CalendarClock size={13} />
+            Calendar &amp; Availability ({calendars.length})
+          </button>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
+          <Link href="/governance" className="crm-btn crm-btn-sm">
+            OAuth &amp; Mailboxes →
+          </Link>
+          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
+            <RefreshCw size={13} /> {loading ? 'Loading...' : 'Refresh'}
+          </button>
+        </div>
+      </div>
+
+      {feedback && (
+        <div
+          className="crm-card"
+          style={{
+            padding: '0.625rem 0.875rem',
+            borderColor: 'color-mix(in oklch, var(--ds-success) 35%, var(--ds-line))',
+            backgroundColor: 'color-mix(in oklch, var(--ds-success) 6%, var(--ds-card))',
+            fontSize: '0.8125rem',
+          }}
+        >
+          {feedback}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="crm-gate-callout" style={{ padding: '0.625rem 0.875rem', fontSize: '0.8125rem' }}>
+          {errorMsg}
+        </div>
+      )}
+
+      {tab === 'products' && (
+        <div style={{ display: 'grid', gap: '1rem' }}>
+          <form className="crm-card" onSubmit={handleCreateProduct} style={{ display: 'grid', gap: '0.75rem' }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Add Catalog SKU</h2>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
+              <input
+                className="crm-input crm-mono"
+                required
+                placeholder="SKU (e.g. SKU-ROAST-96)"
+                value={sku}
+                onChange={(e) => setSku(e.target.value)}
+              />
+              <input
+                className="crm-input"
+                required
+                placeholder="Product name"
+                value={prodName}
+                onChange={(e) => setProdName(e.target.value)}
+              />
+              <select
+                aria-label="Billing interval"
+                className="crm-select"
+                value={billingInterval}
+                onChange={(e) => setBillingInterval(e.target.value as 'one_time' | 'monthly' | 'annual')}
+              >
+                <option value="one_time">One-time</option>
+                <option value="monthly">Monthly</option>
+                <option value="annual">Annual</option>
+              </select>
+              <input
+                aria-label="Unit price"
+                className="crm-input crm-num"
+                type="number"
+                min="0"
+                step="0.01"
+                required
+                placeholder="Unit price"
+                value={unitDollars}
+                onChange={(e) => setUnitDollars(e.target.value)}
+              />
+              <select
+                aria-label="Product currency"
+                className="crm-select crm-mono"
+                value={prodCurrency}
+                onChange={(e) => setProdCurrency(e.target.value)}
+              >
+                {CURRENCIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                <span className="crm-dim">Optional volume tier</span>
+                <input
+                  aria-label="Volume tier minimum quantity"
+                  className="crm-input crm-num"
+                  style={{ width: '7.5rem', minHeight: '2rem' }}
+                  type="number"
+                  min="1"
+                  placeholder="Min qty (10)"
+                  value={tierMinQty}
+                  onChange={(e) => setTierMinQty(e.target.value)}
+                />
+                <input
+                  aria-label="Volume tier discount percent"
+                  className="crm-input crm-num"
+                  style={{ width: '7.5rem', minHeight: '2rem' }}
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.5"
+                  placeholder="Disc % (5)"
+                  value={tierDiscountPct}
+                  onChange={(e) => setTierDiscountPct(e.target.value)}
+                />
+              </div>
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingProduct}>
+                <Plus size={13} /> {savingProduct ? 'Saving...' : 'Save SKU'}
+              </button>
+            </div>
+          </form>
+
+          <div className="crm-table-wrap">
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>SKU</th>
+                  <th>Product</th>
+                  <th>Billing</th>
+                  <th style={{ textAlign: 'right' }}>List Price</th>
+                  <th>Volume Tiers</th>
+                </tr>
+              </thead>
+              <tbody>
+                {products.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                      No catalog SKUs yet. Add your first SKU above to enable live CPQ quote pricing.
+                    </td>
+                  </tr>
+                ) : (
+                  products.map((p) => (
+                    <tr key={p.id || p.sku}>
+                      <td className="crm-mono" style={{ fontWeight: 600 }}>{p.sku}</td>
+                      <td>{p.name}</td>
+                      <td>
+                        <span className="crm-pill">{p.billing_interval.replace('_', ' ')}</span>
+                      </td>
+                      <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                        {formatCurrencyCents(p.default_unit_price_cents, p.currency)}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
+                          {(p.volume_tiers_json ?? []).length === 0 ? (
+                            <span className="crm-dim">None</span>
+                          ) : (
+                            (p.volume_tiers_json ?? []).map((t, i) => (
+                              <span key={i} className="crm-pill crm-mono">
+                                {t.min_qty}+ units (-{(t.discount_bps / 100).toFixed(1)}%)
+                              </span>
+                            ))
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'price_books' && (
+        <div style={{ display: 'grid', gap: '1rem' }}>
+          <form className="crm-card" onSubmit={handleCreatePriceBook} style={{ display: 'grid', gap: '0.75rem' }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Create Price Book</h2>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
+              <input
+                className="crm-input"
+                required
+                placeholder="Name (e.g. EMEA Enterprise)"
+                value={pbName}
+                onChange={(e) => {
+                  setPbName(e.target.value);
+                  if (!pbSlug) setPbSlug(normalizeSlug(e.target.value));
+                }}
+              />
+              <input
+                className="crm-input crm-mono"
+                required
+                placeholder="slug (e.g. emea_enterprise)"
+                value={pbSlug}
+                onChange={(e) => setPbSlug(e.target.value)}
+              />
+              <select
+                aria-label="Price book currency"
+                className="crm-select crm-mono"
+                value={pbCurrency}
+                onChange={(e) => setPbCurrency(e.target.value)}
+              >
+                {CURRENCIES.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+              <input
+                aria-label="Default discount percent"
+                className="crm-input crm-num"
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                placeholder="Default discount %"
+                value={pbDiscountPct}
+                onChange={(e) => setPbDiscountPct(e.target.value)}
+              />
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
+                <input
+                  type="checkbox"
+                  checked={pbDefault}
+                  onChange={(e) => setPbDefault(e.target.checked)}
+                />
+                Default workspace price book
+              </label>
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingBook}>
+                <Plus size={13} /> {savingBook ? 'Saving...' : 'Save Price Book'}
+              </button>
+            </div>
+          </form>
+
+          <div className="crm-table-wrap">
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>Slug</th>
+                  <th>Name</th>
+                  <th>Currency</th>
+                  <th style={{ textAlign: 'right' }}>Default Discount</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {priceBooks.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                      No regional or tiered price books configured yet.
+                    </td>
+                  </tr>
+                ) : (
+                  priceBooks.map((pb) => (
+                    <tr key={pb.id || pb.slug}>
+                      <td className="crm-mono" style={{ fontWeight: 600 }}>{pb.slug}</td>
+                      <td>{pb.name}</td>
+                      <td className="crm-mono">{pb.currency}</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>
+                        {(pb.default_discount_bps / 100).toFixed(2)}%
+                      </td>
+                      <td>
+                        <span className="crm-pill" data-tone={pb.is_default ? 'success' : 'neutral'}>
+                          {pb.is_default ? 'Default' : 'Active'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'fx_rates' && (
+        <div style={{ display: 'grid', gap: '1rem' }}>
+          <form className="crm-card" onSubmit={handleUpsertFx} style={{ display: 'grid', gap: '0.75rem' }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Upsert FX Conversion Pair</h2>
+            <p className="crm-dim" style={{ margin: 0 }}>
+              Stored as exact integer rate_micros (1,000,000 equals 1.0000) for zero floating-point drift during quote pricing.
+            </p>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9rem, 1fr))', gap: '0.5rem', alignItems: 'center' }}>
+              <select
+                aria-label="From currency"
+                className="crm-select crm-mono"
+                value={fxFrom}
+                onChange={(e) => setFxFrom(e.target.value)}
+              >
+                {CURRENCIES.map((c) => (
+                  <option key={c} value={c}>
+                    From {c}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="To currency"
+                className="crm-select crm-mono"
+                value={fxTo}
+                onChange={(e) => setFxTo(e.target.value)}
+              >
+                {CURRENCIES.map((c) => (
+                  <option key={c} value={c}>
+                    To {c}
+                  </option>
+                ))}
+              </select>
+              <input
+                aria-label="Decimal exchange rate"
+                className="crm-input crm-num"
+                type="number"
+                min="0.0001"
+                step="0.0001"
+                required
+                placeholder="Rate (e.g. 0.9200)"
+                value={fxDecimal}
+                onChange={(e) => setFxDecimal(e.target.value)}
+              />
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingFx}>
+                <Plus size={13} /> {savingFx ? 'Saving...' : 'Save FX Rate'}
+              </button>
+            </div>
+          </form>
+
+          <div className="crm-table-wrap">
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>Pair</th>
+                  <th style={{ textAlign: 'right' }}>Rate</th>
+                  <th style={{ textAlign: 'right' }}>Rate Micros</th>
+                  <th>Effective Date</th>
+                </tr>
+              </thead>
+              <tbody>
+                {fxRates.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="crm-muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                      No FX rates stored yet. Add USD to EUR or GBP pairs to price multi-currency quotes.
+                    </td>
+                  </tr>
+                ) : (
+                  fxRates.map((fx) => (
+                    <tr key={fx.id || `${fx.from_currency}-${fx.to_currency}`}>
+                      <td className="crm-mono" style={{ fontWeight: 600 }}>
+                        {fx.from_currency} → {fx.to_currency}
+                      </td>
+                      <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                        {(fx.rate_micros / 1_000_000).toFixed(4)}
+                      </td>
+                      <td className="crm-mono crm-num" style={{ textAlign: 'right' }}>
+                        {fx.rate_micros.toLocaleString()}
+                      </td>
+                      <td className="crm-mono crm-muted">{fx.as_of_date ?? 'Today'}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'calendars' && (
+        <div style={{ display: 'grid', gap: '1rem' }}>
+          <form className="crm-card" onSubmit={handleSaveCalendar} style={{ display: 'grid', gap: '0.875rem' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div>
+                <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Rep Booking Calendar &amp; Working Hours</h2>
+                <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+                  Controls buyer booking slots on portals.crm.archwayai.com and free-busy checks for connected OAuth calendars.
+                </p>
+              </div>
+              <Link href="/governance" className="crm-btn crm-btn-ghost crm-btn-sm">
+                Connect Google / M365 OAuth →
+              </Link>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
+              <select
+                aria-label="Calendar provider"
+                className="crm-select"
+                value={calProvider}
+                onChange={(e) => setCalProvider(e.target.value as CalendarRow['provider'])}
+              >
+                <option value="local">Local availability</option>
+                <option value="google_calendar">Google Calendar</option>
+                <option value="m365_calendar">Microsoft 365 Calendar</option>
+                <option value="caldav">CalDAV</option>
+              </select>
+              <input
+                aria-label="Calendar email"
+                className="crm-input"
+                type="email"
+                required
+                placeholder="rep@company.com"
+                value={calEmail}
+                onChange={(e) => setCalEmail(e.target.value)}
+              />
+              <select
+                aria-label="Timezone"
+                className="crm-select"
+                value={calTimezone}
+                onChange={(e) => setCalTimezone(e.target.value)}
+              >
+                {TIMEZONES.map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div style={{ display: 'grid', gap: '0.375rem' }}>
+              <span className="crm-dim">Working days</span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                {WEEKDAYS.map((d) => {
+                  const active = calDays.includes(d.day);
+                  return (
+                    <button
+                      key={d.day}
+                      type="button"
+                      className={`crm-btn crm-btn-sm ${active ? 'crm-btn-primary' : ''}`}
+                      aria-pressed={active}
+                      onClick={() => toggleDay(d.day)}
+                    >
+                      {d.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(8.5rem, 1fr))', gap: '0.5rem' }}>
+              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
+                <span className="crm-dim">Start hour (0-23)</span>
+                <input
+                  className="crm-input crm-num"
+                  type="number"
+                  min="0"
+                  max="23"
+                  value={calStartHour}
+                  onChange={(e) => setCalStartHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
+                <span className="crm-dim">End hour (1-24)</span>
+                <input
+                  className="crm-input crm-num"
+                  type="number"
+                  min="1"
+                  max="24"
+                  value={calEndHour}
+                  onChange={(e) => setCalEndHour(Math.max(1, Math.min(24, Number(e.target.value) || 17)))}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
+                <span className="crm-dim">Slot (mins)</span>
+                <input
+                  className="crm-input crm-num"
+                  type="number"
+                  min="15"
+                  max="120"
+                  step="15"
+                  value={calSlotMinutes}
+                  onChange={(e) => setCalSlotMinutes(Math.max(15, Math.min(120, Number(e.target.value) || 30)))}
+                />
+              </label>
+              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
+                <span className="crm-dim">Buffer (mins)</span>
+                <input
+                  className="crm-input crm-num"
+                  type="number"
+                  min="0"
+                  max="60"
+                  step="5"
+                  value={calBufferMinutes}
+                  onChange={(e) => setCalBufferMinutes(Math.max(0, Math.min(60, Number(e.target.value) || 0)))}
+                />
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <input
+                aria-label="Meeting link template"
+                className="crm-input"
+                style={{ flex: '1 1 16rem' }}
+                placeholder="Meeting link template (e.g. https://meet.google.com/archway-intro)"
+                value={calMeetingLink}
+                onChange={(e) => setCalMeetingLink(e.target.value)}
+              />
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingCal}>
+                <Plus size={13} /> {savingCal ? 'Saving...' : 'Save Availability'}
+              </button>
+            </div>
+          </form>
+
+          <div className="crm-table-wrap">
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>Calendar</th>
+                  <th>Provider</th>
+                  <th>Timezone</th>
+                  <th>Hours</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {calendars.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                      No rep calendars configured yet.
+                    </td>
+                  </tr>
+                ) : (
+                  calendars.map((c) => {
+                    const wh = c.working_hours_json;
+                    const dayNames = (wh?.days ?? [1, 2, 3, 4, 5])
+                      .map((d) => WEEKDAYS.find((w) => w.day === d)?.label ?? '')
+                      .filter(Boolean)
+                      .join(', ');
+                    return (
+                      <tr key={c.id || c.calendar_email}>
+                        <td style={{ fontWeight: 600 }}>{c.calendar_email}</td>
+                        <td>
+                          <span className="crm-pill crm-mono">{c.provider}</span>
+                        </td>
+                        <td className="crm-mono">{c.timezone}</td>
+                        <td className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                          {dayNames} · {wh?.startHour ?? 9}:00-{wh?.endHour ?? 17}:00 ({wh?.slotMinutes ?? 30}m)
+                        </td>
+                        <td>
+                          <span className="crm-pill" data-tone={c.status === 'active' || !c.status ? 'success' : 'warning'}>
+                            {c.status ?? 'active'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

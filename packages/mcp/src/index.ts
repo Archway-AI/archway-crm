@@ -941,7 +941,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '1.1.0' },
+        serverInfo: { name: 'archway-crm', version: '1.2.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };

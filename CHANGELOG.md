@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.2.0] - 2026-12-23
+
+### Interactive CPQ Quote Builder, Pipeline drag-and-drop, Directory bulk actions, and Catalog & Settings UI
+
+- **Interactive CPQ Quote Builder on Record 360.** Added `CpqQuoteBuilder.tsx` inside the Deal Record 360 Quotes tab. Reps and operators pick catalog SKUs or custom line items, select regional price books and target currencies, see live volume-tier savings and BigInt FX conversion from `POST /v1/quotes/price-preview`, and create deal-synced draft quotes in integer cents.
+- **Pipeline Kanban drag-and-drop.** Added native HTML5 drag-and-drop (`draggable` deal cards, drag handles, stage drop-target highlights) to `PipelineBoard.tsx`. Dropping a card onto another stage enforces Stage-Gate `422` remediation prompts and Action Ledger `403` approval warrants identically to click moves.
+- **Directory multi-select bulk actions.** Added select-all and per-row selection checkboxes plus a contextual bulk toolbar to `DirectoryView.tsx` for Deals, Companies, People, and Custom Objects. Operators can batch-assign owners, update lifecycle/consent/deal status, add selected records to Curated Lists, or archive with inline confirmation.
+- **Catalog, Price Books, FX Rates, and Calendar Settings UI (`/catalog`).** Added `CatalogSettingsView.tsx` and `/catalog`, wired into the `Controls` sidebar navigation, `Cmd+K` Command Bar, and `console-app.manifest.json`. Operators manage catalog SKUs and volume tiers, regional price books, integer `rate_micros` FX pairs, and rep booking calendar working hours directly from the UI.
+
 ## [1.1.0] - 2026-12-23
 
 ### Sealed OAuth 2.0 rep connectors, live external calendar Free-Busy, 40-tool MCP, and 1-click buyer portal share links

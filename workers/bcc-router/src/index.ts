@@ -137,7 +137,7 @@ export function handleFetchRequest(request: Request, env: Env): Response {
       JSON.stringify({
         ok: true,
         service: 'archway-crm-bcc-router',
-        version: '1.1.0',
+        version: '1.2.0',
         target: env.CRM_API_URL,
       }),
       { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },

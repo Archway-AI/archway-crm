@@ -151,6 +151,8 @@ export function CommandBar({
       { id: 'nav-companies', section: 'nav', label: 'Directory · Companies', hint: '/directory/company', href: '/directory/company' },
       { id: 'nav-people', section: 'nav', label: 'Directory · People & Warm Intros', hint: '/directory/person', href: '/directory/person' },
       { id: 'nav-lists', section: 'nav', label: 'Directory · Curated Lists', hint: '/directory/lists', href: '/directory/lists' },
+      { id: 'nav-catalog', section: 'nav', label: 'Catalog & Settings · SKUs, FX & Calendars', hint: '/catalog', href: '/catalog' },
+      { id: 'nav-governance', section: 'nav', label: 'Governance · Agents, Webhooks & OAuth', hint: '/governance', href: '/governance' },
       ...customObjects.map((o) => ({
         id: `nav-custom-${o.slug}`,
         section: 'nav' as const,

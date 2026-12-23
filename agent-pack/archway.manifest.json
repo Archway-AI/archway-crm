@@ -1,7 +1,7 @@
 {
   "schema": "archway.agent_pack.v1",
   "package": "@archwayai/crm-cli",
-  "package_version": "1.1.0",
+  "package_version": "1.2.0",
   "config_schema": "archway.crm.config.v1",
   "files": {
     "AGENTS.md": {

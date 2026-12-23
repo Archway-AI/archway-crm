@@ -43,6 +43,7 @@ function pageMeta(pathname: string): { title: string; currentId: string } {
   if (pathname.startsWith('/pipeline')) return { title: 'Pipeline', currentId: 'pipeline' };
   if (pathname.startsWith('/directory')) return { title: 'Directory', currentId: 'directory' };
   if (pathname.startsWith('/records/')) return { title: 'Record 360', currentId: 'directory' };
+  if (pathname.startsWith('/catalog')) return { title: 'Catalog & Settings', currentId: 'catalog' };
   if (pathname.startsWith('/governance')) return { title: 'Governance', currentId: 'governance' };
   return { title: 'Today', currentId: 'today' };
 }
@@ -138,6 +139,12 @@ export function CrmAppFrame({
         {
           label: 'Controls',
           items: [
+            {
+              id: 'catalog',
+              label: 'Catalog & Settings',
+              href: '/catalog',
+              icon: 'bag',
+            },
             {
               id: 'governance',
               label: 'Governance',
