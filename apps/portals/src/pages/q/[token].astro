@@ -4,42 +4,88 @@ import { fetchPublicQuote, formatMoney, getCrmApiUrl } from '../../lib/portal-cl
 
 const token = Astro.params.token ?? '';
 let acceptedReceipt: { signerName: string; signerEmail: string; poNumber?: string } | null = null;
+let paymentReceipt: { paymentStatus: string; paymentReference: string; payerEmail: string } | null = null;
 let submitError: string | null = null;
 
 if (Astro.request.method === 'POST') {
   const form = await Astro.request.formData();
-  const signerName = String(form.get('signer_name') ?? '').trim();
-  const signerEmail = String(form.get('signer_email') ?? '').trim();
-  const signerTitle = String(form.get('signer_title') ?? '').trim();
-  const poNumber = String(form.get('po_number') ?? '').trim();
-
+  const intent = String(form.get('intent') ?? 'accept');
   const apiUrl = getCrmApiUrl();
-  if (apiUrl && token !== 'demo') {
-    const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/accept`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        signer_name: signerName,
-        signer_email: signerEmail,
-        signer_title: signerTitle || undefined,
-        po_number: poNumber || undefined,
-      }),
-    });
-    const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
-    if (!res.ok || !json.ok) {
-      submitError = json.error?.message ?? 'Could not record quote acceptance.';
+
+  if (intent === 'checkout') {
+    const payerEmail = String(form.get('payer_email') ?? '').trim();
+    const paymentMethod = String(form.get('payment_method') ?? 'ach').trim();
+    const poNumber = String(form.get('po_number') ?? '').trim();
+    if (apiUrl && token !== 'demo') {
+      const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/checkout`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          payer_email: payerEmail,
+          payment_method: paymentMethod,
+          po_number: poNumber || undefined,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        paymentStatus?: string;
+        paymentReference?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        submitError = json.error?.message ?? 'Could not record payment checkout.';
+      } else {
+        paymentReceipt = {
+          paymentStatus: json.paymentStatus ?? 'paid',
+          paymentReference: json.paymentReference ?? 'confirmed',
+          payerEmail,
+        };
+      }
+    } else if (payerEmail) {
+      paymentReceipt = {
+        paymentStatus: paymentMethod === 'wire_po' ? 'pending' : 'paid',
+        paymentReference: poNumber ? `PO:${poNumber}` : 'pay_demo_verified',
+        payerEmail,
+      };
     } else {
-      acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+      submitError = 'Payer email is required to confirm settlement.';
     }
-  } else if (signerName && signerEmail) {
-    acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
   } else {
-    submitError = 'Signer name and email are required.';
+    const signerName = String(form.get('signer_name') ?? '').trim();
+    const signerEmail = String(form.get('signer_email') ?? '').trim();
+    const signerTitle = String(form.get('signer_title') ?? '').trim();
+    const poNumber = String(form.get('po_number') ?? '').trim();
+
+    if (apiUrl && token !== 'demo') {
+      const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/accept`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          signer_name: signerName,
+          signer_email: signerEmail,
+          signer_title: signerTitle || undefined,
+          po_number: poNumber || undefined,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        submitError = json.error?.message ?? 'Could not record quote acceptance.';
+      } else {
+        acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+      }
+    } else if (signerName && signerEmail) {
+      acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+    } else {
+      submitError = 'Signer name and email are required.';
+    }
   }
 }
 
 const result = await fetchPublicQuote(token);
 const rawStatus = acceptedReceipt ? 'accepted' : result.ok ? result.data.quote.status : 'draft';
+const paymentStatus = paymentReceipt?.paymentStatus ?? (result.ok ? result.data.quote.payment_status ?? 'unpaid' : 'unpaid');
+const paymentReference = paymentReceipt?.paymentReference ?? (result.ok ? result.data.quote.payment_reference ?? null : null);
+const sharedDocs = result.ok ? result.data.documents ?? [] : [];
 const statusLabel =
   rawStatus === 'accepted'
     ? 'Accepted'
@@ -69,6 +115,15 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
             Signed by {acceptedReceipt.signerName} ({acceptedReceipt.signerEmail})
             {acceptedReceipt.poNumber ? ` · PO #${acceptedReceipt.poNumber}` : ''}. A confirmation email and PDF receipt
             have been queued for your records.
+          </p>
+        </section>
+      )}
+      {paymentReceipt && (
+        <section class="banner-ok">
+          <strong>Payment Settlement Recorded ({paymentReceipt.paymentStatus})</strong>
+          <p>
+            Reference <span class="mono">{paymentReceipt.paymentReference}</span> logged for {paymentReceipt.payerEmail}.
+            Your order is now queued for fulfillment.
           </p>
         </section>
       )}
@@ -195,6 +250,81 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
           </div>
         </div>
       </section>
+
+      {sharedDocs.length > 0 && (
+        <section class="card">
+          <div>
+            <h2>Compliance &amp; Deal Documents</h2>
+            <p style="margin-top: 0.25rem;">
+              Shared by the deal team for procurement review.
+            </p>
+          </div>
+          <div style="display: grid; gap: 0.5rem;">
+            {sharedDocs.map((doc) => (
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.625rem 0.75rem; border: 1px solid var(--line); border-radius: 0.5rem;">
+                <div>
+                  <strong style="font-size: 0.875rem;">{doc.title}</strong>
+                  <div class="mono" style="font-size: 0.75rem; color: var(--muted);">
+                    {doc.doc_kind.toUpperCase()} · {doc.content_type}
+                  </div>
+                </div>
+                <span class="pill mono">{doc.storage_ref.startsWith('http') ? 'Verified URL' : 'Vault Ref'}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {(rawStatus === 'accepted' || Boolean(acceptedReceipt)) && paymentStatus !== 'paid' && (
+        <section class="card">
+          <div>
+            <h2>Complete Payment or PO Settlement</h2>
+            <p style="margin-top: 0.25rem;">
+              Choose ACH, card, or Net-30 wire/PO settlement to move directly into onboarding and fulfillment.
+              {paymentReference ? ` Current reference: ${paymentReference}.` : ''}
+            </p>
+          </div>
+          <form method="post" class="portal-form">
+            <input type="hidden" name="intent" value="checkout" />
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Billing / AP Email</span>
+                <input
+                  type="email"
+                  name="payer_email"
+                  required
+                  value={acceptedReceipt?.signerEmail ?? ''}
+                  placeholder="ap@northstarroasters.com"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">Settlement Method</span>
+                <select name="payment_method">
+                  <option value="ach">ACH Bank Transfer (Instant Receipt)</option>
+                  <option value="card">Corporate Card Checkout</option>
+                  <option value="wire_po">Net-30 Wire / Purchase Order</option>
+                  <option value="commerce_checkout">Archway Commerce Checkout</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Purchase Order # <span class="field-optional">(optional)</span></span>
+                <input
+                  type="text"
+                  name="po_number"
+                  value={acceptedReceipt?.poNumber ?? ''}
+                  placeholder="PO-2026-884"
+                />
+              </label>
+            </div>
+            <div class="form-actions">
+              <span class="trust-note">
+                Amount due: <strong>{formatMoney(result.data.quote.total_cents, result.data.quote.currency)}</strong> ({result.data.quote.currency})
+              </span>
+              <button type="submit" class="btn">Confirm Settlement</button>
+            </div>
+          </form>
+        </section>
+      )}
 
       {!acceptedReceipt && result.data.quote.status !== 'accepted' && (
         <section class="card">

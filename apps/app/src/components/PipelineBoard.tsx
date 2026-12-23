@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 
@@ -68,9 +68,49 @@ function fieldInputMeta(field: string): { label: string; type: 'date' | 'currenc
   return { label: formatHumanLabel(field), type: 'text', placeholder: `Enter ${formatHumanLabel(field).toLowerCase()}` };
 }
 
+interface ForecastPayload {
+  fiscal_quarter: string;
+  date_range: { start: string; end: string };
+  currency: string;
+  totals: {
+    closed_won_cents: number;
+    commit_cents: number;
+    best_case_cents: number;
+    pipeline_cents: number;
+    weighted_pipeline_cents: number;
+    quota_cents: number;
+    manager_commit_cents: number;
+    attainment_bps: number | null;
+    commit_attainment_bps: number | null;
+  };
+  reps: Array<{
+    owner_id: string;
+    quota_cents: number;
+    closed_won_cents: number;
+    commit_cents: number;
+    best_case_cents: number;
+    pipeline_cents: number;
+    effective_commit_cents: number;
+    attainment_bps: number | null;
+    commit_attainment_bps: number | null;
+    deal_count: number;
+  }>;
+}
+
+interface AttributionChannel {
+  channel: string;
+  touch_count: number;
+  deal_count: number;
+  closed_won_credit_cents: number;
+  open_pipeline_credit_cents: number;
+}
+
 export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const router = useRouter();
-  const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
+  const [viewMode, setViewMode] = useState<'board' | 'list' | 'forecast'>('board');
+  const [forecast, setForecast] = useState<ForecastPayload | null>(null);
+  const [attribution, setAttribution] = useState<AttributionChannel[]>([]);
+  const [loadingForecast, setLoadingForecast] = useState(false);
   const [columns, setColumns] = useState<StageColumn[]>(initialBoard.columns);
   const [feedback, setFeedback] = useState<GateFeedback | null>(null);
   const [remediateValues, setRemediateValues] = useState<Record<string, string>>({});
@@ -83,6 +123,28 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   useEffect(() => {
     setColumns(initialBoard.columns);
   }, [initialBoard.columns]);
+
+  useEffect(() => {
+    if (viewMode !== 'forecast') return;
+    let cancelled = false;
+    setLoadingForecast(true);
+    Promise.all([
+      fetch('/api/crm/forecast').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+    ]).then(([fJson, aJson]) => {
+      if (cancelled) return;
+      if (fJson?.ok && fJson.forecast) {
+        setForecast(fJson.forecast as ForecastPayload);
+      }
+      if (aJson?.ok && Array.isArray(aJson.attribution?.by_channel)) {
+        setAttribution(aJson.attribution.by_channel as AttributionChannel[]);
+      }
+      setLoadingForecast(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [viewMode]);
 
   useEffect(() => {
     return () => {
@@ -418,6 +480,15 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             >
               <List size={13} style={{ display: 'inline', marginRight: 4, verticalAlign: '-2px' }} />
               Compact List
+            </button>
+            <button
+              type="button"
+              className="crm-tab"
+              data-active={viewMode === 'forecast'}
+              onClick={() => setViewMode('forecast')}
+            >
+              <BarChart3 size={13} style={{ display: 'inline', marginRight: 4, verticalAlign: '-2px' }} />
+              Forecast
             </button>
           </div>
           <Link href="/directory/deal" className="crm-btn crm-btn-sm">
@@ -799,6 +870,143 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               </div>
             );
           })}
+        </div>
+      ) : viewMode === 'forecast' ? (
+        <div style={{ display: 'grid', gap: '1rem' }}>
+          {loadingForecast && !forecast ? (
+            <div className="crm-card" style={{ padding: '1.5rem', textAlign: 'center' }}>
+              <span className="crm-muted">Loading quarterly forecast, quotas, and attribution...</span>
+            </div>
+          ) : (
+            <>
+              <div className="crm-kpi-grid">
+                <div className="crm-card" style={{ padding: '0.875rem 1rem' }}>
+                  <div className="crm-eyebrow">Closed Won ({forecast?.fiscal_quarter ?? 'Current Quarter'})</div>
+                  <div className="crm-num" style={{ fontSize: '1.375rem', fontWeight: 700, marginTop: '0.25rem' }}>
+                    {formatCurrencyCents(forecast?.totals.closed_won_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
+                  </div>
+                  <div className="crm-dim" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
+                    {forecast?.totals.attainment_bps !== null && forecast?.totals.attainment_bps !== undefined
+                      ? `${(forecast.totals.attainment_bps / 100).toFixed(1)}% of team quota`
+                      : 'Set rep quotas via /v1/forecast/quotas'}
+                  </div>
+                </div>
+                <div className="crm-card" style={{ padding: '0.875rem 1rem' }}>
+                  <div className="crm-eyebrow">Commit Forecast</div>
+                  <div className="crm-num" style={{ fontSize: '1.375rem', fontWeight: 700, marginTop: '0.25rem' }}>
+                    {formatCurrencyCents(forecast?.totals.commit_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
+                  </div>
+                  <div className="crm-dim" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
+                    Manager call: {formatCurrencyCents(forecast?.totals.manager_commit_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
+                  </div>
+                </div>
+                <div className="crm-card" style={{ padding: '0.875rem 1rem' }}>
+                  <div className="crm-eyebrow">Best Case</div>
+                  <div className="crm-num" style={{ fontSize: '1.375rem', fontWeight: 700, marginTop: '0.25rem' }}>
+                    {formatCurrencyCents(forecast?.totals.best_case_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
+                  </div>
+                  <div className="crm-dim" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
+                    Mid-to-late probability deals
+                  </div>
+                </div>
+                <div className="crm-card" style={{ padding: '0.875rem 1rem' }}>
+                  <div className="crm-eyebrow">Open Pipeline (Weighted)</div>
+                  <div className="crm-num" style={{ fontSize: '1.375rem', fontWeight: 700, marginTop: '0.25rem' }}>
+                    {formatCurrencyCents(forecast?.totals.weighted_pipeline_cents ?? liveWeightedCents, forecast?.currency ?? initialBoard.totals.currency)}
+                  </div>
+                  <div className="crm-dim" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
+                    Raw: {formatCurrencyCents(forecast?.totals.pipeline_cents ?? liveRawCents, forecast?.currency ?? initialBoard.totals.currency)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="crm-table-wrap">
+                <table className="crm-table">
+                  <thead>
+                    <tr>
+                      <th>Owner</th>
+                      <th style={{ textAlign: 'right' }}>Deals</th>
+                      <th style={{ textAlign: 'right' }}>Quota</th>
+                      <th style={{ textAlign: 'right' }}>Closed Won</th>
+                      <th style={{ textAlign: 'right' }}>Commit</th>
+                      <th style={{ textAlign: 'right' }}>Best Case</th>
+                      <th style={{ textAlign: 'right' }}>Commit Attainment</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(forecast?.reps ?? []).length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="crm-muted" style={{ textAlign: 'center', padding: '1rem' }}>
+                          No forecast rows in this quarter yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      (forecast?.reps ?? []).map((rep) => (
+                        <tr key={rep.owner_id}>
+                          <td style={{ fontWeight: 600 }}>{rep.owner_id}</td>
+                          <td className="crm-num" style={{ textAlign: 'right' }}>{rep.deal_count}</td>
+                          <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                            {formatCurrencyCents(rep.quota_cents, forecast?.currency ?? 'USD')}
+                          </td>
+                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                            {formatCurrencyCents(rep.closed_won_cents, forecast?.currency ?? 'USD')}
+                          </td>
+                          <td className="crm-num" style={{ textAlign: 'right' }}>
+                            {formatCurrencyCents(rep.commit_cents, forecast?.currency ?? 'USD')}
+                          </td>
+                          <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                            {formatCurrencyCents(rep.best_case_cents, forecast?.currency ?? 'USD')}
+                          </td>
+                          <td className="crm-num" style={{ textAlign: 'right' }}>
+                            {rep.commit_attainment_bps !== null ? (
+                              <span className={`crm-pill ${rep.commit_attainment_bps >= 10000 ? 'crm-pill-ok' : ''}`}>
+                                {(rep.commit_attainment_bps / 100).toFixed(1)}%
+                              </span>
+                            ) : (
+                              <span className="crm-dim">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              {attribution.length > 0 && (
+                <div className="crm-card" style={{ padding: '1rem' }}>
+                  <div className="crm-eyebrow" style={{ marginBottom: '0.625rem' }}>
+                    Multi-Touch Channel Revenue Attribution
+                  </div>
+                  <div style={{ display: 'grid', gap: '0.5rem' }}>
+                    {attribution.map((row) => (
+                      <div
+                        key={row.channel}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '0.75rem',
+                          fontSize: '0.8125rem',
+                        }}
+                      >
+                        <span style={{ fontWeight: 600 }}>
+                          {formatHumanLabel(row.channel)}{' '}
+                          <span className="crm-dim crm-mono" style={{ fontWeight: 400 }}>
+                            ({row.deal_count} deals · {row.touch_count} touches)
+                          </span>
+                        </span>
+                        <span className="crm-num">
+                          Won <strong>{formatCurrencyCents(row.closed_won_credit_cents, forecast?.currency ?? 'USD')}</strong> · Pipeline{' '}
+                          {formatCurrencyCents(row.open_pipeline_credit_cents, forecast?.currency ?? 'USD')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </div>
       ) : (
         <div className="crm-table-wrap">

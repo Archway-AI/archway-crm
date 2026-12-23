@@ -8,10 +8,13 @@ import {
   compositeRequestSchema,
   createActivityRequestSchema,
   createAgentPrincipalSchema,
+  createAttributionTouchSchema,
   createBulkJobRequestSchema,
   createLinkRequestSchema,
   createMailboxRequestSchema,
   createPortalTokenRequestSchema,
+  createPriceBookSchema,
+  createProductSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
@@ -31,8 +34,10 @@ import {
   parseCsvRecords,
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
+  priceQuotePreviewSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
+  publicQuoteCheckoutSchema,
   sendMailboxEmailRequestSchema,
   simulateActionRequestSchema,
   syncMailboxRequestSchema,
@@ -41,6 +46,8 @@ import {
   updateQuotasRequestSchema,
   updateTaskRequestSchema,
   updateWebhookSubscriptionSchema,
+  upsertFxRateSchema,
+  upsertRepQuotaSchema,
 } from '@archwayai/crm-contracts';
 import {
   mintSignedPortalToken,
@@ -54,6 +61,7 @@ import {
   CrmEnterpriseRepository,
   CrmPhase2Repository,
   CrmPhase4Repository,
+  CrmRevenueRepository,
   CrmWave6Repository,
   simulateCrmAction,
   type ActorContext,
@@ -141,6 +149,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const wave6 = new CrmWave6Repository(cfg.repo.pool);
   const enterprise = new CrmEnterpriseRepository(cfg.repo.pool);
+  const revenue = new CrmRevenueRepository(cfg.repo.pool);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const MAX_RATE_BUCKET_ORGS = 10_000;
@@ -187,6 +196,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       simulateCrmAction(cfg.repo.pool, ctx, input, { ledgerDryRun }),
     classifyReplyIntent: (ctx: ActorContext, input: Parameters<typeof processInboundReplyIntent>[2]) =>
       processInboundReplyIntent(workerDeps, ctx, input),
+    getForecast: (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) =>
+      revenue.getQuarterlyForecast(ctx, opts),
     listAgentPrincipals: (ctx: ActorContext) => enterprise.listAgentPrincipals(ctx),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
@@ -1432,6 +1443,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...out });
   });
 
+  app.post('/v1/public/quotes/:token/checkout', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const parsed = publicQuoteCheckoutSchema.parse(await c.req.json());
+    const out = await revenue.recordPublicQuoteCheckout(verified.orgId, verified.tokenSha256, parsed);
+    await events.emit(verified.orgId, 'crm_quote_paid', {
+      quote_id: String(out.quote.id),
+      deal_id: out.dealId,
+      payment_status: out.paymentStatus,
+      payment_reference: out.paymentReference,
+      amount_cents: Number(out.quote.total_cents),
+      currency: String(out.quote.currency),
+      occurred_at: new Date().toISOString(),
+    });
+    return c.json({ ok: true, ...out });
+  });
+
   app.post('/v1/public/forms/:token/submit', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
@@ -2030,6 +2058,103 @@ export function createCrmApp(cfg: CrmApiConfig) {
       occurred_at: new Date().toISOString(),
     });
     return c.json({ ok: true, ...result });
+  });
+
+  // =========================================================================
+  // WAVE 7 UNIT 2: FORECASTING, QUOTAS, ATTRIBUTION, CPQ CATALOG & FX
+  // =========================================================================
+
+  app.get('/v1/forecast', async (c) => {
+    const actor = c.get('actor');
+    const forecast = await revenue.getQuarterlyForecast(actor, {
+      quarter: c.req.query('quarter') ?? undefined,
+      currency: c.req.query('currency') ?? undefined,
+    });
+    return c.json({ ok: true, forecast });
+  });
+
+  app.put('/v1/forecast/quotas', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can manage quarterly rep quotas');
+    }
+    const parsed = upsertRepQuotaSchema.parse(await c.req.json());
+    const quota = await revenue.upsertRepQuota(actor, parsed);
+    return c.json({ ok: true, quota });
+  });
+
+  app.post('/v1/deals/:id/attribution', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot record attribution touches');
+    }
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const parsed = createAttributionTouchSchema.parse({ ...body, deal_id: c.req.param('id') });
+    const touch = await revenue.recordAttributionTouch(actor, parsed);
+    return c.json({ ok: true, touch }, 201);
+  });
+
+  app.get('/v1/analytics/attribution', async (c) => {
+    const actor = c.get('actor');
+    const attribution = await revenue.getMultiTouchAttribution(actor, {
+      currency: c.req.query('currency') ?? undefined,
+    });
+    return c.json({ ok: true, attribution });
+  });
+
+  app.get('/v1/products', async (c) => {
+    const actor = c.get('actor');
+    const products = await revenue.listProducts(actor);
+    return c.json({ ok: true, products });
+  });
+
+  app.post('/v1/products', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot manage products');
+    }
+    const parsed = createProductSchema.parse(await c.req.json());
+    const product = await revenue.createProduct(actor, parsed);
+    return c.json({ ok: true, product }, 201);
+  });
+
+  app.get('/v1/price-books', async (c) => {
+    const actor = c.get('actor');
+    const price_books = await revenue.listPriceBooks(actor);
+    return c.json({ ok: true, price_books });
+  });
+
+  app.post('/v1/price-books', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can manage price books');
+    }
+    const parsed = createPriceBookSchema.parse(await c.req.json());
+    const price_book = await revenue.createPriceBook(actor, parsed);
+    return c.json({ ok: true, price_book }, 201);
+  });
+
+  app.post('/v1/quotes/price-preview', async (c) => {
+    const actor = c.get('actor');
+    const parsed = priceQuotePreviewSchema.parse(await c.req.json());
+    const pricing = await revenue.previewQuotePricing(actor, parsed);
+    return c.json({ ok: true, pricing });
+  });
+
+  app.get('/v1/fx-rates', async (c) => {
+    const actor = c.get('actor');
+    const fx_rates = await revenue.listFxRates(actor);
+    return c.json({ ok: true, fx_rates });
+  });
+
+  app.put('/v1/fx-rates', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can manage FX rates');
+    }
+    const parsed = upsertFxRateSchema.parse(await c.req.json());
+    const fx_rate = await revenue.upsertFxRate(actor, parsed);
+    return c.json({ ok: true, fx_rate });
   });
 
   // =========================================================================

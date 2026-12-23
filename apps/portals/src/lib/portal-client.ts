@@ -9,7 +9,17 @@ export interface PublicQuoteData {
     currency: string;
     expires_at?: string | null;
     signed_at?: string | null;
+    payment_status?: string | null;
+    payment_reference?: string | null;
+    payment_checkout_url?: string | null;
   };
+  documents?: Array<{
+    id: string;
+    title: string;
+    doc_kind: string;
+    storage_ref: string;
+    content_type: string;
+  }>;
   line_items: Array<{
     id: string;
     name: string;
@@ -106,6 +116,7 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
           line_items: json.line_items ?? [],
           deal: json.deal!,
           company: json.company ?? null,
+          documents: json.documents ?? [],
         },
       };
     } catch {

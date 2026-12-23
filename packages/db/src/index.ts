@@ -6,3 +6,4 @@ export * from './phase4.js';
 export * from './search.js';
 export * from './simulator.js';
 export * from './enterprise.js';
+export * from './revenue.js';
