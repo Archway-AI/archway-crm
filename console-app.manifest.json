@@ -13,7 +13,8 @@
     "readyPath": "/readyz",
     "configBasePath": "/v1/config",
     "mcpPath": "/v1/mcp",
-    "openapiPath": "/v1/openapi.json"
+    "openapiPath": "/v1/openapi.json",
+    "docsPath": "/v1/docs"
   },
   "auth": {
     "mode": "oidc_jwt_v1",

@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.8.2] - 2026-12-23
+
+### Interactive OpenAPI explorer, record creation UI, and OSS self-host polish
+
+- **Create Contact, Company, Deal, and Custom Object UI.** Added `CreateRecordDialog.tsx` wired across four entry points: the global `+ New` primary action in `CrmAppFrame`, contextual `+ New Contact / Company / Deal / <Custom Object>` buttons in `DirectoryView`, `+ New Deal` in `PipelineBoard`, and quick-create items in `Cmd+K` (`CommandBar`). Includes live company/contact/pipeline lookups, integer-cents currency fields, dynamic custom object field rendering, clean `409 DUPLICATE_RECORD` handling on unique email/domain conflicts, and preview-mode support.
+- **Self-contained `/v1/docs` API explorer.** Added `apps/api/src/docs-html.ts` serving an offline-safe, zero-CDN interactive OpenAPI 3.1 explorer at `GET /v1/docs` (with `GET /docs` redirect to `/v1/docs` and `docsPath` in `console-app.manifest.json`). Fetches `/v1/openapi.json` live, supports tag filtering, search, in-memory Bearer or scoped agent key (`acrm_ag.<org>.<hex>`) authentication, editable JSON bodies, live "Try it" execution, and `curl` generation under strict CSP with zero `innerHTML` sinks.
+- **Single-host Docker Compose worker and one-command bootstrap.** Added `crm-worker` (`deploy/Dockerfile.worker`) and optional AI gateway and settlement webhook variables to `deploy/docker-compose.prod.yml`, fixed Postgres 18's `/var/lib/postgresql` volume mount, and added executable `deploy/single-host/up.sh` (`--seed` optional) to generate mode-`0600` local secrets, run fail-closed `0001..0006` migrations inside the container, and start the full stack without local Node.js.
+- **Deployment docs and version sync.** Updated `deploy/DEPLOY.md` and `README.md` to cover all 44 `FORCE RLS` tables, `crm-worker`, `/v1/docs`, and one-command self-hosting; aligned all runtime and package versions to `0.8.2`.
+
 ## [0.8.1] - 2026-12-23
 
 ### Production launch polish

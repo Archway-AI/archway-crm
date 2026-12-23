@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+COMPOSE_FILE="${ROOT_DIR}/deploy/docker-compose.prod.yml"
+ENV_FILE="${CRM_ENV_FILE:-${ROOT_DIR}/deploy/.env}"
+SEED_DEMO=0
+
+for arg in "$@"; do
+  case "${arg}" in
+    --seed) SEED_DEMO=1 ;;
+    -h|--help)
+      echo "Usage: ./deploy/single-host/up.sh [--seed]"
+      echo "Generates deploy/.env if absent, migrates Postgres 18 with least-privilege crm_app, and starts the full CRM stack."
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      exit 2
+      ;;
+  esac
+done
+
+command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 1; }
+command -v openssl >/dev/null 2>&1 || { echo "openssl is required" >&2; exit 1; }
+
+if [[ ! -f "${ENV_FILE}" ]]; then
+  umask 077
+  cat > "${ENV_FILE}" <<EOF
+POSTGRES_ADMIN_PASSWORD=$(openssl rand -hex 24)
+CRM_APP_PASSWORD=$(openssl rand -hex 24)
+ARCHWAY_CRM_TOKEN=$(openssl rand -hex 24)
+CRM_REPLY_SIGNING_SECRET=$(openssl rand -hex 24)
+CRM_PORTAL_SIGNING_SECRET=$(openssl rand -hex 24)
+CRM_COMMERCE_WEBHOOK_SECRET=$(openssl rand -hex 24)
+ARCHWAY_CRM_ORG_ID=org_demo
+ARCHWAY_CRM_WORKER_ORGS=org_demo
+CRM_MAIL_PROVIDER=sandbox
+CRM_AI_PROVIDER=auto
+EOF
+  echo "Generated strong local secrets at ${ENV_FILE} (mode 600)."
+fi
+
+set -a
+# shellcheck disable=SC1090
+source "${ENV_FILE}"
+set +a
+
+ORG_ID="${ARCHWAY_CRM_ORG_ID:-org_demo}"
+
+echo "Starting Postgres 18 and waiting for healthy status..."
+docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --wait postgres
+docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" build crm-api
+
+echo "Applying migrations 0001..0006 and bootstrapping least-privilege crm_app role..."
+docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
+  -e ADMIN_DATABASE_URL="postgres://crm_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/archway_crm" \
+  -e CRM_APP_PASSWORD="${CRM_APP_PASSWORD}" \
+  crm-api \
+  sh -c 'node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL" --app-password "$CRM_APP_PASSWORD"'
+
+if [[ "${SEED_DEMO}" -eq 1 ]]; then
+  echo "Seeding B2B workspace (${ORG_ID}) as crm_app..."
+  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
+    -e APP_DATABASE_URL="postgres://crm_app:${CRM_APP_PASSWORD}@postgres:5432/archway_crm" \
+    -e SEED_ORG_ID="${ORG_ID}" \
+    crm-api \
+    sh -c 'node packages/cli/dist/index.js seed --database-url "$APP_DATABASE_URL" --org "$SEED_ORG_ID"'
+fi
+
+echo "Starting crm-api, crm-worker, crm-app, crm-portals, and temporal..."
+docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait
+
+echo ""
+echo "Archway CRM standalone stack is running."
+echo "  Workspace UI       http://127.0.0.1:3020/today"
+echo "  API Explorer       http://127.0.0.1:4201/v1/docs"
+echo "  OpenAPI 3.1 JSON   http://127.0.0.1:4201/v1/openapi.json"
+echo "  Public Portals     http://127.0.0.1:4321/"
+echo "  Temporal UI        http://127.0.0.1:8233/"
+echo "  Secrets file       ${ENV_FILE}"

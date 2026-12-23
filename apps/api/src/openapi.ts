@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '0.8.1',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, MCP 25-tool surface, signed webhooks, CPQ, and Action Ledger governance.',
+      version: '0.8.2',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, 25-tool MCP server, signed webhooks, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -39,6 +39,18 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       },
       '/v1/openapi.json': {
         get: { tags: ['System'], summary: 'Machine-readable OpenAPI 3.1 specification', responses: okResponse('OpenAPI 3.1 JSON') },
+      },
+      '/v1/docs': {
+        get: {
+          tags: ['System'],
+          summary: 'Self-contained interactive OpenAPI 3.1 API explorer',
+          responses: {
+            '200': {
+              description: 'Interactive HTML API explorer',
+              content: { 'text/html': { schema: { type: 'string' } } },
+            },
+          },
+        },
       },
       '/v1/today': {
         get: { tags: ['Workspace'], security: bearerSecurity, summary: 'Calm Today action briefing', responses: okResponse('Today briefing') },

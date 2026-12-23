@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Search, Sparkles } from 'lucide-react';
+import { ArrowRight, Plus, Search, Sparkles } from 'lucide-react';
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 
 interface CustomObjectLink {
@@ -21,22 +21,25 @@ interface HybridHit {
 
 interface CommandItem {
   id: string;
-  section: 'nl' | 'hybrid' | 'nav';
+  section: 'nl' | 'create' | 'hybrid' | 'nav';
   label: string;
   detail?: string;
   badge?: string;
   hint: string;
-  href: string;
+  href?: string;
+  createSlug?: string;
 }
 
 export function CommandBar({
   open,
   onClose,
   customObjects,
+  onCreate,
 }: {
   open: boolean;
   onClose: () => void;
   customObjects: CustomObjectLink[];
+  onCreate?: (slug: string) => void;
 }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -117,6 +120,30 @@ export function CommandBar({
       href: h.href,
     }));
 
+    const createActions: CommandItem[] = onCreate
+      ? (
+          [
+            { id: 'create-person', section: 'create', label: 'New Contact', detail: 'Add a person to Directory', hint: 'person', createSlug: 'person' },
+            { id: 'create-company', section: 'create', label: 'New Company', detail: 'Add an account to Directory', hint: 'company', createSlug: 'company' },
+            { id: 'create-deal', section: 'create', label: 'New Deal', detail: 'Add a deal to Pipeline', hint: 'deal', createSlug: 'deal' },
+            ...customObjects.map((o) => ({
+              id: `create-custom-${o.slug}`,
+              section: 'create' as const,
+              label: `New ${o.pluralName}`,
+              detail: 'Create custom object record',
+              hint: o.slug,
+              createSlug: o.slug,
+            })),
+          ] satisfies CommandItem[]
+        ).filter(
+          (item) =>
+            !trimmed ||
+            item.label.toLowerCase().includes(trimmed.toLowerCase()) ||
+            (item.detail ?? '').toLowerCase().includes(trimmed.toLowerCase()) ||
+            /\b(new|add|create)\b/i.test(trimmed),
+        )
+      : [];
+
     const allNav: CommandItem[] = [
       { id: 'nav-today', section: 'nav', label: 'Today · Action & Briefing Inbox', hint: '/today', href: '/today' },
       { id: 'nav-pipeline', section: 'nav', label: 'Pipeline · Focused Deal Board', hint: '/pipeline', href: '/pipeline' },
@@ -134,8 +161,22 @@ export function CommandBar({
     ];
     const nav = allNav.filter((item) => !trimmed || item.label.toLowerCase().includes(trimmed.toLowerCase()));
 
-    return [...out, ...hybridItems, ...nav];
-  }, [customObjects, hybridHits, inferredSlug, nlPreview, trimmed]);
+    return [...out, ...createActions, ...hybridItems, ...nav];
+  }, [customObjects, hybridHits, inferredSlug, nlPreview, onCreate, trimmed]);
+
+  const activate = useCallback(
+    (item: CommandItem) => {
+      onClose();
+      if (item.createSlug && onCreate) {
+        onCreate(item.createSlug);
+        return;
+      }
+      if (item.href) {
+        router.push(item.href);
+      }
+    },
+    [onClose, onCreate, router],
+  );
 
   const go = useCallback(
     (href: string) => {
@@ -167,6 +208,7 @@ export function CommandBar({
   if (!open) return null;
 
   const nlItems = items.filter((i) => i.section === 'nl');
+  const createItems = items.filter((i) => i.section === 'create');
   const hybridItems = items.filter((i) => i.section === 'hybrid');
   const navItems = items.filter((i) => i.section === 'nav');
 
@@ -181,7 +223,7 @@ export function CommandBar({
       e.preventDefault();
       const target = items[focusIdx];
       if (target) {
-        go(target.href);
+        activate(target);
       } else if (trimmed) {
         go(`/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`);
       }
@@ -242,7 +284,7 @@ export function CommandBar({
                     className="crm-cmd-item"
                     data-focused={idx === focusIdx}
                     onMouseEnter={() => setFocusIdx(idx)}
-                    onClick={() => go(item.href)}
+                    onClick={() => activate(item)}
                   >
                     <span style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
                       <Sparkles size={15} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
@@ -250,6 +292,40 @@ export function CommandBar({
                         <strong style={{ fontWeight: 600 }}>{item.label}</strong>
                         {item.detail && (
                           <span className="crm-mono crm-muted" style={{ fontSize: '0.75rem' }}>
+                            {item.detail}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="crm-pill crm-mono" style={{ borderRadius: '4px', fontSize: '0.6875rem' }}>
+                      {item.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {createItems.length > 0 && (
+            <>
+              <div className="crm-cmd-section">Quick create</div>
+              {createItems.map((item) => {
+                const idx = items.indexOf(item);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="crm-cmd-item"
+                    data-focused={idx === focusIdx}
+                    onMouseEnter={() => setFocusIdx(idx)}
+                    onClick={() => activate(item)}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                      <Plus size={14} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} />
+                      <span style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+                        <strong style={{ fontWeight: 600 }}>{item.label}</strong>
+                        {item.detail && (
+                          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
                             {item.detail}
                           </span>
                         )}
@@ -278,7 +354,7 @@ export function CommandBar({
                     className="crm-cmd-item"
                     data-focused={idx === focusIdx}
                     onMouseEnter={() => setFocusIdx(idx)}
-                    onClick={() => go(item.href)}
+                    onClick={() => activate(item)}
                   >
                     <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
                       {item.badge && (
@@ -316,7 +392,7 @@ export function CommandBar({
                     className="crm-cmd-item"
                     data-focused={idx === focusIdx}
                     onMouseEnter={() => setFocusIdx(idx)}
-                    onClick={() => go(item.href)}
+                    onClick={() => activate(item)}
                   >
                     <span>{item.label}</span>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>

@@ -160,6 +160,24 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   // Deterministic preview handlers so interactive UI works cleanly even without live API
   const parsedBody = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
 
+  if (joined === 'metadata' && req.method === 'GET') {
+    return NextResponse.json({ ok: true, previewMode: true, ...DEMO_METADATA });
+  }
+
+  const createRecordMatch = joined.match(/^objects\/([a-z0-9_]+)\/records$/);
+  if (createRecordMatch && req.method === 'POST') {
+    const slug = createRecordMatch[1]!;
+    const now = new Date().toISOString();
+    const record: Record<string, unknown> = {
+      id: `preview-${slug}-${Date.now()}`,
+      created_at: now,
+      updated_at: now,
+      owner_id: 'operator',
+      ...parsedBody,
+    };
+    return NextResponse.json({ ok: true, previewMode: true, record }, { status: 201 });
+  }
+
   if (joined === 'nl-filter' && req.method === 'POST') {
     const slug = String(parsedBody.object_slug ?? 'deal');
     const obj = DEMO_METADATA.objects.find((o) => o.slug === slug);

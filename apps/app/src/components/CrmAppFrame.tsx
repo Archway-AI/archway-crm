@@ -22,6 +22,7 @@ import {
 } from 'react';
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 import { CommandBar } from './CommandBar';
+import { CreateRecordDialog } from './CreateRecordDialog';
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
   { href, ...rest },
@@ -70,6 +71,8 @@ export function CrmAppFrame({
   const signOutRef = useRef<HTMLFormElement>(null);
   const [mode, setMode] = useState<'light' | 'dark'>('light');
   const [cmdOpen, setCmdOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createSlug, setCreateSlug] = useState<string>('person');
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantLog, setAssistantLog] = useState<Array<{ q: string; summary: string; href: string }>>([]);
 
@@ -161,8 +164,26 @@ export function CrmAppFrame({
     [customObjects, meta.currentId, pendingDecisions],
   );
 
+  const defaultCreateSlug = useMemo(() => {
+    if (pathname.startsWith('/pipeline') || pathname.startsWith('/directory/deal')) return 'deal';
+    if (pathname.startsWith('/directory/company')) return 'company';
+    if (pathname.startsWith('/directory/person')) return 'person';
+    const customMatch = pathname.match(/^\/directory\/([a-z0-9_]+)$/);
+    if (customMatch && customMatch[1] && customMatch[1] !== 'lists') return customMatch[1];
+    return 'person';
+  }, [pathname]);
+
+  const openCreateDialog = useCallback((slugToCreate: string) => {
+    setCreateSlug(slugToCreate);
+    setCreateOpen(true);
+  }, []);
+
   const actions: FrameActions = useMemo(
     () => ({
+      primary: {
+        label: '+ New',
+        onSelect: () => openCreateDialog(defaultCreateSlug),
+      },
       secondary: [
         {
           label: mode === 'light' ? 'Dark' : 'Light',
@@ -170,7 +191,7 @@ export function CrmAppFrame({
         },
       ],
     }),
-    [mode, toggleMode],
+    [defaultCreateSlug, mode, openCreateDialog, toggleMode],
   );
 
   const account: FrameAccount = useMemo(
@@ -306,6 +327,14 @@ export function CrmAppFrame({
         open={cmdOpen}
         onClose={() => setCmdOpen(false)}
         customObjects={customObjects}
+        onCreate={(slug) => openCreateDialog(slug)}
+      />
+
+      <CreateRecordDialog
+        open={createOpen}
+        initialObjectSlug={createSlug}
+        defaultOpenRecord={true}
+        onClose={() => setCreateOpen(false)}
       />
     </>
   );

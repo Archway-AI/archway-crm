@@ -127,6 +127,7 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 
 export interface CrmApiConfig {
@@ -252,6 +253,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (err && typeof err === 'object' && 'name' in err && err.name === 'ZodError') {
       return c.json({ ok: false, error: { code: 'INVALID_REQUEST', message: err.message } }, 422);
     }
+    if (err && typeof err === 'object' && 'code' in err && (err as { code?: string }).code === '23505') {
+      return c.json(
+        {
+          ok: false,
+          error: {
+            code: 'DUPLICATE_RECORD',
+            message: 'A record with that unique email or domain already exists in this organization.',
+          },
+        },
+        409,
+      );
+    }
     return c.json(
       { ok: false, error: { code: 'INTERNAL_ERROR', message: err instanceof Error ? err.message : 'Internal error' } },
       500,
@@ -262,7 +275,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '0.8.1',
+      version: '0.8.2',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -275,6 +288,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const reqUrl = new URL(c.req.url);
     return c.json(buildCrmOpenApiSpec(cfg.publicBaseUrl ?? `${reqUrl.protocol}//${reqUrl.host}`));
   });
+  const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
+  const sendDocsHtml = () =>
+    new Response(docsHtml, {
+      status: 200,
+      headers: {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+        'content-security-policy':
+          "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:",
+      },
+    });
+  app.get('/v1/docs', () => sendDocsHtml());
+  app.get('/docs', (c) => c.redirect('/v1/docs', 302));
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
   app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));
 
@@ -283,6 +311,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.use('/v1/*', async (c, next) => {
     if (
       c.req.path === '/v1/openapi.json' ||
+      c.req.path === '/v1/docs' ||
       c.req.path === '/v1/extensions/manifest' ||
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||

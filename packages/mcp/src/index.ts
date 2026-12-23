@@ -613,7 +613,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '0.8.1' },
+        serverInfo: { name: 'archway-crm', version: '0.8.2' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };

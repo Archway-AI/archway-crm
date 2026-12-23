@@ -3,9 +3,10 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Plus, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
+import { CreateRecordDialog } from './CreateRecordDialog';
 
 interface StageColumn {
   stage: Record<string, unknown>;
@@ -123,6 +124,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [simulating, setSimulating] = useState(false);
   const [requestingApproval, setRequestingApproval] = useState(false);
   const [busyDealId, setBusyDealId] = useState<string | null>(null);
+  const [createDealOpen, setCreateDealOpen] = useState(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -498,6 +500,13 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               Forecast
             </button>
           </div>
+          <button
+            type="button"
+            className="crm-btn crm-btn-primary crm-btn-sm"
+            onClick={() => setCreateDealOpen(true)}
+          >
+            <Plus size={13} /> New Deal
+          </button>
           <Link href="/directory/deal" className="crm-btn crm-btn-sm">
             View all in Directory
           </Link>
@@ -1080,6 +1089,35 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           </table>
         </div>
       )}
+
+      <CreateRecordDialog
+        open={createDealOpen}
+        initialObjectSlug="deal"
+        allowSwitchObject={false}
+        defaultPipelineSlug={String(initialBoard.pipeline.slug)}
+        pipelineStages={stageList}
+        onClose={() => setCreateDealOpen(false)}
+        onCreated={(_slug, rec) => {
+          const targetStage = String(rec.stage_slug ?? stageList[0]?.slug ?? 'qualification');
+          const amt = Number(rec.amount_cents ?? 0);
+          const prob = Number(rec.probability_bps ?? 2500);
+          const weighted = Math.round((amt * prob) / 10000);
+          setColumns((prev) =>
+            prev.map((col) => {
+              if (String(col.stage.slug) !== targetStage) return col;
+              const nextDeals = [{ ...rec, weighted_cents: weighted }, ...col.deals];
+              return {
+                ...col,
+                deals: nextDeals,
+                dealCount: nextDeals.length,
+                rawCents: col.rawCents + amt,
+                weightedCents: col.weightedCents + weighted,
+              };
+            }),
+          );
+          router.refresh();
+        }}
+      />
     </div>
   );
 }

@@ -1,7 +1,6 @@
 # Production single-host self-hosting stack for Archway CRM (Apache-2.0).
-# Requires strong secrets in .env (zero weak defaults):
-#   POSTGRES_ADMIN_PASSWORD, CRM_APP_PASSWORD (>=16 chars),
-#   ARCHWAY_CRM_TOKEN, CRM_REPLY_SIGNING_SECRET, CRM_PORTAL_SIGNING_SECRET
+# Requires strong secrets in .env (zero weak defaults).
+# Run ./deploy/single-host/up.sh [--seed] for one-command bootstrap.
 
 services:
   postgres:
@@ -12,7 +11,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?set POSTGRES_ADMIN_PASSWORD}
       POSTGRES_DB: archway_crm
     volumes:
-      - crm_pgdata:/var/lib/postgresql/data
+      - crm_pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U crm_admin -d archway_crm"]
       interval: 5s
@@ -39,18 +38,46 @@ services:
       CRM_API_PORT: "4201"
       DATABASE_URL: postgres://crm_app:${CRM_APP_PASSWORD:?set CRM_APP_PASSWORD}@postgres:5432/archway_crm
       ARCHWAY_CRM_TOKEN: ${ARCHWAY_CRM_TOKEN:?set ARCHWAY_CRM_TOKEN}
-      ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_default}
+      ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_demo}
       CRM_MAIL_PROVIDER: ${CRM_MAIL_PROVIDER:-sandbox}
       CRM_MAIL_FROM: ${CRM_MAIL_FROM:-quotes@crm.example.com}
       CRM_MAIL_REPLY_TO_DOMAIN: ${CRM_MAIL_REPLY_TO_DOMAIN:-inbound.example.com}
       CRM_REPLY_SIGNING_SECRET: ${CRM_REPLY_SIGNING_SECRET:?set CRM_REPLY_SIGNING_SECRET}
       CRM_PORTAL_SIGNING_SECRET: ${CRM_PORTAL_SIGNING_SECRET:?set CRM_PORTAL_SIGNING_SECRET}
+      CRM_COMMERCE_WEBHOOK_SECRET: ${CRM_COMMERCE_WEBHOOK_SECRET:-}
       CLOUDFLARE_TURNSTILE_SECRET_KEY: ${CLOUDFLARE_TURNSTILE_SECRET_KEY:-}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       ARCHWAY_CONSOLE_URL: ${ARCHWAY_CONSOLE_URL:-}
       ARCHWAY_ACTION_LEDGER_URL: ${ARCHWAY_ACTION_LEDGER_URL:-}
+      CRM_AI_PROVIDER: ${CRM_AI_PROVIDER:-auto}
+      CRM_AI_GEMINI_MODEL: ${CRM_AI_GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      NEON_AI_GATEWAY_BASE_URL: ${NEON_AI_GATEWAY_BASE_URL:-}
+      NEON_AI_GATEWAY_TOKEN: ${NEON_AI_GATEWAY_TOKEN:-}
     ports:
       - "127.0.0.1:4201:4201"
+
+  crm-worker:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      crm-api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://crm_app:${CRM_APP_PASSWORD:?set CRM_APP_PASSWORD}@postgres:5432/archway_crm
+      ARCHWAY_CRM_WORKER_ORGS: ${ARCHWAY_CRM_WORKER_ORGS:-org_demo}
+      ARCHWAY_CRM_WORKER_INTERVAL_MS: ${ARCHWAY_CRM_WORKER_INTERVAL_MS:-120000}
+      ARCHWAY_CRM_REPLY_SECRET: ${CRM_REPLY_SIGNING_SECRET:?set CRM_REPLY_SIGNING_SECRET}
+      CRM_AI_PROVIDER: ${CRM_AI_PROVIDER:-auto}
+      CRM_AI_GEMINI_MODEL: ${CRM_AI_GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      NEON_AI_GATEWAY_BASE_URL: ${NEON_AI_GATEWAY_BASE_URL:-}
+      NEON_AI_GATEWAY_TOKEN: ${NEON_AI_GATEWAY_TOKEN:-}
 
   crm-app:
     build:
@@ -63,7 +90,7 @@ services:
     environment:
       CRM_API_URL: http://crm-api:4201
       ARCHWAY_CRM_TOKEN: ${ARCHWAY_CRM_TOKEN:?set ARCHWAY_CRM_TOKEN}
-      ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_default}
+      ARCHWAY_CRM_ORG_ID: ${ARCHWAY_CRM_ORG_ID:-org_demo}
       ARCHWAY_CONSOLE_URL: ${ARCHWAY_CONSOLE_URL:-}
       ARCHWAY_CONSOLE_CLIENT_ID: ${ARCHWAY_CONSOLE_CLIENT_ID:-}
       ARCHWAY_CONSOLE_REDIRECT_URI: ${ARCHWAY_CONSOLE_REDIRECT_URI:-}

@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { Code2, Search, Sparkles, Upload, X } from 'lucide-react';
+import { Code2, Plus, Search, Sparkles, Upload, X } from 'lucide-react';
 import {
   buildFilterFromChips,
   type FilterChip,
@@ -14,6 +14,7 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportDialog } from './CsvImportDialog';
 
 interface CuratedListEntry {
@@ -51,6 +52,8 @@ export function DirectoryView({
   const [showAst, setShowAst] = useState(false);
   const [loading, setLoading] = useState(false);
   const [csvOpen, setCsvOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createdBanner, setCreatedBanner] = useState<{ slug: string; id: string; label: string } | null>(null);
   const [selectedListSlug, setSelectedListSlug] = useState<string>(
     lists[0] ? String(lists[0].slug) : '',
   );
@@ -157,9 +160,25 @@ export function DirectoryView({
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
           {activeSlug !== 'lists' && (
-            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setCsvOpen(true)}>
-              <Upload size={13} /> Import CSV
-            </button>
+            <>
+              <button
+                type="button"
+                className="crm-btn crm-btn-primary crm-btn-sm"
+                onClick={() => setCreateOpen(true)}
+              >
+                <Plus size={13} /> New{' '}
+                {activeSlug === 'person'
+                  ? 'Contact'
+                  : activeSlug === 'company'
+                    ? 'Company'
+                    : activeSlug === 'deal'
+                      ? 'Deal'
+                      : String(activeObject?.singular_name ?? formatHumanLabel(activeSlug))}
+              </button>
+              <button type="button" className="crm-btn crm-btn-sm" onClick={() => setCsvOpen(true)}>
+                <Upload size={13} /> Import CSV
+              </button>
+            </>
           )}
           <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
             <span className={`crm-live-dot ${dataSource === 'live' ? '' : 'crm-live-dot-warn'}`} aria-hidden="true" />
@@ -167,6 +186,36 @@ export function DirectoryView({
           </span>
         </div>
       </div>
+
+      {createdBanner && (
+        <div
+          className="crm-subtle-banner"
+          role="status"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+            backgroundColor: 'var(--ds-success-soft)',
+            color: 'var(--ds-success)',
+          }}
+        >
+          <span>
+            Created <strong>{createdBanner.label}</strong>.{' '}
+            <Link
+              href={`/records/${createdBanner.slug}/${createdBanner.id}`}
+              style={{ color: 'inherit', fontWeight: 600, textDecoration: 'underline' }}
+            >
+              Open Record 360
+            </Link>
+          </span>
+          <button
+            type="button"
+            className="crm-btn crm-btn-ghost crm-btn-sm"
+            onClick={() => setCreatedBanner(null)}
+            aria-label="Dismiss"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       {/* Folk-style Curated Lists Table View */}
       {activeSlug === 'lists' ? (
@@ -611,6 +660,23 @@ export function DirectoryView({
             open={csvOpen}
             onClose={() => setCsvOpen(false)}
             onImported={() => runQuery(filterAst)}
+          />
+
+          <CreateRecordDialog
+            open={createOpen}
+            initialObjectSlug={activeSlug}
+            objects={objects}
+            onClose={() => setCreateOpen(false)}
+            onCreated={(createdSlug, rec) => {
+              const label = recordDisplayTitle(createdSlug, rec);
+              if (rec.id) {
+                setCreatedBanner({ slug: createdSlug, id: String(rec.id), label });
+              }
+              if (createdSlug === activeSlug) {
+                setRows((prev) => [rec, ...prev.filter((r) => String(r.id) !== String(rec.id))]);
+                void runQuery(filterAst);
+              }
+            }}
           />
         </>
       )}

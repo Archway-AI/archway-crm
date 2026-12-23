@@ -91,7 +91,11 @@ async function main() {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const webhookMasterSecret = process.env.ARCHWAY_CRM_REPLY_SECRET ?? 'dev_worker_webhook_secret_32_bytes';
+  const webhookMasterSecret =
+    process.env.CRM_WEBHOOK_MASTER_SECRET ??
+    process.env.ARCHWAY_CRM_REPLY_SECRET ??
+    process.env.CRM_REPLY_SIGNING_SECRET ??
+    'dev_worker_webhook_secret_32_bytes';
   const intervalMs = Math.max(10_000, Number(process.env.ARCHWAY_CRM_WORKER_INTERVAL_MS ?? 120_000));
   const runOnce = process.argv.includes('--once');
 
@@ -125,7 +129,7 @@ async function main() {
   console.log(
     JSON.stringify({
       service: 'archway-crm-worker',
-      version: '0.8.1',
+      version: '0.8.2',
       pg_role: role,
       orgs,
       ai_provider: ai?.provider ?? 'deterministic',

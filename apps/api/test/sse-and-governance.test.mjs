@@ -364,10 +364,46 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz surfaces version 0.4.0 and AI provider readiness
+    // /healthz returns version 0.8.2 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '0.8.1');
+    assert.equal(healthBody.version, '0.8.2');
     assert.equal(healthBody.ai.provider, 'deterministic');
+
+    // Interactive OpenAPI explorer renders without Bearer auth and /docs redirects to /v1/docs
+    const docsRes = await app.fetch(new Request('http://local/v1/docs'));
+    assert.equal(docsRes.status, 200);
+    assert.match(docsRes.headers.get('content-type') ?? '', /text\/html/);
+    assert.equal(docsRes.headers.get('x-content-type-options'), 'nosniff');
+    const docsHtml = await docsRes.text();
+    assert.ok(docsHtml.includes('/v1/openapi.json'));
+    assert.ok(docsHtml.includes('Archway CRM API Explorer'));
+
+    const docsRedirect = await app.fetch(new Request('http://local/docs'));
+    assert.equal(docsRedirect.status, 302);
+    assert.equal(docsRedirect.headers.get('location'), '/v1/docs');
+
+    const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
+    assert.equal(openapiRes.status, 200);
+    const openapiJson = await openapiRes.json();
+    assert.equal(openapiJson.info.version, '0.8.2');
+    assert.ok(openapiJson.paths['/v1/docs']);
+
+    // Postgres 23505 unique constraint maps to clean 409 DUPLICATE_RECORD
+    repo.createRecord = async () => {
+      const err = new Error('duplicate key value violates unique constraint');
+      err.code = '23505';
+      throw err;
+    };
+    const dupRes = await app.fetch(
+      new Request('http://local/v1/objects/person/records', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_test', 'content-type': 'application/json' },
+        body: JSON.stringify({ primary_email_norm: 'maya@northstarroasters.com' }),
+      }),
+    );
+    assert.equal(dupRes.status, 409);
+    const dupJson = await dupRes.json();
+    assert.equal(dupJson.error.code, 'DUPLICATE_RECORD');
   });
 });
