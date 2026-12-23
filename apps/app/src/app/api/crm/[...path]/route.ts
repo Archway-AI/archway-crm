@@ -4,6 +4,11 @@ import {
   parseNaturalLanguageFilter,
 } from '@archwayai/crm-contracts';
 import {
+  getCookieNames,
+  readConsoleConfig,
+  readConsoleSessionFromCookie,
+} from '@/lib/console-session';
+import {
   DEMO_COMPANIES,
   DEMO_CUSTOM_CONTRACTS,
   DEMO_DEALS,
@@ -52,6 +57,42 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   const bodyText = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
 
   if (baseUrl) {
+    const authHeaders: Record<string, string> = {};
+    const allowStandaloneFallback = process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+    let consoleConfigured = false;
+    let consoleAccessToken: string | null = null;
+    try {
+      const cfg = readConsoleConfig();
+      if (cfg) {
+        consoleConfigured = true;
+        const rawCookie = req.cookies.get(getCookieNames(cfg).sessionCookie)?.value;
+        const session = await readConsoleSessionFromCookie(rawCookie, cfg);
+        consoleAccessToken = session?.accessToken ?? null;
+      }
+    } catch {
+      consoleConfigured = true;
+    }
+
+    if (consoleAccessToken) {
+      authHeaders.authorization = `Bearer ${consoleAccessToken}`;
+    } else if (consoleConfigured && !allowStandaloneFallback) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: {
+            code: 'AUTH_REQUIRED',
+            message: 'Sign in with Archway Console to access this workspace.',
+          },
+        },
+        { status: 401 },
+      );
+    } else {
+      authHeaders.authorization = `Bearer ${token}`;
+      authHeaders['x-archway-org-id'] = orgId;
+      authHeaders['x-archway-actor-id'] = actorId;
+      authHeaders['x-archway-role'] = 'admin';
+    }
+
     try {
       const qs = req.nextUrl.search;
       const upstream = await fetch(`${baseUrl}/v1/${joined}${qs}`, {
@@ -60,10 +101,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         cache: 'no-store',
         headers: {
           'content-type': 'application/json',
-          authorization: `Bearer ${token}`,
-          'x-archway-org-id': orgId,
-          'x-archway-actor-id': actorId,
-          'x-archway-role': 'admin',
+          ...authHeaders,
         },
       });
       const text = await upstream.text();

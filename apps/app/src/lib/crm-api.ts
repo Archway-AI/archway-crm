@@ -1,4 +1,12 @@
 import { cache } from 'react';
+import { cookies } from 'next/headers';
+import {
+  getCookieNames,
+  readConsoleConfig,
+  readConsoleSessionFromCookie,
+  type ConsoleSession,
+  type ConsoleSignInConfig,
+} from './console-session';
 import {
   DEMO_COMPANIES,
   DEMO_CUSTOM_CONTRACTS,
@@ -9,6 +17,29 @@ import {
   getDemoRecordContext,
   getDemoTodayBriefing,
 } from './demo-data';
+
+export interface RequestConsoleAuth {
+  readonly consoleConfigured: boolean;
+  readonly allowStandaloneFallback: boolean;
+  readonly cfg: ConsoleSignInConfig | null;
+  readonly session: ConsoleSession | null;
+}
+
+export const getRequestConsoleAuth = cache(async (): Promise<RequestConsoleAuth> => {
+  const allowStandaloneFallback = process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+  try {
+    const cfg = readConsoleConfig();
+    if (!cfg) {
+      return { consoleConfigured: false, allowStandaloneFallback: true, cfg: null, session: null };
+    }
+    const cookieStore = await cookies();
+    const rawSession = cookieStore.get(getCookieNames(cfg).sessionCookie)?.value;
+    const session = await readConsoleSessionFromCookie(rawSession, cfg);
+    return { consoleConfigured: true, allowStandaloneFallback, cfg, session };
+  } catch {
+    return { consoleConfigured: true, allowStandaloneFallback, cfg: null, session: null };
+  }
+});
 
 function getApiConfig() {
   const baseUrl = (process.env.CRM_API_URL ?? '').replace(/\/+$/, '');
@@ -26,16 +57,29 @@ export async function crmServerFetch<T>(
   if (!baseUrl) {
     return { ok: false, status: 503, error: 'CRM_API_URL not configured' };
   }
+
+  const auth = await getRequestConsoleAuth();
+  const authHeaders: Record<string, string> = {};
+  if (auth.session) {
+    // Forward the verified Console OAuth 2.1 access token so crm-api enforces
+    // Postgres 18 FORCE RLS strictly on the signed-in user's Console org & role.
+    authHeaders.authorization = `Bearer ${auth.session.accessToken}`;
+  } else if (auth.consoleConfigured && !auth.allowStandaloneFallback) {
+    return { ok: false, status: 401, error: 'Sign in with Archway Console required' };
+  } else {
+    authHeaders.authorization = `Bearer ${token}`;
+    authHeaders['x-archway-org-id'] = orgId;
+    authHeaders['x-archway-actor-id'] = actorId;
+    authHeaders['x-archway-role'] = 'admin';
+  }
+
   try {
     const res = await fetch(`${baseUrl}${apiPath}`, {
       ...init,
       cache: 'no-store',
       headers: {
         'content-type': 'application/json',
-        authorization: `Bearer ${token}`,
-        'x-archway-org-id': orgId,
-        'x-archway-actor-id': actorId,
-        'x-archway-role': 'admin',
+        ...authHeaders,
         ...(init?.headers ?? {}),
       },
     });
@@ -89,6 +133,15 @@ export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
     : '/v1/pipelines/board';
   const live = await crmServerFetch<Omit<ReturnType<typeof getDemoPipelineBoard>, 'source'>>(path);
   if (live.ok) return { ...live.data, source: 'live' as const };
+  if (live.status === 404) {
+    return {
+      source: 'live' as const,
+      pipeline: { slug: pipelineSlug ?? 'default', name: 'Pipeline' },
+      availablePipelines: [],
+      totals: { dealCount: 0, rawCents: 0, weightedCents: 0, currency: 'USD' },
+      columns: [],
+    };
+  }
   return getDemoPipelineBoard();
 });
 

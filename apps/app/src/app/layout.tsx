@@ -1,16 +1,10 @@
 import type { Metadata } from 'next';
-import { cookies } from 'next/headers';
 import { Geist_Mono, Instrument_Sans } from 'next/font/google';
 import type { FrameConsole } from '@archwayai/ui/frame';
 import type { ReactNode } from 'react';
 import { CrmAppFrame } from '@/components/CrmAppFrame';
-import {
-  fetchConsoleFrame,
-  getCookieNames,
-  readConsoleConfig,
-  readConsoleSessionFromCookie,
-} from '@/lib/console-session';
-import { fetchShellSummary } from '@/lib/crm-api';
+import { fetchConsoleFrame } from '@/lib/console-session';
+import { fetchShellSummary, getRequestConsoleAuth } from '@/lib/crm-api';
 import './globals.css';
 
 const instrumentSans = Instrument_Sans({
@@ -35,32 +29,24 @@ export const metadata: Metadata = {
 export const dynamic = 'force-dynamic';
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
+  const auth = await getRequestConsoleAuth();
   let consoleState: FrameConsole | 'unavailable' | 'none' = 'none';
-  let consoleConfigured = false;
-  let signedIn = false;
-  let accountName: string | undefined;
+  const consoleConfigured = auth.consoleConfigured;
+  const signedIn = Boolean(auth.session);
+  const accountName = auth.session?.actor.subject;
 
-  try {
-    const cfg = readConsoleConfig();
-    if (cfg) {
-      consoleConfigured = true;
-      const cookieStore = await cookies();
-      const rawSession = cookieStore.get(getCookieNames(cfg).sessionCookie)?.value;
-      const session = await readConsoleSessionFromCookie(rawSession, cfg);
-      if (session) {
-        signedIn = true;
-        accountName = session.actor.subject;
-        consoleState = (await fetchConsoleFrame(cfg, session.accessToken)) ?? 'unavailable';
-      } else {
-        consoleState = 'unavailable';
-      }
+  if (consoleConfigured) {
+    if (auth.cfg && auth.session) {
+      consoleState = (await fetchConsoleFrame(auth.cfg, auth.session.accessToken)) ?? 'unavailable';
+    } else {
+      consoleState = 'unavailable';
     }
-  } catch {
-    consoleConfigured = true;
-    consoleState = 'unavailable';
   }
 
-  const shell = await fetchShellSummary();
+  const requiresSignIn = consoleConfigured && !signedIn && !auth.allowStandaloneFallback;
+  const shell = requiresSignIn
+    ? { pendingDecisionsCount: 0, customObjects: [], source: 'live' as const }
+    : await fetchShellSummary();
 
   return (
     <html
@@ -81,7 +67,38 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           signedIn={signedIn}
           accountName={accountName}
         >
-          {children}
+          {requiresSignIn ? (
+            <section
+              className="crm-card"
+              style={{
+                maxWidth: '28rem',
+                margin: '4rem auto',
+                padding: '1.75rem',
+                display: 'grid',
+                gap: '0.875rem',
+              }}
+            >
+              <div style={{ display: 'grid', gap: '0.25rem' }}>
+                <span className="crm-dim">Archway Estate</span>
+                <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600 }}>Sign in to Archway CRM</h1>
+              </div>
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.5 }}>
+                Authenticate with your Archway Console workspace to access your organization&apos;s accounts,
+                pipeline, quotes, and governed agent actions.
+              </p>
+              <div style={{ paddingTop: '0.25rem' }}>
+                <a
+                  href="/api/auth/sign-in?returnTo=/today"
+                  className="crm-btn crm-btn-primary"
+                  style={{ display: 'inline-flex', alignItems: 'center', textDecoration: 'none' }}
+                >
+                  Sign in with Archway Console
+                </a>
+              </div>
+            </section>
+          ) : (
+            children
+          )}
         </CrmAppFrame>
       </body>
     </html>
