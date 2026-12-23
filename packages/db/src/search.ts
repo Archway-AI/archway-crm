@@ -620,7 +620,7 @@ export class CrmWave6Repository {
 
       await client.query(
         `INSERT INTO public.crm_audit_events
-           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, diff_json, ledger_receipt_id)
+           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json, ledger_receipt_id)
          VALUES ($1, $2, $3, $4, 'agent_proposal', $5, $6, $7::jsonb, $8)`,
         [
           ctx.orgId,
@@ -684,7 +684,7 @@ export class CrmWave6Repository {
       );
       await client.query(
         `INSERT INTO public.crm_audit_events
-           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, diff_json)
+           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
          VALUES ($1, $2, $3, $4, 'person', $5, 'person.consent_withdrawn', $6::jsonb)`,
         [
           ctx.orgId,
