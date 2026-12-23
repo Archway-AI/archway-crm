@@ -1,0 +1,421 @@
+import type { Pool, PoolClient } from 'pg';
+import { initKernel, type CompiledQuery } from '@archwayai/crm-kernel-wasm';
+// Import from '@archwayai/crm-contracts' once its barrel re-exports ./rbac.js.
+import {
+  assertObjectAccess,
+  collectFilterFields,
+  customAnalyticsQuerySchema,
+  customRolePolicySchema,
+  getObjectRule,
+  RbacDeniedError,
+  resolveEffectiveRolePolicy,
+  upsertPlaybookRuleSchema,
+  upsertReportWidgetSchema,
+  type AnalyticsMetric,
+  type AssignedRolePolicy,
+  type CustomAnalyticsQueryInput,
+  type CustomRolePolicy,
+  type CustomRolePolicyInput,
+  type EffectiveRolePolicy,
+  type UpsertPlaybookRule,
+  type UpsertPlaybookRuleInput,
+  type UpsertReportWidget,
+  type UpsertReportWidgetInput,
+} from '../../contracts/dist/rbac.js';
+import { withOrgRead, withOrgTx } from './pool.js';
+import { CrmDomainError, type ActorContext } from './repository.js';
+import { loadObjectMeta, type LoadedObjectMeta } from './schema-meta.js';
+
+interface StoredRow {
+  id: string;
+  org_id: string;
+  created_by: string;
+  created_at: Date;
+  updated_at: Date;
+}
+
+export type RolePolicyRow = StoredRow & Omit<CustomRolePolicy, 'description'> & { description: string | null };
+export type PlaybookRuleRow = StoredRow & UpsertPlaybookRule;
+export type ReportWidgetRow = StoredRow & UpsertReportWidget;
+
+export interface AnalyticsResultRow {
+  /** Null for an ungrouped query, and for records with no value in the grouped field. */
+  group_key: string | null;
+  value: number;
+  record_count: number;
+  /** Currencies behind a money value. More than one means the value mixes currencies. */
+  currencies: string[];
+}
+
+export interface AnalyticsResult {
+  object_slug: string;
+  metric: AnalyticsMetric;
+  group_by: string | null;
+  rows: AnalyticsResultRow[];
+  truncated: boolean;
+}
+
+const ANALYTICS_TIMEOUT_MS = 5_000;
+
+const ANALYTICS_TABLES: Record<string, { groupColumns: ReadonlySet<string>; moneyColumn: string | null }> = {
+  crm_deals: {
+    groupColumns: new Set(['pipeline_slug', 'stage_slug', 'status', 'currency', 'owner_id', 'team_id', 'company_id', 'close_date']),
+    moneyColumn: 'amount_cents',
+  },
+  crm_companies: {
+    groupColumns: new Set(['industry', 'lifecycle_stage', 'currency', 'owner_id', 'team_id', 'parent_company_id']),
+    moneyColumn: 'arr_cents',
+  },
+  crm_people: {
+    groupColumns: new Set(['title', 'company_id', 'owner_id', 'team_id']),
+    moneyColumn: null,
+  },
+  crm_custom_records: {
+    groupColumns: new Set(['owner_id', 'team_id']),
+    moneyColumn: null,
+  },
+};
+
+const METRICS: Record<AnalyticsMetric, { fn: 'COUNT' | 'SUM' | 'AVG'; field: string | null }> = {
+  count: { fn: 'COUNT', field: null },
+  sum_amount_cents: { fn: 'SUM', field: 'amount_cents' },
+  avg_amount_cents: { fn: 'AVG', field: 'amount_cents' },
+  sum_arr_cents: { fn: 'SUM', field: 'arr_cents' },
+};
+
+const CUSTOM_FIELD_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const KERNEL_QUERY_RE = /^SELECT .+? (FROM public\.crm_[a-z_]+ r WHERE .+) ORDER BY r\.created_at DESC, r\.id DESC LIMIT \$(\d+)::integer$/s;
+
+/**
+ * The kernel compiles paged record queries only. This lifts its FROM/WHERE (tenant scope,
+ * archive filter, visibility, user filter) so an aggregate can run over the whole match set.
+ * Fails closed if the kernel's output shape ever changes.
+ */
+function liftKernelScope(compiled: CompiledQuery): { fromWhere: string; params: unknown[] } {
+  const match = KERNEL_QUERY_RE.exec(compiled.sql);
+  if (!match || Number(match[2]) !== compiled.params.length) {
+    throw new CrmDomainError(500, 'ANALYTICS_COMPILE_FAILED', 'Unexpected crm-kernel query shape');
+  }
+  return { fromWhere: match[1]!, params: compiled.params.slice(0, -1) };
+}
+
+function customFieldContainer(meta: LoadedObjectMeta): 'values_json' | 'custom_fields' {
+  return meta.kind === 'custom' ? 'values_json' : 'custom_fields';
+}
+
+function assertRuleAdmin(ctx: ActorContext, what: string): void {
+  if (ctx.role !== 'admin' || ctx.agentPrincipal) {
+    throw new CrmDomainError(403, 'FORBIDDEN', `Only human admins can manage ${what}`);
+  }
+}
+
+function assertWidgetEditor(ctx: ActorContext): void {
+  if (ctx.role === 'read_only') {
+    throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot manage report widgets');
+  }
+}
+
+async function loadEffectivePolicy(client: PoolClient, ctx: ActorContext): Promise<EffectiveRolePolicy> {
+  const res = await client.query<AssignedRolePolicy>(
+    `SELECT slug, base_role, rules_json, assigned_actor_ids_json
+     FROM public.crm_role_policies
+     WHERE assigned_actor_ids_json @> to_jsonb($1::text)
+     ORDER BY slug`,
+    [ctx.actorId],
+  );
+  return resolveEffectiveRolePolicy(res.rows, ctx.actorId, ctx.role);
+}
+
+function assertAnalyticsAllowed(policy: EffectiveRolePolicy, meta: LoadedObjectMeta, fields: string[]): void {
+  try {
+    assertObjectAccess(policy, meta.slug, 'read');
+  } catch (err) {
+    if (err instanceof RbacDeniedError) throw new CrmDomainError(403, err.code, err.message);
+    throw err;
+  }
+  const hidden = new Set(getObjectRule(policy, meta.slug).hidden_fields);
+  const container = customFieldContainer(meta);
+  const offending = fields.filter((f) => hidden.has(f) || (meta.customFieldsBySlug.has(f) && hidden.has(container)));
+  if (offending.length > 0) {
+    throw new CrmDomainError(
+      403,
+      'RBAC_FIELD_FORBIDDEN',
+      `Role policy hides ${offending.join(', ')} on '${meta.slug}'`,
+      { fields: offending },
+    );
+  }
+}
+
+export class CrmV17Repository {
+  constructor(private readonly pool: Pool) {}
+
+  // =========================================================================
+  // ROLE POLICIES
+  // =========================================================================
+
+  async listRolePolicies(ctx: ActorContext): Promise<RolePolicyRow[]> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<RolePolicyRow>(`SELECT * FROM public.crm_role_policies ORDER BY slug`);
+      return res.rows;
+    });
+  }
+
+  async upsertRolePolicy(ctx: ActorContext, input: CustomRolePolicyInput): Promise<RolePolicyRow> {
+    assertRuleAdmin(ctx, 'role policies');
+    const policy = customRolePolicySchema.parse(input);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<RolePolicyRow>(
+        `INSERT INTO public.crm_role_policies
+          (org_id, slug, name, description, base_role, rules_json, assigned_actor_ids_json, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
+         ON CONFLICT (org_id, slug) DO UPDATE SET
+           name = EXCLUDED.name,
+           description = EXCLUDED.description,
+           base_role = EXCLUDED.base_role,
+           rules_json = EXCLUDED.rules_json,
+           assigned_actor_ids_json = EXCLUDED.assigned_actor_ids_json,
+           updated_at = now()
+         RETURNING *`,
+        [
+          ctx.orgId,
+          policy.slug,
+          policy.name,
+          policy.description ?? null,
+          policy.base_role,
+          JSON.stringify(policy.rules_json),
+          JSON.stringify(policy.assigned_actor_ids_json),
+          ctx.actorId,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async deleteRolePolicy(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
+    assertRuleAdmin(ctx, 'role policies');
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(`DELETE FROM public.crm_role_policies WHERE slug = $1`, [slug]);
+      return { slug, deleted: (res.rowCount ?? 0) > 0 };
+    });
+  }
+
+  async getEffectivePolicyForActor(ctx: ActorContext): Promise<EffectiveRolePolicy> {
+    return withOrgRead(this.pool, ctx.orgId, (client) => loadEffectivePolicy(client, ctx));
+  }
+
+  // =========================================================================
+  // PLAYBOOK RULES
+  // =========================================================================
+
+  async listPlaybookRules(ctx: ActorContext): Promise<PlaybookRuleRow[]> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<PlaybookRuleRow>(`SELECT * FROM public.crm_playbook_rules ORDER BY slug`);
+      return res.rows;
+    });
+  }
+
+  async upsertPlaybookRule(ctx: ActorContext, input: UpsertPlaybookRuleInput): Promise<PlaybookRuleRow> {
+    assertRuleAdmin(ctx, 'playbook rules');
+    const rule = upsertPlaybookRuleSchema.parse(input);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<PlaybookRuleRow>(
+        `INSERT INTO public.crm_playbook_rules
+          (org_id, slug, name, trigger_event, object_slug, enabled, filter_json, actions_json, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, $9)
+         ON CONFLICT (org_id, slug) DO UPDATE SET
+           name = EXCLUDED.name,
+           trigger_event = EXCLUDED.trigger_event,
+           object_slug = EXCLUDED.object_slug,
+           enabled = EXCLUDED.enabled,
+           filter_json = EXCLUDED.filter_json,
+           actions_json = EXCLUDED.actions_json,
+           updated_at = now()
+         RETURNING *`,
+        [
+          ctx.orgId,
+          rule.slug,
+          rule.name,
+          rule.trigger_event,
+          rule.object_slug,
+          rule.enabled,
+          rule.filter_json ? JSON.stringify(rule.filter_json) : null,
+          JSON.stringify(rule.actions_json),
+          ctx.actorId,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async deletePlaybookRule(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
+    assertRuleAdmin(ctx, 'playbook rules');
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(`DELETE FROM public.crm_playbook_rules WHERE slug = $1`, [slug]);
+      return { slug, deleted: (res.rowCount ?? 0) > 0 };
+    });
+  }
+
+  // =========================================================================
+  // REPORT WIDGETS & CUSTOM ANALYTICS
+  // =========================================================================
+
+  async listReportWidgets(ctx: ActorContext): Promise<ReportWidgetRow[]> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<ReportWidgetRow>(
+        `SELECT * FROM public.crm_report_widgets ORDER BY display_order, slug`,
+      );
+      return res.rows;
+    });
+  }
+
+  async upsertReportWidget(ctx: ActorContext, input: UpsertReportWidgetInput): Promise<ReportWidgetRow> {
+    assertWidgetEditor(ctx);
+    const widget = upsertReportWidgetSchema.parse(input);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<ReportWidgetRow>(
+        `INSERT INTO public.crm_report_widgets
+          (org_id, slug, title, widget_type, object_slug, metric, group_by, filter_json, display_order, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
+         ON CONFLICT (org_id, slug) DO UPDATE SET
+           title = EXCLUDED.title,
+           widget_type = EXCLUDED.widget_type,
+           object_slug = EXCLUDED.object_slug,
+           metric = EXCLUDED.metric,
+           group_by = EXCLUDED.group_by,
+           filter_json = EXCLUDED.filter_json,
+           display_order = EXCLUDED.display_order,
+           updated_at = now()
+         RETURNING *`,
+        [
+          ctx.orgId,
+          widget.slug,
+          widget.title,
+          widget.widget_type,
+          widget.object_slug,
+          widget.metric,
+          widget.group_by,
+          widget.filter_json ? JSON.stringify(widget.filter_json) : null,
+          widget.display_order,
+          ctx.actorId,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async deleteReportWidget(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
+    assertWidgetEditor(ctx);
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(`DELETE FROM public.crm_report_widgets WHERE slug = $1`, [slug]);
+      return { slug, deleted: (res.rowCount ?? 0) > 0 };
+    });
+  }
+
+  /**
+   * Bounded aggregate over one allowlisted table. SQL text is assembled only from constants in
+   * this file and crm-kernel output; every caller-supplied value travels as a bind parameter.
+   */
+  async runCustomAnalyticsQuery(ctx: ActorContext, input: CustomAnalyticsQueryInput): Promise<AnalyticsResult> {
+    const query = customAnalyticsQuerySchema.parse(input);
+    const metric = METRICS[query.metric];
+    const kernel = await initKernel();
+
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      await client.query(`SET LOCAL statement_timeout = ${ANALYTICS_TIMEOUT_MS}`);
+      const meta = await loadObjectMeta(client, query.object_slug, ctx.orgId);
+      if (!meta) {
+        throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${query.object_slug}'`);
+      }
+      const table = ANALYTICS_TABLES[meta.storageTable];
+      if (!table) {
+        throw new CrmDomainError(422, 'ANALYTICS_OBJECT_UNSUPPORTED', `Analytics is not available for '${meta.slug}'`);
+      }
+
+      const policy = await loadEffectivePolicy(client, ctx);
+      assertAnalyticsAllowed(policy, meta, [
+        ...(query.group_by ? [query.group_by] : []),
+        ...(metric.field ? [metric.field] : []),
+        ...collectFilterFields(query.filter_json),
+      ]);
+
+      const { fromWhere, params } = liftKernelScope(
+        kernel.compileViewQuery({
+          schema: meta.kernelSchema,
+          filter: query.filter_json,
+          visibility: { actor_id: ctx.actorId, role: ctx.role, team_ids: ctx.teamIds ?? [] },
+          limit: 1,
+        }),
+      );
+      const bind = (value: unknown): string => `$${params.push(value)}`;
+      const customColumn = `r.${customFieldContainer(meta)}`;
+
+      let groupExpr = 'NULL::text';
+      if (query.group_by) {
+        if (table.groupColumns.has(query.group_by)) {
+          groupExpr = `r.${query.group_by}::text`;
+        } else if (CUSTOM_FIELD_SLUG_RE.test(query.group_by) && meta.customFieldsBySlug.has(query.group_by)) {
+          groupExpr = `${customColumn} ->> ${bind(query.group_by)}::text`;
+        } else {
+          throw new CrmDomainError(422, 'ANALYTICS_GROUP_BY_UNSUPPORTED', `Cannot group '${meta.slug}' by '${query.group_by}'`);
+        }
+      }
+
+      let valueExpr = 'COUNT(*)';
+      let currencyExpr = `'{}'::text[]`;
+      if (metric.field) {
+        const customType = meta.customFieldsBySlug.get(metric.field)?.fieldType;
+        if (table.moneyColumn === metric.field) {
+          valueExpr = `${metric.fn}(r.${table.moneyColumn})`;
+          currencyExpr = `COALESCE(array_agg(DISTINCT r.currency) FILTER (WHERE r.${table.moneyColumn} IS NOT NULL), '{}')`;
+        } else if (customType === 'money' || customType === 'number') {
+          const key = `${bind(metric.field)}::text`;
+          valueExpr = `${metric.fn}(CASE WHEN jsonb_typeof(${customColumn} -> ${key}) = 'number' THEN (${customColumn} ->> ${key})::numeric END)`;
+        } else {
+          throw new CrmDomainError(422, 'ANALYTICS_METRIC_UNSUPPORTED', `Metric '${query.metric}' is not available for '${meta.slug}'`);
+        }
+      }
+
+      let rowScopeSql = '';
+      const { row_scope } = getObjectRule(policy, meta.slug);
+      if (row_scope === 'owned') {
+        rowScopeSql = ` AND r.owner_id = ${bind(ctx.actorId)}::text`;
+      } else if (row_scope === 'team') {
+        const actor = `${bind(ctx.actorId)}::text`;
+        rowScopeSql = ` AND (r.owner_id = ${actor} OR r.owner_id IN (
+          SELECT peer.user_id
+          FROM public.crm_team_members me
+          JOIN public.crm_team_members peer ON peer.org_id = me.org_id AND peer.team_id = me.team_id
+          WHERE me.user_id = ${actor}))`;
+      }
+
+      const res = await client.query<{
+        group_key: string | null;
+        value: string | null;
+        record_count: string;
+        currencies: string[];
+      }>(
+        `SELECT ${groupExpr} AS group_key,
+                ROUND(COALESCE(${valueExpr}, 0)) AS value,
+                COUNT(*) AS record_count,
+                ${currencyExpr} AS currencies
+         ${fromWhere}${rowScopeSql}
+         ${query.group_by ? 'GROUP BY 1' : ''}
+         ORDER BY 2 DESC, 1 ASC NULLS LAST
+         LIMIT ${bind(query.limit + 1)}::integer`,
+        params,
+      );
+      return {
+        object_slug: meta.slug,
+        metric: query.metric,
+        group_by: query.group_by,
+        rows: res.rows.slice(0, query.limit).map((row) => ({
+          group_key: row.group_key,
+          value: Number(row.value),
+          record_count: Number(row.record_count),
+          currencies: row.currencies,
+        })),
+        truncated: res.rows.length > query.limit,
+      };
+    });
+  }
+}
