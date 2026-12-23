@@ -16,8 +16,10 @@ import {
   ExternalLink,
   GitMerge,
   ListPlus,
+  Pencil,
   Plus,
   Search,
+  Send,
   Share2,
   Sparkles,
   Table2,
@@ -34,6 +36,14 @@ import {
   readRecordField,
   type FilterRuleSet,
 } from '@/lib/directory-filter-ast';
+import {
+  buildFilteredDirectoryCsv,
+  cadenceSkipReason,
+  isInlineEditableField,
+  parseInlineFieldValue,
+  parseMoneyToCents,
+  type CadenceSkipReason,
+} from '@/lib/directory-inline-csv';
 import {
   formatCurrencyCents,
   formatHumanLabel,
@@ -76,13 +86,36 @@ interface ColumnDef {
   label: string;
   align?: 'left' | 'right';
   locked?: boolean;
+  money?: boolean;
 }
 
 interface EditingCell {
   recordId: string;
   field: string;
   value: string;
+  /** What the editor opened with. An unchanged value is not saved. */
+  initial: string;
   isCustom?: boolean;
+}
+
+interface CadenceStep {
+  delay_hours: number;
+  subject: string;
+  body_text: string;
+  requires_approval: boolean;
+}
+
+interface CadenceRun {
+  cadence_slug?: string;
+  person_id?: string;
+  status?: string;
+  steps_json?: Array<Partial<CadenceStep>>;
+}
+
+interface MailboxOption {
+  id: string;
+  email_address: string;
+  status?: string;
 }
 
 type ViewMode = 'table' | 'calendar';
@@ -134,13 +167,32 @@ function slugifyViewName(name: string): string {
   return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `v_${cleaned}`.slice(0, 62);
 }
 
-function escapeCsvCell(val: unknown): string {
-  if (val === null || val === undefined) return '';
-  const str = String(val);
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
+const DEFAULT_CADENCE_STEPS: Array<Partial<CadenceStep>> = [
+  {
+    delay_hours: 0,
+    subject: 'Following up',
+    body_text: 'Hi, I wanted to follow up and see whether now is a good time to talk. Reply here and I will work around your schedule.',
+  },
+];
+
+const SKIP_LABELS: Record<CadenceSkipReason | 'already_enrolled', string> = {
+  missing_email: 'missing email',
+  consent_withdrawn: 'consent withdrawn',
+  consent_unverified: 'consent could not be verified',
+  already_enrolled: 'already active in this cadence',
+};
+
+/**
+ * Bulk steps always wait for approval. Steps reused from an earlier run may hold copy written for
+ * one person, so nobody should receive them unreviewed.
+ */
+function toBulkCadenceSteps(steps: Array<Partial<CadenceStep>>): CadenceStep[] {
+  return steps.slice(0, 12).map((step) => ({
+    delay_hours: Math.max(0, Math.round(Number(step.delay_hours) || 0)),
+    subject: String(step.subject ?? '').trim() || 'Following up',
+    body_text: String(step.body_text ?? '').trim() || String(DEFAULT_CADENCE_STEPS[0]!.body_text),
+    requires_approval: true,
+  }));
 }
 
 export function DirectoryView({
@@ -171,7 +223,8 @@ export function DirectoryView({
     () => (activeObject?.fields as Array<Record<string, unknown>> | undefined) ?? [],
     [activeObject],
   );
-  const [stageSlugs, setStageSlugs] = useState<string[]>([]);
+  const [pipelineStages, setPipelineStages] = useState<Record<string, string[]>>({});
+  const stageSlugs = useMemo(() => [...new Set(Object.values(pipelineStages).flat())], [pipelineStages]);
   const filterFields = useMemo(
     () =>
       getFilterFields(activeSlug, customFields).map((f) =>
@@ -209,6 +262,12 @@ export function DirectoryView({
     lists[0] ? String(lists[0].slug) : '',
   );
 
+  const [cadenceName, setCadenceName] = useState('');
+  const [cadenceRuns, setCadenceRuns] = useState<CadenceRun[]>([]);
+  const [mailboxes, setMailboxes] = useState<MailboxOption[]>([]);
+  const [mailboxId, setMailboxId] = useState('');
+  const canEnroll = activeSlug === 'person' && selectedIds.length > 0;
+
   const [savedViews, setSavedViews] = useState<SavedViewRow[]>(
     () =>
       initialViews
@@ -234,13 +293,38 @@ export function DirectoryView({
     const controller = new AbortController();
     fetch('/api/crm/metadata', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then((meta: { pipelines?: Array<{ stages?: Array<{ slug: string }> }> } | null) => {
-        const slugs = (meta?.pipelines ?? []).flatMap((p) => (p.stages ?? []).map((s) => s.slug));
-        setStageSlugs([...new Set(slugs)]);
+      .then((meta: { pipelines?: Array<{ slug?: string; stages?: Array<{ slug: string }> }> } | null) => {
+        setPipelineStages(
+          Object.fromEntries((meta?.pipelines ?? []).map((p) => [String(p.slug ?? ''), (p.stages ?? []).map((s) => s.slug)])),
+        );
       })
       .catch(() => null);
     return () => controller.abort();
   }, [activeSlug]);
+
+  const loadCadenceOptions = async (signal?: AbortSignal) => {
+    const load = async (path: string): Promise<Record<string, unknown> | null> => {
+      const res = await fetch(path, { signal }).catch(() => null);
+      return res?.ok ? ((await res.json().catch(() => null)) as Record<string, unknown> | null) : null;
+    };
+    const [mailboxJson, cadenceJson] = await Promise.all([load('/api/crm/mailboxes'), load('/api/crm/cadences')]);
+    const active = Array.isArray(mailboxJson?.mailboxes)
+      ? (mailboxJson.mailboxes as MailboxOption[]).filter((m) => m.status === 'active')
+      : [];
+    const runs = Array.isArray(cadenceJson?.runs) ? (cadenceJson.runs as CadenceRun[]) : [];
+    if (!signal?.aborted) {
+      setMailboxes(active);
+      setCadenceRuns(runs);
+    }
+    return { active, runs };
+  };
+
+  useEffect(() => {
+    if (!canEnroll) return;
+    const controller = new AbortController();
+    void loadCadenceOptions(controller.signal);
+    return () => controller.abort();
+  }, [canEnroll]);
 
   const allColumns = useMemo<ColumnDef[]>(() => {
     if (activeSlug === 'deal') {
@@ -279,6 +363,7 @@ export function DirectoryView({
         key: `custom:${String(f.slug)}`,
         label: String(f.label ?? f.slug),
         align: (f.field_type === 'money' ? 'right' : 'left') as 'left' | 'right',
+        money: f.field_type === 'money',
       })),
       { key: 'owner_id', label: 'Owner', align: 'right' },
     ];
@@ -288,8 +373,14 @@ export function DirectoryView({
   const [colsOpen, setColsOpen] = useState(false);
   const [sortField, setSortField] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
-  const [editingCell, setEditingCell] = useState<EditingCell | null>(null);
-  const [savingCell, setSavingCell] = useState(false);
+  const [editingCell, setEditingCellState] = useState<EditingCell | null>(null);
+  // Handlers read this ref, so a blur that follows Enter or Escape finds the editor already closed.
+  const editingRef = useRef<EditingCell | null>(null);
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const setEditingCell = (cell: EditingCell | null) => {
+    editingRef.current = cell;
+    setEditingCellState(cell);
+  };
 
   const visibleColumns = useMemo(
     () => allColumns.filter((c) => c.locked || !hiddenCols.includes(c.key)),
@@ -584,29 +675,7 @@ export function DirectoryView({
   };
 
   const handleExportCsv = () => {
-    const headerRow = visibleColumns.map((c) => escapeCsvCell(c.label)).join(',');
-    const dataRows = sortedRows.map((row) =>
-      visibleColumns
-        .map((col) => {
-          if (col.key === 'name' && activeSlug === 'person') {
-            return escapeCsvCell(recordDisplayTitle('person', row));
-          }
-          if (col.key === 'name' && isCustom) {
-            return escapeCsvCell(recordDisplayTitle(activeSlug, row));
-          }
-          if (col.key.startsWith('custom:')) {
-            const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
-            return escapeCsvCell(vals[col.key.slice(7)]);
-          }
-          if (col.key === 'amount_cents' || col.key === 'arr_cents') {
-            const cents = row[col.key];
-            return escapeCsvCell(cents !== null && cents !== undefined ? (Number(cents) / 100).toFixed(2) : '');
-          }
-          return escapeCsvCell(row[col.key]);
-        })
-        .join(','),
-    );
-    const csvContent = [headerRow, ...dataRows].join('\r\n');
+    const csvContent = buildFilteredDirectoryCsv(activeSlug, sortedRows, visibleColumns, { bom: true });
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -616,44 +685,22 @@ export function DirectoryView({
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
-    setBulkNotice(`Exported ${sortedRows.length} ${activeSlug} record${sortedRows.length === 1 ? '' : 's'} to CSV.`);
+    setBulkNotice(
+      `Exported ${sortedRows.length} ${activeSlug} record${sortedRows.length === 1 ? '' : 's'} to CSV.${
+        truncated ? ' More records match this filter, and only the loaded rows were exported.' : ''
+      }`,
+    );
   };
 
-  const commitInlineEdit = async (overrideVal?: string) => {
-    if (!editingCell || savingCell) return;
-    const { recordId, field, isCustom: isCustomField } = editingCell;
-    const rawVal = (overrideVal ?? editingCell.value).trim();
-    const row = rows.find((r) => String(r.id) === recordId);
-    if (!row) {
-      setEditingCell(null);
-      return;
-    }
-
-    let patch: Record<string, unknown>;
-    let localUpdate: Record<string, unknown>;
-    if (isCustomField) {
-      const existingVals = (row.values_json as Record<string, unknown> | undefined) ?? {};
-      const fieldDef = customFields.find((f) => String(f.slug) === field);
-      const parsedVal =
-        fieldDef?.field_type === 'money'
-          ? Math.max(0, Math.round((Number(rawVal) || 0) * 100))
-          : rawVal;
-      const nextValues = { ...existingVals, [field]: parsedVal };
-      patch = { values: nextValues };
-      localUpdate = { values_json: nextValues };
-    } else if (field === 'amount_cents' || field === 'arr_cents') {
-      const cents = Math.max(0, Math.round((Number(rawVal) || 0) * 100));
-      patch = { [field]: cents };
-      localUpdate = { [field]: cents };
-    } else {
-      patch = { [field]: rawVal || null };
-      localUpdate = { [field]: rawVal || null };
-    }
-
-    const previousRows = rows;
-    setRows((prev) => prev.map((r) => (String(r.id) === recordId ? { ...r, ...localUpdate } : r)));
-    setEditingCell(null);
-    setSavingCell(true);
+  const saveInlinePatch = async (
+    recordId: string,
+    patch: Record<string, unknown>,
+    revert: (row: Record<string, unknown>) => Record<string, unknown>,
+  ) => {
+    const undo = (message: string) => {
+      setRows((prev) => prev.map((r) => (String(r.id) === recordId ? revert(r) : r)));
+      setBulkNotice(message);
+    };
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(recordId)}`, {
         method: 'PATCH',
@@ -662,15 +709,61 @@ export function DirectoryView({
       });
       if (!res.ok) {
         const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
-        setRows(previousRows);
-        setBulkNotice(errJson?.error?.message ?? `Inline update rejected (${res.status}).`);
+        undo(errJson?.error?.message ?? `Inline update rejected (${res.status}).`);
       }
     } catch {
-      setRows(previousRows);
-      setBulkNotice('Network error saving inline edit.');
-    } finally {
-      setSavingCell(false);
+      undo('Network error saving inline edit.');
     }
+  };
+
+  const commitInlineEdit = (overrideVal?: string) => {
+    const cell = editingRef.current;
+    if (!cell) return;
+    setEditingCell(null);
+    const { recordId, field } = cell;
+    const rawVal = (overrideVal ?? cell.value).trim();
+    const row = rows.find((r) => String(r.id) === recordId);
+    // Saving an unchanged deal would still run its stage gate and add an audit event.
+    if (!row || rawVal === cell.initial.trim()) return;
+
+    let patch: Record<string, unknown>;
+    if (cell.isCustom) {
+      let value: unknown = rawVal;
+      if (customFields.find((f) => String(f.slug) === field)?.field_type === 'money') {
+        const money = parseMoneyToCents(rawVal);
+        if (!money.ok) {
+          setBulkNotice(money.error);
+          return;
+        }
+        value = money.cents;
+      }
+      patch = { values_json: { [field]: value } };
+    } else if (isInlineEditableField(activeSlug, field)) {
+      const parsed = parseInlineFieldValue(field, rawVal);
+      if (!parsed.ok) {
+        setBulkNotice(parsed.error);
+        return;
+      }
+      patch = parsed.patch;
+    } else {
+      patch = { [field]: rawVal || null };
+    }
+
+    // Write and revert only this cell, so edits to other cells survive a rejected save.
+    const withCell = (target: Record<string, unknown>, value: unknown): Record<string, unknown> =>
+      cell.isCustom
+        ? { ...target, values_json: { ...((target.values_json as Record<string, unknown> | undefined) ?? {}), [field]: value } }
+        : { ...target, [field]: value };
+    const read = (source: Record<string, unknown>): unknown =>
+      cell.isCustom ? (source.values_json as Record<string, unknown> | undefined)?.[field] : source[field];
+    const nextValue = read(patch);
+    const previousValue = read(row);
+
+    setRows((prev) => prev.map((r) => (String(r.id) === recordId ? withCell(r, nextValue) : r)));
+    // The server rewrites the whole record on each PATCH, so saves run one at a time.
+    saveQueue.current = saveQueue.current.then(() =>
+      saveInlinePatch(recordId, patch, (r) => (read(r) === nextValue ? withCell(r, previousValue) : r)),
+    );
   };
 
   const handleShareIntakeLink = async () => {
@@ -840,6 +933,82 @@ export function DirectoryView({
     }
   };
 
+  const cadenceSlug = slugifyViewName(cadenceName);
+  const cadenceTemplate = cadenceRuns.find((r) => r.cadence_slug === cadenceSlug && r.steps_json?.length);
+  const cadenceSteps = toBulkCadenceSteps(cadenceTemplate?.steps_json ?? DEFAULT_CADENCE_STEPS);
+
+  const runBulkEnroll = async () => {
+    if (selectedIds.length === 0 || cadenceSlug.length < 2) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let enrolled = 0;
+    let failed = 0;
+    let firstError = '';
+    const skipped = new Map<keyof typeof SKIP_LABELS, number>();
+    const skip = (reason: keyof typeof SKIP_LABELS) => skipped.set(reason, (skipped.get(reason) ?? 0) + 1);
+    try {
+      const { active, runs } = await loadCadenceOptions();
+      const mailbox = active.find((m) => m.id === mailboxId) ?? (mailboxId ? undefined : active[0]);
+      if (!mailbox) {
+        setBulkNotice('No active mailbox is available. Connect or resume a rep mailbox, then enroll again.');
+        return;
+      }
+      const alreadyActive = new Set(
+        runs.filter((r) => r.cadence_slug === cadenceSlug && r.status === 'active').map((r) => String(r.person_id)),
+      );
+      for (const id of selectedIds) {
+        if (alreadyActive.has(id)) {
+          skip('already_enrolled');
+          continue;
+        }
+        // Live query rows leave out consent_state, so read it from the full record.
+        const recordRes = await fetch(`/api/crm/objects/person/records/${encodeURIComponent(id)}`).catch(() => null);
+        const recordJson = recordRes?.ok
+          ? ((await recordRes.json().catch(() => null)) as { record?: Record<string, unknown> } | null)
+          : null;
+        const demoRow = dataSource === 'preview' ? rows.find((r) => String(r.id) === id) : undefined;
+        const reason = cadenceSkipReason(recordJson?.record ?? demoRow ?? {});
+        if (reason) {
+          skip(recordJson?.record || demoRow ? reason : 'consent_unverified');
+          continue;
+        }
+        const res = await fetch('/api/crm/cadences/enroll', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            cadence_slug: cadenceSlug,
+            mailbox_id: mailbox.id,
+            person_id: id,
+            steps: cadenceSteps,
+          }),
+        }).catch(() => null);
+        if (res?.ok) {
+          enrolled += 1;
+        } else {
+          failed += 1;
+          const errJson = (await res?.json().catch(() => null)) as { error?: { message?: string } } | null | undefined;
+          firstError ||= errJson?.error?.message ?? (res ? `Enrollment rejected (${res.status}).` : 'Network error.');
+        }
+      }
+      const skippedTotal = [...skipped.values()].reduce((sum, count) => sum + count, 0);
+      setBulkNotice(
+        [
+          `Enrolled ${enrolled} ${enrolled === 1 ? 'person' : 'people'} in "${cadenceSlug}" from ${mailbox.email_address}.`,
+          skippedTotal > 0
+            ? `Skipped ${skippedTotal}: ${[...skipped].map(([reason, count]) => `${count} ${SKIP_LABELS[reason]}`).join(', ')}.`
+            : '',
+          failed > 0 ? `${failed} failed: ${firstError}` : '',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      setSelectedIds([]);
+      setCadenceName('');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const runBulkArchive = async () => {
     if (selectedIds.length === 0) return;
     setBulkBusy(true);
@@ -875,10 +1044,18 @@ export function DirectoryView({
     const href = `/records/${activeSlug}/${id}`;
     const isChecked = selectedIds.includes(id);
 
+    const pencil = (
+      <Pencil
+        size={11}
+        aria-hidden="true"
+        className="shrink-0 opacity-0 group-hover:opacity-70 group-focus-visible:opacity-70"
+      />
+    );
+
     const renderInlineText = (
       field: string,
       display: string,
-      opts: { type?: 'text' | 'number' | 'date'; initial?: string; isCustomField?: boolean; className?: string } = {},
+      opts: { type?: 'text' | 'money' | 'date'; initial?: string; isCustomField?: boolean; className?: string } = {},
     ) => {
       const isEditing =
         editingCell?.recordId === id && editingCell.field === field;
@@ -887,22 +1064,22 @@ export function DirectoryView({
           <input
             aria-label={`Edit ${field}`}
             className="crm-input"
-            type={opts.type ?? 'text'}
-            step={opts.type === 'number' ? '0.01' : undefined}
+            type={opts.type === 'date' ? 'date' : 'text'}
+            inputMode={opts.type === 'money' ? 'decimal' : undefined}
             style={{
               minHeight: '1.75rem',
-              width: opts.type === 'number' ? '6.75rem' : opts.type === 'date' ? '8.75rem' : '8.5rem',
+              width: opts.type === 'money' ? '6.75rem' : opts.type === 'date' ? '8.75rem' : '8.5rem',
               fontSize: '0.75rem',
               padding: '0.1875rem 0.4375rem',
             }}
             value={editingCell.value}
             autoFocus
             onChange={(e) => setEditingCell({ ...editingCell, value: e.target.value })}
-            onBlur={() => void commitInlineEdit()}
+            onBlur={() => commitInlineEdit()}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
-                void commitInlineEdit();
+                commitInlineEdit();
               } else if (e.key === 'Escape') {
                 setEditingCell(null);
               }
@@ -913,18 +1090,16 @@ export function DirectoryView({
       return (
         <button
           type="button"
-          className={`crm-inline-trigger ${opts.className ?? ''}`}
+          className={`crm-inline-trigger group ${opts.className ?? ''}`}
           title="Click to edit inline"
-          onClick={() =>
-            setEditingCell({
-              recordId: id,
-              field,
-              value: opts.initial ?? (display === '—' ? '' : display),
-              isCustom: opts.isCustomField,
-            })
-          }
+          data-inline-edit
+          onClick={() => {
+            const initial = opts.initial ?? (display === '—' ? '' : display);
+            setEditingCell({ recordId: id, field, value: initial, initial, isCustom: opts.isCustomField });
+          }}
         >
           {display}
+          {pencil}
         </button>
       );
     };
@@ -944,12 +1119,15 @@ export function DirectoryView({
             style={{ minHeight: '1.75rem', fontSize: '0.75rem', padding: '0.125rem 1.5rem 0.125rem 0.4375rem' }}
             value={editingCell.value}
             autoFocus
-            onChange={(e) => void commitInlineEdit(e.target.value)}
+            onChange={(e) => commitInlineEdit(e.target.value)}
             onBlur={() => setEditingCell(null)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') setEditingCell(null);
             }}
           >
+            {!options.some((o) => o.value === currentVal) && (
+              <option value={currentVal}>{formatHumanLabel(currentVal)}</option>
+            )}
             {options.map((o) => (
               <option key={o.value} value={o.value}>
                 {o.label}
@@ -961,17 +1139,20 @@ export function DirectoryView({
       return (
         <button
           type="button"
-          className="crm-inline-trigger"
+          className="crm-inline-trigger group"
           title="Click to edit inline"
-          onClick={() => setEditingCell({ recordId: id, field, value: currentVal })}
+          data-inline-edit
+          onClick={() => setEditingCell({ recordId: id, field, value: currentVal, initial: currentVal })}
         >
           <span className={pillClass ?? 'crm-muted'}>{formatHumanLabel(currentVal)}</span>
+          {pencil}
         </button>
       );
     };
 
     if (activeSlug === 'deal') {
       const stageSlug = String(row.stage_slug ?? '');
+      const stageOptions = pipelineStages[String(row.pipeline_slug ?? '')] ?? stageSlugs;
       const status = String(row.status ?? 'open');
       const amountCents = Number(row.amount_cents ?? 0);
       return (
@@ -998,9 +1179,14 @@ export function DirectoryView({
           </td>
           {isColVisible('stage_slug') && (
             <td>
-              <span className={`crm-pill ${stageSlug === 'negotiation' ? 'crm-pill-warn' : ''}`}>
-                {formatHumanLabel(stageSlug)}
-              </span>
+              {stageOptions.length > 0
+                ? renderInlineSelect(
+                    'stage_slug',
+                    stageSlug,
+                    stageOptions.map((slug) => ({ value: slug, label: formatHumanLabel(slug) })),
+                    `crm-pill ${stageSlug === 'negotiation' ? 'crm-pill-warn' : ''}`,
+                  )
+                : renderInlineText('stage_slug', formatHumanLabel(stageSlug), { initial: stageSlug })}
             </td>
           )}
           {isColVisible('status') && (
@@ -1017,7 +1203,7 @@ export function DirectoryView({
               {renderInlineText(
                 'amount_cents',
                 formatCurrencyCents(amountCents, String(row.currency ?? 'USD')),
-                { type: 'number', initial: (amountCents / 100).toFixed(2) },
+                { type: 'money', initial: (amountCents / 100).toFixed(2) },
               )}
             </td>
           )}
@@ -1068,7 +1254,7 @@ export function DirectoryView({
               {renderInlineText(
                 'arr_cents',
                 row.arr_cents ? formatCurrencyCents(arrCents, String(row.currency ?? 'USD')) : '—',
-                { type: 'number', initial: row.arr_cents ? (arrCents / 100).toFixed(2) : '' },
+                { type: 'money', initial: row.arr_cents ? (arrCents / 100).toFixed(2) : '' },
               )}
             </td>
           )}
@@ -1187,7 +1373,7 @@ export function DirectoryView({
               style={isMoney ? { textAlign: 'right', fontWeight: 600 } : undefined}
             >
               {renderInlineText(fSlug, formatted, {
-                type: isMoney ? 'number' : f.field_type === 'date' ? 'date' : 'text',
+                type: isMoney ? 'money' : f.field_type === 'date' ? 'date' : 'text',
                 initial: isMoney && typeof v === 'number' ? (v / 100).toFixed(2) : v ? String(v) : '',
                 isCustomField: true,
               })}
@@ -1275,7 +1461,7 @@ export function DirectoryView({
                 <Upload size={13} /> Import CSV
               </button>
               <button type="button" className="crm-btn crm-btn-sm" onClick={handleExportCsv} disabled={sortedRows.length === 0}>
-                <Download size={13} /> Export CSV
+                <Download size={13} /> Export CSV ({sortedRows.length})
               </button>
               <button
                 type="button"
@@ -1824,6 +2010,56 @@ export function DirectoryView({
                   </div>
                 )}
 
+                {activeSlug === 'person' && (
+                  <form
+                    style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.25rem' }}
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void runBulkEnroll();
+                    }}
+                  >
+                    <input
+                      aria-label="Cadence name"
+                      className="crm-input"
+                      style={{ minHeight: '1.875rem', width: '10.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                      placeholder="Cadence name..."
+                      list="crm-bulk-cadences"
+                      value={cadenceName}
+                      onChange={(e) => setCadenceName(e.target.value)}
+                    />
+                    <datalist id="crm-bulk-cadences">
+                      {[...new Set(cadenceRuns.map((r) => r.cadence_slug).filter(Boolean))].map((slug) => (
+                        <option key={slug} value={slug} />
+                      ))}
+                    </datalist>
+                    {mailboxes.length > 1 && (
+                      <select
+                        aria-label="Send from mailbox"
+                        className="crm-select"
+                        style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                        value={mailboxId || mailboxes[0]!.id}
+                        onChange={(e) => setMailboxId(e.target.value)}
+                      >
+                        {mailboxes.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.email_address}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    <button type="submit" className="crm-btn crm-btn-sm" disabled={bulkBusy || cadenceSlug.length < 2}>
+                      <Send size={12} /> Enroll in Cadence
+                    </button>
+                    {cadenceSlug.length >= 2 && (
+                      <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                        {cadenceTemplate ? 'Reuses' : 'New cadence:'} {cadenceSteps.length} step
+                        {cadenceSteps.length === 1 ? '' : 's'}, first &ldquo;{cadenceSteps[0]!.subject}&rdquo;. Every send
+                        waits for approval.
+                      </span>
+                    )}
+                  </form>
+                )}
+
                 {activeSlug === 'deal' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                     <select
@@ -1933,7 +2169,15 @@ export function DirectoryView({
             />
           ) : (
             <div className="crm-table-wrap">
-              <table className="crm-table">
+              <table
+                className="crm-table"
+                onDoubleClick={(e) => {
+                  // The trigger covers only the text, so a double-click on cell padding opens it too.
+                  const target = e.target as HTMLElement;
+                  if (target.closest('a, button, input, select')) return;
+                  target.closest('td')?.querySelector<HTMLButtonElement>('[data-inline-edit]')?.click();
+                }}
+              >
                 <thead>
                   <tr>
                     <th style={{ width: '2.25rem' }}>
@@ -2001,8 +2245,8 @@ export function DirectoryView({
                   {loading
                     ? 'Running crm-kernel keyset scan...'
                     : truncated
-                      ? `Showing the first ${sortedRows.length} records${recordGroups ? ', and group totals cover only these' : ''} · Click any cell to edit inline`
-                      : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'} · Click any cell to edit inline`}
+                      ? `Showing the first ${sortedRows.length} records${recordGroups ? ', and group totals cover only these' : ''} · Click or double-click a cell to edit inline`
+                      : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'} · Click or double-click a cell to edit inline`}
                 </span>
                 <span>Keyset pagination · Zero raw SQL</span>
               </div>
