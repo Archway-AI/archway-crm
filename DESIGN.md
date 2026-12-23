@@ -1,6 +1,6 @@
 # Archway CRM — Design System & Surface Specification
 
-Archway CRM follows **Archway New v3** (`@archwayai/ui@0.12.0`, `data-ds-surface="app"`, `data-ds-theme="archway"`, `data-ds-preset="ink"`).
+Archway CRM follows **Archway New v3** (`@archwayai/ui@0.12.0`, `data-ds-surface="app"`, `data-ds-theme="archway"`, `data-ds-preset="teal"`).
 
 ## Product Philosophy: The Calm 4-Screen Daily Driver
 
