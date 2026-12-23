@@ -62,7 +62,9 @@ export function classifyBuyerReplyIntent(input: {
   // Extract structured cues
   const discountMatch = combined.match(/(\d{1,2})\s*%\s*(?:off|discount|reduction|price\s*break)/i);
   const netTermsMatch = combined.match(/\bnet[\s-]?(30|45|60|90)\b/i);
-  const poMatch = combined.match(/\b(?:po|p\.o\.|purchase\s*order)\s*(?:#|num(?:ber)?|:)?\s*([A-Z0-9-]{3,24})\b/i);
+  const poMatch = combined.match(
+    /\b(?:po|p\.o\.|purchase\s*order)(?:\s*(?:#|num(?:ber)?|:)\s*|\s+)(?=[A-Z0-9-]*\d)([A-Z0-9-]{3,24})\b/i,
+  );
   const allEmails = Array.from(new Set((combined.match(EMAIL_RE) ?? []).map((e) => e.toLowerCase()))).filter(
     (e) => e !== input.fromEmail.trim().toLowerCase(),
   );
@@ -123,7 +125,7 @@ export function classifyBuyerReplyIntent(input: {
 
   // 3. PRICING OBJECTION / DISCOUNT / PAYMENT TERMS
   if (
-    /\b(discount|too\s+(?:high|expensive)|over\s+budget|price\s+break|lower\s+(?:the\s+)?price|competitor\s+(?:quote|pricing)|revised\s+quote|net[\s-]?(?:45|60|90)|sharpen\s+(?:your\s+)?pencil|cheaper)\b/i.test(
+    /\b(discount|too\s+(?:high|expensive)|over\s+budget|price\s+break|lower\s+(?:the\s+)?price|competitor\s+(?:quote|pricing)|higher\s+than\s+(?:a\s+)?competitor|sharper\s+(?:[\w-]+\s+)?pric(?:e|ing)|revised\s+quote|net[\s-]?(?:45|60|90)|sharpen\s+(?:your\s+)?pencil|cheaper)\b/i.test(
       combined,
     ) ||
     Boolean(discountMatch)
