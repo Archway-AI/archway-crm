@@ -2311,7 +2311,7 @@ export class CrmRepository {
                       d.title AS deal_title, d.stage_slug AS deal_stage_slug,
                       d.amount_cents AS deal_amount_cents, d.currency AS deal_currency,
                       c.name AS company_name,
-                      pe.email_norm AS person_email,
+                      pe.primary_email_norm AS person_email,
                       TRIM(COALESCE(pe.first_name, '') || ' ' || COALESCE(pe.last_name, '')) AS person_name
                FROM public.crm_agent_proposals ap
                LEFT JOIN public.crm_deals d ON d.org_id = ap.org_id AND d.id = ap.deal_id

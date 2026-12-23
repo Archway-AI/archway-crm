@@ -433,7 +433,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await events.emit(actor.orgId, 'crm_record_created', {
       object_slug: slug,
       record_id: String(record.id),
-      title: String(record.title ?? record.name ?? record.email_norm ?? record.id),
+      title: String(record.title ?? record.name ?? record.primary_email_norm ?? record.id),
       occurred_at: new Date().toISOString(),
     });
     return c.json({ ok: true, record }, 201);

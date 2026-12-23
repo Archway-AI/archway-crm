@@ -261,7 +261,7 @@ export async function simulateCrmAction(
       let person: Record<string, unknown> | null = null;
       if (recipient) {
         const pRes = await client.query<Record<string, unknown>>(
-          `SELECT id, email_norm, consent_state FROM public.crm_people WHERE email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+          `SELECT id, primary_email_norm, consent_state FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
           [recipient],
         );
         person = pRes.rows[0] ?? null;
@@ -417,8 +417,8 @@ export async function simulateCrmAction(
     b_name: labelOf(mergeData.loser),
     a_domain: mergeData.winner.domain_norm ? String(mergeData.winner.domain_norm) : null,
     b_domain: mergeData.loser.domain_norm ? String(mergeData.loser.domain_norm) : null,
-    a_email: mergeData.winner.email_norm ? String(mergeData.winner.email_norm) : null,
-    b_email: mergeData.loser.email_norm ? String(mergeData.loser.email_norm) : null,
+    a_email: mergeData.winner.primary_email_norm ? String(mergeData.winner.primary_email_norm) : null,
+    b_email: mergeData.loser.primary_email_norm ? String(mergeData.loser.primary_email_norm) : null,
   });
 
   const warnings: string[] = [];

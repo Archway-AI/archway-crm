@@ -120,7 +120,7 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
           body: JSON.stringify({
             first_name: 'Elena',
             last_name: 'Vance',
-            email_norm: 'elena@alpinecold.example',
+            primary_email_norm: 'elena@alpinecold.example',
             title: 'VP Procurement',
             company_id: compA.record.id,
             consent_state: 'granted',

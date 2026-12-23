@@ -55,7 +55,7 @@ CREATE INDEX IF NOT EXISTS crm_deals_title_trgm_idx
   ON public.crm_deals USING gin (title gin_trgm_ops);
 
 CREATE INDEX IF NOT EXISTS crm_people_name_trgm_idx
-  ON public.crm_people USING gin ((coalesce(first_name, '') || ' ' || coalesce(last_name, '') || ' ' || coalesce(email_norm, '')) gin_trgm_ops);
+  ON public.crm_people USING gin ((coalesce(first_name, '') || ' ' || coalesce(last_name, '') || ' ' || coalesce(primary_email_norm, '')) gin_trgm_ops);
 
 CREATE INDEX IF NOT EXISTS crm_activities_fts_idx
   ON public.crm_activities USING gin (

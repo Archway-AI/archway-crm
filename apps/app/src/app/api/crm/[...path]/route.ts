@@ -283,14 +283,15 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     }
     for (const p of DEMO_PEOPLE) {
       const name = `${String(p.first_name ?? '')} ${String(p.last_name ?? '')}`.trim();
-      const hay = `${name} ${String(p.email_norm ?? '')} ${String(p.title ?? '')}`.toLowerCase();
+      const email = String(p.primary_email_norm ?? '');
+      const hay = `${name} ${email} ${String(p.title ?? '')}`.toLowerCase();
       if (!q || hay.includes(q)) {
         hits.push({
           object_slug: 'person',
           record_id: String(p.id),
           href: `/records/person/${String(p.id)}`,
-          title: name || String(p.email_norm),
-          subtitle: `${String(p.title ?? 'Contact')} · ${String(p.email_norm ?? '')}`,
+          title: name || email,
+          subtitle: `${String(p.title ?? 'Contact')} · ${email}`,
           snippet: name,
           rrf_score: 0.024,
           match_signals: ['trigram'],

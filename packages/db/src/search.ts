@@ -360,19 +360,19 @@ export class CrmWave6Repository {
              p.id::text AS record_id,
              ('/records/person/' || p.id::text) AS href,
              TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) AS title,
-             (COALESCE(p.title, 'Contact') || COALESCE(' · ' || p.email_norm, '')) AS subtitle,
+             (COALESCE(p.title, 'Contact') || COALESCE(' · ' || p.primary_email_norm, '')) AS subtitle,
              (TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) || COALESCE(' — ' || p.title, '') || COALESCE(' (' || c.name || ')', '')) AS snippet,
-             (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.email_norm, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')) AS searchable_text,
+             (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')) AS searchable_text,
              ts_rank_cd(
                to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')),
                q.tsq
              )::double precision AS fts_score,
              word_similarity(
                q.raw_q,
-               COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.email_norm, '')
+               COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '')
              )::double precision AS trgm_score,
              jsonb_build_object(
-               'email_norm', p.email_norm,
+               'primary_email_norm', p.primary_email_norm,
                'title', p.title,
                'company_name', c.name,
                'relationship_score', p.relationship_score,
@@ -531,7 +531,7 @@ export class CrmWave6Repository {
                 d.amount_cents::text AS deal_amount_cents,
                 d.currency AS deal_currency,
                 c.name AS company_name,
-                pe.email_norm AS person_email,
+                pe.primary_email_norm AS person_email,
                 TRIM(COALESCE(pe.first_name, '') || ' ' || COALESCE(pe.last_name, '')) AS person_name
          FROM public.crm_agent_proposals p
          LEFT JOIN public.crm_deals d ON d.org_id = p.org_id AND d.id = p.deal_id
@@ -717,7 +717,7 @@ export class CrmWave6Repository {
     const emailNorm = email.trim().toLowerCase();
     return withOrgRead(this.pool, ctx.orgId, async (client) => {
       const pRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_people WHERE email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        `SELECT * FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
         [emailNorm],
       );
       const person = pRes.rows[0] ?? null;
