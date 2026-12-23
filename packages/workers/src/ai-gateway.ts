@@ -346,7 +346,7 @@ export function resolveCrmAiClientFromEnv(
         provider: 'gemini',
         baseUrl: env.GEMINI_BASE_URL ?? 'https://generativelanguage.googleapis.com',
         apiKey: env.GEMINI_API_KEY,
-        model: env.CRM_AI_GEMINI_MODEL ?? (mode === 'gemini' ? env.CRM_AI_MODEL : undefined) ?? 'gemini-2.5-flash',
+        model: env.CRM_AI_GEMINI_MODEL ?? (mode === 'gemini' ? env.CRM_AI_MODEL : undefined) ?? 'gemini-3.5-flash-lite',
         timeoutMs,
         fetch: opts.fetch,
       }),

@@ -94,7 +94,7 @@ describe('@archwayai/crm-workers AI Gateway Client & Failover', () => {
       provider: 'gemini',
       baseUrl: 'https://generativelanguage.googleapis.com',
       apiKey: 'secret_gem_key',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       fetch: async (url, init) => {
         seenUrl = String(url);
         seenHeader = String(init?.headers?.['x-goog-api-key'] ?? '');

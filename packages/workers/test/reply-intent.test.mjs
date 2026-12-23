@@ -70,7 +70,7 @@ describe('@archwayai/crm-workers Buyer Reply-Intent Classifier', () => {
     let llmCalled = false;
     const mockAi = {
       provider: 'gemini',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       configured: true,
       completeJson: async () => {
         llmCalled = true;
@@ -90,11 +90,11 @@ describe('@archwayai/crm-workers Buyer Reply-Intent Classifier', () => {
   it('uses LLM classification when configured and falls back cleanly on gateway failure', async () => {
     const okAi = {
       provider: 'gemini',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       configured: true,
       completeJson: async () => ({
         provider: 'gemini',
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         latencyMs: 42,
         json: {
           intent: 'ready_to_sign',
@@ -120,7 +120,7 @@ describe('@archwayai/crm-workers Buyer Reply-Intent Classifier', () => {
 
     const failingAi = {
       provider: 'gemini',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-3.5-flash-lite',
       configured: true,
       completeJson: async () => {
         throw new Error('503 upstream timeout');
