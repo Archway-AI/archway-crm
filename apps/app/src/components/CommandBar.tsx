@@ -148,6 +148,7 @@ export function CommandBar({
       { id: 'nav-today', section: 'nav', label: 'Today · Action & Briefing Inbox', hint: '/today', href: '/today' },
       { id: 'nav-pipeline', section: 'nav', label: 'Pipeline · Focused Deal Board', hint: '/pipeline', href: '/pipeline' },
       { id: 'nav-inbox', section: 'nav', label: 'Inbox · Threads, Templates & Sequences', hint: '/inbox', href: '/inbox' },
+      { id: 'nav-reports', section: 'nav', label: 'Reports · Revenue, Funnel & Attribution', hint: '/reports', href: '/reports' },
       { id: 'nav-deals', section: 'nav', label: 'Directory · Deals', hint: '/directory/deal', href: '/directory/deal' },
       { id: 'nav-companies', section: 'nav', label: 'Directory · Companies', hint: '/directory/company', href: '/directory/company' },
       { id: 'nav-people', section: 'nav', label: 'Directory · People & Warm Intros', hint: '/directory/person', href: '/directory/person' },

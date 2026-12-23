@@ -121,10 +121,26 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           },
         });
       }
+      const ct = upstream.headers.get('content-type') ?? 'application/json';
+      const isBinary =
+        ct.includes('application/pdf') ||
+        ct.includes('application/octet-stream') ||
+        ct.startsWith('image/') ||
+        ct.includes('openxmlformats');
+      if (isBinary) {
+        const bytes = await upstream.arrayBuffer();
+        const passthroughHeaders: Record<string, string> = {
+          'content-type': ct,
+          'x-content-type-options': 'nosniff',
+        };
+        const disp = upstream.headers.get('content-disposition');
+        if (disp) passthroughHeaders['content-disposition'] = disp;
+        return new NextResponse(bytes, { status: upstream.status, headers: passthroughHeaders });
+      }
       const text = await upstream.text();
       return new NextResponse(text, {
         status: upstream.status,
-        headers: { 'content-type': upstream.headers.get('content-type') ?? 'application/json' },
+        headers: { 'content-type': ct },
       });
     } catch {
       // Fall through to deterministic preview handlers below when API is offline
@@ -991,6 +1007,105 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       },
       { status: 201 },
     );
+  }
+
+  const uploadDocMatch = joined.match(/^objects\/([a-z0-9_]+)\/records\/([^/]+)\/documents\/upload$/);
+  if (uploadDocMatch && req.method === 'POST') {
+    const id = `doc-prev-${Date.now()}`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        document: {
+          id,
+          title: String(parsedBody.title ?? 'Uploaded Document'),
+          doc_kind: String(parsedBody.doc_kind ?? 'other'),
+          storage_ref: `blob:${id}`,
+          filename: String(parsedBody.filename ?? 'document.pdf'),
+          content_type: String(parsedBody.content_type ?? 'application/pdf'),
+          byte_size: Math.round((String(parsedBody.content_base64 ?? '').length * 3) / 4),
+          share_with_buyer_portal: Boolean(parsedBody.share_with_buyer_portal),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined === 'analytics/revenue' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      measures: {
+        open_pipeline_cents: 20_500_000,
+        weighted_pipeline_cents: 14_625_000,
+        closed_won_revenue_cents: 34_200_000,
+        deals_created: 12,
+        deals_won: 5,
+        deals_lost: 2,
+        win_rate_bps: 7140,
+        quotes_issued: 9,
+        quotes_accepted: 6,
+        quote_acceptance_rate_bps: 6667,
+        bookings_confirmed: 11,
+      },
+    });
+  }
+
+  if (joined === 'pipelines/board' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      stages: [
+        { slug: 'qualification', name: 'Qualification', probability_bps: 1500, deal_count: 2, raw_cents: 4_500_000, weighted_cents: 675_000 },
+        { slug: 'sample_review', name: 'Sample Review', probability_bps: 3500, deal_count: 1, raw_cents: 3_200_000, weighted_cents: 1_120_000 },
+        { slug: 'proposal', name: 'Proposal', probability_bps: 6000, deal_count: 1, raw_cents: 4_800_000, weighted_cents: 2_880_000 },
+        { slug: 'negotiation', name: 'Negotiation', probability_bps: 8500, deal_count: 1, raw_cents: 12_500_000, weighted_cents: 10_625_000 },
+        { slug: 'closed_won', name: 'Closed Won', probability_bps: 10000, deal_count: 5, raw_cents: 34_200_000, weighted_cents: 34_200_000 },
+      ],
+    });
+  }
+
+  if (joined === 'forecast' && req.method === 'GET') {
+    const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      forecast: {
+        quarter: q,
+        currency: 'USD',
+        totals: {
+          quota_cents: 60_000_000,
+          closed_won_cents: 34_200_000,
+          commit_cents: 12_500_000,
+          best_case_cents: 4_800_000,
+          pipeline_cents: 3_200_000,
+          weighted_pipeline_cents: 14_625_000,
+        },
+        reps: [
+          { owner_id: 'alice', quota_cents: 40_000_000, closed_won_cents: 24_000_000, commit_cents: 12_500_000, best_case_cents: 4_800_000, weighted_pipeline_cents: 13_505_000, deal_count: 5 },
+          { owner_id: 'marcus', quota_cents: 20_000_000, closed_won_cents: 10_200_000, commit_cents: 0, best_case_cents: 0, weighted_pipeline_cents: 1_120_000, deal_count: 3 },
+        ],
+      },
+    });
+  }
+
+  if (joined === 'analytics/attribution' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      attribution: {
+        currency: 'USD',
+        by_channel: [
+          { channel: 'warm_intro', touch_count: 8, deal_count: 4, closed_won_credit_cents: 18_500_000, open_pipeline_credit_cents: 9_600_000 },
+          { channel: 'trade_show', touch_count: 6, deal_count: 3, closed_won_credit_cents: 10_200_000, open_pipeline_credit_cents: 6_400_000 },
+          { channel: 'inbound_portal', touch_count: 5, deal_count: 3, closed_won_credit_cents: 5_500_000, open_pipeline_credit_cents: 4_500_000 },
+        ],
+      },
+    });
+  }
+
+  if (joined === 'analytics/snapshots' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, snapshot_date: new Date().toISOString().slice(0, 10), deal_count: 3 }, { status: 201 });
   }
 
   if (joined === 'portals/tokens' && req.method === 'POST') {

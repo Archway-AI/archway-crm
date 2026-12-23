@@ -2,6 +2,14 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.5.0] - 2026-12-23
+
+### Executive Revenue Reports Dashboard, Direct Deal-Room File Uploads, and Manifest V3 Chrome Clipper
+
+- **Visual Revenue Analytics Dashboard (`/reports`).** Added `ReportsDashboardView.tsx` and `/reports`, wired into the Daily Driver sidebar, `Cmd+K` Command Bar, and Console manifest. Renders executive KPI cards (`Open Pipeline`, `Weighted Pipeline`, `Closed Won`, `Win & Quote Acceptance Rate`), a proportional Stage Conversion Funnel, a stacked quarterly Forecast Mix & Rep Quota Attainment leaderboard with fiscal quarter picker, Multi-Touch Channel Attribution bars, 1-click pipeline snapshot capture, and NDJSON export.
+- **Postgres 18 migration `0010_document_blobs.sql` (50 `FORCE RLS` tables) & Direct Deal-Room Uploads.** Added tenant-isolated binary blob storage (`crm_document_blobs`, up to 5 MiB per file, SHA-256 ETag, `nosniff`, `FORCE ROW LEVEL SECURITY`) with `POST /v1/objects/:slug/records/:id/documents/upload` and `GET /v1/documents/:id/download`. Upgraded the Record 360 Documents tab with direct file upload and 1-click download, and upgraded the Next.js API proxy to stream binary responses (`ArrayBuffer`) cleanly.
+- **Manifest V3 Chrome Clipper (`extensions/chrome-clipper/`).** Added a zero-dependency Apache-2.0 Chrome/Arc browser extension capturing LinkedIn profiles and company websites directly into Archway CRM Contacts and Companies via scoped API keys.
+
 ## [1.4.0] - 2026-12-23
 
 ### Unified Team Inbox, Email Templates, Sequence Builder, and Visual Data Model & Stage-Gate Studio

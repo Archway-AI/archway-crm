@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
 import { withOrgRead, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
@@ -657,6 +658,77 @@ export class CrmWorkspaceRepository {
       });
 
       return out.slice(0, limit);
+    });
+  }
+
+  async uploadDealDocumentBlob(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    input: {
+      title: string;
+      doc_kind: string;
+      filename: string;
+      content_type: string;
+      bytes: Buffer;
+      share_with_buyer_portal?: boolean;
+    },
+  ): Promise<Record<string, unknown>> {
+    const safeFilename = input.filename.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 180) || 'document.pdf';
+    const sha256Hex = createHash('sha256').update(input.bytes).digest('hex');
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const docRes = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_deal_documents
+          (org_id, object_slug, record_id, title, doc_kind, storage_ref, content_type, byte_size, share_with_buyer_portal, uploaded_by)
+         VALUES ($1, $2, $3, $4, $5, 'blob:pending', $6, $7, $8, $9)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          objectSlug,
+          recordId,
+          input.title,
+          input.doc_kind,
+          input.content_type,
+          input.bytes.byteLength,
+          Boolean(input.share_with_buyer_portal),
+          ctx.actorId,
+        ],
+      );
+      const doc = docRes.rows[0]!;
+      const docId = String(doc.id);
+      const storageRef = `blob:${docId}`;
+      await client.query(
+        `UPDATE public.crm_deal_documents SET storage_ref = $1 WHERE id = $2`,
+        [storageRef, docId],
+      );
+      await client.query(
+        `INSERT INTO public.crm_document_blobs
+          (org_id, document_id, filename, content_type, byte_size, sha256_hex, content_bytes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [ctx.orgId, docId, safeFilename, input.content_type, input.bytes.byteLength, sha256Hex, input.bytes],
+      );
+      return { ...doc, storage_ref: storageRef, filename: safeFilename, sha256_hex: sha256Hex };
+    });
+  }
+
+  async getDealDocumentBlob(
+    ctx: ActorContext,
+    documentId: string,
+  ): Promise<{ filename: string; content_type: string; byte_size: number; sha256_hex: string; content_bytes: Buffer } | null> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<{
+        filename: string;
+        content_type: string;
+        byte_size: number;
+        sha256_hex: string;
+        content_bytes: Buffer;
+      }>(
+        `SELECT filename, content_type, byte_size, sha256_hex, content_bytes
+         FROM public.crm_document_blobs
+         WHERE document_id = $1`,
+        [documentId],
+      );
+      return res.rows[0] ?? null;
     });
   }
 }

@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.4.0',
+      version: '1.5.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (48 tables), 40-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -621,6 +621,28 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'List unified inbound and outbound email threads grouped by CRM record',
           responses: okResponse('Inbox threads'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}/documents/upload': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Upload a binary deal-room document (PDF/PNG/JPEG/CSV/DOCX/XLSX up to 5 MiB) into tenant-isolated FORCE RLS blob storage',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          requestBody: jsonBody('Uploaded file', { type: 'object', required: ['title', 'filename', 'content_base64'] }),
+          responses: okResponse('Uploaded document'),
+        },
+      },
+      '/v1/documents/{id}/download': {
+        get: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Download a tenant-isolated binary deal-room document with SHA-256 ETag and nosniff headers',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Binary file download'),
         },
       },
       '/v1/mcp': {

@@ -245,6 +245,25 @@ export const upsertEmailTemplateSchema = z.object({
   body_template: z.string().min(1).max(16000),
 }).strict();
 
+export const uploadDealDocumentSchema = z.object({
+  title: z.string().min(1).max(240),
+  doc_kind: z.enum(['w9', 'msa', 'soc2', 'proposal_pdf', 'order_form', 'other']).default('other'),
+  filename: z.string().min(1).max(200),
+  content_type: z
+    .enum([
+      'application/pdf',
+      'image/png',
+      'image/jpeg',
+      'text/plain',
+      'text/csv',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ])
+    .default('application/pdf'),
+  content_base64: z.string().min(4).max(7_100_000),
+  share_with_buyer_portal: z.boolean().default(false),
+}).strict();
+
 const TEMPLATE_VAR_RE = /\{\{\s*([a-zA-Z0-9_.]{1,64})\s*\}\}/g;
 
 export function extractTemplateVariables(text: string): string[] {

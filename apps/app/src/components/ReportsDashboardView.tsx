@@ -1,0 +1,393 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { BarChart3, Camera, Download, RefreshCw, Target, TrendingUp } from 'lucide-react';
+import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+
+interface RevenueMeasures {
+  open_pipeline_cents: number;
+  weighted_pipeline_cents: number;
+  closed_won_revenue_cents: number;
+  deals_created: number;
+  deals_won: number;
+  deals_lost: number;
+  win_rate_bps: number;
+  quotes_issued: number;
+  quotes_accepted: number;
+  quote_acceptance_rate_bps: number;
+  bookings_confirmed: number;
+}
+
+interface StageSummary {
+  slug: string;
+  name: string;
+  probability_bps: number;
+  deal_count: number;
+  raw_cents: number;
+  weighted_cents: number;
+}
+
+interface ForecastData {
+  quarter: string;
+  currency: string;
+  totals: {
+    quota_cents: number;
+    closed_won_cents: number;
+    commit_cents: number;
+    best_case_cents: number;
+    pipeline_cents: number;
+    weighted_pipeline_cents: number;
+  };
+  reps: Array<{
+    owner_id: string;
+    quota_cents: number;
+    closed_won_cents: number;
+    commit_cents: number;
+    best_case_cents: number;
+    weighted_pipeline_cents: number;
+    deal_count: number;
+    attainment_bps?: number | null;
+  }>;
+}
+
+interface AttributionRow {
+  channel: string;
+  touch_count: number;
+  deal_count: number;
+  closed_won_credit_cents: number;
+  open_pipeline_credit_cents: number;
+}
+
+const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
+
+export function ReportsDashboardView() {
+  const [quarter, setQuarter] = useState<string>('2026-Q4');
+  const [measures, setMeasures] = useState<RevenueMeasures | null>(null);
+  const [stages, setStages] = useState<StageSummary[]>([]);
+  const [forecast, setForecast] = useState<ForecastData | null>(null);
+  const [attribution, setAttribution] = useState<AttributionRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [capturing, setCapturing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [revRes, boardRes, fcRes, attrRes] = await Promise.all([
+        fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`/api/crm/forecast?quarter=${encodeURIComponent(quarter)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+
+      if (revRes?.measures) setMeasures(revRes.measures);
+      if (Array.isArray(boardRes?.stages)) {
+        setStages(
+          boardRes.stages.map((s: Record<string, unknown>) => ({
+            slug: String(s.slug ?? ''),
+            name: String(s.name ?? s.slug ?? ''),
+            probability_bps: Number(s.probability_bps ?? 0),
+            deal_count: Array.isArray(s.deals) ? s.deals.length : Number(s.deal_count ?? 0),
+            raw_cents: Number(s.raw_cents ?? 0),
+            weighted_cents: Number(s.weighted_cents ?? 0),
+          })),
+        );
+      }
+      if (fcRes?.forecast) setForecast(fcRes.forecast);
+      if (Array.isArray(attrRes?.attribution?.by_channel)) {
+        setAttribution(attrRes.attribution.by_channel);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [quarter]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll]);
+
+  const handleCaptureSnapshot = async () => {
+    setCapturing(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/crm/analytics/snapshots', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; snapshot_date?: string; deal_count?: number } | null;
+      if (res.ok && json?.ok) {
+        setNotice(`Captured pipeline snapshot for ${json.snapshot_date ?? 'today'} (${json.deal_count ?? 0} deals).`);
+      }
+    } finally {
+      setCapturing(false);
+    }
+  };
+
+  const maxStageRaw = Math.max(1, ...stages.map((s) => s.raw_cents));
+  const maxAttrCredit = Math.max(
+    1,
+    ...attribution.map((a) => a.closed_won_credit_cents + a.open_pipeline_credit_cents),
+  );
+  const fcTotals = forecast?.totals;
+  const fcStackTotal = Math.max(
+    1,
+    (fcTotals?.closed_won_cents ?? 0) +
+      (fcTotals?.commit_cents ?? 0) +
+      (fcTotals?.best_case_cents ?? 0) +
+      (fcTotals?.pipeline_cents ?? 0),
+  );
+
+  return (
+    <div style={{ display: 'grid', gap: '1.125rem' }}>
+      <div className="crm-section-head">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+          <select
+            aria-label="Fiscal quarter"
+            className="crm-select crm-mono"
+            style={{ minHeight: '2rem', fontSize: '0.8125rem' }}
+            value={quarter}
+            onChange={(e) => setQuarter(e.target.value)}
+          >
+            {QUARTERS.map((q) => (
+              <option key={q} value={q}>
+                {q}
+              </option>
+            ))}
+          </select>
+          <span className="crm-dim">Semantic Layer v3 · BigInt integer-cents rollups</span>
+        </div>
+
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            disabled={capturing}
+            onClick={() => void handleCaptureSnapshot()}
+          >
+            <Camera size={13} /> {capturing ? 'Capturing...' : 'Capture Snapshot'}
+          </button>
+          <a href="/api/crm/analytics/snapshots/export.ndjson" className="crm-btn crm-btn-sm">
+            <Download size={13} /> Export NDJSON
+          </a>
+          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
+            <RefreshCw size={13} /> {loading ? 'Loading...' : 'Refresh'}
+          </button>
+        </div>
+      </div>
+
+      {notice && (
+        <div
+          className="crm-subtle-banner"
+          role="status"
+          style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+        >
+          <span>{notice}</span>
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12.5rem, 1fr))', gap: '0.875rem' }}>
+        <div className="crm-card" style={{ gap: '0.25rem' }}>
+          <span className="crm-dim">Open Pipeline</span>
+          <strong className="crm-num" style={{ fontSize: '1.375rem', letterSpacing: '-0.02em' }}>
+            {formatCurrencyCents(measures?.open_pipeline_cents ?? 0)}
+          </strong>
+          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+            {measures?.deals_created ?? 0} total deals tracked
+          </span>
+        </div>
+
+        <div className="crm-card" style={{ gap: '0.25rem' }}>
+          <span className="crm-dim">Weighted Pipeline</span>
+          <strong className="crm-num" style={{ fontSize: '1.375rem', letterSpacing: '-0.02em', color: 'var(--ds-brand)' }}>
+            {formatCurrencyCents(measures?.weighted_pipeline_cents ?? 0)}
+          </strong>
+          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+            Probability-weighted forecast
+          </span>
+        </div>
+
+        <div className="crm-card" style={{ gap: '0.25rem' }}>
+          <span className="crm-dim">Closed Won Revenue</span>
+          <strong className="crm-num" style={{ fontSize: '1.375rem', letterSpacing: '-0.02em', color: 'var(--ds-success)' }}>
+            {formatCurrencyCents(measures?.closed_won_revenue_cents ?? 0)}
+          </strong>
+          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+            {measures?.deals_won ?? 0} won · {measures?.deals_lost ?? 0} lost
+          </span>
+        </div>
+
+        <div className="crm-card" style={{ gap: '0.25rem' }}>
+          <span className="crm-dim">Win &amp; Quote Acceptance</span>
+          <strong className="crm-num" style={{ fontSize: '1.375rem', letterSpacing: '-0.02em' }}>
+            {((measures?.win_rate_bps ?? 0) / 100).toFixed(1)}%
+          </strong>
+          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+            Quotes accepted: {((measures?.quote_acceptance_rate_bps ?? 0) / 100).toFixed(1)}% ({measures?.quotes_accepted ?? 0}/{measures?.quotes_issued ?? 0})
+          </span>
+        </div>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(20rem, 1fr))', gap: '1rem' }}>
+        <div className="crm-card" style={{ gap: '0.875rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <BarChart3 size={15} /> Stage Conversion Funnel
+            </h2>
+            <span className="crm-dim crm-mono">{stages.length} stages</span>
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.625rem' }}>
+            {stages.map((st) => {
+              const pct = Math.max(4, Math.round((st.raw_cents / maxStageRaw) * 100));
+              return (
+                <div key={st.slug} style={{ display: 'grid', gap: '0.25rem' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '0.8125rem' }}>
+                    <span style={{ fontWeight: 500 }}>
+                      {st.name}{' '}
+                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                        ({st.deal_count} · {Math.round(st.probability_bps / 100)}%)
+                      </span>
+                    </span>
+                    <span className="crm-num" style={{ fontWeight: 600 }}>
+                      {formatCurrencyCents(st.raw_cents)}
+                    </span>
+                  </div>
+                  <div
+                    style={{
+                      height: '0.5rem',
+                      borderRadius: '999px',
+                      backgroundColor: 'var(--ds-subtle)',
+                      overflow: 'hidden',
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: `${pct}%`,
+                        height: '100%',
+                        borderRadius: '999px',
+                        backgroundColor: st.slug === 'closed_won' ? 'var(--ds-success)' : 'var(--ds-brand)',
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="crm-card" style={{ gap: '0.875rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Target size={15} /> Forecast Mix &amp; Quota Attainment ({quarter})
+            </h2>
+            <span className="crm-dim crm-mono">{forecast?.currency ?? 'USD'}</span>
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.375rem' }}>
+            <div
+              style={{
+                display: 'flex',
+                height: '0.75rem',
+                borderRadius: '999px',
+                overflow: 'hidden',
+                backgroundColor: 'var(--ds-subtle)',
+              }}
+            >
+              {[
+                { val: fcTotals?.closed_won_cents ?? 0, color: 'var(--ds-success)', label: 'Closed Won' },
+                { val: fcTotals?.commit_cents ?? 0, color: 'var(--ds-brand)', label: 'Commit' },
+                { val: fcTotals?.best_case_cents ?? 0, color: 'var(--ds-info)', label: 'Best Case' },
+                { val: fcTotals?.pipeline_cents ?? 0, color: 'var(--ds-line-strong)', label: 'Pipeline' },
+              ].map((seg) => (
+                <div
+                  key={seg.label}
+                  title={`${seg.label}: ${formatCurrencyCents(seg.val)}`}
+                  style={{
+                    width: `${(seg.val / fcStackTotal) * 100}%`,
+                    backgroundColor: seg.color,
+                  }}
+                />
+              ))}
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem', fontSize: '0.75rem' }}>
+              <span className="crm-num">Won: {formatCurrencyCents(fcTotals?.closed_won_cents ?? 0)}</span>
+              <span className="crm-num">Commit: {formatCurrencyCents(fcTotals?.commit_cents ?? 0)}</span>
+              <span className="crm-num">Best Case: {formatCurrencyCents(fcTotals?.best_case_cents ?? 0)}</span>
+              <span className="crm-num">Pipeline: {formatCurrencyCents(fcTotals?.pipeline_cents ?? 0)}</span>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            {(forecast?.reps ?? []).length === 0 ? (
+              <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
+                No rep deals or quotas recorded for {quarter}.
+              </span>
+            ) : (
+              (forecast?.reps ?? []).map((rep) => {
+                const quota = Math.max(1, rep.quota_cents);
+                const commitTotal = rep.closed_won_cents + rep.commit_cents;
+                const pct = rep.quota_cents > 0 ? Math.min(100, Math.round((commitTotal / quota) * 100)) : 0;
+                return (
+                  <div key={rep.owner_id} style={{ display: 'grid', gap: '0.1875rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8125rem' }}>
+                      <strong className="crm-mono">{rep.owner_id}</strong>
+                      <span className="crm-num">
+                        {formatCurrencyCents(commitTotal)} / {rep.quota_cents > 0 ? formatCurrencyCents(rep.quota_cents) : 'No quota'} ({pct}%)
+                      </span>
+                    </div>
+                    <div style={{ height: '0.375rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>
+                      <div style={{ width: `${pct}%`, height: '100%', backgroundColor: 'var(--ds-success)' }} />
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="crm-card" style={{ gap: '0.875rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+            <TrendingUp size={15} /> Multi-Touch Revenue Attribution by Channel
+          </h2>
+          <span className="crm-dim">BigInt remainder-distributed across deal touches</span>
+        </div>
+
+        {attribution.length === 0 ? (
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            No attribution touches logged yet. Record channel touches via `POST /v1/attribution/touches` or Campaigns sync.
+          </p>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.625rem' }}>
+            {attribution.map((row) => {
+              const total = row.closed_won_credit_cents + row.open_pipeline_credit_cents;
+              const wonPct = Math.round((row.closed_won_credit_cents / maxAttrCredit) * 100);
+              const openPct = Math.max(3, Math.round((row.open_pipeline_credit_cents / maxAttrCredit) * 100));
+              return (
+                <div key={row.channel} style={{ display: 'grid', gap: '0.25rem' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.8125rem' }}>
+                    <span style={{ fontWeight: 600 }}>
+                      {formatHumanLabel(row.channel)}{' '}
+                      <span className="crm-dim crm-mono" style={{ fontWeight: 400, fontSize: '0.75rem' }}>
+                        {row.deal_count} deals · {row.touch_count} touches
+                      </span>
+                    </span>
+                    <span className="crm-num">
+                      Won {formatCurrencyCents(row.closed_won_credit_cents)} · Open {formatCurrencyCents(row.open_pipeline_credit_cents)} ({formatCurrencyCents(total)})
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', height: '0.5rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>
+                    <div style={{ width: `${wonPct}%`, backgroundColor: 'var(--ds-success)' }} />
+                    <div style={{ width: `${openPct}%`, backgroundColor: 'var(--ds-brand)' }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

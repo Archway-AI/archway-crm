@@ -60,6 +60,7 @@ import {
   updateQuotasRequestSchema,
   updateTaskRequestSchema,
   updateWebhookSubscriptionSchema,
+  uploadDealDocumentSchema,
   upsertCalendarConnectionSchema,
   upsertEmailTemplateSchema,
   upsertFxRateSchema,
@@ -506,7 +507,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.4.0',
+      version: '1.5.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -3104,6 +3105,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = createDealDocumentSchema.parse(await c.req.json());
     const document = await workspace.createDealDocument(actor, c.req.param('slug'), c.req.param('id'), parsed);
     return c.json({ ok: true, document }, 201);
+  });
+
+  app.post('/v1/objects/:slug/records/:id/documents/upload', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot upload documents');
+    }
+    const parsed = uploadDealDocumentSchema.parse(await c.req.json());
+    const bytes = Buffer.from(parsed.content_base64, 'base64');
+    if (bytes.byteLength === 0 || bytes.byteLength > 5_242_880) {
+      throw new CrmDomainError(413, 'FILE_TOO_LARGE', 'Uploaded file must be between 1 byte and 5 MiB');
+    }
+    const document = await workspace.uploadDealDocumentBlob(actor, c.req.param('slug'), c.req.param('id'), {
+      title: parsed.title,
+      doc_kind: parsed.doc_kind,
+      filename: parsed.filename,
+      content_type: parsed.content_type,
+      bytes,
+      share_with_buyer_portal: parsed.share_with_buyer_portal,
+    });
+    return c.json({ ok: true, document }, 201);
+  });
+
+  app.get('/v1/documents/:id/download', async (c) => {
+    const actor = c.get('actor');
+    const blob = await workspace.getDealDocumentBlob(actor, c.req.param('id'));
+    if (!blob) {
+      throw new CrmDomainError(404, 'DOCUMENT_BLOB_NOT_FOUND', 'Document file payload not found');
+    }
+    return new Response(new Uint8Array(blob.content_bytes), {
+      status: 200,
+      headers: {
+        'content-type': blob.content_type,
+        'content-disposition': `attachment; filename="${blob.filename}"`,
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'private, no-store',
+        etag: `"${blob.sha256_hex}"`,
+      },
+    });
   });
 
   app.post('/v1/objects/:slug/records/:id/compose-email', async (c) => {

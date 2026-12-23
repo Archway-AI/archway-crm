@@ -38,6 +38,7 @@
     "today": "/today",
     "pipeline": "/pipeline",
     "inbox": "/inbox",
+    "reports": "/reports",
     "deals": "/directory/deal",
     "companies": "/directory/company",
     "people": "/directory/person",

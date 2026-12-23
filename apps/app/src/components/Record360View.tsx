@@ -244,6 +244,62 @@ export function Record360View({
     }
   };
 
+  const handleUploadDocumentFile = async (file: File | null) => {
+    if (!file) return;
+    if (file.size > 5_242_880) {
+      setCrudNotice('File exceeds the 5 MiB deal-room upload limit.');
+      return;
+    }
+    setBusy(true);
+    setCrudNotice(null);
+    try {
+      const arrayBuf = await file.arrayBuffer();
+      const bytes = new Uint8Array(arrayBuf);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i]!);
+      const base64 = btoa(binary);
+      const safeTypes = new Set([
+        'application/pdf',
+        'image/png',
+        'image/jpeg',
+        'text/plain',
+        'text/csv',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      ]);
+      const contentType = safeTypes.has(file.type) ? file.type : 'application/pdf';
+      const res = await fetch(
+        `/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/documents/upload`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            title: docTitle.trim() || file.name,
+            doc_kind: docKind,
+            filename: file.name,
+            content_type: contentType,
+            content_base64: base64,
+            share_with_buyer_portal: docSharePortal,
+          }),
+        },
+      );
+      const json = (await res.json()) as {
+        ok?: boolean;
+        document?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.document) {
+        setCrudNotice(json.error?.message ?? `Upload failed (${res.status}).`);
+        return;
+      }
+      setDocuments((prev) => [json.document!, ...prev]);
+      setDocTitle('');
+      setDocRef('');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleAddMemory = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!memSummary.trim()) return;
@@ -1261,7 +1317,23 @@ export function Record360View({
           {tab === 'documents' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>
               <form className="crm-card" onSubmit={handleAttachDocument}>
-                <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Attach Deal Document</h3>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Upload or Attach Deal Document</h3>
+                  <label className="crm-btn crm-btn-sm" style={{ cursor: 'pointer' }}>
+                    <Plus size={12} /> Upload File (≤ 5 MB)
+                    <input
+                      type="file"
+                      accept=".pdf,.png,.jpg,.jpeg,.txt,.csv,.docx,.xlsx"
+                      style={{ display: 'none' }}
+                      disabled={busy}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0] ?? null;
+                        void handleUploadDocumentFile(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </label>
+                </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
                   <input
                     className="crm-input"
@@ -1285,7 +1357,7 @@ export function Record360View({
                   <input
                     className="crm-input"
                     required
-                    placeholder="Vault URI / URL (e.g. r2://crm-docs/msa-2026.pdf)"
+                    placeholder="Or external URI (e.g. r2://crm-docs/msa-2026.pdf)"
                     value={docRef}
                     onChange={(e) => setDocRef(e.target.value)}
                   />
@@ -1300,40 +1372,56 @@ export function Record360View({
                     Share in Buyer Quote Room
                   </label>
                   <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-                    <Plus size={13} /> Attach Document
+                    <Plus size={13} /> Attach URI
                   </button>
                 </div>
               </form>
               <div className="crm-card">
                 {documents.length === 0 ? (
                   <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                    No documents attached yet. Attach W-9, MSA, or SOC 2 packets and toggle Buyer Quote Room sharing.
+                    No documents attached yet. Upload PDF/PNG/DOCX files directly or link an external vault URI.
                   </p>
                 ) : (
                   <div style={{ display: 'grid', gap: '0.5rem' }}>
-                    {documents.map((doc) => (
-                      <div
-                        key={String(doc.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '0.75rem',
-                          paddingTop: '0.5rem',
-                          borderTop: '1px solid var(--ds-line)',
-                        }}
-                      >
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(doc.title)}</div>
-                          <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                            {String(doc.doc_kind).toUpperCase()} · {String(doc.storage_ref)}
+                    {documents.map((doc) => {
+                      const isBlob = String(doc.storage_ref ?? '').startsWith('blob:');
+                      const bytes = Number(doc.byte_size ?? 0);
+                      return (
+                        <div
+                          key={String(doc.id)}
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '0.75rem',
+                            paddingTop: '0.5rem',
+                            borderTop: '1px solid var(--ds-line)',
+                          }}
+                        >
+                          <div>
+                            <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(doc.title)}</div>
+                            <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                              {String(doc.doc_kind).toUpperCase()}
+                              {bytes > 0 ? ` · ${Math.max(1, Math.round(bytes / 1024))} KB` : ''} · {String(doc.storage_ref)}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                            {Boolean(doc.share_with_buyer_portal) && (
+                              <span className="crm-pill crm-pill-ok">Shared in Quote Room</span>
+                            )}
+                            {isBlob && (
+                              <a
+                                href={`/api/crm/documents/${encodeURIComponent(String(doc.id))}/download`}
+                                className="crm-btn crm-btn-sm"
+                              >
+                                <Download size={12} /> Download
+                              </a>
+                            )}
                           </div>
                         </div>
-                        {Boolean(doc.share_with_buyer_portal) && (
-                          <span className="crm-pill crm-pill-ok">Shared in Quote Room</span>
-                        )}
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
