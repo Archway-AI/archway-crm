@@ -154,7 +154,7 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
     const actRes = await app.fetch(
       new Request('http://local/v1/activities', {
         method: 'POST',
-        headers: authHeaders(ORG_A, 'rep_maya', 'member'),
+        headers: authHeaders(ORG_A, 'rep_maya', 'rep'),
         body: JSON.stringify({
           object_slug: 'deal',
           record_id: deal.id,
@@ -171,7 +171,7 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
     const askRes = await app.fetch(
       new Request('http://local/v1/agent/ask', {
         method: 'POST',
-        headers: authHeaders(ORG_A, 'rep_maya', 'member'),
+        headers: authHeaders(ORG_A, 'rep_maya', 'rep'),
         body: JSON.stringify({
           question: 'Summarize Cascade Q1 Pallet Rollout and what should I do next?',
           route_context: `/records/deal/${deal.id}`,
@@ -193,7 +193,7 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
     const execRes = await app.fetch(
       new Request('http://local/v1/agent/ask/execute', {
         method: 'POST',
-        headers: authHeaders(ORG_A, 'rep_maya', 'member'),
+        headers: authHeaders(ORG_A, 'rep_maya', 'rep'),
         body: JSON.stringify({
           session_id: askJson.session_id,
           action_id: firstAction.id,
@@ -208,13 +208,13 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
 
     // Ask history visible to owner & admin in ORG_A, invisible to ORG_B under FORCE RLS
     const histA = await (
-      await app.fetch(new Request('http://local/v1/agent/ask/history', { headers: authHeaders(ORG_A, 'rep_maya', 'member') }))
+      await app.fetch(new Request('http://local/v1/agent/ask/history', { headers: authHeaders(ORG_A, 'rep_maya', 'rep') }))
     ).json();
     assert.equal(histA.sessions.length, 1);
     assert.equal(histA.sessions[0].executed_actions_json.length, 1);
 
     const histOtherMember = await (
-      await app.fetch(new Request('http://local/v1/agent/ask/history', { headers: authHeaders(ORG_A, 'rep_other', 'member') }))
+      await app.fetch(new Request('http://local/v1/agent/ask/history', { headers: authHeaders(ORG_A, 'rep_other', 'rep') }))
     ).json();
     assert.equal(histOtherMember.sessions.length, 0);
 
@@ -342,7 +342,7 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
     const copilotRes = await app.fetch(
       new Request(`http://local/v1/inbox/threads/${encodeURIComponent(threadKey)}/copilot-draft`, {
         method: 'POST',
-        headers: authHeaders(ORG_A, 'rep_maya', 'member'),
+        headers: authHeaders(ORG_A, 'rep_maya', 'rep'),
         body: JSON.stringify({ tone: 'objection_handle' }),
       }),
     );
