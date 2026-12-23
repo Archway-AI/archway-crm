@@ -6,6 +6,7 @@ import {
   FileText,
   Inbox,
   Mail,
+  MessagesSquare,
   Play,
   Plus,
   RefreshCw,
@@ -14,9 +15,20 @@ import {
   Workflow,
 } from 'lucide-react';
 import { renderTemplateVariables } from '@archwayai/crm-contracts';
+import { DealRoomReplyComposer, postDealRoomReply } from '@/components/DealRoomSellerPanel';
+import type { DealRoomReply } from '@/components/DealRoomSellerPanel';
+import { isDealRoomActivity, isDealRoomThread } from '@/lib/deal-room-helpers';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 type InboxTab = 'threads' | 'templates' | 'sequences';
+
+const THREAD_FILTERS = [
+  { value: 'all', label: 'All' },
+  { value: 'inbound', label: 'Inbound' },
+  { value: 'outbound', label: 'Outbound' },
+  { value: 'deal_room', label: 'Deal Room Q&A' },
+] as const;
+type ThreadFilter = (typeof THREAD_FILTERS)[number]['value'];
 
 interface InboxMessage {
   id: string;
@@ -71,6 +83,12 @@ interface SequenceDraftStep {
   requires_approval: boolean;
 }
 
+function messageLabel(message: InboxMessage): string {
+  const inbound = message.direction === 'inbound';
+  if (isDealRoomActivity(message)) return inbound ? 'Buyer Question' : 'Deal Room Reply';
+  return inbound ? 'Buyer Reply' : 'Sent by CRM';
+}
+
 function slugify(input: string): string {
   const cleaned = input
     .toLowerCase()
@@ -102,7 +120,7 @@ export function InboxWorkspace() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [directionFilter, setDirectionFilter] = useState<'all' | 'inbound' | 'outbound'>('all');
+  const [threadFilter, setThreadFilter] = useState<ThreadFilter>('all');
   const [searchText, setSearchText] = useState('');
   const [selectedThreadKey, setSelectedThreadKey] = useState<string>('');
   const [replyToEmail, setReplyToEmail] = useState('');
@@ -110,6 +128,8 @@ export function InboxWorkspace() {
   const [replyBody, setReplyBody] = useState('');
   const [selectedReplyTpl, setSelectedReplyTpl] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+  /** The Deal Room thread being answered by email. Any other Deal Room thread is answered in the room. */
+  const [emailThreadKey, setEmailThreadKey] = useState<string | null>(null);
 
   const [tplName, setTplName] = useState('');
   const [tplSlug, setTplSlug] = useState('');
@@ -170,12 +190,6 @@ export function InboxWorkspace() {
       setThreads(loadedThreads);
       if (loadedThreads[0] && !selectedThreadKey) {
         setSelectedThreadKey(loadedThreads[0].thread_key);
-        setReplyToEmail(loadedThreads[0].contact_email ?? '');
-        setReplySubject(
-          loadedThreads[0].latest_subject.startsWith('Re:')
-            ? loadedThreads[0].latest_subject
-            : `Re: ${loadedThreads[0].record_title}`,
-        );
       }
 
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
@@ -203,22 +217,36 @@ export function InboxWorkspace() {
   const filteredThreads = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return threads.filter((t) => {
-      if (directionFilter !== 'all' && t.latest_direction !== directionFilter) return false;
+      if (threadFilter === 'deal_room') {
+        if (!isDealRoomThread(t)) return false;
+      } else if (threadFilter !== 'all' && t.latest_direction !== threadFilter) return false;
       if (!q) return true;
       return `${t.record_title} ${t.contact_email ?? ''} ${t.latest_subject}`.toLowerCase().includes(q);
     });
-  }, [directionFilter, searchText, threads]);
+  }, [threadFilter, searchText, threads]);
 
   const activeThread = useMemo(
     () => filteredThreads.find((t) => t.thread_key === selectedThreadKey) ?? filteredThreads[0] ?? null,
     [filteredThreads, selectedThreadKey],
   );
 
+  // Filtering or searching can open a different thread without a click, so the recipient follows
+  // the open thread. Otherwise a reply could go to the previous thread's contact.
+  const activeKey = activeThread?.thread_key;
+  const activeEmail = activeThread?.contact_email ?? '';
+  const activeTitle = activeThread?.record_title ?? '';
+  useEffect(() => {
+    setReplyToEmail(activeEmail);
+    setReplySubject(`Re: ${activeTitle}`);
+    setSelectedReplyTpl('');
+  }, [activeKey, activeEmail, activeTitle]);
+
+  const inDealRoom = activeThread !== null && isDealRoomThread(activeThread);
+  const replyInDealRoom = inDealRoom && emailThreadKey !== activeThread.thread_key;
+
   const selectThread = (thread: InboxThread) => {
     setSelectedThreadKey(thread.thread_key);
-    setReplyToEmail(thread.contact_email ?? '');
-    setReplySubject(`Re: ${thread.record_title}`);
-    setSelectedReplyTpl('');
+    setEmailThreadKey(null);
   };
 
   const applyTemplateToReply = (slug: string) => {
@@ -232,6 +260,39 @@ export function InboxWorkspace() {
     };
     setReplySubject(renderTemplateVariables(tpl.subject_template, vars));
     setReplyBody(renderTemplateVariables(tpl.body_template, vars));
+  };
+
+  const appendSentMessage = (threadKey: string, message: InboxMessage) => {
+    setThreads((prev) =>
+      prev.map((t) =>
+        t.thread_key === threadKey
+          ? {
+              ...t,
+              latest_direction: 'outbound',
+              latest_subject: message.summary,
+              latest_occurred_at: message.occurred_at,
+              message_count: t.message_count + 1,
+              messages: [...t.messages, message],
+            }
+          : t,
+      ),
+    );
+  };
+
+  const handleDealRoomReply = async (thread: InboxThread, reply: DealRoomReply) => {
+    setErrorMsg(null);
+    setNotice(null);
+    const comment = await postDealRoomReply(thread.record_id, reply);
+    appendSentMessage(thread.thread_key, {
+      id: comment.id,
+      direction: 'outbound',
+      summary: `Deal room reply from ${comment.author_name}`,
+      body_text: comment.body_text,
+      actor_id: comment.author_name,
+      actor_kind: 'person',
+      occurred_at: comment.created_at,
+    });
+    setNotice(`Posted your reply to the ${thread.record_title} deal room.`);
   };
 
   const handleSendReply = async (e: React.FormEvent) => {
@@ -267,20 +328,7 @@ export function InboxWorkspace() {
         actor_kind: 'user',
         occurred_at: new Date().toISOString(),
       };
-      setThreads((prev) =>
-        prev.map((t) =>
-          t.thread_key === activeThread.thread_key
-            ? {
-                ...t,
-                latest_direction: 'outbound',
-                latest_subject: newMsg.summary,
-                latest_occurred_at: newMsg.occurred_at,
-                message_count: t.message_count + 1,
-                messages: [...t.messages, newMsg],
-              }
-            : t,
-        ),
-      );
+      appendSentMessage(activeThread.thread_key, newMsg);
       setReplyBody('');
       setNotice(`Sent reply to ${replyToEmail.trim()} with signed Reply-To tracking.`);
     } finally {
@@ -462,23 +510,26 @@ export function InboxWorkspace() {
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
             />
-            <div style={{ display: 'flex', gap: '0.375rem' }}>
-              {(['all', 'inbound', 'outbound'] as const).map((dir) => (
+            <div role="group" aria-label="Filter threads" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              {THREAD_FILTERS.map(({ value, label }) => (
                 <button
-                  key={dir}
+                  key={value}
                   type="button"
-                  className={`crm-btn crm-btn-sm ${directionFilter === dir ? 'crm-btn-primary' : ''}`}
+                  aria-pressed={threadFilter === value}
+                  className={`crm-btn crm-btn-sm ${threadFilter === value ? 'crm-btn-primary' : ''}`}
                   style={{ borderRadius: '999px' }}
-                  onClick={() => setDirectionFilter(dir)}
+                  onClick={() => setThreadFilter(value)}
                 >
-                  {formatHumanLabel(dir)}
+                  {label}
                 </button>
               ))}
             </div>
 
             {filteredThreads.length === 0 ? (
               <p className="crm-muted" style={{ margin: '0.5rem 0', fontSize: '0.8125rem' }}>
-                No email threads match this filter yet. Send a 1:1 email or receive a signed Reply-To message to see threads here.
+                {threadFilter === 'deal_room'
+                  ? 'No Deal Room questions match. Questions buyers ask in their deal room appear here.'
+                  : 'No email threads match this filter yet. Send a 1:1 email or receive a signed Reply-To message to see threads here.'}
               </p>
             ) : (
               <div style={{ display: 'grid', gap: '0.375rem' }}>
@@ -567,7 +618,7 @@ export function InboxWorkspace() {
                       >
                         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                           <span className={`crm-pill ${m.direction === 'inbound' ? 'crm-pill-ok' : 'crm-pill-agent'}`}>
-                            {m.direction === 'inbound' ? 'Buyer Reply' : 'Sent by CRM'}
+                            {messageLabel(m)}
                           </span>
                           <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
                             {formatRelativeTime(m.occurred_at)}
@@ -584,60 +635,97 @@ export function InboxWorkspace() {
                   </div>
                 </div>
 
-                <form className="crm-card" onSubmit={handleSendReply}>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <strong style={{ fontSize: '0.875rem' }}>Reply in Thread</strong>
-                    {templates.length > 0 && (
-                      <select
-                        aria-label="Insert email template"
-                        className="crm-select"
-                        style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
-                        value={selectedReplyTpl}
-                        onChange={(e) => applyTemplateToReply(e.target.value)}
-                      >
-                        <option value="">Insert template...</option>
-                        {templates.map((t) => (
-                          <option key={t.slug} value={t.slug}>
-                            {t.name} ({t.category})
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
-                    <input
-                      aria-label="Reply recipient email"
-                      className="crm-input"
-                      type="email"
-                      required
-                      placeholder="buyer@company.com"
-                      value={replyToEmail}
-                      onChange={(e) => setReplyToEmail(e.target.value)}
-                    />
-                    <input
-                      aria-label="Reply subject"
-                      className="crm-input"
-                      required
-                      placeholder="Subject line"
-                      value={replySubject}
-                      onChange={(e) => setReplySubject(e.target.value)}
-                    />
-                  </div>
-                  <textarea
-                    aria-label="Reply body"
-                    className="crm-textarea"
-                    required
-                    placeholder="Write your reply (automatically attaches signed Reply-To tracking)..."
-                    value={replyBody}
-                    onChange={(e) => setReplyBody(e.target.value)}
-                  />
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <span className="crm-dim">Consent-checked · Signed reply+ tracking</span>
-                    <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply}>
-                      <Send size={13} /> {sendingReply ? 'Sending...' : 'Send Reply'}
+                {inDealRoom && (
+                  <div role="group" aria-label="Reply channel" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                    <button
+                      type="button"
+                      aria-pressed={replyInDealRoom}
+                      className={`crm-btn crm-btn-sm ${replyInDealRoom ? 'crm-btn-primary' : ''}`}
+                      onClick={() => setEmailThreadKey(null)}
+                    >
+                      <MessagesSquare size={13} /> Reply in Deal Room
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={!replyInDealRoom}
+                      className={`crm-btn crm-btn-sm ${replyInDealRoom ? '' : 'crm-btn-primary'}`}
+                      onClick={() => setEmailThreadKey(activeThread.thread_key)}
+                    >
+                      <Mail size={13} /> Reply by email
                     </button>
                   </div>
-                </form>
+                )}
+
+                {replyInDealRoom && (
+                  <section className="crm-card" aria-label="Reply in Deal Room">
+                    <div>
+                      <strong style={{ fontSize: '0.875rem' }}>Reply in Deal Room</strong>
+                      <div className="crm-dim">The buyer sees this on their portal right away. It is also logged in this thread.</div>
+                    </div>
+                    <DealRoomReplyComposer
+                      key={activeThread.thread_key}
+                      placeholder="Answer the buyer's question..."
+                      onSend={(reply) => handleDealRoomReply(activeThread, reply)}
+                    />
+                  </section>
+                )}
+
+                {!replyInDealRoom && (
+                  <form className="crm-card" onSubmit={handleSendReply}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                      <strong style={{ fontSize: '0.875rem' }}>Reply in Thread</strong>
+                      {templates.length > 0 && (
+                        <select
+                          aria-label="Insert email template"
+                          className="crm-select"
+                          style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                          value={selectedReplyTpl}
+                          onChange={(e) => applyTemplateToReply(e.target.value)}
+                        >
+                          <option value="">Insert template...</option>
+                          {templates.map((t) => (
+                            <option key={t.slug} value={t.slug}>
+                              {t.name} ({t.category})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
+                      <input
+                        aria-label="Reply recipient email"
+                        className="crm-input"
+                        type="email"
+                        required
+                        placeholder="buyer@company.com"
+                        value={replyToEmail}
+                        onChange={(e) => setReplyToEmail(e.target.value)}
+                      />
+                      <input
+                        aria-label="Reply subject"
+                        className="crm-input"
+                        required
+                        placeholder="Subject line"
+                        value={replySubject}
+                        onChange={(e) => setReplySubject(e.target.value)}
+                      />
+                    </div>
+                    <textarea
+                      aria-label="Reply body"
+                      className="crm-textarea"
+                      required
+                      placeholder="Write your reply (automatically attaches signed Reply-To tracking)..."
+                      value={replyBody}
+                      onChange={(e) => setReplyBody(e.target.value)}
+                    />
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                      <span className="crm-dim">Consent-checked · Signed reply+ tracking</span>
+                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply}>
+                        <Send size={13} /> {sendingReply ? 'Sending...' : 'Send Reply'}
+                      </button>
+                    </div>
+                  </form>
+                )}
               </>
             )}
           </div>
