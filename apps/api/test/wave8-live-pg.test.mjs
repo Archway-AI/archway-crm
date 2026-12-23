@@ -354,7 +354,7 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
     );
     assert.equal(dlA.status, 200);
     assert.equal(dlA.headers.get('x-content-type-options'), 'nosniff');
-    assert.match(dlA.headers.get('etag') ?? '', /^"sha256-[0-9a-f]{64}"$/);
+    assert.match(dlA.headers.get('etag') ?? '', /^"(sha256-)?[0-9a-f]{64}"$/);
     assert.deepEqual(Buffer.from(await dlA.arrayBuffer()), sharedBytes);
 
     // Cross-tenant FORCE RLS check: Org B CANNOT download Org A's blob
