@@ -1,8 +1,10 @@
 'use client';
 
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   FileText,
   Inbox,
   Mail,
@@ -12,13 +14,28 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Sparkles,
+  StickyNote,
   Trash2,
   Workflow,
   X,
 } from 'lucide-react';
 import { renderTemplateVariables } from '@archwayai/crm-contracts';
+import { formatCaptureConfidence } from '@/components/AutoCaptureQueueCard';
 import { DealRoomReplyComposer, postDealRoomReply } from '@/components/DealRoomSellerPanel';
 import type { DealRoomReply } from '@/components/DealRoomSellerPanel';
+import {
+  aiEngineLabel,
+  asObject,
+  asText,
+  CitationChips,
+  crmRequest,
+  errorMessage,
+  parseAiMeta,
+  parseCitations,
+  type AgentAiMeta,
+  type AgentCitation,
+} from '@/components/RevenueAgentDrawer';
 import { SequenceTemplatesPanel } from '@/components/SequenceTemplatesPanel';
 import { isDealRoomActivity, isDealRoomThread } from '@/lib/deal-room-helpers';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
@@ -26,12 +43,24 @@ import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 type InboxTab = 'threads' | 'templates' | 'sequences';
 
 const THREAD_FILTERS = [
-  { value: 'all', label: 'All' },
+  { value: 'open', label: 'Open' },
+  { value: 'snoozed', label: 'Snoozed' },
+  { value: 'closed', label: 'Closed' },
+  { value: 'unassigned', label: 'Unassigned' },
   { value: 'inbound', label: 'Inbound' },
   { value: 'outbound', label: 'Outbound' },
   { value: 'deal_room', label: 'Deal Room Q&A' },
+  { value: 'all', label: 'All' },
 ] as const;
 type ThreadFilter = (typeof THREAD_FILTERS)[number]['value'];
+
+const EMPTY_FILTER_TEXT: Partial<Record<ThreadFilter, string>> = {
+  open: 'No open threads match. Snoozed and closed threads are under their own filters.',
+  snoozed: 'No snoozed threads match. Snooze a thread to hide it from Open until you need it.',
+  closed: 'No closed threads match.',
+  unassigned: 'Every matching thread has an owner.',
+  deal_room: 'No Deal Room questions match. Questions buyers ask in their deal room appear here.',
+};
 
 interface InboxMessage {
   id: string;
@@ -41,6 +70,55 @@ interface InboxMessage {
   actor_id: string;
   actor_kind: string;
   occurred_at: string;
+}
+
+type TriageStatus = 'open' | 'snoozed' | 'closed';
+type TriagePriority = 'normal' | 'high' | 'urgent';
+
+interface TriageState {
+  status: TriageStatus;
+  assignee_actor_id: string | null;
+  priority: TriagePriority;
+  snoozed_until: string | null;
+  tags?: string[];
+  updated_at?: string | null;
+}
+
+type TriagePatch = Partial<Pick<TriageState, 'status' | 'assignee_actor_id' | 'priority' | 'snoozed_until'>>;
+
+interface InternalNote {
+  id: string;
+  author_actor_id: string;
+  author_name?: string | null;
+  body_text: string;
+  mentions?: string[];
+  created_at: string;
+}
+
+const DEFAULT_TRIAGE: TriageState = { status: 'open', assignee_actor_id: null, priority: 'normal', snoozed_until: null };
+
+const COPILOT_TONES = [
+  { value: 'concise', label: 'Concise' },
+  { value: 'warm', label: 'Warm' },
+  { value: 'executive', label: 'Executive' },
+  { value: 'handle_objection', label: 'Handle Objection' },
+] as const;
+type CopilotTone = (typeof COPILOT_TONES)[number]['value'];
+
+interface CopilotDraft {
+  body: string;
+  rationale: string;
+  nextStep: string;
+  confidence: number | null;
+  citations: AgentCitation[];
+  aiMeta: AgentAiMeta;
+}
+
+/** An unsent reply. The subject stays unset until someone changes the default. */
+interface ReplyDraft {
+  subject?: string;
+  body?: string;
+  copilot?: CopilotDraft;
 }
 
 interface InboxThread {
@@ -54,6 +132,9 @@ interface InboxThread {
   latest_occurred_at: string;
   message_count: number;
   messages: InboxMessage[];
+  triage_state?: TriageState;
+  internal_notes?: InternalNote[];
+  internal_note_count?: number;
 }
 
 interface EmailTemplateRow {
@@ -121,6 +202,83 @@ export function cadenceStatusTone(status: string): string {
   return status === 'paused' || status.startsWith('stopped') ? 'crm-pill-warn' : '';
 }
 
+const SNOOZE_PRESETS = [
+  { value: '2h', label: '2 hours' },
+  { value: 'tomorrow_9am', label: 'Tomorrow 9am' },
+  { value: 'next_monday', label: 'Next Monday' },
+] as const;
+type SnoozePreset = (typeof SNOOZE_PRESETS)[number]['value'];
+
+/** Day presets wake at 9am in the viewer's time zone. On a Monday, `next_monday` is a week away. */
+export function computeSnoozeUntilIso(preset: SnoozePreset, nowMs: number = Date.now()): string {
+  if (preset === '2h') return new Date(nowMs + 2 * 3_600_000).toISOString();
+  const wake = new Date(nowMs);
+  const days = preset === 'tomorrow_9am' ? 1 : (8 - wake.getDay()) % 7 || 7;
+  wake.setDate(wake.getDate() + days);
+  wake.setHours(9, 0, 0, 0);
+  return wake.toISOString();
+}
+
+/** A thread without triage state is open, and so is one whose snooze has run out. */
+function triageStatus(state?: { status?: string; snoozed_until?: string | null }): string {
+  if (state?.status === 'snoozed' && state.snoozed_until && Date.parse(state.snoozed_until) <= Date.now()) return 'open';
+  return state?.status ?? 'open';
+}
+
+export function matchesInboxTriageFilter(
+  thread: {
+    triage_state?: { status?: string; assignee_actor_id?: string | null; snoozed_until?: string | null };
+    object_slug?: string;
+    latest_subject?: string;
+    latest_direction?: string;
+    messages?: Array<{ summary?: string; actor_id?: string; actor_kind?: string }>;
+  },
+  filter: string,
+  currentActorId?: string | null,
+): boolean {
+  const assignee = thread.triage_state?.assignee_actor_id;
+  switch (filter) {
+    case 'open':
+    case 'snoozed':
+    case 'closed':
+      return triageStatus(thread.triage_state) === filter;
+    case 'unassigned':
+      return !assignee;
+    case 'mine':
+      return Boolean(currentActorId) && assignee === currentActorId;
+    case 'inbound':
+    case 'outbound':
+      return thread.latest_direction === filter;
+    case 'deal_room':
+      return isDealRoomThread({
+        object_slug: thread.object_slug ?? 'deal',
+        latest_subject: thread.latest_subject ?? '',
+        messages: (thread.messages ?? []).map((m) => ({ summary: m.summary ?? '', actor_kind: m.actor_kind })),
+      });
+    default:
+      return filter === 'all';
+  }
+}
+
+/** Matches how the API reads mentions, so the preview shows who will be notified. */
+const MENTION_RE = /(?<![\p{L}\p{N}_%+@-])@([a-zA-Z][a-zA-Z0-9._-]{1,63})(?![a-zA-Z0-9._-])/gu;
+
+/** Finds unique, lowercased `@handle` mentions, in order and without the `@`. */
+export function extractDraftMentionPreview(text: string): string[] {
+  const handles = [...text.matchAll(MENTION_RE)].map((m) => m[1]!.replace(/[._-]+$/, '').toLowerCase());
+  return [...new Set(handles.filter((h) => h.length >= 2))];
+}
+
+function noteCount(thread: InboxThread): number {
+  return Math.max(thread.internal_note_count ?? 0, thread.internal_notes?.length ?? 0);
+}
+
+function formatWakeTime(iso: string | null | undefined): string {
+  const date = new Date(iso ?? '');
+  if (Number.isNaN(date.getTime())) return 'Snoozed';
+  return `Snoozed until ${date.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+}
+
 function messageLabel(message: InboxMessage): string {
   const inbound = message.direction === 'inbound';
   if (isDealRoomActivity(message)) return inbound ? 'Buyer Question' : 'Deal Room Reply';
@@ -146,7 +304,8 @@ const SAMPLE_VARS: Record<string, string> = {
   'quote.portal_url': 'https://portals.crm.archwayai.com/q/demo',
 };
 
-export function InboxWorkspace() {
+/** `currentActorId` defaults to the standalone operator, the actor the API proxy uses without Console sign-in. */
+export function InboxWorkspace({ currentActorId = 'operator' }: { currentActorId?: string }) {
   const [tab, setTab] = useState<InboxTab>('threads');
   const [threads, setThreads] = useState<InboxThread[]>([]);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>([]);
@@ -158,12 +317,17 @@ export function InboxWorkspace() {
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const [threadFilter, setThreadFilter] = useState<ThreadFilter>('all');
+  /** `null` until someone picks a filter. */
+  const [pickedFilter, setPickedFilter] = useState<ThreadFilter | null>(null);
   const [searchText, setSearchText] = useState('');
   const [selectedThreadKey, setSelectedThreadKey] = useState<string>('');
   const [replyToEmail, setReplyToEmail] = useState('');
-  const [replySubject, setReplySubject] = useState('');
-  const [replyBody, setReplyBody] = useState('');
+  /** Unsent replies by thread, so triaging one thread cannot carry its draft to another buyer. */
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, ReplyDraft>>({});
+  const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const [copilotTone, setCopilotTone] = useState<CopilotTone>('concise');
+  const [draftingKey, setDraftingKey] = useState<string | null>(null);
+  const [savingTriage, setSavingTriage] = useState(false);
   const [selectedReplyTpl, setSelectedReplyTpl] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
   /** The Deal Room thread being answered by email. Any other Deal Room thread is answered in the room. */
@@ -229,9 +393,7 @@ export function InboxWorkspace() {
 
       const loadedThreads: InboxThread[] = Array.isArray(tRes?.threads) ? tRes.threads : [];
       setThreads(loadedThreads);
-      if (loadedThreads[0] && !selectedThreadKey) {
-        setSelectedThreadKey(loadedThreads[0].thread_key);
-      }
+      setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
 
       if (Array.isArray(tplRes?.templates)) setTemplates(tplRes.templates);
       if (Array.isArray(cadRes?.runs)) setCadences(cadRes.runs);
@@ -242,34 +404,41 @@ export function InboxWorkspace() {
       }
       const loadedMailboxes = Array.isArray(mbRes?.mailboxes) ? mbRes.mailboxes : [];
       setMailboxes(loadedMailboxes);
-      if (loadedMailboxes[0] && !seqMailboxId) setSeqMailboxId(String(loadedMailboxes[0].id));
+      if (loadedMailboxes[0]) setSeqMailboxId((id) => id || String(loadedMailboxes[0].id));
       const loadedPeople = Array.isArray(pRes?.rows) ? pRes.rows : [];
       setPeople(loadedPeople);
-      if (loadedPeople[0] && !seqPersonId) setSeqPersonId(String(loadedPeople[0].id));
+      if (loadedPeople[0]) setSeqPersonId((id) => id || String(loadedPeople[0].id));
       const loadedDeals = Array.isArray(dRes?.rows) ? dRes.rows : [];
       setDeals(loadedDeals);
-      if (loadedDeals[0] && !seqDealId) setSeqDealId(String(loadedDeals[0].id));
+      if (loadedDeals[0]) setSeqDealId((id) => id || String(loadedDeals[0].id));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load inbox workspace.');
     } finally {
       setLoading(false);
     }
-  }, [selectedThreadKey, seqDealId, seqMailboxId, seqPersonId]);
+  }, []);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
+  const filterCounts = useMemo(
+    () =>
+      Object.fromEntries(
+        THREAD_FILTERS.map(({ value }) => [value, threads.filter((t) => matchesInboxTriageFilter(t, value, currentActorId)).length]),
+      ) as Record<ThreadFilter, number>,
+    [threads, currentActorId],
+  );
+  const threadFilter = pickedFilter ?? (filterCounts.open > 0 || threads.length === 0 ? 'open' : 'all');
+
   const filteredThreads = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return threads.filter((t) => {
-      if (threadFilter === 'deal_room') {
-        if (!isDealRoomThread(t)) return false;
-      } else if (threadFilter !== 'all' && t.latest_direction !== threadFilter) return false;
+      if (!matchesInboxTriageFilter(t, threadFilter, currentActorId)) return false;
       if (!q) return true;
       return `${t.record_title} ${t.contact_email ?? ''} ${t.latest_subject}`.toLowerCase().includes(q);
     });
-  }, [threadFilter, searchText, threads]);
+  }, [threadFilter, searchText, threads, currentActorId]);
 
   const activeThread = useMemo(
     () => filteredThreads.find((t) => t.thread_key === selectedThreadKey) ?? filteredThreads[0] ?? null,
@@ -280,12 +449,16 @@ export function InboxWorkspace() {
   // the open thread. Otherwise a reply could go to the previous thread's contact.
   const activeKey = activeThread?.thread_key;
   const activeEmail = activeThread?.contact_email ?? '';
-  const activeTitle = activeThread?.record_title ?? '';
   useEffect(() => {
     setReplyToEmail(activeEmail);
-    setReplySubject(`Re: ${activeTitle}`);
     setSelectedReplyTpl('');
-  }, [activeKey, activeEmail, activeTitle]);
+  }, [activeKey, activeEmail]);
+
+  const replyDraft = (activeKey && replyDrafts[activeKey]) || {};
+  const replySubject = replyDraft.subject ?? `Re: ${activeThread?.record_title ?? ''}`;
+  const replyBody = replyDraft.body ?? '';
+  const updateReplyDraft = (threadKey: string, patch: ReplyDraft) =>
+    setReplyDrafts((prev) => ({ ...prev, [threadKey]: { ...prev[threadKey], ...patch } }));
 
   const inDealRoom = activeThread !== null && isDealRoomThread(activeThread);
   const replyInDealRoom = inDealRoom && emailThreadKey !== activeThread.thread_key;
@@ -304,8 +477,11 @@ export function InboxWorkspace() {
       'deal.title': activeThread.record_title,
       first_name: activeThread.contact_email?.split('@')[0] ?? 'there',
     };
-    setReplySubject(renderTemplateVariables(tpl.subject_template, vars));
-    setReplyBody(renderTemplateVariables(tpl.body_template, vars));
+    updateReplyDraft(activeThread.thread_key, {
+      subject: renderTemplateVariables(tpl.subject_template, vars),
+      body: renderTemplateVariables(tpl.body_template, vars),
+      copilot: undefined,
+    });
   };
 
   const appendSentMessage = (threadKey: string, message: InboxMessage) => {
@@ -375,10 +551,78 @@ export function InboxWorkspace() {
         occurred_at: new Date().toISOString(),
       };
       appendSentMessage(activeThread.thread_key, newMsg);
-      setReplyBody('');
+      setReplyDrafts((prev) => ({ ...prev, [activeThread.thread_key]: {} }));
       setNotice(`Sent reply to ${replyToEmail.trim()} with signed Reply-To tracking.`);
     } finally {
       setSendingReply(false);
+    }
+  };
+
+  const patchThread = (threadKey: string, change: (thread: InboxThread) => Partial<InboxThread>) =>
+    setThreads((prev) => prev.map((t) => (t.thread_key === threadKey ? { ...t, ...change(t) } : t)));
+
+  const handleTriage = async (thread: InboxThread, patch: TriagePatch, done: string) => {
+    setSavingTriage(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const json = await crmRequest(`inbox/threads/${encodeURIComponent(thread.thread_key)}/state`, 'PATCH', { ...patch });
+      const saved = asObject(json.triage_state ?? json.state) as Partial<TriageState>;
+      patchThread(thread.thread_key, (t) => ({ triage_state: { ...DEFAULT_TRIAGE, ...t.triage_state, ...patch, ...saved } }));
+      setNotice(`${thread.record_title}: ${done}`);
+    } catch (err) {
+      setErrorMsg(errorMessage(err));
+    } finally {
+      setSavingTriage(false);
+    }
+  };
+
+  /** Throws on failure so the notes panel can show the error beside the unsaved note. */
+  const handleAddNote = async (thread: InboxThread, bodyText: string) => {
+    const json = await crmRequest(`inbox/threads/${encodeURIComponent(thread.thread_key)}/notes`, 'POST', { body_text: bodyText });
+    const saved = asObject(json.note) as Partial<InternalNote>;
+    const note: InternalNote = {
+      id: `local-note-${Date.now()}`,
+      author_actor_id: currentActorId,
+      body_text: bodyText,
+      created_at: new Date().toISOString(),
+      ...saved,
+    };
+    patchThread(thread.thread_key, (t) => ({
+      internal_notes: [...(t.internal_notes ?? []), note],
+      internal_note_count: noteCount(t) + 1,
+    }));
+    setNoteDrafts((prev) => ({ ...prev, [thread.thread_key]: '' }));
+  };
+
+  const handleCopilotDraft = async (thread: InboxThread) => {
+    const current = replyDrafts[thread.thread_key];
+    const typed = current?.body?.trim() && current.body !== current.copilot?.body;
+    if (typed && !window.confirm('Replace the reply you have written with a Copilot draft?')) return;
+    setDraftingKey(thread.thread_key);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const json = await crmRequest(`inbox/threads/${encodeURIComponent(thread.thread_key)}/copilot-draft`, 'POST', { tone: copilotTone });
+      const draft = { ...json, ...asObject(json.draft) } as Record<string, unknown>;
+      const body = asText(draft.body_text, draft.body);
+      if (!body) throw new Error('Copilot returned an empty draft. Try again.');
+      updateReplyDraft(thread.thread_key, {
+        subject: asText(draft.subject) || current?.subject,
+        body,
+        copilot: {
+          body,
+          rationale: asText(draft.rationale),
+          nextStep: asText(draft.suggested_next_step),
+          confidence: draft.confidence == null ? null : Number(draft.confidence),
+          citations: parseCitations(draft.citations),
+          aiMeta: parseAiMeta(draft.ai_meta),
+        },
+      });
+    } catch (err) {
+      setErrorMsg(errorMessage(err));
+    } finally {
+      setDraftingKey(null);
     }
   };
 
@@ -567,7 +811,7 @@ export function InboxWorkspace() {
 
       {tab === 'threads' && (
         <div className="crm-inbox-grid">
-          <div className="crm-card" style={{ gap: '0.625rem', alignContent: 'start' }}>
+          <div className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', alignContent: 'start' }}>
             <input
               aria-label="Search inbox threads"
               className="crm-input"
@@ -584,21 +828,20 @@ export function InboxWorkspace() {
                   aria-pressed={threadFilter === value}
                   className={`crm-btn crm-btn-sm ${threadFilter === value ? 'crm-btn-primary' : ''}`}
                   style={{ borderRadius: '999px' }}
-                  onClick={() => setThreadFilter(value)}
+                  onClick={() => setPickedFilter(value)}
                 >
-                  {label}
+                  {label} <span className="crm-num">{filterCounts[value]}</span>
                 </button>
               ))}
             </div>
 
             {filteredThreads.length === 0 ? (
               <p className="crm-muted" style={{ margin: '0.5rem 0', fontSize: '0.8125rem' }}>
-                {threadFilter === 'deal_room'
-                  ? 'No Deal Room questions match. Questions buyers ask in their deal room appear here.'
-                  : 'No email threads match this filter yet. Send a 1:1 email or receive a signed Reply-To message to see threads here.'}
+                {(threads.length > 0 && EMPTY_FILTER_TEXT[threadFilter]) ||
+                  'No email threads match this filter yet. Send a 1:1 email or receive a signed Reply-To message to see threads here.'}
               </p>
             ) : (
-              <div style={{ display: 'grid', gap: '0.375rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.375rem' }}>
                 {filteredThreads.map((t) => {
                   const selected = activeThread?.thread_key === t.thread_key;
                   return (
@@ -616,11 +859,12 @@ export function InboxWorkspace() {
                           : 'var(--ds-card)',
                         cursor: 'pointer',
                         display: 'grid',
+                        gridTemplateColumns: 'minmax(0, 1fr)',
                         gap: '0.25rem',
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                        <strong style={{ fontSize: '0.8125rem' }}>{t.record_title}</strong>
+                        <strong style={{ minWidth: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{t.record_title}</strong>
                         <span
                           className={`crm-pill ${t.latest_direction === 'inbound' ? 'crm-pill-ok' : ''}`}
                           style={{ fontSize: '0.6875rem' }}
@@ -631,10 +875,11 @@ export function InboxWorkspace() {
                       <div className="crm-muted" style={{ fontSize: '0.75rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {t.latest_subject}
                       </div>
-                      <div className="crm-dim" style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.6875rem' }}>
-                        <span className="crm-mono">{t.contact_email ?? t.object_slug}</span>
-                        <span>{formatRelativeTime(t.latest_occurred_at)}</span>
+                      <div className="crm-dim" style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.6875rem' }}>
+                        <span className="crm-mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{t.contact_email ?? t.object_slug}</span>
+                        <span style={{ flexShrink: 0 }}>{formatRelativeTime(t.latest_occurred_at)}</span>
                       </div>
+                      <TriageBadges thread={t} />
                     </button>
                   );
                 })}
@@ -653,9 +898,9 @@ export function InboxWorkspace() {
               </div>
             ) : (
               <>
-                <div className="crm-card">
+                <div className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', overflowWrap: 'anywhere' }}>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <div>
+                    <div style={{ minWidth: 0 }}>
                       <strong style={{ fontSize: '0.9375rem' }}>{activeThread.record_title}</strong>
                       <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
                         {activeThread.contact_email ?? 'No primary email'} · {activeThread.message_count} message{activeThread.message_count === 1 ? '' : 's'}
@@ -669,7 +914,15 @@ export function InboxWorkspace() {
                     </Link>
                   </div>
 
-                  <div style={{ display: 'grid', gap: '0.625rem', maxHeight: '22rem', overflowY: 'auto' }}>
+                  <TriageToolbar
+                    key={activeThread.thread_key}
+                    state={activeThread.triage_state ?? DEFAULT_TRIAGE}
+                    currentActorId={currentActorId}
+                    busy={savingTriage}
+                    onChange={(patch, done) => void handleTriage(activeThread, patch, done)}
+                  />
+
+                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', maxHeight: '22rem', overflowY: 'auto' }}>
                     {activeThread.messages.map((m) => (
                       <div
                         key={m.id}
@@ -700,6 +953,15 @@ export function InboxWorkspace() {
                     ))}
                   </div>
                 </div>
+
+                <InternalNotesPanel
+                  key={`notes:${activeThread.thread_key}`}
+                  notes={activeThread.internal_notes ?? []}
+                  count={noteCount(activeThread)}
+                  draft={noteDrafts[activeThread.thread_key] ?? ''}
+                  onDraftChange={(text) => setNoteDrafts((prev) => ({ ...prev, [activeThread.thread_key]: text }))}
+                  onAdd={(text) => handleAddNote(activeThread, text)}
+                />
 
                 {inDealRoom && (
                   <div role="group" aria-label="Reply channel" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
@@ -737,7 +999,15 @@ export function InboxWorkspace() {
                 )}
 
                 {!replyInDealRoom && (
-                  <form className="crm-card" onSubmit={handleSendReply}>
+                  <form className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)' }} onSubmit={handleSendReply}>
+                    <CopilotDraftBar
+                      tone={copilotTone}
+                      onToneChange={setCopilotTone}
+                      drafting={draftingKey === activeThread.thread_key}
+                      disabled={draftingKey !== null || sendingReply}
+                      onDraft={() => void handleCopilotDraft(activeThread)}
+                      draft={replyDraft.copilot}
+                    />
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                       <strong style={{ fontSize: '0.875rem' }}>Reply in Thread</strong>
                       {templates.length > 0 && (
@@ -773,7 +1043,7 @@ export function InboxWorkspace() {
                         required
                         placeholder="Subject line"
                         value={replySubject}
-                        onChange={(e) => setReplySubject(e.target.value)}
+                        onChange={(e) => updateReplyDraft(activeThread.thread_key, { subject: e.target.value })}
                       />
                     </div>
                     <textarea
@@ -782,11 +1052,12 @@ export function InboxWorkspace() {
                       required
                       placeholder="Write your reply (automatically attaches signed Reply-To tracking)..."
                       value={replyBody}
-                      onChange={(e) => setReplyBody(e.target.value)}
+                      onChange={(e) => updateReplyDraft(activeThread.thread_key, { body: e.target.value })}
+                      readOnly={draftingKey === activeThread.thread_key}
                     />
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                       <span className="crm-dim">Consent-checked · Signed reply+ tracking</span>
-                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply}>
+                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply || draftingKey === activeThread.thread_key}>
                         <Send size={13} /> {sendingReply ? 'Sending...' : 'Send Reply'}
                       </button>
                     </div>
@@ -1176,6 +1447,309 @@ export function InboxWorkspace() {
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const TOOL_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0 };
+const TOOL_CONTROL: CSSProperties = { minHeight: '1.875rem', paddingBlock: '0.1875rem', fontSize: '0.75rem', maxWidth: '100%' };
+const WRAP_PILL: CSSProperties = { maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' };
+
+/** Shows only what differs from an open, unassigned, normal-priority thread. */
+function TriageBadges({ thread }: { thread: InboxThread }) {
+  const state = thread.triage_state ?? DEFAULT_TRIAGE;
+  const status = triageStatus(state);
+  const raised = state.priority === 'high' || state.priority === 'urgent';
+  const notes = noteCount(thread);
+  if (status === 'open' && !raised && !state.assignee_actor_id && notes === 0) return null;
+  return (
+    <div style={{ ...TOOL_ROW, fontSize: '0.6875rem' }}>
+      {raised && (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+          <span className={`crm-live-dot ${state.priority === 'urgent' ? 'crm-live-dot-danger' : 'crm-live-dot-warn'}`} aria-hidden="true" />
+          {formatHumanLabel(state.priority)}
+        </span>
+      )}
+      {status !== 'open' && (
+        <span className={`crm-pill ${status === 'snoozed' ? 'crm-pill-warn' : ''}`} style={{ fontSize: '0.6875rem' }}>
+          {formatHumanLabel(status)}
+        </span>
+      )}
+      {state.assignee_actor_id && (
+        <span className="crm-chip" style={{ ...WRAP_PILL, fontSize: '0.6875rem' }}>
+          {state.assignee_actor_id}
+        </span>
+      )}
+      {notes > 0 && (
+        <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>
+          <StickyNote size={10} aria-hidden="true" /> {notes} note{notes === 1 ? '' : 's'}
+        </span>
+      )}
+    </div>
+  );
+}
+
+function TriageToolbar({
+  state,
+  currentActorId,
+  busy,
+  onChange,
+}: {
+  state: TriageState;
+  currentActorId: string;
+  busy: boolean;
+  onChange: (patch: TriagePatch, done: string) => void;
+}) {
+  const saved = state.assignee_actor_id ?? '';
+  const [assignee, setAssignee] = useState(saved);
+  useEffect(() => setAssignee(saved), [saved]);
+
+  const status = triageStatus(state);
+  const next = assignee.trim();
+  const assign = (actorId: string) => onChange({ assignee_actor_id: actorId }, `assigned to ${actorId}.`);
+
+  const handleAssign = (e: FormEvent) => {
+    e.preventDefault();
+    if (next && next !== saved) assign(next);
+  };
+
+  const handleSnooze = (value: string) => {
+    if (value === 'wake') onChange({ status: 'open', snoozed_until: null }, 'back in Open.');
+    const preset = SNOOZE_PRESETS.find((p) => p.value === value);
+    if (!preset) return;
+    const until = computeSnoozeUntilIso(preset.value);
+    onChange({ status: 'snoozed', snoozed_until: until }, `${formatWakeTime(until)}.`);
+  };
+
+  return (
+    <div
+      role="group"
+      aria-label="Thread triage"
+      aria-busy={busy}
+      style={{ ...TOOL_ROW, gap: '0.5rem', paddingBlock: '0.625rem', borderBlock: '1px solid var(--ds-line)' }}
+    >
+      <form onSubmit={handleAssign} style={TOOL_ROW}>
+        <input
+          aria-label="Assignee"
+          className="crm-input"
+          style={{ ...TOOL_CONTROL, width: '9rem' }}
+          placeholder="Unassigned"
+          value={assignee}
+          onChange={(e) => setAssignee(e.target.value)}
+        />
+        <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !next || next === saved}>
+          Assign
+        </button>
+        {saved !== currentActorId && (
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy} onClick={() => assign(currentActorId)}>
+            Assign to me
+          </button>
+        )}
+        {saved && (
+          <button
+            type="button"
+            className="crm-btn crm-btn-ghost crm-btn-sm"
+            disabled={busy}
+            onClick={() => onChange({ assignee_actor_id: null }, 'unassigned.')}
+          >
+            Unassign
+          </button>
+        )}
+      </form>
+
+      <select
+        aria-label="Priority"
+        className="crm-select"
+        style={TOOL_CONTROL}
+        disabled={busy}
+        value={state.priority}
+        onChange={(e) => onChange({ priority: e.target.value as TriagePriority }, `priority set to ${e.target.value}.`)}
+      >
+        <option value="normal">Normal</option>
+        <option value="high">High</option>
+        <option value="urgent">Urgent</option>
+      </select>
+
+      <select aria-label="Snooze" className="crm-select" style={TOOL_CONTROL} disabled={busy} value="" onChange={(e) => handleSnooze(e.target.value)}>
+        <option value="">{status === 'snoozed' ? formatWakeTime(state.snoozed_until) : 'Snooze...'}</option>
+        {status === 'snoozed' && <option value="wake">Wake up</option>}
+        {SNOOZE_PRESETS.map(({ value, label }) => (
+          <option key={value} value={value}>
+            {label}
+          </option>
+        ))}
+      </select>
+
+      {status === 'closed' ? (
+        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => onChange({ status: 'open', snoozed_until: null }, 'reopened.')}>
+          <ArchiveRestore size={13} aria-hidden="true" /> Reopen
+        </button>
+      ) : (
+        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => onChange({ status: 'closed', snoozed_until: null }, 'closed.')}>
+          <Archive size={13} aria-hidden="true" /> Close
+        </button>
+      )}
+    </div>
+  );
+}
+
+function NoteBody({ text }: { text: string }) {
+  const parts: Array<{ text: string; mention: boolean }> = [];
+  let last = 0;
+  for (const match of text.matchAll(MENTION_RE)) {
+    parts.push({ text: text.slice(last, match.index), mention: false }, { text: match[0], mention: true });
+    last = match.index + match[0].length;
+  }
+  parts.push({ text: text.slice(last), mention: false });
+  return (
+    <p style={{ margin: 0, fontSize: '0.8125rem', whiteSpace: 'pre-wrap' }}>
+      {parts.map((part, i) =>
+        part.mention ? (
+          <strong key={i} style={{ color: 'var(--ds-info)' }}>
+            {part.text}
+          </strong>
+        ) : (
+          part.text
+        ),
+      )}
+    </p>
+  );
+}
+
+function InternalNotesPanel({
+  notes,
+  count,
+  draft,
+  onDraftChange,
+  onAdd,
+}: {
+  notes: InternalNote[];
+  count: number;
+  draft: string;
+  onDraftChange: (text: string) => void;
+  onAdd: (text: string) => Promise<void>;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mentions = extractDraftMentionPreview(draft);
+  const ordered = [...notes].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      await onAdd(draft.trim());
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <details
+      open
+      className="crm-card"
+      style={{ borderColor: 'color-mix(in srgb, var(--ds-warning) 40%, transparent)', overflowWrap: 'anywhere' }}
+    >
+      <summary style={{ cursor: 'pointer', fontSize: '0.875rem', fontWeight: 600 }}>
+        Internal Team Notes{count > 0 ? ` (${count})` : ''}{' '}
+        <span className="crm-pill crm-pill-warn" style={WRAP_PILL}>
+          Internal team only · never sent to buyer
+        </span>
+      </summary>
+      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', marginTop: '0.625rem' }}>
+        {ordered.length > 0 && (
+          <ul style={{ display: 'grid', gap: '0.5rem', maxHeight: '14rem', margin: 0, padding: 0, overflowY: 'auto', listStyle: 'none' }}>
+            {ordered.map((note) => (
+              <li key={note.id} style={{ paddingLeft: '0.625rem', borderLeft: '2px solid var(--ds-warning)' }}>
+                <div className="crm-dim">
+                  <strong>{note.author_name || note.author_actor_id}</strong> · {formatRelativeTime(note.created_at)}
+                </div>
+                <NoteBody text={note.body_text} />
+              </li>
+            ))}
+          </ul>
+        )}
+        <form onSubmit={handleSubmit} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.375rem' }}>
+          <textarea
+            aria-label="Internal note"
+            className="crm-textarea"
+            style={{ minHeight: '3.25rem', fontSize: '0.8125rem' }}
+            placeholder="Add context for your team. Use @name to mention someone."
+            value={draft}
+            readOnly={saving}
+            onChange={(e) => onDraftChange(e.target.value)}
+          />
+          {error && <div className="crm-gate-callout" role="alert">{error}</div>}
+          <div style={{ ...TOOL_ROW, justifyContent: 'space-between' }}>
+            <span className="crm-dim">{mentions.length > 0 && `Mentions ${mentions.map((m) => `@${m}`).join(', ')}`}</span>
+            <button type="submit" className="crm-btn crm-btn-sm" disabled={saving || !draft.trim()}>
+              <StickyNote size={13} aria-hidden="true" /> {saving ? 'Adding...' : 'Add Internal Note'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </details>
+  );
+}
+
+function CopilotDraftBar({
+  tone,
+  onToneChange,
+  drafting,
+  disabled,
+  onDraft,
+  draft,
+}: {
+  tone: CopilotTone;
+  onToneChange: (tone: CopilotTone) => void;
+  drafting: boolean;
+  disabled: boolean;
+  onDraft: () => void;
+  draft?: CopilotDraft;
+}) {
+  return (
+    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem' }}>
+      <div style={TOOL_ROW}>
+        <select
+          aria-label="Copilot tone"
+          className="crm-select"
+          style={TOOL_CONTROL}
+          value={tone}
+          onChange={(e) => onToneChange(e.target.value as CopilotTone)}
+        >
+          {COPILOT_TONES.map(({ value, label }) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <button type="button" className="crm-btn crm-btn-sm" disabled={disabled} onClick={onDraft}>
+          <Sparkles size={13} aria-hidden="true" /> {drafting ? 'Drafting...' : 'Draft with AI Copilot'}
+        </button>
+      </div>
+      {draft && (
+        <div
+          className="crm-card crm-card-agent"
+          role="status"
+          style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.375rem', padding: '0.625rem 0.75rem', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}
+        >
+          <div style={TOOL_ROW}>
+            <span className="crm-pill crm-pill-agent" style={WRAP_PILL}>{aiEngineLabel(draft.aiMeta)}</span>
+            {draft.confidence !== null && <span className="crm-pill crm-num">{formatCaptureConfidence(draft.confidence)} confidence</span>}
+          </div>
+          {draft.rationale && <div>{draft.rationale}</div>}
+          {draft.nextStep && (
+            <div>
+              <strong>Next step:</strong> {draft.nextStep}
+            </div>
+          )}
+          <CitationChips citations={draft.citations} />
         </div>
       )}
     </div>
