@@ -27,11 +27,30 @@ const KIND_PILLS: Record<string, { label: string; tone: string }> = {
 };
 
 const POLL_MS = 60_000;
+const STREAM_DEBOUNCE_MS = 400;
+
+const NOTIFYING_EVENTS: ReadonlySet<unknown> = new Set([
+  'crm_notification_created',
+  'crm_deal_room_comment_posted',
+  'crm_deal_won',
+  'crm_booking_created',
+  'crm_activity_logged',
+]);
 const EDGE_PX = 12;
 
 export function formatNotificationBadge(count: number): string {
   if (!(count > 0)) return '';
   return count > 9 ? '9+' : String(Math.floor(count));
+}
+
+/** The stream sends every CRM event as an SSE `crm` frame, with the event's own name inside the JSON. */
+export function isNotifyingStreamFrame(data: unknown): boolean {
+  try {
+    const event = JSON.parse(String(data)) as { event_name?: unknown } | null;
+    return NOTIFYING_EVENTS.has(event?.event_name);
+  } catch {
+    return false;
+  }
 }
 
 export function NotificationBell({ dataSource = 'live' }: { dataSource?: 'live' | 'preview' }) {
@@ -69,6 +88,22 @@ export function NotificationBell({ dataSource = 'live' }: { dataSource?: 'live' 
     return () => {
       clearInterval(timer);
       requestRef.current?.abort();
+    };
+  }, [dataSource, load]);
+
+  // EventSource reconnects by itself after a drop, and the poll above covers anything missed.
+  useEffect(() => {
+    if (dataSource !== 'live' || typeof EventSource === 'undefined') return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const source = new EventSource('/api/crm/events/stream');
+    source.addEventListener('crm', (frame: MessageEvent) => {
+      if (!isNotifyingStreamFrame(frame.data)) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => void load(), STREAM_DEBOUNCE_MS);
+    });
+    return () => {
+      clearTimeout(timer);
+      source.close();
     };
   }, [dataSource, load]);
 

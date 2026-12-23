@@ -112,6 +112,13 @@ interface CadenceRun {
   steps_json?: Array<Partial<CadenceStep>>;
 }
 
+interface SequenceTemplateOption {
+  slug: string;
+  name: string;
+  status?: string;
+  steps_json: Array<{ subject: string }>;
+}
+
 interface MailboxOption {
   id: string;
   email_address: string;
@@ -179,7 +186,7 @@ const SKIP_LABELS: Record<CadenceSkipReason | 'already_enrolled', string> = {
   missing_email: 'missing email',
   consent_withdrawn: 'consent withdrawn',
   consent_unverified: 'consent could not be verified',
-  already_enrolled: 'already active in this cadence',
+  already_enrolled: 'already in this cadence',
 };
 
 /**
@@ -264,6 +271,8 @@ export function DirectoryView({
 
   const [cadenceName, setCadenceName] = useState('');
   const [cadenceRuns, setCadenceRuns] = useState<CadenceRun[]>([]);
+  const [sequenceTemplates, setSequenceTemplates] = useState<SequenceTemplateOption[]>([]);
+  const [sequenceSlug, setSequenceSlug] = useState('');
   const [mailboxes, setMailboxes] = useState<MailboxOption[]>([]);
   const [mailboxId, setMailboxId] = useState('');
   const canEnroll = activeSlug === 'person' && selectedIds.length > 0;
@@ -307,7 +316,11 @@ export function DirectoryView({
       const res = await fetch(path, { signal }).catch(() => null);
       return res?.ok ? ((await res.json().catch(() => null)) as Record<string, unknown> | null) : null;
     };
-    const [mailboxJson, cadenceJson] = await Promise.all([load('/api/crm/mailboxes'), load('/api/crm/cadences')]);
+    const [mailboxJson, cadenceJson, templateJson] = await Promise.all([
+      load('/api/crm/mailboxes'),
+      load('/api/crm/cadences'),
+      load('/api/crm/sequence-templates'),
+    ]);
     const active = Array.isArray(mailboxJson?.mailboxes)
       ? (mailboxJson.mailboxes as MailboxOption[]).filter((m) => m.status === 'active')
       : [];
@@ -315,6 +328,11 @@ export function DirectoryView({
     if (!signal?.aborted) {
       setMailboxes(active);
       setCadenceRuns(runs);
+      if (Array.isArray(templateJson?.templates)) {
+        setSequenceTemplates(
+          (templateJson.templates as SequenceTemplateOption[]).filter((t) => (t.status ?? 'active') === 'active'),
+        );
+      }
     }
     return { active, runs };
   };
@@ -933,7 +951,9 @@ export function DirectoryView({
     }
   };
 
-  const cadenceSlug = slugifyViewName(cadenceName);
+  const sequenceTemplate = sequenceTemplates.find((t) => t.slug === sequenceSlug);
+  // Template slugs may contain hyphens but cadence slugs may not, so both sources are normalized.
+  const cadenceSlug = slugifyViewName(sequenceTemplate?.slug ?? cadenceName);
   const cadenceTemplate = cadenceRuns.find((r) => r.cadence_slug === cadenceSlug && r.steps_json?.length);
   const cadenceSteps = toBulkCadenceSteps(cadenceTemplate?.steps_json ?? DEFAULT_CADENCE_STEPS);
 
@@ -954,7 +974,7 @@ export function DirectoryView({
         return;
       }
       const alreadyActive = new Set(
-        runs.filter((r) => r.cadence_slug === cadenceSlug && r.status === 'active').map((r) => String(r.person_id)),
+        runs.filter((r) => r.cadence_slug === cadenceSlug && (r.status === 'active' || r.status === 'paused')).map((r) => String(r.person_id)),
       );
       for (const id of selectedIds) {
         if (alreadyActive.has(id)) {
@@ -979,7 +999,8 @@ export function DirectoryView({
             cadence_slug: cadenceSlug,
             mailbox_id: mailbox.id,
             person_id: id,
-            steps: cadenceSteps,
+            // The API expands `sequence_slug` itself and rejects a request that also sends steps.
+            ...(sequenceTemplate ? { sequence_slug: sequenceTemplate.slug } : { steps: cadenceSteps }),
           }),
         }).catch(() => null);
         if (res?.ok) {
@@ -1004,6 +1025,7 @@ export function DirectoryView({
       );
       setSelectedIds([]);
       setCadenceName('');
+      setSequenceSlug('');
     } finally {
       setBulkBusy(false);
     }
@@ -2018,15 +2040,33 @@ export function DirectoryView({
                       void runBulkEnroll();
                     }}
                   >
-                    <input
-                      aria-label="Cadence name"
-                      className="crm-input"
-                      style={{ minHeight: '1.875rem', width: '10.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
-                      placeholder="Cadence name..."
-                      list="crm-bulk-cadences"
-                      value={cadenceName}
-                      onChange={(e) => setCadenceName(e.target.value)}
-                    />
+                    {sequenceTemplates.length > 0 && (
+                      <select
+                        aria-label="Saved sequence template"
+                        className="crm-select"
+                        style={{ minHeight: '1.875rem', maxWidth: '14rem', fontSize: '0.75rem' }}
+                        value={sequenceTemplate?.slug ?? ''}
+                        onChange={(e) => setSequenceSlug(e.target.value)}
+                      >
+                        <option value="">Saved sequence (optional)</option>
+                        {sequenceTemplates.map((t) => (
+                          <option key={t.slug} value={t.slug}>
+                            {t.name} ({t.steps_json.length} step{t.steps_json.length === 1 ? '' : 's'})
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                    {!sequenceTemplate && (
+                      <input
+                        aria-label="Cadence name"
+                        className="crm-input"
+                        style={{ minHeight: '1.875rem', width: '10.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                        placeholder="Cadence name..."
+                        list="crm-bulk-cadences"
+                        value={cadenceName}
+                        onChange={(e) => setCadenceName(e.target.value)}
+                      />
+                    )}
                     <datalist id="crm-bulk-cadences">
                       {[...new Set(cadenceRuns.map((r) => r.cadence_slug).filter(Boolean))].map((slug) => (
                         <option key={slug} value={slug} />
@@ -2050,7 +2090,13 @@ export function DirectoryView({
                     <button type="submit" className="crm-btn crm-btn-sm" disabled={bulkBusy || cadenceSlug.length < 2}>
                       <Send size={12} /> Enroll in Cadence
                     </button>
-                    {cadenceSlug.length >= 2 && (
+                    {sequenceTemplate && (
+                      <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                        First &ldquo;{sequenceTemplate.steps_json[0]?.subject}&rdquo;. Steps send on schedule without
+                        waiting for approval.
+                      </span>
+                    )}
+                    {!sequenceTemplate && cadenceSlug.length >= 2 && (
                       <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
                         {cadenceTemplate ? 'Reuses' : 'New cadence:'} {cadenceSteps.length} step
                         {cadenceSteps.length === 1 ? '' : 's'}, first &ldquo;{cadenceSteps[0]!.subject}&rdquo;. Every send
