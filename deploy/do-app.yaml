@@ -14,6 +14,12 @@ ingress:
         preserve_path_prefix: true
     - match:
         path:
+          prefix: /llms.txt
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
           prefix: /v1
       component:
         name: crm-api
@@ -106,6 +112,19 @@ services:
       - key: GEMINI_API_KEY
         scope: RUN_TIME
         type: SECRET
+      # Optional self-hosted sealed OAuth 2.0 mailbox & calendar credentials
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        scope: RUN_TIME
+        type: SECRET
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        scope: RUN_TIME
+        type: SECRET
+      - key: MICROSOFT_OAUTH_CLIENT_ID
+        scope: RUN_TIME
+        type: SECRET
+      - key: MICROSOFT_OAUTH_CLIENT_SECRET
+        scope: RUN_TIME
+        type: SECRET
 
   - name: crm-portals
     github:
@@ -163,6 +182,19 @@ workers:
       - key: CRM_AI_GEMINI_MODEL
         value: gemini-3.5-flash-lite
       - key: GEMINI_API_KEY
+        scope: RUN_TIME
+        type: SECRET
+      # Optional self-hosted sealed OAuth 2.0 refresh credentials for background sync
+      - key: GOOGLE_OAUTH_CLIENT_ID
+        scope: RUN_TIME
+        type: SECRET
+      - key: GOOGLE_OAUTH_CLIENT_SECRET
+        scope: RUN_TIME
+        type: SECRET
+      - key: MICROSOFT_OAUTH_CLIENT_ID
+        scope: RUN_TIME
+        type: SECRET
+      - key: MICROSOFT_OAUTH_CLIENT_SECRET
         scope: RUN_TIME
         type: SECRET
 

@@ -87,7 +87,7 @@ function selectVerificationKey(keys: JsonWebKey[], kid: string, alg: string): Ke
 
 /**
  * Verifies an Archway Console OAuth 2.1 JWT (`at+jwt`, RS256/ES256) and maps Console roles
- * (`owner`/`admin` -> `admin`, `editor` -> `rep`, `viewer` -> `read_only`) cleanly per console-app.manifest.json.
+ * (`owner`/`admin` -> `admin`, `member`/`editor` -> `rep`, `viewer` -> `read_only`) cleanly per console-app.manifest.json.
  */
 export async function verifyConsoleJwt(
   token: string,

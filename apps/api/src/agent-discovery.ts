@@ -52,7 +52,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
       },
     },
     capabilities: {
-      mcp_protocol_version: '2026-07-28',
+      mcp_protocol_version: '2025-06-18',
       mcp_transport: 'streamable-http',
       mcp_tools: 40,
       mcp_resources: 6,

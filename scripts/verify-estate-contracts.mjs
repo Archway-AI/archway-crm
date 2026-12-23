@@ -12,6 +12,10 @@ const consoleManifest = JSON.parse(readFileSync(path.join(ROOT, 'console-app.man
 assert.equal(consoleManifest.schema, 'archway.console-app.v1');
 assert.equal(consoleManifest.appSlug, 'crm');
 assert.equal(consoleManifest.auth?.mode, 'oidc_jwt_v1');
+assert.deepEqual(consoleManifest.auth?.allowedRoles, ['owner', 'admin', 'member', 'viewer']);
+assert.ok(Array.isArray(consoleManifest.pairedApps));
+assert.ok(consoleManifest.pairedApps.includes('action-ledger'));
+assert.equal(consoleManifest.pairedApps.includes('connect'), false);
 assert.equal(consoleManifest.surfaces?.healthPath, '/healthz');
 assert.equal(consoleManifest.surfaces?.mcpPath, '/v1/mcp');
 assert.equal(consoleManifest.config?.schema, 'archway.crm.config.v1');

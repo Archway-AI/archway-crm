@@ -37,7 +37,8 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
 
   if (consoleConfigured) {
     if (auth.cfg && auth.session) {
-      consoleState = (await fetchConsoleFrame(auth.cfg, auth.session.accessToken)) ?? 'unavailable';
+      consoleState =
+        (await fetchConsoleFrame(auth.cfg, auth.session.accessToken, auth.session.actor.orgId)) ?? 'unavailable';
     } else {
       consoleState = 'unavailable';
     }

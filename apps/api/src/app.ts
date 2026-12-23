@@ -177,6 +177,7 @@ export interface CrmApiConfig {
   ledger?: ActionLedgerPort;
   ai?: CrmAiClient;
   events?: EventEmitterPort;
+  checkReady?: () => Promise<boolean>;
   auth: {
     standaloneToken?: string;
     defaultOrgId?: string;
@@ -464,7 +465,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             ...(remediation ? { remediation } : {}),
           },
         },
-        err.status as 400 | 403 | 404 | 409 | 422 | 429,
+        err.status as 400 | 403 | 404 | 409 | 422 | 429 | 502 | 503,
       );
     }
     if (err instanceof MailPolicyError) {
@@ -509,7 +510,35 @@ export function createCrmApp(cfg: CrmApiConfig) {
       oauth: oauthBroker.getStatus(),
     }),
   );
-  app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
+  app.get('/readyz', async (c) => {
+    c.header('cache-control', 'no-store');
+    try {
+      if (cfg.checkReady) {
+        const ready = await cfg.checkReady();
+        if (!ready) {
+          return c.json({ ok: false, ready: false }, 503);
+        }
+      } else {
+        const pool = cfg.repo.pool as Partial<{
+          query: (sql: string) => Promise<unknown>;
+          connect: () => Promise<{ query: (sql: string) => Promise<unknown>; release: () => void }>;
+        }> | undefined;
+        if (pool && typeof pool.query === 'function') {
+          await pool.query('SELECT 1');
+        } else if (pool && typeof pool.connect === 'function') {
+          const client = await pool.connect();
+          try {
+            await client.query('SELECT 1');
+          } finally {
+            client.release();
+          }
+        }
+      }
+      return c.json({ ok: true, ready: true }, 200);
+    } catch {
+      return c.json({ ok: false, ready: false }, 503);
+    }
+  });
   const resolveOrigin = (rawUrl: string, headers: Headers) => {
     if (cfg.publicBaseUrl) return cfg.publicBaseUrl.replace(/\/+$/, '');
     const reqUrl = new URL(rawUrl);
@@ -522,12 +551,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/openapi.json', (c) => c.json(buildCrmOpenApiSpec(resolveOrigin(c.req.url, c.req.raw.headers))));
   app.get('/v1/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url, c.req.raw.headers))));
   app.get('/.well-known/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url, c.req.raw.headers))));
-  app.get('/v1/llms.txt', (c) =>
-    new Response(buildLlmsTxt(resolveOrigin(c.req.url, c.req.raw.headers)), {
+  const sendLlmsTxt = (rawUrl: string, headers: Headers) =>
+    new Response(buildLlmsTxt(resolveOrigin(rawUrl, headers)), {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' },
-    }),
-  );
+    });
+  app.get('/v1/llms.txt', (c) => sendLlmsTxt(c.req.url, c.req.raw.headers));
+  app.get('/llms.txt', (c) => sendLlmsTxt(c.req.url, c.req.raw.headers));
   const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
   const sendDocsHtml = () =>
     new Response(docsHtml, {
@@ -625,7 +655,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p.startsWith('/v1/agents/principals') ||
         p === '/v1/agents/kill-switch' ||
         p.startsWith('/v1/admin') ||
-        p === '/v1/config';
+        p === '/v1/config' ||
+        p.startsWith('/v1/config/');
       if (isGovernanceAdminPath) {
         return c.json(
           {
@@ -903,10 +934,53 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // CONFIG-AS-CODE (archway.crm.config.v1)
   // =========================================================================
 
+  const parseConfigRequest = (raw: unknown) => {
+    const body = raw && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    const isRawPack = 'schema' in body && !('pack' in body) && !('config' in body);
+    const pack = isRawPack ? body : (body.pack ?? body.config);
+    const dryRun =
+      typeof body.dryRun === 'boolean'
+        ? body.dryRun
+        : typeof body.dry_run === 'boolean'
+          ? body.dry_run
+          : undefined;
+    const expectedRevision =
+      body.expectedRevision !== undefined
+        ? (body.expectedRevision as string | null)
+        : body.expected_revision !== undefined
+          ? (body.expected_revision as string | null)
+          : undefined;
+    const expectedPlanHash =
+      body.expectedPlanHash !== undefined
+        ? (body.expectedPlanHash as string | null)
+        : body.expected_plan_hash !== undefined
+          ? (body.expected_plan_hash as string | null)
+          : undefined;
+    return {
+      pack,
+      dryRun,
+      prune: Boolean(body.prune ?? false),
+      expectedRevision,
+      expectedPlanHash,
+    };
+  };
+
   app.get('/v1/config', async (c) => {
     const actor = c.get('actor');
     const latest = await cfg.repo.getLatestConfig(actor.orgId);
     return c.json({ ok: true, config: latest });
+  });
+
+  app.get('/v1/config/export', async (c) => {
+    const actor = c.get('actor');
+    const latest = await cfg.repo.getLatestConfig(actor.orgId);
+    return c.json({
+      ok: true,
+      config: latest,
+      revision: latest?.revision ?? null,
+      content_sha256: latest?.content_sha256 ?? null,
+      pack: latest?.pack ?? null,
+    });
   });
 
   app.put('/v1/config', async (c) => {
@@ -914,18 +988,42 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role !== 'admin') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can apply CRM config packs');
     }
-    const body = (await c.req.json()) as {
-      pack: unknown;
-      dryRun?: boolean;
-      prune?: boolean;
-      expectedRevision?: string | null;
-      expectedPlanHash?: string | null;
-    };
-    const out = await cfg.repo.applyConfigPack(actor, body.pack, {
-      dryRun: body.dryRun ?? true,
-      prune: body.prune ?? false,
-      expectedRevision: body.expectedRevision,
-      expectedPlanHash: body.expectedPlanHash,
+    const parsed = parseConfigRequest(await c.req.json());
+    const out = await cfg.repo.applyConfigPack(actor, parsed.pack, {
+      dryRun: parsed.dryRun ?? true,
+      prune: parsed.prune,
+      expectedRevision: parsed.expectedRevision,
+      expectedPlanHash: parsed.expectedPlanHash,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/config/plan', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can plan CRM config packs');
+    }
+    const parsed = parseConfigRequest(await c.req.json());
+    const out = await cfg.repo.applyConfigPack(actor, parsed.pack, {
+      dryRun: true,
+      prune: parsed.prune,
+      expectedRevision: parsed.expectedRevision,
+      expectedPlanHash: parsed.expectedPlanHash,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/config/apply', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can apply CRM config packs');
+    }
+    const parsed = parseConfigRequest(await c.req.json());
+    const out = await cfg.repo.applyConfigPack(actor, parsed.pack, {
+      dryRun: parsed.dryRun ?? false,
+      prune: parsed.prune,
+      expectedRevision: parsed.expectedRevision,
+      expectedPlanHash: parsed.expectedPlanHash,
     });
     return c.json({ ok: true, ...out });
   });

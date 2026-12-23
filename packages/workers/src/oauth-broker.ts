@@ -323,7 +323,16 @@ export class OAuthTokenBroker {
           },
         },
       ).catch(() => null);
-      if (!res || !res.ok) return undefined;
+      if (!res) return undefined;
+      if (res.status === 404) {
+        throw new CrmDomainError(
+          502,
+          'CONNECT_BROKER_ROUTE_NOT_FOUND',
+          `Connect token-broker returned HTTP 404 for '${bindingRef}'. /v1/bindings/:ref/token requires a Connect token-broker route on ARCHWAY_CONNECT_URL, or use the local sealed OAuth vault (vault:*) with CRM_VAULT_MASTER_KEY instead.`,
+          { binding_ref: bindingRef, status: 404 },
+        );
+      }
+      if (!res.ok) return undefined;
       const json = (await res.json().catch(() => ({}))) as { access_token?: string; token?: string };
       return json.access_token ?? json.token ?? undefined;
     }
@@ -427,14 +436,14 @@ export class OAuthTokenBroker {
     if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') {
       return { synced: false, provider: cal.provider, busy: [] };
     }
-    const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
-    if (!accessToken) {
-      return { synced: false, provider: cal.provider, busy: [] };
-    }
-    const start = opts.fromDate ?? new Date();
-    const days = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
-    const end = new Date(start.getTime() + days * 86_400_000);
     try {
+      const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
+      if (!accessToken) {
+        return { synced: false, provider: cal.provider, busy: [] };
+      }
+      const start = opts.fromDate ?? new Date();
+      const days = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
+      const end = new Date(start.getTime() + days * 86_400_000);
       const adapter = this.calendarAdapters[cal.provider];
       const busy = await adapter.fetchFreeBusy({
         calendarEmail: cal.calendar_email,
@@ -457,9 +466,9 @@ export class OAuthTokenBroker {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
     if (!cal || !cal.connect_binding_ref) return null;
     if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') return null;
-    const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
-    if (!accessToken) return null;
     try {
+      const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
+      if (!accessToken) return null;
       const adapter = this.calendarAdapters[cal.provider];
       return await adapter.createEvent(
         {

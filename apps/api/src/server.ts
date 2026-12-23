@@ -19,10 +19,12 @@ import { HttpActionLedgerClient } from '@archwayai/crm-mcp';
 import { resolveCrmAiClientFromEnv } from '@archwayai/crm-workers';
 import { createCrmApp } from './app.js';
 import { ConnectionsEventEmitter } from './events.js';
+import { resolveApiSecretsFromEnv } from './runtime-config.js';
 
 async function main() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) throw new Error('DATABASE_URL is required (must connect as least-privilege crm_app)');
+  const secrets = resolveApiSecretsFromEnv(process.env);
 
   const pool = createCrmPool(databaseUrl);
   const [{ role }] = await Promise.all([assertNonPrivilegedRuntimeRole(pool), initKernel()]);
@@ -60,9 +62,10 @@ async function main() {
     mail,
     mailFrom: process.env.CRM_MAIL_FROM ?? 'quotes@crm.archway.local',
     replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.crm.archwayai.com',
-    replySigningSecret: process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only',
-    portalSigningSecret: process.env.CRM_PORTAL_SIGNING_SECRET,
-    commerceWebhookSecret: process.env.CRM_COMMERCE_WEBHOOK_SECRET ?? process.env.CRM_REPLY_SIGNING_SECRET,
+    replySigningSecret: secrets.replySigningSecret,
+    portalSigningSecret: secrets.portalSigningSecret,
+    webhookMasterSecret: secrets.webhookMasterSecret,
+    commerceWebhookSecret: secrets.commerceWebhookSecret,
     publicBaseUrl,
     portalsBaseUrl: process.env.PORTALS_URL ?? process.env.CRM_PORTALS_URL ?? 'https://portals.crm.archwayai.com',
     appBaseUrl: process.env.CRM_APP_URL ?? 'https://crm.archwayai.com',

@@ -2,7 +2,10 @@
   "mcpServers": {
     "archway-crm": {
       "transport": "streamable-http",
-      "url": "${ARCHWAY_CRM_URL}/v1/mcp"
+      "url": "${ARCHWAY_CRM_URL}/v1/mcp",
+      "headers": {
+        "Authorization": "Bearer ${ARCHWAY_CRM_AGENT_KEY}"
+      }
     }
   }
 }

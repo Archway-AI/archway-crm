@@ -21,11 +21,11 @@
   "auth": {
     "mode": "oidc_jwt_v1",
     "actorKinds": ["person"],
-    "allowedRoles": ["owner", "admin", "editor", "viewer"],
+    "allowedRoles": ["owner", "admin", "member", "viewer"],
     "roleMap": {
       "owner": "admin",
       "admin": "admin",
-      "editor": "rep",
+      "member": "rep",
       "viewer": "read_only"
     }
   },
@@ -50,6 +50,6 @@
     "subscriptions",
     "helpdesk",
     "campaigns",
-    "connect"
+    "action-ledger"
   ]
 }
