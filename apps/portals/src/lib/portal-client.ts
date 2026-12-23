@@ -97,6 +97,15 @@ const PREVIEW_QUOTE: PublicQuoteData = {
     domain_norm: 'northstarroasters.com',
     industry: 'Specialty Beverage',
   },
+  documents: [
+    {
+      id: '01944444-9000-7000-8000-000000000001',
+      title: 'Archway MSA & Net-30 Terms',
+      doc_kind: 'msa',
+      storage_ref: 'blob:01944444-9000-7000-8000-000000000001',
+      content_type: 'application/pdf',
+    },
+  ],
 };
 
 export async function fetchPublicQuote(token: string): Promise<{ ok: true; data: PublicQuoteData } | { ok: false; error: string }> {

@@ -2,6 +2,14 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.6.0] - 2026-12-23
+
+### Buyer Portal Signed Document Downloads, 45-Tool Agent MCP & SDK Parity, Root `llms.txt` Proxy, and Wave 8 Live Postgres 18 FORCE RLS E2E Suite
+
+- **Signed Public Buyer Deal-Room Document Downloads.** Added `GET /v1/public/quotes/:token/documents/:docId/download` backed by `getSharedDealDocumentBlob` (enforcing `FORCE RLS`, exact quote-to-deal ownership, and `share_with_buyer_portal = true`). Added the Astro SSR proxy `/api/quote-doc/:token/:docId` and clickable **Download** / **Open Link** actions in the Buyer Quote Portal (`apps/portals/src/pages/q/[token].astro`), plus a `/llms.txt` proxy route so both `https://api.crm.archwayai.com/llms.txt` and `https://portals.crm.archwayai.com/llms.txt` return `HTTP 200 text/plain`.
+- **45-Tool Agent MCP & Full `@archwayai/crm-sdk` Parity.** Expanded MCP from 40 to 45 tools with `crm_list_saved_views`, `crm_scan_duplicates`, `crm_list_inbox_threads`, `crm_manage_email_templates` (including deterministic `{{variable}}` rendering), and `crm_get_revenue_report`. Added matching typed methods (`listViews`, `saveView`, `deleteView`, `scanDuplicates`, `mergeRecords`, `listInboxThreads`, `listEmailTemplates`, `saveEmailTemplate`, `deleteEmailTemplate`, `getRevenueAnalytics`, `getAttribution`, `uploadDealDocument`, `downloadDealDocument`) in `@archwayai/crm-sdk`.
+- **Wave 8 Live Postgres 18 `FORCE RLS` Cross-Tenant E2E Suite (`apps/api/test/wave8-live-pg.test.mjs`).** Added live Postgres 18 end-to-end tests running under least-privilege `crm_app` covering signed `reply+` ingestion, Saved Views, Rust fuzzy duplicate scans + atomic `winning_fields` merges, `0009_email_templates`, Unified Team Inbox threads, `0010_document_blobs` upload/download, signed buyer portal document downloads (allowing shared docs and rejecting private docs), and strict cross-tenant isolation proving Org B cannot read or download Org A's views, templates, inbox threads, or binary blobs.
+
 ## [1.5.0] - 2026-12-23
 
 ### Executive Revenue Reports Dashboard, Direct Deal-Room File Uploads, and Manifest V3 Chrome Clipper

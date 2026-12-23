@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.5.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (48 tables), 40-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
+      version: '1.6.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (50 tables), 45-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -645,11 +645,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Binary file download'),
         },
       },
+      '/v1/public/quotes/{token}/documents/{docId}/download': {
+        get: {
+          tags: ['Buyer Portals'],
+          summary: 'Download a buyer-shared deal-room document via a verified signed quote room portal token',
+          parameters: [
+            { name: 'token', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'docId', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: okResponse('Shared binary deal-room file download'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (40 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (45 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

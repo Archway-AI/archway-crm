@@ -13,7 +13,7 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 40 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 45 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
@@ -44,19 +44,83 @@ describe('@archwayai/crm-mcp', () => {
       getCatalogAndCalendars: async () => ({ products: [], price_books: [], fx_rates: [], calendars: [] }),
       getIntegrationsStatus: async () => ({ ok: true, oauth: { vault_configured: true }, bindings: [], mailboxes: [], calendars: [] }),
       syncMailbox: async (_ctx, id) => ({ ok: true, mailbox_id: id, syncedCount: 2 }),
+      listViews: async (_ctx, objectSlug) => [{ slug: 'enterprise_accounts', name: 'Enterprise', object_slug: objectSlug ?? 'company' }],
+      scanDuplicates: async () => [{ score_bps: 8900, primary: { id: 'c_1' }, duplicate: { id: 'c_2' } }],
+      listInboxThreads: async () => [
+        { thread_key: 'deal:d_1', latest_direction: 'inbound', latest_subject: 'Re: Quote v1' },
+        { thread_key: 'deal:d_2', latest_direction: 'outbound', latest_subject: 'Intro' },
+      ],
+      listEmailTemplates: async () => [
+        { slug: 'quote_followup', name: 'Quote Follow-up', subject_template: 'Re: {{deal_title}}', body_template: 'Hi {{contact_name}}, ready for {{company_name}}?' },
+      ],
+      upsertEmailTemplate: async (_ctx, input) => ({ id: 'tpl_1', ...input }),
+      deleteEmailTemplate: async (_ctx, slug) => ({ slug, deleted: true }),
+      getRevenueReport: async (_ctx, opts) => ({
+        revenue: { open_pipeline_cents: 24000000 },
+        forecast: { quarter: opts?.quarter ?? '2026-Q4', commit_cents: 12000000 },
+        attribution: [{ channel: 'inbound_portal', attributed_cents: 4800000 }],
+      }),
       getOpenApiSpec: () => ({ openapi: '3.1.0', info: { title: 'Archway CRM API' } }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.protocolVersion, '2025-06-18');
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '1.5.0');
+    assert.equal(initRes.result.serverInfo.version, '1.6.0');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 40);
+    assert.equal(listRes.result.tools.length, 45);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
+
+    const viewsCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2003,
+      method: 'tools/call',
+      params: { name: 'crm_list_saved_views', arguments: { object_slug: 'company' } },
+    });
+    assert.equal(viewsCall.result.structuredContent.views.length, 1);
+
+    const dupCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2004,
+      method: 'tools/call',
+      params: { name: 'crm_scan_duplicates', arguments: { object: 'company', min_score_bps: 7000 } },
+    });
+    assert.equal(dupCall.result.structuredContent.candidates[0].score_bps, 8900);
+
+    const inboxCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2005,
+      method: 'tools/call',
+      params: { name: 'crm_list_inbox_threads', arguments: { direction: 'inbound' } },
+    });
+    assert.equal(inboxCall.result.structuredContent.threads.length, 1);
+
+    const tplRenderCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2006,
+      method: 'tools/call',
+      params: {
+        name: 'crm_manage_email_templates',
+        arguments: {
+          action: 'render',
+          slug: 'quote_followup',
+          variables: { deal_title: 'Northstar Q1', contact_name: 'Maya', company_name: 'Northstar' },
+        },
+      },
+    });
+    assert.equal(tplRenderCall.result.structuredContent.subject, 'Re: Northstar Q1');
+    assert.ok(tplRenderCall.result.structuredContent.body.includes('Hi Maya'));
+
+    const revCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2007,
+      method: 'tools/call',
+      params: { name: 'crm_get_revenue_report', arguments: { quarter: '2026-Q4' } },
+    });
+    assert.equal(revCall.result.structuredContent.forecast.commit_cents, 12000000);
 
     const intCall = await handleCrmMcpRequest(runtime, baseCtx, {
       jsonrpc: '2.0',

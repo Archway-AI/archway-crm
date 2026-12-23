@@ -73,4 +73,52 @@ describe('@archwayai/crm-sdk', () => {
     });
     assert.equal(expired.valid, false);
   });
+
+  it('calls v1.6.0 views, duplicates, inbox, templates, revenue analytics, and binary document endpoints', async () => {
+    const seenPaths = [];
+    const mockFetch = async (url, init) => {
+      const u = new URL(url);
+      seenPaths.push(`${init?.method ?? 'GET'} ${u.pathname}${u.search}`);
+      if (u.pathname.endsWith('/download')) {
+        return new Response(new Uint8Array([37, 80, 68, 70]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/pdf',
+            'content-disposition': 'attachment; filename="msa.pdf"',
+          },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true, items: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const client = createCrmClient({
+      baseUrl: 'https://api.crm.archwayai.com',
+      token: 'acrm_ag.org_demo.abc123',
+      fetchImpl: mockFetch,
+    });
+
+    await client.listViews('company');
+    await client.scanDuplicates('company', { min_score_bps: 7000, limit: 10 });
+    await client.listInboxThreads(20);
+    await client.listEmailTemplates('quote_send');
+    await client.getRevenueAnalytics();
+    await client.getAttribution('USD');
+    const dl = await client.downloadDealDocument('doc_123');
+
+    assert.equal(dl.filename, 'msa.pdf');
+    assert.equal(dl.contentType, 'application/pdf');
+    assert.equal(dl.bytes.byteLength, 4);
+    assert.deepEqual(seenPaths, [
+      'GET /v1/views?object_slug=company',
+      'GET /v1/objects/company/duplicates?min_score_bps=7000&limit=10',
+      'GET /v1/inbox/threads?limit=20',
+      'GET /v1/email-templates?category=quote_send',
+      'GET /v1/analytics/revenue',
+      'GET /v1/analytics/attribution?currency=USD',
+      'GET /v1/documents/doc_123/download',
+    ]);
+  });
 });

@@ -227,6 +227,83 @@ export function createCrmClient(cfg: CrmClientConfig) {
       config?: Record<string, unknown>;
     }) => request('POST', '/v1/portals/tokens', { body: input }),
 
+    listViews: (objectSlug?: string) =>
+      request('GET', `/v1/views${objectSlug ? `?object_slug=${encodeURIComponent(objectSlug)}` : ''}`),
+    saveView: (input: {
+      slug: string;
+      name: string;
+      object_slug: string;
+      view_type?: 'table' | 'board' | 'list';
+      columns?: string[];
+      filter?: Record<string, unknown> | null;
+      sort?: Record<string, unknown> | null;
+    }) => request('POST', '/v1/views', { body: input }),
+    deleteView: (slug: string) => request('DELETE', `/v1/views/${encodeURIComponent(slug)}`),
+    scanDuplicates: (slug: string, opts: { min_score_bps?: number; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.min_score_bps) qs.set('min_score_bps', String(opts.min_score_bps));
+      if (opts.limit) qs.set('limit', String(opts.limit));
+      const q = qs.toString();
+      return request('GET', `/v1/objects/${encodeURIComponent(slug)}/duplicates${q ? `?${q}` : ''}`);
+    },
+    mergeRecords: (
+      slug: string,
+      input: {
+        winner_id: string;
+        loser_id: string;
+        reason?: string;
+        winning_fields?: Record<string, unknown>;
+      },
+      idempotencyKey?: string,
+    ) => request('POST', `/v1/objects/${encodeURIComponent(slug)}/merge`, { body: input, idempotencyKey }),
+
+    listInboxThreads: (limit?: number) =>
+      request('GET', `/v1/inbox/threads${limit ? `?limit=${encodeURIComponent(String(limit))}` : ''}`),
+    listEmailTemplates: (category?: string) =>
+      request('GET', `/v1/email-templates${category ? `?category=${encodeURIComponent(category)}` : ''}`),
+    saveEmailTemplate: (input: {
+      slug: string;
+      name: string;
+      category?: 'follow_up' | 'quote_send' | 'intro' | 'renewal' | 'onboarding' | 'other';
+      subject_template: string;
+      body_template: string;
+    }) => request('POST', '/v1/email-templates', { body: input }),
+    deleteEmailTemplate: (slug: string) => request('DELETE', `/v1/email-templates/${encodeURIComponent(slug)}`),
+
+    getRevenueAnalytics: () => request('GET', '/v1/analytics/revenue'),
+    getAttribution: (currency?: string) =>
+      request('GET', `/v1/analytics/attribution${currency ? `?currency=${encodeURIComponent(currency)}` : ''}`),
+    uploadDealDocument: (
+      slug: string,
+      id: string,
+      input: {
+        title: string;
+        doc_kind?: 'w9' | 'msa' | 'soc2' | 'proposal_pdf' | 'order_form' | 'other';
+        filename: string;
+        content_type: string;
+        content_base64: string;
+        share_with_buyer_portal?: boolean;
+      },
+    ) =>
+      request('POST', `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}/documents/upload`, {
+        body: input,
+      }),
+    downloadDealDocument: async (documentId: string): Promise<{ bytes: ArrayBuffer; contentType: string; filename: string | null }> => {
+      const headers: Record<string, string> = { authorization: `Bearer ${cfg.token}` };
+      if (cfg.orgId) headers['x-archway-org-id'] = cfg.orgId;
+      if (cfg.actorId) headers['x-archway-actor-id'] = cfg.actorId;
+      if (cfg.role) headers['x-archway-role'] = cfg.role;
+      const res = await fetchFn(`${baseUrl}/v1/documents/${encodeURIComponent(documentId)}/download`, { headers });
+      if (!res.ok) throw new CrmApiError(res.status, 'DOWNLOAD_ERROR', `Document download failed (${res.status})`);
+      const cd = res.headers.get('content-disposition') ?? '';
+      const fnMatch = /filename="([^"]+)"/.exec(cd);
+      return {
+        bytes: await res.arrayBuffer(),
+        contentType: res.headers.get('content-type') ?? 'application/octet-stream',
+        filename: fnMatch?.[1] ?? null,
+      };
+    },
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

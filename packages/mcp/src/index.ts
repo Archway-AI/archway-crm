@@ -5,18 +5,21 @@ import {
   createAccountMemorySchema,
   createActivityRequestSchema,
   createDealDocumentSchema,
+  upsertEmailTemplateSchema,
   createLinkRequestSchema,
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
   enrollCadenceRequestSchema,
   enrichRecordRequestSchema,
+  extractTemplateVariables,
   hybridSearchRequestSchema,
   logAgentRunSchema,
   parseNaturalLanguageFilter,
   priceQuotePreviewSchema,
   queueAgentProposalRequestSchema,
   releaseAgentLeaseSchema,
+  renderTemplateVariables,
   simulateActionRequestSchema,
 } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
@@ -305,6 +308,73 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
         mailbox_id: { type: 'string', description: 'UUID of the connected rep mailbox to sync' },
       },
       required: ['mailbox_id'],
+    },
+  },
+  {
+    name: 'crm_list_saved_views',
+    description: 'List named team Directory views (filters, sort specs, and visible column layouts) for standard or custom CRM objects.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string', description: 'Optional object slug filter (company, person, deal, or custom object)' },
+      },
+    },
+  },
+  {
+    name: 'crm_scan_duplicates',
+    description: 'Scan active companies or people using the Rust crm-kernel fuzzy deduplication scorer to identify candidate duplicate pairs before proposing governed merges.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string', enum: ['company', 'person'] },
+        min_score_bps: { type: 'integer', minimum: 1000, maximum: 10000, description: 'Minimum fuzzy match threshold in basis points (default 6500 = 65%)' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+      required: ['object'],
+    },
+  },
+  {
+    name: 'crm_list_inbox_threads',
+    description: 'Read unified inbound and outbound team email threads grouped by CRM deal, person, or company.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        direction: { type: 'string', enum: ['all', 'inbound', 'outbound'], description: 'Optional direction filter on latest message' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: 'crm_get_revenue_report',
+    description: 'Fetch an executive revenue analytics bundle combining pipeline totals, stage conversion funnel, quarterly commit forecast, rep quota attainment, and multi-touch channel attribution.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        quarter: { type: 'string', description: 'Optional fiscal quarter such as 2026-Q4' },
+        currency: { type: 'string', description: 'Optional 3-letter ISO currency filter such as USD' },
+      },
+    },
+  },
+  {
+    name: 'crm_manage_email_templates',
+    description: 'List, create/update, delete, or deterministically render reusable {{variable}} email templates for follow-ups, quote sends, and renewals.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'upsert', 'render', 'delete'] },
+        category: { type: 'string', enum: ['follow_up', 'quote_send', 'intro', 'renewal', 'onboarding', 'other'] },
+        slug: { type: 'string' },
+        name: { type: 'string' },
+        subject_template: { type: 'string' },
+        body_template: { type: 'string' },
+        variables: { type: 'object', description: 'Key-value merge map when action=render' },
+      },
+      required: ['action'],
     },
   },
 
@@ -879,6 +949,30 @@ export interface CrmMcpRuntime {
   getCatalogAndCalendars?: (ctx: ActorContext) => Promise<unknown>;
   getIntegrationsStatus?: (ctx: ActorContext) => Promise<unknown>;
   syncMailbox?: (ctx: ActorContext, mailboxId: string) => Promise<unknown>;
+  listViews?: (ctx: ActorContext, objectSlug?: string) => Promise<unknown>;
+  scanDuplicates?: (
+    ctx: ActorContext,
+    objectSlug: string,
+    opts?: { minScoreBps?: number; limit?: number },
+  ) => Promise<unknown>;
+  listInboxThreads?: (ctx: ActorContext, opts?: { limit?: number }) => Promise<Array<{ latest_direction?: string }>>;
+  listEmailTemplates?: (ctx: ActorContext, category?: string) => Promise<Array<Record<string, unknown>>>;
+  upsertEmailTemplate?: (
+    ctx: ActorContext,
+    input: {
+      slug: string;
+      name: string;
+      category: string;
+      subject_template: string;
+      body_template: string;
+      variables: string[];
+    },
+  ) => Promise<Record<string, unknown>>;
+  deleteEmailTemplate?: (ctx: ActorContext, slug: string) => Promise<{ slug: string; deleted: boolean }>;
+  getRevenueReport?: (
+    ctx: ActorContext,
+    opts?: { quarter?: string; currency?: string },
+  ) => Promise<Record<string, unknown>>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -941,7 +1035,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '1.5.0' },
+        serverInfo: { name: 'archway-crm', version: '1.6.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -1623,6 +1717,101 @@ async function dispatchTool(
     });
     const document = await runtime.createDealDocument(ctx, objectSlug, recordId, parsed);
     return { document };
+  }
+
+  if (name === 'crm_list_saved_views') {
+    const objectSlug = typeof args.object_slug === 'string' && args.object_slug.trim() ? args.object_slug.trim() : undefined;
+    const views = runtime.listViews
+      ? await runtime.listViews(ctx, objectSlug)
+      : await runtime.repo.listViews(ctx, objectSlug);
+    return { views };
+  }
+
+  if (name === 'crm_scan_duplicates') {
+    const objectSlug = String(args.object ?? 'company');
+    const minScoreBps = typeof args.min_score_bps === 'number' ? args.min_score_bps : 6500;
+    const limit = typeof args.limit === 'number' ? args.limit : 25;
+    const candidates = runtime.scanDuplicates
+      ? await runtime.scanDuplicates(ctx, objectSlug, { minScoreBps, limit })
+      : await runtime.repo.findDuplicateCandidates(ctx, objectSlug, { minScoreBps, limit });
+    return { object_slug: objectSlug, candidates };
+  }
+
+  if (name === 'crm_list_inbox_threads') {
+    if (!runtime.listInboxThreads) {
+      throw new CrmDomainError(501, 'INBOX_NOT_CONFIGURED', 'Team inbox is not enabled on this server');
+    }
+    const limit = typeof args.limit === 'number' ? args.limit : 50;
+    const direction = typeof args.direction === 'string' ? args.direction : 'all';
+    const rawThreads = await runtime.listInboxThreads(ctx, { limit });
+    const threads =
+      direction === 'inbound' || direction === 'outbound'
+        ? rawThreads.filter((t) => t.latest_direction === direction)
+        : rawThreads;
+    return { threads };
+  }
+
+  if (name === 'crm_get_revenue_report') {
+    if (!runtime.getRevenueReport) {
+      throw new CrmDomainError(501, 'REVENUE_REPORT_NOT_CONFIGURED', 'Revenue report bundle is not enabled on this server');
+    }
+    const quarter = typeof args.quarter === 'string' && args.quarter.trim() ? args.quarter.trim() : undefined;
+    const currency = typeof args.currency === 'string' && args.currency.trim() ? args.currency.trim() : undefined;
+    return runtime.getRevenueReport(ctx, { quarter, currency });
+  }
+
+  if (name === 'crm_manage_email_templates') {
+    const action = String(args.action ?? 'list');
+    if (action === 'list') {
+      if (!runtime.listEmailTemplates) {
+        throw new CrmDomainError(501, 'TEMPLATES_NOT_CONFIGURED', 'Email templates are not enabled on this server');
+      }
+      const category = typeof args.category === 'string' && args.category.trim() ? args.category.trim() : undefined;
+      const templates = await runtime.listEmailTemplates(ctx, category);
+      return { templates };
+    }
+    if (action === 'render') {
+      if (!runtime.listEmailTemplates) {
+        throw new CrmDomainError(501, 'TEMPLATES_NOT_CONFIGURED', 'Email templates are not enabled on this server');
+      }
+      const slug = String(args.slug ?? '').trim();
+      const templates = await runtime.listEmailTemplates(ctx);
+      const found = templates.find((t) => String(t.slug) === slug);
+      if (!found) {
+        throw new CrmDomainError(404, 'TEMPLATE_NOT_FOUND', `Email template '${slug}' not found`);
+      }
+      const rawVars = (args.variables && typeof args.variables === 'object' ? args.variables : {}) as Record<string, unknown>;
+      const strVars: Record<string, string> = {};
+      for (const [k, v] of Object.entries(rawVars)) {
+        if (v !== undefined && v !== null) strVars[k] = String(v);
+      }
+      return {
+        slug,
+        subject: renderTemplateVariables(String(found.subject_template ?? ''), strVars),
+        body: renderTemplateVariables(String(found.body_template ?? ''), strVars),
+      };
+    }
+    if (action === 'delete') {
+      if (!runtime.deleteEmailTemplate) {
+        throw new CrmDomainError(501, 'TEMPLATES_NOT_CONFIGURED', 'Email templates are not enabled on this server');
+      }
+      const slug = String(args.slug ?? '').trim();
+      if (!slug) throw new CrmDomainError(422, 'INVALID_REQUEST', 'slug is required to delete a template');
+      return runtime.deleteEmailTemplate(ctx, slug);
+    }
+    if (!runtime.upsertEmailTemplate) {
+      throw new CrmDomainError(501, 'TEMPLATES_NOT_CONFIGURED', 'Email templates are not enabled on this server');
+    }
+    const parsed = upsertEmailTemplateSchema.parse({
+      slug: args.slug,
+      name: args.name,
+      category: args.category,
+      subject_template: args.subject_template,
+      body_template: args.body_template,
+    });
+    const variables = extractTemplateVariables(`${parsed.subject_template}\n${parsed.body_template}`);
+    const template = await runtime.upsertEmailTemplate(ctx, { ...parsed, variables });
+    return { template };
   }
 
   if (name === 'crm_issue_quote') {

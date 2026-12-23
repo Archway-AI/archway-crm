@@ -787,7 +787,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(bookCreate.ok, true);
     assert.equal(bookCreate.calendar_event.meetingLink, 'https://meet.google.com/w7a-bcde-fgh');
 
-    // MCP reports all 40 tools including crm_list_integrations & crm_sync_mailbox
+    // MCP reports all 45 tools including crm_list_integrations, crm_sync_mailbox, views, duplicates, inbox, templates, and revenue reports
     const mcpList = await app
       .fetch(
         new Request('http://local/v1/mcp', {
@@ -797,7 +797,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
         }),
       )
       .then((r) => r.json());
-    assert.equal(mcpList.result.tools.length, 40);
+    assert.equal(mcpList.result.tools.length, 45);
 
     // Revoking sealed OAuth binding wipes ciphertext and pauses linked mailbox & calendar
     const revokeRes = await app.fetch(

@@ -731,4 +731,30 @@ export class CrmWorkspaceRepository {
       return res.rows[0] ?? null;
     });
   }
+
+  async getSharedDealDocumentBlob(
+    orgId: string,
+    dealId: string,
+    documentId: string,
+  ): Promise<{ filename: string; content_type: string; byte_size: number; sha256_hex: string; content_bytes: Buffer } | null> {
+    return withOrgRead(this.pool, orgId, async (client) => {
+      const res = await client.query<{
+        filename: string;
+        content_type: string;
+        byte_size: number;
+        sha256_hex: string;
+        content_bytes: Buffer;
+      }>(
+        `SELECT b.filename, b.content_type, b.byte_size, b.sha256_hex, b.content_bytes
+         FROM public.crm_document_blobs b
+         INNER JOIN public.crm_deal_documents d ON d.id = b.document_id
+         WHERE d.object_slug = 'deal'
+           AND d.record_id = $1
+           AND d.id = $2
+           AND d.share_with_buyer_portal = true`,
+        [dealId, documentId],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
 }

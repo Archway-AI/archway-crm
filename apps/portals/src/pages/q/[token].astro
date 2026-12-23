@@ -260,17 +260,39 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
             </p>
           </div>
           <div style="display: grid; gap: 0.5rem;">
-            {sharedDocs.map((doc) => (
-              <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.625rem 0.75rem; border: 1px solid var(--line); border-radius: 0.5rem;">
-                <div>
-                  <strong style="font-size: 0.875rem;">{doc.title}</strong>
-                  <div class="mono" style="font-size: 0.75rem; color: var(--muted);">
-                    {doc.doc_kind.toUpperCase()} · {doc.content_type}
+            {sharedDocs.map((doc) => {
+              const isBlob = doc.storage_ref.startsWith('blob:');
+              const isSafeUrl = /^https:\/\//i.test(doc.storage_ref);
+              return (
+                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.625rem 0.75rem; border: 1px solid var(--line); border-radius: 0.5rem;">
+                  <div>
+                    <strong style="font-size: 0.875rem;">{doc.title}</strong>
+                    <div class="mono" style="font-size: 0.75rem; color: var(--muted);">
+                      {doc.doc_kind.toUpperCase()} · {doc.content_type}
+                    </div>
                   </div>
+                  {isBlob ? (
+                    <a
+                      class="btn btn-secondary btn-sm"
+                      href={`/api/quote-doc/${encodeURIComponent(token)}/${encodeURIComponent(doc.id)}`}
+                    >
+                      Download
+                    </a>
+                  ) : isSafeUrl ? (
+                    <a
+                      class="btn btn-secondary btn-sm"
+                      href={doc.storage_ref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Open Link
+                    </a>
+                  ) : (
+                    <span class="pill mono">Vault Ref</span>
+                  )}
                 </div>
-                <span class="pill mono">{doc.storage_ref.startsWith('http') ? 'Verified URL' : 'Vault Ref'}</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}

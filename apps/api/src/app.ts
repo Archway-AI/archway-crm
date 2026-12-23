@@ -452,6 +452,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
     },
     getIntegrationsStatus: (ctx: ActorContext) => buildIntegrationsSnapshot(ctx),
     syncMailbox: (ctx: ActorContext, mailboxId: string) => runMailboxSyncForActor(ctx, mailboxId),
+    listViews: (ctx: ActorContext, objectSlug?: string) => cfg.repo.listViews(ctx, objectSlug),
+    scanDuplicates: (ctx: ActorContext, objectSlug: string, opts?: { minScoreBps?: number; limit?: number }) =>
+      cfg.repo.findDuplicateCandidates(ctx, objectSlug, opts),
+    listInboxThreads: (ctx: ActorContext, opts?: { limit?: number }) => workspace.listInboxThreads(ctx, opts),
+    listEmailTemplates: async (ctx: ActorContext, category?: string) => {
+      const all = await workspace.listEmailTemplates(ctx);
+      return category ? all.filter((t) => String(t.category) === category) : all;
+    },
+    upsertEmailTemplate: (
+      ctx: ActorContext,
+      input: Parameters<CrmWorkspaceRepository['upsertEmailTemplate']>[1],
+    ) => workspace.upsertEmailTemplate(ctx, input),
+    deleteEmailTemplate: (ctx: ActorContext, slug: string) => workspace.deleteEmailTemplate(ctx, slug),
+    getRevenueReport: async (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) => {
+      const [revenueSummary, forecast, attribution] = await Promise.all([
+        phase2.getRevenueAnalytics(ctx),
+        revenue.getQuarterlyForecast(ctx, opts),
+        revenue.getMultiTouchAttribution(ctx, { currency: opts?.currency }),
+      ]);
+      return {
+        revenue: revenueSummary,
+        forecast,
+        attribution,
+      };
+    },
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -507,7 +532,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.5.0',
+      version: '1.6.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2087,6 +2112,34 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ? await workspace.listSharedQuoteDocuments(verified.orgId, String(room.deal.id))
       : [];
     return c.json({ ok: true, ...room, documents });
+  });
+
+  app.get('/v1/public/quotes/:token/documents/:docId/download', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    if (!room.deal?.id) {
+      return c.json({ ok: false, error: { code: 'DOCUMENT_NOT_FOUND', message: 'Shared deal document not found' } }, 404);
+    }
+    const blob = await workspace.getSharedDealDocumentBlob(
+      verified.orgId,
+      String(room.deal.id),
+      c.req.param('docId'),
+    );
+    if (!blob) {
+      return c.json({ ok: false, error: { code: 'DOCUMENT_NOT_FOUND', message: 'Shared deal document not found' } }, 404);
+    }
+    return new Response(new Uint8Array(blob.content_bytes), {
+      status: 200,
+      headers: {
+        'content-type': blob.content_type,
+        'content-disposition': `attachment; filename="${blob.filename.replace(/"/g, '')}"`,
+        'content-length': String(blob.byte_size),
+        etag: `"sha256-${blob.sha256_hex}"`,
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'private, no-store',
+      },
+    });
   });
 
   app.get('/v1/public/quotes/:token/pdf', async (c) => {
