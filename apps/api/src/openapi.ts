@@ -1,0 +1,286 @@
+export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com'): Record<string, unknown> {
+  const bearerSecurity = [{ bearerAuth: [] }];
+  const jsonBody = (description: string, schema: Record<string, unknown>) => ({
+    required: true,
+    description,
+    content: { 'application/json': { schema } },
+  });
+  const okResponse = (description: string) => ({
+    '200': {
+      description,
+      content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' } } } } },
+    },
+  });
+
+  return {
+    openapi: '3.1.0',
+    info: {
+      title: 'Archway CRM API',
+      version: '0.8.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, MCP 25-tool surface, signed webhooks, CPQ, and Action Ledger governance.',
+      license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
+    },
+    servers: [
+      { url: serverUrl, description: 'Archway CRM API' },
+      { url: 'http://127.0.0.1:4100', description: 'Local standalone development' },
+    ],
+    components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'Console OIDC JWT, Standalone Token, or Scoped Agent Key (acrm_ag.<org>.<hex>)',
+        },
+      },
+    },
+    paths: {
+      '/healthz': {
+        get: { tags: ['System'], summary: 'Health & AI gateway readiness probe', responses: okResponse('Healthy') },
+      },
+      '/v1/openapi.json': {
+        get: { tags: ['System'], summary: 'Machine-readable OpenAPI 3.1 specification', responses: okResponse('OpenAPI 3.1 JSON') },
+      },
+      '/v1/today': {
+        get: { tags: ['Workspace'], security: bearerSecurity, summary: 'Calm Today action briefing', responses: okResponse('Today briefing') },
+      },
+      '/v1/metadata': {
+        get: { tags: ['Metadata'], security: bearerSecurity, summary: 'List active objects, fields, pipelines, and relations', responses: okResponse('Metadata registry') },
+      },
+      '/v1/pipelines/{slug}/board': {
+        get: {
+          tags: ['Pipeline'],
+          security: bearerSecurity,
+          summary: 'Fetch pipeline board with Stage-Gate Blueprints and integer-cents totals',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Pipeline board'),
+        },
+      },
+      '/v1/objects/{slug}/records': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Create a standard or custom object record',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Record payload', { type: 'object' }),
+          responses: okResponse('Created record'),
+        },
+      },
+      '/v1/objects/{slug}/query': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Query records with validated crm-kernel Filter AST and keyset pagination',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Filter AST query', { type: 'object' }),
+          responses: okResponse('Query results'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}/360': {
+        get: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Fetch 360 record context (links, quotes, activities, tasks, history, memories, documents)',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResponse('Record 360 context'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}/compose-email': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Send a 1:1 email directly from Record 360 with consent enforcement and timeline logging',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: jsonBody('Email payload', { type: 'object', required: ['to_email', 'subject', 'text'] }),
+          responses: okResponse('Email sent and logged'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}/documents': {
+        get: {
+          tags: ['Documents'],
+          security: bearerSecurity,
+          summary: 'List deal/account documents (W-9, MSA, SOC 2, Order Forms)',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResponse('Document list'),
+        },
+        post: {
+          tags: ['Documents'],
+          security: bearerSecurity,
+          summary: 'Attach a document reference to a record (optionally shared in Buyer Quote Room)',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: jsonBody('Document metadata', { type: 'object', required: ['title', 'storage_ref'] }),
+          responses: okResponse('Attached document'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}/enrich': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Run waterfall domain + AI firmographic enrichment and persist institutional memory',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: jsonBody('Enrichment input', { type: 'object' }),
+          responses: okResponse('Enrichment result'),
+        },
+      },
+      '/v1/search/hybrid': {
+        post: {
+          tags: ['Search'],
+          security: bearerSecurity,
+          summary: 'Tenant-isolated Hybrid Full-Text + Trigram + Memory RRF Search',
+          requestBody: jsonBody('Search query', { type: 'object', required: ['query'] }),
+          responses: okResponse('Ranked RRF hits'),
+        },
+      },
+      '/v1/webhooks': {
+        get: { tags: ['Webhooks'], security: bearerSecurity, summary: 'List outbound signed webhook subscriptions', responses: okResponse('Webhook subscriptions') },
+        post: {
+          tags: ['Webhooks'],
+          security: bearerSecurity,
+          summary: 'Create outbound HMAC-signed webhook subscription (returns signing_secret once)',
+          requestBody: jsonBody('Webhook subscription', { type: 'object', required: ['name', 'target_url'] }),
+          responses: okResponse('Created subscription'),
+        },
+      },
+      '/v1/webhooks/{id}': {
+        patch: {
+          tags: ['Webhooks'],
+          security: bearerSecurity,
+          summary: 'Pause, resume, or update a webhook subscription',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Updated subscription'),
+        },
+        delete: {
+          tags: ['Webhooks'],
+          security: bearerSecurity,
+          summary: 'Delete a webhook subscription',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Deleted subscription'),
+        },
+      },
+      '/v1/webhooks/deliveries': {
+        get: { tags: ['Webhooks'], security: bearerSecurity, summary: 'List outbound webhook delivery logs & DLQ', responses: okResponse('Webhook deliveries') },
+      },
+      '/v1/webhooks/deliveries/{id}/replay': {
+        post: {
+          tags: ['Webhooks'],
+          security: bearerSecurity,
+          summary: 'Replay a failed or dead-lettered webhook delivery',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Replayed delivery'),
+        },
+      },
+      '/v1/agents/principals': {
+        get: { tags: ['Agent Governance'], security: bearerSecurity, summary: 'List scoped AI agent principals and Autonomy Ladder readiness', responses: okResponse('Agent principals') },
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Mint a scoped agent principal & API key (acrm_ag.<org>.<hex>)',
+          requestBody: jsonBody('Agent principal spec', { type: 'object', required: ['slug', 'display_name'] }),
+          responses: okResponse('Created agent principal'),
+        },
+      },
+      '/v1/agents/principals/{id}': {
+        patch: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Update agent autonomy rung, tool allowlist, hourly budget, or pause/kill status',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Updated principal'),
+        },
+      },
+      '/v1/agents/kill-switch': {
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'One-click org-wide emergency kill switch revoking all active agent principals immediately',
+          responses: okResponse('Kill switch result'),
+        },
+      },
+      '/v1/agents/simulate': {
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Zero-write Agent Simulation Sandbox (stage gates, forecast delta, merge blast radius, Action Ledger dry-run)',
+          responses: okResponse('Simulation result'),
+        },
+      },
+      '/v1/agents/eval': {
+        post: {
+          tags: ['Agent Governance'],
+          security: bearerSecurity,
+          summary: 'Run deterministic vs live AI Gateway shadow-evaluation suite on B2B reply classification & opt-out safety',
+          responses: okResponse('Shadow-eval scorecard'),
+        },
+      },
+      '/v1/forecast': {
+        get: {
+          tags: ['Revenue & CPQ'],
+          security: bearerSecurity,
+          summary: 'Quarterly revenue forecast rollup (Commit / Best Case / Pipeline / Closed Won, rep quotas, multi-currency FX)',
+          parameters: [
+            { name: 'quarter', in: 'query', schema: { type: 'string', example: '2026-Q4' } },
+            { name: 'currency', in: 'query', schema: { type: 'string', default: 'USD' } },
+          ],
+          responses: okResponse('Forecast rollup'),
+        },
+      },
+      '/v1/forecast/quotas': {
+        put: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Upsert rep/team quarterly quota and manager commit override', responses: okResponse('Saved quota') },
+      },
+      '/v1/analytics/attribution': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Multi-touch campaign & channel revenue attribution report', responses: okResponse('Attribution breakdown') },
+      },
+      '/v1/products': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ product catalog items with volume tiers', responses: okResponse('Products') },
+        post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ product SKU', responses: okResponse('Created product') },
+      },
+      '/v1/price-books': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ price books', responses: okResponse('Price books') },
+        post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ price book', responses: okResponse('Created price book') },
+      },
+      '/v1/quotes/price-preview': {
+        post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Compute integer-cents CPQ quote pricing with price book, volume tiers, and FX conversion', responses: okResponse('Priced quote preview') },
+      },
+      '/v1/fx-rates': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List org FX conversion rates (integer micros)', responses: okResponse('FX rates') },
+        put: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Upsert FX conversion rate', responses: okResponse('Saved FX rate') },
+      },
+      '/v1/memory': {
+        get: { tags: ['Institutional Memory'], security: bearerSecurity, summary: 'List institutional deal/account memories (objections, concessions, competitors, commitments)', responses: okResponse('Memories') },
+        post: { tags: ['Institutional Memory'], security: bearerSecurity, summary: 'Record an institutional account/deal memory', responses: okResponse('Created memory') },
+      },
+      '/v1/calendars': {
+        get: { tags: ['Scheduling'], security: bearerSecurity, summary: 'List two-way calendar connections and working-hours availability rules', responses: okResponse('Calendar connections') },
+        put: { tags: ['Scheduling'], security: bearerSecurity, summary: 'Upsert calendar connection & working-hours rule', responses: okResponse('Saved calendar connection') },
+      },
+      '/v1/public/bookings/{token}/slots': {
+        get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots for a signed booking link', responses: okResponse('Available slots') },
+      },
+      '/v1/public/quotes/{token}/checkout': {
+        post: { tags: ['Public Portals'], summary: 'Collect payment / ACH / PO settlement after buyer quote e-signature', responses: okResponse('Checkout recorded') },
+      },
+      '/v1/mcp': {
+        post: {
+          tags: ['MCP'],
+          security: bearerSecurity,
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (25 tools, 5 live resources, 4 workflow prompts)',
+          responses: okResponse('JSON-RPC 2.0 response'),
+        },
+      },
+    },
+  };
+}

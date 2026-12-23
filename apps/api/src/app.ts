@@ -7,12 +7,14 @@ import {
   classifyReplyRequestSchema,
   compositeRequestSchema,
   createActivityRequestSchema,
+  createAgentPrincipalSchema,
   createBulkJobRequestSchema,
   createLinkRequestSchema,
   createMailboxRequestSchema,
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
+  createWebhookSubscriptionSchema,
   csvBulkRequestSchema,
   decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
@@ -35,8 +37,10 @@ import {
   simulateActionRequestSchema,
   syncMailboxRequestSchema,
   transcriptIngestRequestSchema,
+  updateAgentPrincipalSchema,
   updateQuotasRequestSchema,
   updateTaskRequestSchema,
+  updateWebhookSubscriptionSchema,
 } from '@archwayai/crm-contracts';
 import {
   mintSignedPortalToken,
@@ -47,6 +51,7 @@ import {
 } from '@archwayai/crm-contracts/server';
 import {
   CrmDomainError,
+  CrmEnterpriseRepository,
   CrmPhase2Repository,
   CrmPhase4Repository,
   CrmWave6Repository,
@@ -99,6 +104,7 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import { buildCrmOpenApiSpec } from './openapi.js';
 
 export interface CrmApiConfig {
   repo: CrmRepository;
@@ -107,6 +113,10 @@ export interface CrmApiConfig {
   replyToDomain: string;
   replySigningSecret: string;
   portalSigningSecret?: string;
+  webhookMasterSecret?: string;
+  webhookFetch?: typeof fetch;
+  allowPrivateWebhookUrls?: boolean;
+  publicBaseUrl?: string;
   turnstileSecretKey?: string;
   verifyTurnstile?: (token: string) => Promise<boolean>;
   mailboxAdapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
@@ -130,11 +140,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const wave6 = new CrmWave6Repository(cfg.repo.pool);
+  const enterprise = new CrmEnterpriseRepository(cfg.repo.pool);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
+  const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const MAX_RATE_BUCKET_ORGS = 10_000;
   const RATE_WINDOW_MS = 60_000;
+  const AGENT_HOUR_MS = 3_600_000;
   const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
+  const agentMutationBuckets = new Map<string, { windowStart: number; count: number }>();
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
+  if (events instanceof ConnectionsEventEmitter) {
+    events.addOnEmitHook(async (ev) => {
+      await enterprise.dispatchWebhookEvent(ev.org_id, ev, webhookMasterSecret, {
+        fetchImpl: cfg.webhookFetch,
+        allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+      });
+    });
+  }
   const workerDeps: CrmWorkerDeps = {
     pool: cfg.repo.pool,
     repo: cfg.repo,
@@ -165,6 +187,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       simulateCrmAction(cfg.repo.pool, ctx, input, { ledgerDryRun }),
     classifyReplyIntent: (ctx: ActorContext, input: Parameters<typeof processInboundReplyIntent>[2]) =>
       processInboundReplyIntent(workerDeps, ctx, input),
+    listAgentPrincipals: (ctx: ActorContext) => enterprise.listAgentPrincipals(ctx),
+    getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
   };
@@ -205,6 +229,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }),
   );
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
+  app.get('/v1/openapi.json', (c) => {
+    const reqUrl = new URL(c.req.url);
+    return c.json(buildCrmOpenApiSpec(cfg.publicBaseUrl ?? `${reqUrl.protocol}//${reqUrl.host}`));
+  });
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
   app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));
 
@@ -212,6 +240,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // Public signed-token routes (/v1/public/* and /v1/mail/inbound/bcc) verify HMAC signatures before any DB access.
   app.use('/v1/*', async (c, next) => {
     if (
+      c.req.path === '/v1/openapi.json' ||
       c.req.path === '/v1/extensions/manifest' ||
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
@@ -227,7 +256,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     let actor: ActorContext | null = null;
-    if (cfg.auth.verifyToken) {
+    if (token.startsWith('acrm_ag.')) {
+      const agentAuth = await enterprise.authenticateAgentToken(token);
+      if (!agentAuth.ok) {
+        const status = agentAuth.code === 'AGENT_KILLED' || agentAuth.code === 'AGENT_PAUSED' ? 403 : 401;
+        return c.json({ ok: false, error: { code: agentAuth.code, message: agentAuth.message } }, status);
+      }
+      actor = agentAuth.actor;
+    } else if (cfg.auth.verifyToken) {
       actor = await cfg.auth.verifyToken(token, c.req.raw.headers);
     } else if (cfg.auth.consoleAuth) {
       const verified = await verifyConsoleJwt(token, cfg.auth.consoleAuth);
@@ -262,6 +298,34 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     if (!actor) {
       return c.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer token' } }, 401);
+    }
+
+    // Per-agent hourly mutation budget guard (excludes pure GET/HEAD reads)
+    if (actor.agentPrincipal && c.req.method !== 'GET' && c.req.method !== 'HEAD') {
+      const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
+      const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
+      let ab = agentMutationBuckets.get(bucketKey);
+      if (!ab || ab.windowStart !== hourStart) {
+        if (agentMutationBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+          const oldest = agentMutationBuckets.keys().next().value;
+          if (oldest !== undefined) agentMutationBuckets.delete(oldest);
+        }
+        ab = { windowStart: hourStart, count: 0 };
+        agentMutationBuckets.set(bucketKey, ab);
+      }
+      if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'AGENT_BUDGET_EXCEEDED',
+              message: `Agent '${actor.agentPrincipal.slug}' exceeded ${actor.agentPrincipal.maxMutationsPerHour} mutations/hour`,
+            },
+          },
+          429,
+        );
+      }
+      ab.count += 1;
     }
 
     // Per-org O(1) bounded two-window sliding rate limit (60s window backed by cached crm_org_quotas.api_rpm_limit)
@@ -1861,6 +1925,111 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ledgerActionId,
       ledgerReceiptId,
     });
+  });
+
+  // =========================================================================
+  // WAVE 7 UNIT 1: OUTBOUND SIGNED WEBHOOKS & AGENT PRINCIPALS / KILL SWITCH
+  // =========================================================================
+
+  app.get('/v1/webhooks', async (c) => {
+    const actor = c.get('actor');
+    const subscriptions = await enterprise.listWebhookSubscriptions(actor);
+    return c.json({ ok: true, subscriptions });
+  });
+
+  app.post('/v1/webhooks', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can manage outbound webhook subscriptions');
+    }
+    const parsed = createWebhookSubscriptionSchema.parse(await c.req.json());
+    const out = await enterprise.createWebhookSubscription(actor, parsed, webhookMasterSecret, {
+      allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.patch('/v1/webhooks/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can update outbound webhook subscriptions');
+    }
+    const parsed = updateWebhookSubscriptionSchema.parse(await c.req.json());
+    const subscription = await enterprise.updateWebhookSubscription(actor, c.req.param('id'), parsed);
+    return c.json({ ok: true, subscription });
+  });
+
+  app.delete('/v1/webhooks/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can delete outbound webhook subscriptions');
+    }
+    const out = await enterprise.deleteWebhookSubscription(actor, c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/webhooks/deliveries', async (c) => {
+    const actor = c.get('actor');
+    const deliveries = await enterprise.listWebhookDeliveries(actor, {
+      subscriptionId: c.req.query('subscription_id') ?? undefined,
+      status: c.req.query('status') ?? undefined,
+      limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
+    });
+    return c.json({ ok: true, deliveries });
+  });
+
+  app.post('/v1/webhooks/deliveries/:id/replay', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can replay webhook deliveries');
+    }
+    const delivery = await enterprise.replayWebhookDelivery(actor, c.req.param('id'), webhookMasterSecret, {
+      fetchImpl: cfg.webhookFetch,
+      allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+    });
+    return c.json({ ok: true, delivery });
+  });
+
+  app.get('/v1/agents/principals', async (c) => {
+    const actor = c.get('actor');
+    const principals = await enterprise.listAgentPrincipals(actor);
+    return c.json({ ok: true, principals });
+  });
+
+  app.post('/v1/agents/principals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can mint agent principals');
+    }
+    const parsed = createAgentPrincipalSchema.parse(await c.req.json());
+    const out = await enterprise.createAgentPrincipal(actor, parsed);
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.patch('/v1/agents/principals/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can update agent principals');
+    }
+    const parsed = updateAgentPrincipalSchema.parse(await c.req.json());
+    const principal = await enterprise.updateAgentPrincipal(actor, c.req.param('id'), parsed);
+    return c.json({ ok: true, principal });
+  });
+
+  app.post('/v1/agents/kill-switch', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can activate the org agent kill switch');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    const result = await enterprise.killAllAgents(actor, body.reason);
+    await events.emit(actor.orgId, 'crm_agent_kill_switch_activated', {
+      killed_count: result.killed_count,
+      killed_slugs: result.killed_slugs,
+      reason: result.reason,
+      occurred_at: new Date().toISOString(),
+    });
+    return c.json({ ok: true, ...result });
   });
 
   // =========================================================================

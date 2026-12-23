@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { CrmDomainError } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
-import { CRM_MCP_TOOLS, handleCrmMcpRequest } from '../dist/index.js';
+import { CRM_MCP_PROMPTS, CRM_MCP_RESOURCES, CRM_MCP_TOOLS, handleCrmMcpRequest } from '../dist/index.js';
 
 describe('@archwayai/crm-mcp', () => {
   const baseCtx = {
@@ -13,9 +13,11 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 21 risk-tiered tools with accurate Action Ledger annotations', async () => {
+  it('advertises all 25 risk-tiered tools, 5 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
-      repo: {},
+      repo: {
+        getTodayBriefing: async () => ({ openDeals: 3 }),
+      },
       mail: new SandboxMailTransport(),
       mailFrom: 'quotes@archway.example',
       replyToDomain: 'inbound.archway.example',
@@ -23,15 +25,71 @@ describe('@archwayai/crm-mcp', () => {
       hybridSearch: async (_ctx, input) => ({ query: input.query, hits: [{ object_slug: 'deal', record_id: 'd_1' }] }),
       simulateAction: async (_ctx, input) => ({ dry_run: true, zero_writes: true, kind: input.kind, would_pass: true }),
       classifyReplyIntent: async (_ctx, input) => ({ classification: { intent: 'ready_to_sign' }, fromEmail: input.fromEmail }),
+      getForecast: async (_ctx, opts) => ({ quarter: opts?.quarter ?? '2026-Q4', commit_cents: 12000000 }),
+      listMemories: async () => [{ category: 'objection', summary: 'Buyer needs Net-30 terms' }],
+      listAgentPrincipals: async () => [{ slug: 'sdr-bot', status: 'active' }],
+      getOpenApiSpec: () => ({ openapi: '3.1.0', info: { title: 'Archway CRM API' } }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '0.4.0');
+    assert.equal(initRes.result.serverInfo.version, '0.5.0');
+    assert.ok(initRes.result.capabilities.resources);
+    assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 21);
+    assert.equal(listRes.result.tools.length, 25);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
+
+    const resList = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 201, method: 'resources/list' });
+    assert.equal(resList.result.resources.length, CRM_MCP_RESOURCES.length);
+    const resRead = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 202,
+      method: 'resources/read',
+      params: { uri: 'crm://forecast/current' },
+    });
+    assert.ok(resRead.result.contents[0].text.includes('12000000'));
+
+    const promptList = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 203, method: 'prompts/list' });
+    assert.equal(promptList.result.prompts.length, CRM_MCP_PROMPTS.length);
+    const promptGet = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 204,
+      method: 'prompts/get',
+      params: { name: 'prepare_call_brief', arguments: { object: 'deal', id: 'd_1' } },
+    });
+    assert.ok(promptGet.result.messages[0].content.text.includes('crm_list_deal_memories'));
+
+    const shadowCtx = {
+      ...baseCtx,
+      agentPrincipal: {
+        id: 'ag_1',
+        slug: 'shadow-sdr',
+        autonomyRung: 'shadow_mode',
+        allowedTools: ['crm_get_forecast', 'crm_create_task'],
+        maxMutationsPerHour: 10,
+        maxAutoDealCents: 0,
+      },
+    };
+    const scopedList = await handleCrmMcpRequest(runtime, shadowCtx, { jsonrpc: '2.0', id: 205, method: 'tools/list' });
+    assert.equal(scopedList.result.tools.length, 2);
+    const blockedDisallowed = await handleCrmMcpRequest(runtime, shadowCtx, {
+      jsonrpc: '2.0',
+      id: 206,
+      method: 'tools/call',
+      params: { name: 'crm_hybrid_search', arguments: { query: 'test' } },
+    });
+    assert.equal(blockedDisallowed.result.isError, true);
+    assert.ok(blockedDisallowed.result.content[0].text.includes('TOOL_NOT_ALLOWED'));
+    const blockedShadowWrite = await handleCrmMcpRequest(runtime, shadowCtx, {
+      jsonrpc: '2.0',
+      id: 207,
+      method: 'tools/call',
+      params: { name: 'crm_create_task', arguments: { title: 'Follow up' } },
+    });
+    assert.equal(blockedShadowWrite.result.isError, true);
+    assert.ok(blockedShadowWrite.result.content[0].text.includes('SHADOW_MODE_ONLY'));
 
     const gated = listRes.result.tools.filter((t) => t.annotations.requiresActionLedgerWarrant).map((t) => t.name);
     assert.deepEqual(gated, ['crm_issue_quote', 'crm_advance_deal_stage', 'crm_propose_merge']);

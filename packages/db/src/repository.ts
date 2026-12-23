@@ -26,6 +26,15 @@ import {
   type LoadedObjectMeta,
 } from './schema-meta.js';
 
+export interface AgentPrincipalContext {
+  id: string;
+  slug: string;
+  autonomyRung: 'shadow_mode' | 'human_approved' | 'bounded_autonomous';
+  allowedTools: string[];
+  maxMutationsPerHour: number;
+  maxAutoDealCents: number;
+}
+
 export interface ActorContext {
   orgId: string;
   actorId: string;
@@ -34,6 +43,7 @@ export interface ActorContext {
   role: 'admin' | 'rep' | 'read_only';
   teamIds?: string[];
   ledgerReceiptId?: string | null;
+  agentPrincipal?: AgentPrincipalContext;
 }
 
 export class CrmDomainError extends Error {

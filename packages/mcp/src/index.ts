@@ -1,11 +1,13 @@
 import {
   classifyReplyRequestSchema,
   compositeRequestSchema,
+  createAccountMemorySchema,
   createActivityRequestSchema,
   createLinkRequestSchema,
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
+  enrichRecordRequestSchema,
   hybridSearchRequestSchema,
   parseNaturalLanguageFilter,
   simulateActionRequestSchema,
@@ -193,9 +195,37 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['kind'],
     },
   },
+  {
+    name: 'crm_get_forecast',
+    description: 'Fetch quarterly revenue forecast rollup (Commit, Best Case, Pipeline, Closed Won) with multi-currency FX conversion and rep quota attainment.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        quarter: { type: 'string', description: 'Fiscal quarter such as 2026-Q4' },
+        currency: { type: 'string', description: '3-letter base currency code (default USD)' },
+      },
+    },
+  },
+  {
+    name: 'crm_list_deal_memories',
+    description: 'Fetch institutional deal and account memories (objections, concessions, competitors, commitments, stakeholder preferences, enrichments).',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        category: {
+          type: 'string',
+          enum: ['objection', 'concession', 'competitor', 'commitment', 'stakeholder_preference', 'enrichment'],
+        },
+      },
+    },
+  },
 
   // =========================================================================
-  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (7)
+  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (9)
   // =========================================================================
   {
     name: 'crm_composite',
@@ -313,6 +343,42 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['from_email', 'body_text'],
     },
   },
+  {
+    name: 'crm_add_deal_memory',
+    description: 'Persist an institutional account or deal memory (objection, concession, competitor, commitment, stakeholder preference, or enrichment) for future briefs and search.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        category: {
+          type: 'string',
+          enum: ['objection', 'concession', 'competitor', 'commitment', 'stakeholder_preference', 'enrichment'],
+        },
+        summary: { type: 'string' },
+        details: { type: 'object' },
+        confidence_bps: { type: 'integer', minimum: 0, maximum: 10000 },
+      },
+      required: ['object_slug', 'record_id', 'category', 'summary'],
+    },
+  },
+  {
+    name: 'crm_enrich_record',
+    description: 'Run waterfall domain + AI firmographic enrichment on a Company or Person, updating missing fields and logging an enrichment memory.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        domain: { type: 'string' },
+        email: { type: 'string' },
+        apply_fields: { type: 'boolean' },
+      },
+      required: ['object_slug', 'record_id'],
+    },
+  },
 
   // =========================================================================
   // HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS (3)
@@ -379,6 +445,81 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   },
 ];
 
+export interface McpResourceDefinition {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export const CRM_MCP_RESOURCES: McpResourceDefinition[] = [
+  {
+    uri: 'crm://today',
+    name: 'Today Action Briefing',
+    description: 'Live calm Today briefing with open pipeline totals, pending quote decisions, rotting deals, and open tasks.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'crm://pipeline/default',
+    name: 'Default Pipeline Board',
+    description: 'Active B2B pipeline board with Stage-Gate Blueprints, rotting SLAs, and integer-cents raw/weighted totals.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'crm://forecast/current',
+    name: 'Current Quarter Forecast',
+    description: 'Quarterly Commit / Best Case / Pipeline / Closed Won forecast rollup with rep quota attainment.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'crm://agents/status',
+    name: 'Agent Principals & Autonomy Status',
+    description: 'Active scoped agent principals, autonomy ladder rungs, acceptance rates, and kill-switch state.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'crm://openapi',
+    name: 'Archway CRM OpenAPI 3.1 Spec',
+    description: 'Machine-readable OpenAPI 3.1.0 specification for all Archway CRM REST and MCP routes.',
+    mimeType: 'application/json',
+  },
+];
+
+export interface McpPromptDefinition {
+  name: string;
+  description: string;
+  arguments?: Array<{ name: string; description: string; required?: boolean }>;
+}
+
+export const CRM_MCP_PROMPTS: McpPromptDefinition[] = [
+  {
+    name: 'triage_rotting_deals',
+    description: 'Audit rotting deals across the active pipeline, inspect Stage-Gate Blueprint gaps, and propose safe next actions.',
+    arguments: [{ name: 'pipeline_slug', description: 'Optional pipeline slug (defaults to org default)', required: false }],
+  },
+  {
+    name: 'prepare_call_brief',
+    description: 'Assemble a pre-meeting executive brief combining CRM 360, institutional deal memories, and Estate signals.',
+    arguments: [
+      { name: 'object', description: 'Object slug (deal, company, or person)', required: true },
+      { name: 'id', description: 'Record UUID', required: true },
+    ],
+  },
+  {
+    name: 'draft_quote_revision',
+    description: 'Simulate forecast impact and draft a governed B2B quote revision grounded in institutional concession memories.',
+    arguments: [
+      { name: 'deal_id', description: 'Target deal UUID', required: true },
+      { name: 'discount_note', description: 'Buyer objection or discount context', required: false },
+    ],
+  },
+  {
+    name: 'quarterly_forecast_review',
+    description: 'Review quarterly Commit vs Quota attainment, flag Stage-Gate risks, and highlight multi-touch attribution winners.',
+    arguments: [{ name: 'quarter', description: 'Fiscal quarter such as 2026-Q4', required: false }],
+  },
+];
+
 export interface CrmMcpRuntime {
   repo: CrmRepository;
   phase2?: CrmPhase2Repository;
@@ -398,6 +539,30 @@ export interface CrmMcpRuntime {
     ctx: ActorContext,
     input: { fromEmail: string; subject: string; bodyText: string; dealId?: string; personId?: string },
   ) => Promise<unknown>;
+  getForecast?: (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) => Promise<unknown>;
+  listMemories?: (
+    ctx: ActorContext,
+    opts?: { objectSlug?: string; recordId?: string; category?: string },
+  ) => Promise<unknown>;
+  addMemory?: (
+    ctx: ActorContext,
+    input: {
+      object_slug: string;
+      record_id: string;
+      category: 'objection' | 'concession' | 'competitor' | 'commitment' | 'stakeholder_preference' | 'enrichment';
+      summary: string;
+      details: Record<string, unknown>;
+      confidence_bps: number;
+    },
+  ) => Promise<unknown>;
+  enrichRecord?: (
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    input: { domain?: string; email?: string; apply_fields: boolean },
+  ) => Promise<unknown>;
+  listAgentPrincipals?: (ctx: ActorContext) => Promise<unknown>;
+  getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -406,6 +571,33 @@ export interface JsonRpcRequest {
   id: string | number | null;
   method: string;
   params?: Record<string, unknown>;
+}
+
+function assertAgentToolPolicy(ctx: ActorContext, toolName: string): void {
+  const principal = ctx.agentPrincipal;
+  if (!principal) return;
+
+  const allowed = principal.allowedTools;
+  const isAllowed =
+    allowed.includes('*') ||
+    allowed.includes(toolName) ||
+    allowed.some((pat) => pat.endsWith('*') && toolName.startsWith(pat.slice(0, -1)));
+  if (!isAllowed) {
+    throw new CrmDomainError(
+      403,
+      'TOOL_NOT_ALLOWED',
+      `Agent principal '${principal.slug}' is not permitted to invoke tool '${toolName}'`,
+    );
+  }
+
+  const toolDef = CRM_MCP_TOOLS.find((t) => t.name === toolName);
+  if (principal.autonomyRung === 'shadow_mode' && toolDef && !toolDef.annotations.readOnlyHint) {
+    throw new CrmDomainError(
+      403,
+      'SHADOW_MODE_ONLY',
+      `Agent principal '${principal.slug}' is in shadow_mode and cannot execute mutating tool '${toolName}'. Invoke crm_simulate_action instead or graduate autonomy_rung.`,
+    );
+  }
 }
 
 export async function handleCrmMcpRequest(
@@ -421,17 +613,119 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '0.4.0' },
-        capabilities: { tools: {} },
+        serverInfo: { name: 'archway-crm', version: '0.5.0' },
+        capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
   }
 
   if (rpc.method === 'tools/list') {
+    const allowed = ctx.agentPrincipal?.allowedTools;
+    const tools = allowed && !allowed.includes('*')
+      ? CRM_MCP_TOOLS.filter((t) =>
+          allowed.includes(t.name) ||
+          allowed.some((pat) => pat.endsWith('*') && t.name.startsWith(pat.slice(0, -1))),
+        )
+      : CRM_MCP_TOOLS;
     return {
       jsonrpc: '2.0',
       id,
-      result: { tools: CRM_MCP_TOOLS },
+      result: { tools },
+    };
+  }
+
+  if (rpc.method === 'resources/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: { resources: CRM_MCP_RESOURCES },
+    };
+  }
+
+  if (rpc.method === 'resources/read') {
+    const uri = String(rpc.params?.uri ?? '');
+    try {
+      let data: unknown;
+      if (uri === 'crm://today') {
+        data = await runtime.repo.getTodayBriefing(ctx);
+      } else if (uri === 'crm://pipeline/default') {
+        data = await runtime.repo.getPipelineBoard(ctx);
+      } else if (uri === 'crm://forecast/current') {
+        data = runtime.getForecast
+          ? await runtime.getForecast(ctx)
+          : { note: 'Forecast repository not attached' };
+      } else if (uri === 'crm://agents/status') {
+        data = runtime.listAgentPrincipals
+          ? await runtime.listAgentPrincipals(ctx)
+          : { principals: [] };
+      } else if (uri === 'crm://openapi') {
+        data = runtime.getOpenApiSpec ? runtime.getOpenApiSpec() : { openapi: '3.1.0', info: { title: 'Archway CRM API' } };
+      } else {
+        return {
+          jsonrpc: '2.0',
+          id,
+          error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+        };
+      }
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          contents: [
+            {
+              uri,
+              mimeType: 'application/json',
+              text: JSON.stringify(data),
+            },
+          ],
+        },
+      };
+    } catch (err) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  }
+
+  if (rpc.method === 'prompts/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: { prompts: CRM_MCP_PROMPTS },
+    };
+  }
+
+  if (rpc.method === 'prompts/get') {
+    const promptName = String(rpc.params?.name ?? '');
+    const pArgs = (rpc.params?.arguments ?? {}) as Record<string, unknown>;
+    const promptDef = CRM_MCP_PROMPTS.find((p) => p.name === promptName);
+    if (!promptDef) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unknown prompt: ${promptName}` },
+      };
+    }
+    let text = '';
+    if (promptName === 'triage_rotting_deals') {
+      const slug = pArgs.pipeline_slug ? String(pArgs.pipeline_slug) : 'default';
+      text = `1. Call crm_get_pipeline_board (pipeline_slug=${slug}) and crm_get_today_briefing.\n2. Identify deals exceeding their stage rotting SLA.\n3. For each rotting deal, inspect crm_list_deal_memories and simulate next stage readiness via crm_simulate_action before proposing tasks or follow-up emails.`;
+    } else if (promptName === 'prepare_call_brief') {
+      text = `1. Call crm_get_meeting_brief and crm_list_deal_memories for ${String(pArgs.object ?? 'deal')} ${String(pArgs.id ?? '<id>')}.\n2. Summarize open buyer objections, recent concessions, buying committee champions/blockers, and top 3 call talking points.`;
+    } else if (promptName === 'draft_quote_revision') {
+      text = `1. Call crm_get_360_context and crm_list_deal_memories for deal ${String(pArgs.deal_id ?? '<deal_id>')}.\n2. Context note: ${String(pArgs.discount_note ?? 'Review prior quote terms')}.\n3. Draft a revised quote with crm_create_quote (surfaces as a governed Decision Card on /today) and never send externally without an Action Ledger warrant.`;
+    } else if (promptName === 'quarterly_forecast_review') {
+      text = `1. Call crm_get_forecast (quarter=${String(pArgs.quarter ?? 'current')}) and crm_get_pipeline_board.\n2. Compare Commit + Closed Won against rep quotas, flag Commit deals missing Stage-Gate requirements via crm_simulate_action, and summarize gap-to-quota actions.`;
+    }
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        description: promptDef.description,
+        messages: [{ role: 'user', content: { type: 'text', text } }],
+      },
     };
   }
 
@@ -446,6 +740,7 @@ export async function handleCrmMcpRequest(
     };
 
     try {
+      assertAgentToolPolicy(agentCtx, name);
       const value = await dispatchTool(runtime, agentCtx, name, args);
       return {
         jsonrpc: '2.0',
@@ -589,9 +884,58 @@ async function dispatchTool(
     return runtime.simulateAction(ctx, parsed);
   }
 
+  if (name === 'crm_get_forecast') {
+    if (!runtime.getForecast) {
+      throw new CrmDomainError(503, 'FORECAST_UNAVAILABLE', 'Forecast repository not attached to MCP runtime');
+    }
+    return runtime.getForecast(ctx, {
+      quarter: args.quarter ? String(args.quarter) : undefined,
+      currency: args.currency ? String(args.currency) : undefined,
+    });
+  }
+
+  if (name === 'crm_list_deal_memories') {
+    if (!runtime.listMemories) {
+      throw new CrmDomainError(503, 'MEMORY_UNAVAILABLE', 'Institutional memory repository not attached to MCP runtime');
+    }
+    return runtime.listMemories(ctx, {
+      objectSlug: args.object_slug ? String(args.object_slug) : undefined,
+      recordId: args.record_id ? String(args.record_id) : undefined,
+      category: args.category ? String(args.category) : undefined,
+    });
+  }
+
   // === LOW/STANDARD-RISK AUDITED WRITES ===
   if (ctx.role === 'read_only') {
     throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot invoke mutating tool '${name}'`);
+  }
+
+  if (name === 'crm_add_deal_memory') {
+    if (!runtime.addMemory) {
+      throw new CrmDomainError(503, 'MEMORY_UNAVAILABLE', 'Institutional memory repository not attached to MCP runtime');
+    }
+    const parsed = createAccountMemorySchema.parse(args);
+    const memory = await runtime.addMemory(ctx, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_memory_recorded', {
+      object_slug: parsed.object_slug,
+      record_id: parsed.record_id,
+      category: parsed.category,
+    });
+    return { memory };
+  }
+
+  if (name === 'crm_enrich_record') {
+    if (!runtime.enrichRecord) {
+      throw new CrmDomainError(503, 'ENRICHMENT_UNAVAILABLE', 'Enrichment worker not attached to MCP runtime');
+    }
+    const objectSlug = String(args.object_slug ?? 'company');
+    const recordId = String(args.record_id ?? '');
+    const parsed = enrichRecordRequestSchema.parse({
+      domain: args.domain,
+      email: args.email,
+      apply_fields: args.apply_fields,
+    });
+    return runtime.enrichRecord(ctx, objectSlug, recordId, parsed);
   }
 
   if (name === 'crm_classify_reply_intent') {

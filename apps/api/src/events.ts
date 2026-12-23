@@ -26,6 +26,7 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
   private static readonly MAX_EMITTED_HISTORY = 500;
   private readonly fetchImpl: typeof fetch;
   private readonly subscribers = new Map<string, Set<CrmEventListener>>();
+  private onEmitHooks: Array<(event: CrmDomainEvent) => Promise<void> | void> = [];
   readonly emitted: Array<{ event: CrmDomainEvent; signature: string | null }> = [];
 
   constructor(
@@ -33,9 +34,17 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
       url?: string;
       webhookSecret?: string;
       fetch?: typeof fetch;
+      onEmit?: (event: CrmDomainEvent) => Promise<void> | void;
     } = {},
   ) {
     this.fetchImpl = opts.fetch ?? fetch;
+    if (opts.onEmit) {
+      this.onEmitHooks.push(opts.onEmit);
+    }
+  }
+
+  addOnEmitHook(hook: (event: CrmDomainEvent) => Promise<void> | void): void {
+    this.onEmitHooks.push(hook);
   }
 
   /**
@@ -111,6 +120,13 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
         },
         body: raw,
       });
+    }
+
+    // Fan out asynchronously to attached webhook/playbook hooks without blocking API writes
+    for (const hook of this.onEmitHooks) {
+      Promise.resolve()
+        .then(() => hook(event))
+        .catch(() => {});
     }
     return event;
   }
