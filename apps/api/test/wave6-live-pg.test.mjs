@@ -78,7 +78,7 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
     app = created.app;
 
     const pack = JSON.parse(
-      readFileSync(new URL('../../../packages/config/packs/b2b-wholesale-commerce.json', import.meta.url), 'utf8'),
+      readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'),
     );
     for (const orgId of [ORG_A, ORG_B]) {
       const res = await app.fetch(
@@ -135,8 +135,8 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
           headers: authHeaders(ORG_A),
           body: JSON.stringify({
             title: 'Alpine Regional Pallet Rollout',
-            pipeline_slug: 'wholesale_b2b',
-            stage_slug: 'qualification',
+            pipeline_slug: 'wholesale',
+            stage_slug: 'inbound_application',
             amount_cents: 6500000,
             currency: 'USD',
             company_id: compA.record.id,
@@ -153,8 +153,8 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
         headers: authHeaders(ORG_B),
         body: JSON.stringify({
           title: 'Secret Beta Cold-Chain Acquisition',
-          pipeline_slug: 'wholesale_b2b',
-          stage_slug: 'qualification',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
           amount_cents: 99900000,
           currency: 'USD',
         }),
@@ -215,7 +215,7 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
     assert.equal(decideJson.status, 'executed');
     assert.equal(decideJson.ledgerReceiptId, 'rcpt_w6_1');
 
-    // 3. Zero-Write Agent Simulation Sandbox (stage_move with missing close_date + Action Ledger dry-run)
+    // 3. Zero-Write Agent Simulation Sandbox (stage_move to approval-gated closed_won + Action Ledger dry-run)
     const simRes = await app.fetch(
       new Request('http://local/v1/agents/simulate', {
         method: 'POST',
@@ -223,7 +223,7 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
         body: JSON.stringify({
           kind: 'stage_move',
           deal_id: dealA.record.id,
-          target_stage: 'negotiation',
+          target_stage: 'closed_won',
         }),
       }),
     );
@@ -232,6 +232,7 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
     assert.equal(simJson.simulation.dry_run, true);
     assert.equal(simJson.simulation.zero_writes, true);
     assert.equal(simJson.simulation.requires_approval, true);
+    assert.ok(simJson.simulation.violations.some((v) => v.field === 'close_date'));
     assert.equal(simJson.simulation.ledger_verdict.source, 'action_ledger');
     assert.match(simJson.simulation.simulation_digest, /^sha256:/);
 
@@ -243,7 +244,7 @@ describe('Wave 6 Live Postgres 18 FORCE RLS E2E: Hybrid Search, Reply-Intent Age
         }),
       )
       .then((r) => r.json());
-    assert.equal(afterSimDeal.record.stage_slug, 'qualification');
+    assert.equal(afterSimDeal.record.stage_slug, 'inbound_application');
 
     // 4. Zero-lag opt-out compliance enforcement flips consent_state='withdrawn' immediately
     const optOutRes = await app.fetch(
