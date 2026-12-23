@@ -41,6 +41,7 @@ interface CustomObjectLink {
 
 function pageMeta(pathname: string): { title: string; currentId: string } {
   if (pathname.startsWith('/pipeline')) return { title: 'Pipeline', currentId: 'pipeline' };
+  if (pathname.startsWith('/inbox')) return { title: 'Inbox', currentId: 'inbox' };
   if (pathname.startsWith('/directory')) return { title: 'Directory', currentId: 'directory' };
   if (pathname.startsWith('/records/')) return { title: 'Record 360', currentId: 'directory' };
   if (pathname.startsWith('/catalog')) return { title: 'Catalog & Settings', currentId: 'catalog' };
@@ -127,6 +128,12 @@ export function CrmAppFrame({
               label: 'Pipeline',
               href: '/pipeline',
               icon: 'trend',
+            },
+            {
+              id: 'inbox',
+              label: 'Inbox',
+              href: '/inbox',
+              icon: 'mail',
             },
             {
               id: 'directory',

@@ -236,3 +236,28 @@ export const logAgentRunSchema = z.object({
   output: z.record(z.unknown()).default({}),
   duration_ms: z.number().int().min(0).optional(),
 }).strict();
+
+export const upsertEmailTemplateSchema = z.object({
+  slug: z.string().regex(slugRe),
+  name: z.string().min(1).max(160),
+  category: z.enum(['follow_up', 'quote_send', 'intro', 'renewal', 'onboarding', 'other']).default('follow_up'),
+  subject_template: z.string().min(1).max(300),
+  body_template: z.string().min(1).max(16000),
+}).strict();
+
+const TEMPLATE_VAR_RE = /\{\{\s*([a-zA-Z0-9_.]{1,64})\s*\}\}/g;
+
+export function extractTemplateVariables(text: string): string[] {
+  const found = new Set<string>();
+  for (const match of text.matchAll(TEMPLATE_VAR_RE)) {
+    if (match[1]) found.add(match[1]);
+  }
+  return Array.from(found);
+}
+
+export function renderTemplateVariables(template: string, variables: Record<string, string | null | undefined>): string {
+  return template.replace(TEMPLATE_VAR_RE, (full, key: string) => {
+    const val = variables[key];
+    return val !== undefined && val !== null && val !== '' ? val : full;
+  });
+}

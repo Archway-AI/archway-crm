@@ -2,10 +2,11 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, CalendarClock, Coins, Package, Plus, RefreshCw } from 'lucide-react';
+import { Blocks, BookOpen, CalendarClock, Coins, Package, Plus, RefreshCw, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
+import { WorkspaceStudioPanel } from './WorkspaceStudioPanel';
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'playbooks';
 
 interface VolumeTier {
   min_qty: number;
@@ -400,6 +401,28 @@ export function CatalogSettingsView() {
           >
             <CalendarClock size={13} />
             Calendar &amp; Availability ({calendars.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'studio'}
+            data-active={tab === 'studio'}
+            className="crm-underline-tab"
+            onClick={() => setTab('studio')}
+          >
+            <Blocks size={13} />
+            Data Model &amp; Stages
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'playbooks'}
+            data-active={tab === 'playbooks'}
+            className="crm-underline-tab"
+            onClick={() => setTab('playbooks')}
+          >
+            <Zap size={13} />
+            Playbooks
           </button>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
@@ -940,6 +963,8 @@ export function CatalogSettingsView() {
           </div>
         </div>
       )}
+      {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
+      {tab === 'playbooks' && <WorkspaceStudioPanel mode="playbooks" />}
     </div>
   );
 }

@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.4.0] - 2026-12-23
+
+### Unified Team Inbox, Email Templates, Sequence Builder, and Visual Data Model & Stage-Gate Studio
+
+- **Postgres 18 migration `0009_email_templates.sql` (49 `FORCE RLS` tables).** Added `crm_email_templates` under `FORCE ROW LEVEL SECURITY` with least-privilege `crm_app` grants and `GET/POST/DELETE /v1/email-templates`, plus `extractTemplateVariables` and `renderTemplateVariables` in `@archwayai/crm-contracts`.
+- **Unified Team Inbox (`GET /v1/inbox/threads` and `/inbox`).** Added `InboxWorkspace.tsx` and `/inbox` wired into the Daily Driver sidebar, `Cmd+K` Command Bar, and Console manifest. Groups inbound and outbound email activities by CRM record with All/Inbound/Outbound filters, chronological thread playback, inline template insertion, and consent-checked Reply-To sending.
+- **Reusable Email Templates and Multi-Step Sequence Builder (`/inbox`).** Added live `{{variable}}` merge-preview template authoring plus an interactive multi-step Sequence Enrollment Builder wired to `GET /v1/cadences`, `POST /v1/cadences/enroll`, and 1-click `POST /v1/cadences/:id/advance`.
+- **Visual Data Model, Pipeline Stage-Gate, and Playbook Studio (`/catalog`).** Added `WorkspaceStudioPanel.tsx` as two new tabs under `/catalog` (`Data Model & Stages` and `Playbooks`). Admins can create Custom Objects, add typed Custom Fields, inspect and add Pipeline Stages with rotting SLAs and Action Ledger warrant gates (compiled straight into `archway.crm.config.v1` via `PUT /v1/config`), and inspect built-in Playbook triggers and run history.
+
 ## [1.3.0] - 2026-12-23
 
 ### Saved Views, inline spreadsheet editing, column picker, CSV export, bulk enrichment, and side-by-side duplicate merge

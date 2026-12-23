@@ -37,6 +37,7 @@
   "deepLinks": {
     "today": "/today",
     "pipeline": "/pipeline",
+    "inbox": "/inbox",
     "deals": "/directory/deal",
     "companies": "/directory/company",
     "people": "/directory/person",

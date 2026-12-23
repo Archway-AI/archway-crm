@@ -58,6 +58,7 @@ DECLARE
     'crm_agent_runs',
     'crm_oauth_sealed_bindings',
     'crm_oauth_states',
+    'crm_email_templates',
     'crm_audit_events',
     'crm_config_revisions'
   ];

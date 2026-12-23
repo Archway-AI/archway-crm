@@ -791,6 +791,208 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'inbox/threads' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      threads: [
+        {
+          thread_key: 'deal:01944444-3000-7000-8000-000000000001',
+          object_slug: 'deal',
+          record_id: '01944444-3000-7000-8000-000000000001',
+          record_title: 'Northstar Q1 Regional Wholesale Rollout',
+          contact_email: 'maya@northstarroasters.com',
+          latest_direction: 'inbound',
+          latest_subject: 'Inbound reply from maya@northstarroasters.com: Re: Quote v2 Net-30 terms',
+          latest_occurred_at: '2026-12-23T16:40:00Z',
+          message_count: 2,
+          messages: [
+            {
+              id: 'im-1',
+              direction: 'outbound',
+              summary: 'Email to maya@northstarroasters.com: Quote v2 Net-30 terms',
+              body_text: 'Hi Maya, attached is Quote v2 with 5% volume tier savings on 20 pallets.',
+              actor_id: 'alice',
+              actor_kind: 'user',
+              occurred_at: '2026-12-23T14:20:00Z',
+            },
+            {
+              id: 'im-2',
+              direction: 'inbound',
+              summary: 'Inbound reply from maya@northstarroasters.com: Re: Quote v2 Net-30 terms',
+              body_text: 'Looks great on our end. Send the Buyer Quote Room link so I can e-sign with PO-2026-884.',
+              actor_id: 'cloudflare-reply-worker',
+              actor_kind: 'sync',
+              occurred_at: '2026-12-23T16:40:00Z',
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  if (joined === 'email-templates' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      templates: [
+        {
+          id: 'tpl-1',
+          slug: 'quote_followup',
+          name: 'Quote Room Follow-Up',
+          category: 'quote_send',
+          subject_template: 'Your Buyer Quote Room for {{deal.title}}',
+          body_template: 'Hi {{first_name}},\n\nYour Quote Room for {{deal.title}} is ready for review and e-signature: {{quote.portal_url}}\n\nBest,\nArchway Team',
+          variables_json: ['deal.title', 'first_name', 'quote.portal_url'],
+        },
+        {
+          id: 'tpl-2',
+          slug: 'sample_checkin',
+          name: 'Post-Sample Check-In',
+          category: 'follow_up',
+          subject_template: 'Checking in on {{company.name}} tasting samples',
+          body_template: 'Hi {{first_name}},\n\nWanted to make sure the wholesale samples arrived cleanly for {{company.name}}. Happy to walk through volume tiers whenever ready.',
+          variables_json: ['company.name', 'first_name'],
+        },
+      ],
+    });
+  }
+
+  if (joined === 'email-templates' && req.method === 'POST') {
+    const subj = String(parsedBody.subject_template ?? '');
+    const body = String(parsedBody.body_template ?? '');
+    const vars = Array.from(new Set(Array.from(`${subj}\n${body}`.matchAll(/\{\{\s*([a-zA-Z0-9_.]{1,64})\s*\}\}/g)).map((m) => m[1]!)));
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        template: {
+          id: `tpl-${Date.now()}`,
+          slug: String(parsedBody.slug ?? 'custom_template'),
+          name: String(parsedBody.name ?? 'Custom Template'),
+          category: String(parsedBody.category ?? 'follow_up'),
+          subject_template: subj,
+          body_template: body,
+          variables_json: vars,
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const deleteTplMatch = joined.match(/^email-templates\/([^/]+)$/);
+  if (deleteTplMatch && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, slug: deleteTplMatch[1], deleted: true });
+  }
+
+  if (joined === 'cadences' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      runs: [
+        {
+          id: 'cad-run-1',
+          cadence_slug: 'post_sample_followup',
+          mailbox_id: '01944444-9000-7000-8000-000000000001',
+          person_id: '01944444-2000-7000-8000-000000000003',
+          deal_id: '01944444-3000-7000-8000-000000000003',
+          status: 'active',
+          current_step_idx: 0,
+          steps_json: [
+            { delay_hours: 0, subject: 'Checking in on your tasting kit', body_text: 'Hi Elena...' },
+            { delay_hours: 72, subject: 'Re: Wholesale tiers', body_text: 'Following up...' },
+          ],
+          stop_reason: null,
+        },
+      ],
+    });
+  }
+
+  if (joined === 'cadences/enroll' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        run: {
+          id: `cad-run-${Date.now()}`,
+          cadence_slug: String(parsedBody.cadence_slug ?? 'sequence'),
+          mailbox_id: String(parsedBody.mailbox_id ?? ''),
+          person_id: String(parsedBody.person_id ?? ''),
+          deal_id: parsedBody.deal_id ?? null,
+          status: 'active',
+          current_step_idx: 0,
+          steps_json: Array.isArray(parsedBody.steps) ? parsedBody.steps : [],
+          stop_reason: null,
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const advanceCadMatch = joined.match(/^cadences\/([^/]+)\/advance$/);
+  if (advanceCadMatch && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, status: 'advanced', runId: advanceCadMatch[1] });
+  }
+
+  if (joined === 'playbooks' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      playbooks: [
+        {
+          slug: 'helpdesk_vip_escalation',
+          name: 'Helpdesk VIP Escalation Guard',
+          description: 'Pauses outbound sales cadences when a high-priority Helpdesk ticket opens and queues an urgent /today intervention task.',
+          event_names: ['crm_helpdesk_escalation'],
+        },
+        {
+          slug: 'deal_won_provision',
+          name: 'Deal Won / Paid Onboarding Handoff',
+          description: 'Creates a fulfillment & onboarding task and logs an institutional commitment memory when a quote is accepted or paid.',
+          event_names: ['crm_deal_won', 'crm_quote_paid'],
+        },
+        {
+          slug: 'rotting_high_value_deal',
+          name: 'High-Value Rotting Deal Alert',
+          description: 'Logs an institutional risk memory whenever a deal >= $25,000 breaches its stage rotting SLA.',
+          event_names: ['crm_deal_rotting'],
+        },
+      ],
+      runs: [
+        {
+          id: 'pbr-1',
+          playbook_slug: 'rotting_high_value_deal',
+          trigger_event_name: 'crm_deal_rotting',
+          status: 'completed',
+          started_at: '2026-12-23T14:15:00Z',
+        },
+      ],
+    });
+  }
+
+  if (joined === 'config' && req.method === 'PUT') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      applied: true,
+      planHash: `sha256:preview_${Date.now().toString(16)}`,
+    });
+  }
+
+  const composeEmailMatch = joined.match(/^objects\/([a-z0-9_]+)\/records\/([^/]+)\/compose-email$/);
+  if (composeEmailMatch && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        provider: 'sandbox',
+        providerMessageId: `msg_prev_${Date.now()}`,
+        replyTo: `reply+org_demo.d.${composeEmailMatch[2]!.slice(0, 8)}.preview123456@inbound.crm.archwayai.com`,
+      },
+      { status: 201 },
+    );
+  }
+
   if (joined === 'portals/tokens' && req.method === 'POST') {
     const kind = String(parsedBody.kind ?? 'quote_room');
     const prefix = kind === 'quote_room' ? '/q/' : kind === 'lead_form' ? '/apply/' : '/book/';
