@@ -2,6 +2,20 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.1.3] - 2026-12-22
+
+### Design & UX Polish (Archway New v3 Paper Specs)
+- **App Shell & Command Bar (`CrmAppFrame.tsx`, `CommandBar.tsx`)**: Added ↑↓ keyboard focus traversal, section headers (`Natural language filter · crm-kernel AST` and `Jump to surface`), keyboard shortcut footer, and refined Revenue Agent drawer prompt starters.
+- **Today (`/today`, `TodayWorkspace.tsx`)**: Dedicated Rotting Deals watch strip (`Nd / Nd SLA` + `Add 24h follow-up`), live Upcoming Bookings section, upgraded zero-decisions `All caught up` card, and fail-closed error banners.
+- **Pipeline (`/pipeline`, `PipelineBoard.tsx`)**: Weighted stage totals (`Wt $…`) and rotting SLA thresholds in column headers, structured `422` Stage-Gate Blueprint & `403` Action Ledger callouts with direct recovery links and card highlights, plus empty stage & empty pipeline onboarding states.
+- **Record 360 (`/records/[slug]/[id]`, `Record360View.tsx`)**: Upgraded 3-column layout (Properties + 4-segment Warmest Intro decay bar + Buying Committee | Underline tabs with Tasks tab, `metadata_only` email badges, quote PDF & governed Issue actions, `<ReceiptAuditSection />` | Right rail with Archway Estate 360, Pre-Meeting Brief, and Transcript → CRM) plus top `X-Merged-Into` redirect banner.
+- **Directory & CSV Import (`DirectoryView.tsx`, `CsvImportDialog.tsx`)**: Estate underline tabs, Folk-style Lists table with custom list columns, loading skeleton rows, pagination summary footer, zero-results `Clear filters` card, and `.csv` file picker + detected column mapping preview.
+- **Public Buyer Portals (`apps/portals`)**: Aligned CSS variables to exact Archway New v3 Warm Stone & Ink tokens, sentence-case Quote Room headers with `Geist Mono` totals, and styled Turnstile slot on wholesale application.
+
+### Dual-Mode Standalone & Archway Console OAuth 2.1 Auth + Cloud Deploy Fixes
+- **Fail-Closed Console JWT Forwarding (`apps/app`)**: Forwarded verified Archway Console `RS256` `at+jwt` access tokens from `crmServerFetch()` and `/api/crm/[...path]` to `crm-api` for strict per-org Postgres 18 `FORCE RLS` isolation; renders a native `Sign in with Archway Console` gate when Console is configured without an active session while remaining 100% standalone when unconfigured; handles fresh Console orgs cleanly (`404 NO_PIPELINES` → empty live pipeline onboarding).
+- **Neon Postgres 18 & DigitalOcean App Platform (`sql/setup-app-role.sql`, `deploy/do-app.yaml`)**: Made `setup-app-role.sql` re-runs idempotent under Neon's non-superuser `neondb_owner` role and added explicit `ingress.rules` + `sh -c` pre-deploy migration wiring in `deploy/do-app.yaml`.
+
 ## [0.1.2] - 2026-12-22
 
 ### Performance (Benchmark-Proven on Live Postgres 18 `FORCE RLS`)
