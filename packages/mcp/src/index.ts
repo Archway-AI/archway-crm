@@ -1,11 +1,14 @@
 import {
+  classifyReplyRequestSchema,
   compositeRequestSchema,
   createActivityRequestSchema,
   createLinkRequestSchema,
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
+  hybridSearchRequestSchema,
   parseNaturalLanguageFilter,
+  simulateActionRequestSchema,
 } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
@@ -13,6 +16,8 @@ import {
   type ActorContext,
   type CrmPhase2Repository,
   type CrmRepository,
+  type HybridSearchObjectSlug,
+  type SimulationInput,
 } from '@archwayai/crm-db';
 import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
 import { buildSignedReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
@@ -151,9 +156,46 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['object', 'id'],
     },
   },
+  {
+    name: 'crm_hybrid_search',
+    description: 'Run tenant-isolated hybrid Full-Text + Trigram + Semantic RRF search across deals, companies, people, activities/transcripts, and quotes.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string' },
+        object_slugs: {
+          type: 'array',
+          items: { type: 'string', enum: ['deal', 'company', 'person', 'activity', 'quote'] },
+        },
+        limit: { type: 'integer', minimum: 1, maximum: 50 },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'crm_simulate_action',
+    description: 'Zero-write Agent Simulation & Dry-Run Sandbox: previews Stage-Gate Blueprint violations, integer-cents forecast deltas, merge blast radius, Action Ledger dry-run policy verdict, and RFC 8785 simulation_digest.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['stage_move', 'quote_issue', 'merge'] },
+        deal_id: { type: 'string' },
+        target_stage: { type: 'string' },
+        patch: { type: 'object' },
+        quote_id: { type: 'string' },
+        recipient_email: { type: 'string' },
+        object_slug: { type: 'string' },
+        winner_id: { type: 'string' },
+        loser_id: { type: 'string' },
+      },
+      required: ['kind'],
+    },
+  },
 
   // =========================================================================
-  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (6)
+  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (7)
   // =========================================================================
   {
     name: 'crm_composite',
@@ -255,6 +297,23 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
 
+  {
+    name: 'crm_classify_reply_intent',
+    description: 'Classify an inbound buyer reply into intent (ready_to_sign, pricing_objection, procurement_handoff, timeline_delay, unsubscribe_optout, general_question), immediately enforce opt-out compliance, or queue a governed Decision Card proposal onto /today.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        from_email: { type: 'string' },
+        subject: { type: 'string' },
+        body_text: { type: 'string' },
+        deal_id: { type: 'string' },
+        person_id: { type: 'string' },
+      },
+      required: ['from_email', 'body_text'],
+    },
+  },
+
   // =========================================================================
   // HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS (3)
   // =========================================================================
@@ -330,6 +389,15 @@ export interface CrmMcpRuntime {
   portalSigningSecret?: string;
   ledger?: ActionLedgerPort;
   assembleBrief?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
+  hybridSearch?: (
+    ctx: ActorContext,
+    input: { query: string; objectSlugs?: HybridSearchObjectSlug[]; limit?: number },
+  ) => Promise<unknown>;
+  simulateAction?: (ctx: ActorContext, input: SimulationInput) => Promise<unknown>;
+  classifyReplyIntent?: (
+    ctx: ActorContext,
+    input: { fromEmail: string; subject: string; bodyText: string; dealId?: string; personId?: string },
+  ) => Promise<unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
 
@@ -353,7 +421,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '0.2.0' },
+        serverInfo: { name: 'archway-crm', version: '0.3.0' },
         capabilities: { tools: {} },
       },
     };
@@ -501,9 +569,43 @@ async function dispatchTool(
     };
   }
 
+  if (name === 'crm_hybrid_search') {
+    if (!runtime.hybridSearch) {
+      throw new CrmDomainError(503, 'SEARCH_UNAVAILABLE', 'Hybrid search not attached to MCP runtime');
+    }
+    const parsed = hybridSearchRequestSchema.parse(args);
+    return runtime.hybridSearch(ctx, {
+      query: parsed.query,
+      objectSlugs: parsed.object_slugs,
+      limit: parsed.limit,
+    });
+  }
+
+  if (name === 'crm_simulate_action') {
+    if (!runtime.simulateAction) {
+      throw new CrmDomainError(503, 'SIMULATOR_UNAVAILABLE', 'Agent simulation sandbox not attached to MCP runtime');
+    }
+    const parsed = simulateActionRequestSchema.parse(args);
+    return runtime.simulateAction(ctx, parsed);
+  }
+
   // === LOW/STANDARD-RISK AUDITED WRITES ===
   if (ctx.role === 'read_only') {
     throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot invoke mutating tool '${name}'`);
+  }
+
+  if (name === 'crm_classify_reply_intent') {
+    if (!runtime.classifyReplyIntent) {
+      throw new CrmDomainError(503, 'REPLY_AGENT_UNAVAILABLE', 'Reply-intent agent not attached to MCP runtime');
+    }
+    const parsed = classifyReplyRequestSchema.parse(args);
+    return runtime.classifyReplyIntent(ctx, {
+      fromEmail: parsed.from_email,
+      subject: parsed.subject,
+      bodyText: parsed.body_text,
+      dealId: parsed.deal_id,
+      personId: parsed.person_id,
+    });
   }
 
   if (name === 'crm_composite') {

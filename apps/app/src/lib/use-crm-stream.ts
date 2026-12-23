@@ -33,6 +33,12 @@ export function formatCrmEventToast(evt: CrmStreamEvent): string {
       return `Meeting booked with ${String(props.guest_name ?? 'buyer')}`;
     case 'crm_record_merged':
       return `Merged duplicate ${String(props.object_slug ?? 'record')} records`;
+    case 'crm_reply_intent_classified':
+      return `Reply Agent classified buyer intent: ${String(props.intent ?? 'reply').replace(/_/g, ' ')}`;
+    case 'crm_consent_optout_enforced':
+      return `Compliance auto-enforced: opt-out recorded for ${String(props.from_email ?? 'contact')}`;
+    case 'crm_agent_proposal_executed':
+      return 'Approved Reply Agent response executed';
     case 'crm_task_created':
       return `Follow-up task added: ${String(props.title ?? '')}`.trim();
     default:

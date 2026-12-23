@@ -4,6 +4,7 @@ import {
   batchUpsertRequestSchema,
   cdpCohortSyncRequestSchema,
   chunkedCsvIngestRequestSchema,
+  classifyReplyRequestSchema,
   compositeRequestSchema,
   createActivityRequestSchema,
   createBulkJobRequestSchema,
@@ -13,10 +14,12 @@ import {
   createQuoteRequestSchema,
   createTaskRequestSchema,
   csvBulkRequestSchema,
+  decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
   estateCommerceOrderSyncSchema,
   estateHelpdeskTicketSchema,
   estateSubscriptionRenewalSchema,
+  hybridSearchRequestSchema,
   inboundBccWebhookSchema,
   inboundLeadRouteRequestSchema,
   listEntryRequestSchema,
@@ -29,6 +32,7 @@ import {
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
   sendMailboxEmailRequestSchema,
+  simulateActionRequestSchema,
   syncMailboxRequestSchema,
   transcriptIngestRequestSchema,
   updateQuotasRequestSchema,
@@ -45,8 +49,11 @@ import {
   CrmDomainError,
   CrmPhase2Repository,
   CrmPhase4Repository,
+  CrmWave6Repository,
+  simulateCrmAction,
   type ActorContext,
   type CrmRepository,
+  type LedgerDryRunFn,
 } from '@archwayai/crm-db';
 import {
   loadCrmFlowExtensionManifest,
@@ -83,6 +90,7 @@ import {
   enrollRepCadence,
   evaluateAiMagicFields,
   listCadenceRuns,
+  processInboundReplyIntent,
   processTranscriptToCrm,
   runChunkedCsvIngest,
   runRottingDealSweep,
@@ -119,6 +127,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const app = new Hono<{ Variables: ApiVariables }>();
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
+  const wave6 = new CrmWave6Repository(cfg.repo.pool);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const MAX_RATE_BUCKET_ORGS = 10_000;
   const RATE_WINDOW_MS = 60_000;
@@ -133,6 +142,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       await events.emit(orgId, eventName, props);
     },
   };
+  const ledgerDryRun: LedgerDryRunFn | undefined = cfg.ledger?.dryRun
+    ? (input) => cfg.ledger!.dryRun!(input)
+    : undefined;
   const mcpRuntime = {
     repo: cfg.repo,
     phase2,
@@ -144,6 +156,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
     ledger: cfg.ledger,
     assembleBrief: (ctx: ActorContext, objectSlug: string, recordId: string) =>
       assembleMeetingBrief(workerDeps, ctx, objectSlug, recordId),
+    hybridSearch: (ctx: ActorContext, input: Parameters<CrmWave6Repository['hybridSearch']>[1]) =>
+      wave6.hybridSearch(ctx, input),
+    simulateAction: (ctx: ActorContext, input: Parameters<typeof simulateCrmAction>[2]) =>
+      simulateCrmAction(cfg.repo.pool, ctx, input, { ledgerDryRun }),
+    classifyReplyIntent: (ctx: ActorContext, input: Parameters<typeof processInboundReplyIntent>[2]) =>
+      processInboundReplyIntent(workerDeps, ctx, input),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
   };
@@ -171,7 +189,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
   });
 
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.2.0' }));
+  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.3.0' }));
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
   app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));
@@ -1111,7 +1129,27 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const redacted = rawMessages.map((m) => applyPrivacyTier(m, tier));
     const result = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
-    return c.json({ ok: true, privacy_tier: tier, ...result });
+
+    // Auto-run Reply-Intent Classification Agent on newly synced inbound messages
+    const inboundClassifications: Array<Record<string, unknown>> = [];
+    for (const msg of rawMessages.filter((m) => m.direction === 'inbound' && (m.bodyText || m.subject)).slice(0, 10)) {
+      const classified = await processInboundReplyIntent(workerDeps, actor, {
+        fromEmail: msg.fromEmail,
+        subject: msg.subject,
+        bodyText: msg.bodyText || msg.subject,
+        threadId: msg.threadId ?? undefined,
+        externalMessageId: msg.externalMessageId,
+      }).catch(() => null);
+      if (classified) {
+        inboundClassifications.push({
+          from_email: msg.fromEmail,
+          intent: classified.classification.intent,
+          proposal_id: classified.proposal ? String(classified.proposal.id) : null,
+        });
+      }
+    }
+
+    return c.json({ ok: true, privacy_tier: tier, ...result, inbound_classifications: inboundClassifications });
   });
 
   app.post('/v1/mailboxes/:id/send', async (c) => {
@@ -1203,7 +1241,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
       tier,
     );
     const out = await phase2.ingestMailboxMessages(actor, verified.mailboxId, [redacted]);
-    return c.json({ ok: true, org_id: verified.orgId, mailbox_id: verified.mailboxId, privacy_tier: tier, ...out });
+    let replyIntent: Record<string, unknown> | null = null;
+    if (!isOutbound && (parsed.body_text || parsed.subject)) {
+      const classified = await processInboundReplyIntent(workerDeps, actor, {
+        fromEmail: parsed.from_email,
+        subject: parsed.subject,
+        bodyText: parsed.body_text || parsed.subject,
+        externalMessageId: parsed.external_message_id,
+      }).catch(() => null);
+      if (classified) {
+        replyIntent = {
+          intent: classified.classification.intent,
+          confidence_bps: classified.classification.confidenceBps,
+          proposal_id: classified.proposal ? String(classified.proposal.id) : null,
+          compliance_enforced: Boolean(classified.complianceEnforcement?.personUpdated),
+        };
+      }
+    }
+    return c.json({
+      ok: true,
+      org_id: verified.orgId,
+      mailbox_id: verified.mailboxId,
+      privacy_tier: tier,
+      ...out,
+      reply_intent: replyIntent,
+    });
   });
 
   // =========================================================================
@@ -1603,6 +1665,187 @@ export function createCrmApp(cfg: CrmApiConfig) {
         'content-type': 'application/x-ndjson; charset=utf-8',
         'content-disposition': `attachment; filename="crm-audit-${actor.orgId}.jsonl"`,
       },
+    });
+  });
+
+  // =========================================================================
+  // WAVE 6 (v0.3.0): HYBRID SEARCH, REPLY-INTENT AGENT & SIMULATION SANDBOX
+  // =========================================================================
+
+  app.post('/v1/search/hybrid', async (c) => {
+    const actor = c.get('actor');
+    const parsed = hybridSearchRequestSchema.parse(await c.req.json());
+    const result = await wave6.hybridSearch(actor, {
+      query: parsed.query,
+      objectSlugs: parsed.object_slugs,
+      limit: parsed.limit,
+    });
+    return c.json({ ok: true, ...result });
+  });
+
+  app.post('/v1/agents/simulate', async (c) => {
+    const actor = c.get('actor');
+    const parsed = simulateActionRequestSchema.parse(await c.req.json());
+    const simulation = await simulateCrmAction(cfg.repo.pool, actor, parsed, { ledgerDryRun });
+    return c.json({ ok: true, simulation });
+  });
+
+  app.post('/v1/agents/classify-reply', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot classify inbound replies');
+    }
+    const parsed = classifyReplyRequestSchema.parse(await c.req.json());
+    const out = await processInboundReplyIntent(workerDeps, actor, {
+      fromEmail: parsed.from_email,
+      subject: parsed.subject,
+      bodyText: parsed.body_text,
+      dealId: parsed.deal_id,
+      personId: parsed.person_id,
+      threadId: parsed.thread_id,
+      externalMessageId: parsed.external_message_id,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.get('/v1/agent-proposals', async (c) => {
+    const actor = c.get('actor');
+    const status = c.req.query('status') ?? 'pending';
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 20;
+    const proposals = await wave6.listAgentProposals(actor, { status, limit });
+    return c.json({ ok: true, proposals });
+  });
+
+  app.post('/v1/agent-proposals/:id/decide', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot decide agent proposals');
+    }
+    const proposalId = c.req.param('id');
+    const parsed = decideAgentProposalRequestSchema.parse(await c.req.json());
+    const proposal = await wave6.getAgentProposal(actor, proposalId);
+
+    if (parsed.decision === 'decline') {
+      const reason = parsed.reason_code ?? 'wrong_judgment';
+      const updated = await wave6.updateAgentProposalDecision(actor, proposalId, {
+        status: 'declined',
+        declineReason: parsed.note ? `${reason}: ${parsed.note}` : reason,
+        activitySummary: `Declined Reply Agent proposal (${String(proposal.intent)} / ${reason})${parsed.note ? `: ${parsed.note}` : ''}`,
+      });
+      await events.emit(actor.orgId, 'crm_agent_proposal_declined', {
+        proposal_id: proposalId,
+        intent: String(proposal.intent),
+        reason_code: reason,
+        occurred_at: new Date().toISOString(),
+      });
+      return c.json({ ok: true, status: 'declined', proposal: updated });
+    }
+
+    // Approve path: high-risk proposals route through Action Ledger when configured
+    let ledgerActionId: string | null = null;
+    let ledgerReceiptId: string | null = null;
+    const payload = (proposal.payload_json as Record<string, unknown> | undefined) ?? {};
+    const recipient = typeof payload.from_email === 'string' ? payload.from_email : '';
+    const replyText = parsed.edited_reply_text ?? (proposal.draft_reply_text ? String(proposal.draft_reply_text) : '');
+    const replySubject = proposal.draft_reply_subject ? String(proposal.draft_reply_subject) : `Re: ${String(proposal.headline)}`;
+
+    if (String(proposal.risk) === 'high' && cfg.ledger) {
+      const warrant = parsed.warrant_token ?? c.req.header('x-archway-warrant') ?? undefined;
+      if (!warrant) {
+        const ledgerRes = await cfg.ledger.propose({
+          action: 'crm.agent_proposal.execute',
+          target: `proposal:${proposalId}`,
+          subject: actor.actorId,
+          input: {
+            proposal_id: proposalId,
+            kind: String(proposal.kind),
+            intent: String(proposal.intent),
+            recipient_email: recipient || null,
+          },
+          risk: 'high',
+          idempotencyKey: `crm_prop_decide_${actor.orgId}_${proposalId}`,
+        });
+        if (ledgerRes.status === 'denied') {
+          throw new CrmDomainError(403, 'ACTION_DENIED', ledgerRes.reason);
+        }
+        if (ledgerRes.status === 'pending_approval') {
+          await events.emit(actor.orgId, 'crm_approval_requested', {
+            kind: 'agent_proposal',
+            proposal_id: proposalId,
+            intent: String(proposal.intent),
+            action_id: ledgerRes.actionId,
+            approval_url: ledgerRes.approvalUrl,
+            occurred_at: new Date().toISOString(),
+          });
+          return c.json(
+            {
+              ok: true,
+              status: 'pending_approval',
+              actionId: ledgerRes.actionId,
+              approvalUrl: ledgerRes.approvalUrl,
+            },
+            202,
+          );
+        }
+        ledgerActionId = ledgerRes.actionId;
+        const done = await cfg.ledger.complete(ledgerRes.actionId, ledgerRes.warrantToken, 'succeeded', proposalId);
+        ledgerReceiptId = done.receiptId;
+      } else {
+        const verified = await cfg.ledger.verifyWarrant(warrant, 'crm.agent_proposal.execute');
+        if (!verified.valid) {
+          throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
+        }
+        ledgerActionId = verified.actionId;
+        const done = await cfg.ledger.complete(verified.actionId, warrant, 'succeeded', proposalId);
+        ledgerReceiptId = done.receiptId;
+      }
+    }
+
+    let mailResult: { provider: string; messageId: string } | null = null;
+    if (recipient && replyText && String(proposal.kind) !== 'opt_out_compliance') {
+      const replyTo = buildSignedReplyTo(
+        `prop_${proposalId.replace(/-/g, '').slice(0, 16)}`,
+        cfg.replyToDomain,
+        cfg.replySigningSecret,
+      );
+      const sent = await cfg.mail.send({
+        to: [recipient],
+        from: cfg.mailFrom,
+        replyTo,
+        subject: replySubject,
+        text: replyText,
+        category: 'quote_proposal',
+        idempotencyKey: `agent_prop_${proposalId}`,
+      });
+      mailResult = { provider: sent.provider, messageId: sent.messageId };
+    }
+
+    const updated = await wave6.updateAgentProposalDecision(actor, proposalId, {
+      status: 'executed',
+      ledgerActionId,
+      ledgerReceiptId,
+      activitySummary: mailResult
+        ? `Approved & sent Reply Agent response (${String(proposal.intent)}) to ${recipient} via ${mailResult.provider}`
+        : `Approved & executed Reply Agent proposal (${String(proposal.intent)}): ${String(proposal.headline)}`,
+    });
+
+    await events.emit(actor.orgId, 'crm_agent_proposal_executed', {
+      proposal_id: proposalId,
+      intent: String(proposal.intent),
+      kind: String(proposal.kind),
+      provider: mailResult?.provider ?? null,
+      ledger_receipt_id: ledgerReceiptId,
+      occurred_at: new Date().toISOString(),
+    });
+
+    return c.json({
+      ok: true,
+      status: 'executed',
+      proposal: updated,
+      provider: mailResult?.provider ?? null,
+      providerMessageId: mailResult?.messageId ?? null,
+      ledgerActionId,
+      ledgerReceiptId,
     });
   });
 

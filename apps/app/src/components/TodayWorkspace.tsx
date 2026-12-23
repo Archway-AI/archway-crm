@@ -35,6 +35,7 @@ interface TodayData {
     currency: string;
   };
   pendingQuotes: Array<Record<string, unknown>>;
+  agentProposals?: Array<Record<string, unknown>>;
   rottingDeals: Array<Record<string, unknown>>;
   openTasks: Array<Record<string, unknown>>;
   recentActivities: Array<Record<string, unknown>>;
@@ -51,6 +52,7 @@ interface StatusBanner {
 export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const router = useRouter();
   const [quotes, setQuotes] = useState(initialData.pendingQuotes);
+  const [proposals, setProposals] = useState(initialData.agentProposals ?? []);
   const [rottingDeals, setRottingDeals] = useState(initialData.rottingDeals);
   const [tasks, setTasks] = useState(initialData.openTasks);
   const [decliningId, setDecliningId] = useState<string | null>(null);
@@ -58,15 +60,23 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [declineNote, setDeclineNote] = useState('');
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [busyQuoteId, setBusyQuoteId] = useState<string | null>(null);
+  const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setQuotes(initialData.pendingQuotes);
+    setProposals(initialData.agentProposals ?? []);
     setRottingDeals(initialData.rottingDeals);
     setTasks(initialData.openTasks);
-  }, [initialData.generatedAt, initialData.pendingQuotes, initialData.rottingDeals, initialData.openTasks]);
+  }, [
+    initialData.generatedAt,
+    initialData.pendingQuotes,
+    initialData.agentProposals,
+    initialData.rottingDeals,
+    initialData.openTasks,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -182,6 +192,94 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
     } finally {
       setBusyQuoteId(null);
+    }
+  };
+
+  const approveProposal = async (proposal: Record<string, unknown>) => {
+    const pid = String(proposal.id);
+    if (busyProposalId === pid) return;
+    setBusyProposalId(pid);
+    setStatusBanner(null);
+    setErrorBanner(null);
+    try {
+      const res = await fetch(`/api/crm/agent-proposals/${encodeURIComponent(pid)}/decide`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ decision: 'approve' }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        status?: string;
+        provider?: string | null;
+        ledgerReceiptId?: string | null;
+        actionId?: string;
+        approvalUrl?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setErrorBanner(json.error?.message ?? `Proposal execution failed (${res.status})`);
+        return;
+      }
+      if (json.status === 'pending_approval') {
+        setProposals((prev) =>
+          prev.map((p) =>
+            String(p.id) === pid
+              ? { ...p, ledger_action_id: json.actionId, approval_url: json.approvalUrl }
+              : p,
+          ),
+        );
+        setStatusBanner({
+          tone: 'warn',
+          text: `Action Ledger warrant required for Reply Agent proposal (${json.actionId ?? 'pending'}).`,
+          actionUrl: json.approvalUrl,
+          actionLabel: 'Approve in Action Ledger',
+        });
+        return;
+      }
+      setProposals((prev) => prev.filter((p) => String(p.id) !== pid));
+      setStatusBanner({
+        tone: 'success',
+        text: json.provider
+          ? `Reply Agent response sent via ${json.provider}${json.ledgerReceiptId ? ` · Receipt ${json.ledgerReceiptId}` : ''}.`
+          : `Reply Agent proposal executed and logged on timeline.`,
+      });
+    } catch {
+      setErrorBanner('Could not reach Archway CRM API. Proposal was not executed.');
+    } finally {
+      setBusyProposalId(null);
+    }
+  };
+
+  const declineProposal = async (proposal: Record<string, unknown>) => {
+    const pid = String(proposal.id);
+    if (busyProposalId === pid) return;
+    setBusyProposalId(pid);
+    setStatusBanner(null);
+    setErrorBanner(null);
+    try {
+      const res = await fetch(`/api/crm/agent-proposals/${encodeURIComponent(pid)}/decide`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          decision: 'decline',
+          reason_code: declineCode ?? 'wrong_judgment',
+          note: declineNote || undefined,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        setErrorBanner(json.error?.message ?? `Could not decline proposal (${res.status})`);
+        return;
+      }
+      setProposals((prev) => prev.filter((p) => String(p.id) !== pid));
+      setDecliningId(null);
+      setDeclineCode(undefined);
+      setDeclineNote('');
+      setStatusBanner({ tone: 'success', text: 'Recorded decline feedback for Reply Agent proposal.' });
+    } catch {
+      setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
+    } finally {
+      setBusyProposalId(null);
     }
   };
 
@@ -365,11 +463,11 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         </div>
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Pending decisions</span>
-          <span className="crm-kpi-value">{quotes.length + rottingDeals.length}</span>
+          <span className="crm-kpi-value">{quotes.length + proposals.length + rottingDeals.length}</span>
           <span className="crm-kpi-sub">
-            {quotes.length + rottingDeals.length === 0
+            {quotes.length + proposals.length + rottingDeals.length === 0
               ? 'Inbox clear'
-              : `${quotes.length} quote · ${rottingDeals.length} rotting alert`}
+              : `${quotes.length} quote · ${proposals.length} reply agent · ${rottingDeals.length} rotting`}
           </span>
         </div>
       </section>
@@ -395,7 +493,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             </Link>
           </div>
 
-          {quotes.length === 0 && rottingDeals.length === 0 ? (
+          {quotes.length === 0 && proposals.length === 0 && rottingDeals.length === 0 ? (
             <div className="crm-empty-card">
               <div className="crm-empty-icon crm-empty-icon-ok" aria-hidden="true">
                 <Check size={20} />
@@ -476,6 +574,74 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                         noteValue={declineNote}
                         onNoteChange={setDeclineNote}
                         onSubmit={() => submitDecline(q)}
+                        onCancel={() => setDecliningId(null)}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              {proposals.map((prop) => {
+                const pid = String(prop.id);
+                const intentLabel = formatHumanLabel(String(prop.intent ?? 'reply'));
+                const confidencePct = Math.round(Number(prop.confidence_bps ?? 8500) / 100);
+                const isHighRisk = String(prop.risk ?? '') === 'high';
+                const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
+                const approvalUrl = typeof prop.approval_url === 'string' ? prop.approval_url : undefined;
+                const detailsHref = prop.deal_id
+                  ? `/records/deal/${String(prop.deal_id)}`
+                  : `/records/${String(prop.object_slug ?? 'person')}/${String(prop.record_id)}`;
+                return (
+                  <div key={pid} style={{ display: 'grid', gap: '0.625rem' }}>
+                    <DecisionCard
+                      eyebrow={`Reply Agent · ${intentLabel} (${confidencePct}% conf.)`}
+                      urgencyLabel={isHighRisk ? 'Action Ledger gate' : 'Draft response'}
+                      highRisk={isHighRisk}
+                      headline={String(prop.headline)}
+                      artifact={
+                        <ImpactPreview
+                          scopeLabel={String(prop.deal_title ?? prop.company_name ?? prop.person_email ?? 'Deal room')}
+                          metrics={[
+                            { label: 'Buyer intent', value: intentLabel, tone: 'positive' },
+                            { label: 'Confidence', value: `${confidencePct}%`, tone: 'neutral' },
+                            { label: 'Risk tier', value: formatHumanLabel(String(prop.risk ?? 'standard')), tone: isHighRisk ? 'warning' : 'neutral' },
+                            { label: 'Contact', value: String(prop.person_name || prop.person_email || 'Buyer'), tone: 'neutral' },
+                          ]}
+                          notice={
+                            draftText
+                              ? `Draft reply: "${draftText.slice(0, 180)}${draftText.length > 180 ? '…' : ''}"`
+                              : String(prop.rationale ?? '')
+                          }
+                        />
+                      }
+                      trustLine={String(prop.rationale ?? 'Classified inbound reply with audited timeline logging.')}
+                      primaryLabel={
+                        busyProposalId === pid
+                          ? 'Executing...'
+                          : draftText
+                            ? 'Approve & send reply'
+                            : 'Approve proposal'
+                      }
+                      onPrimary={() => approveProposal(prop)}
+                      declineLabel="Dismiss"
+                      onDecline={() => setDecliningId(decliningId === pid ? null : pid)}
+                      detailsHref={detailsHref}
+                    />
+                    {approvalUrl && (
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        <a href={approvalUrl} target="_blank" rel="noreferrer" className="crm-btn crm-btn-sm">
+                          Open Action Ledger approval
+                          <ExternalLink size={12} />
+                        </a>
+                      </div>
+                    )}
+                    {decliningId === pid && (
+                      <DeclineReasonPicker
+                        selected={declineCode}
+                        onSelect={setDeclineCode}
+                        noteValue={declineNote}
+                        onNoteChange={setDeclineNote}
+                        onSubmit={() => declineProposal(prop)}
                         onCancel={() => setDecliningId(null)}
                       />
                     )}

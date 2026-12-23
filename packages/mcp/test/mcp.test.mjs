@@ -13,25 +13,66 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 18 risk-tiered tools with accurate Action Ledger annotations', async () => {
+  it('advertises all 21 risk-tiered tools with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {},
       mail: new SandboxMailTransport(),
       mailFrom: 'quotes@archway.example',
       replyToDomain: 'inbound.archway.example',
       replySigningSecret: 'secret_1234567890',
+      hybridSearch: async (_ctx, input) => ({ query: input.query, hits: [{ object_slug: 'deal', record_id: 'd_1' }] }),
+      simulateAction: async (_ctx, input) => ({ dry_run: true, zero_writes: true, kind: input.kind, would_pass: true }),
+      classifyReplyIntent: async (_ctx, input) => ({ classification: { intent: 'ready_to_sign' }, fromEmail: input.fromEmail }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '0.2.0');
+    assert.equal(initRes.result.serverInfo.version, '0.3.0');
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 18);
+    assert.equal(listRes.result.tools.length, 21);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
 
     const gated = listRes.result.tools.filter((t) => t.annotations.requiresActionLedgerWarrant).map((t) => t.name);
     assert.deepEqual(gated, ['crm_issue_quote', 'crm_advance_deal_stage', 'crm_propose_merge']);
+
+    const searchRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 21,
+      method: 'tools/call',
+      params: { name: 'crm_hybrid_search', arguments: { query: 'cold chain rollout', limit: 5 } },
+    });
+    assert.equal(searchRes.result.structuredContent.hits.length, 1);
+
+    const simRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 22,
+      method: 'tools/call',
+      params: {
+        name: 'crm_simulate_action',
+        arguments: {
+          kind: 'stage_move',
+          deal_id: '00000000-0000-0000-0000-000000000001',
+          target_stage: 'negotiation',
+        },
+      },
+    });
+    assert.equal(simRes.result.structuredContent.zero_writes, true);
+
+    const replyRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 23,
+      method: 'tools/call',
+      params: {
+        name: 'crm_classify_reply_intent',
+        arguments: {
+          from_email: 'maya@northstar.io',
+          subject: 'Ready to sign',
+          body_text: 'Please send the quote link!',
+        },
+      },
+    });
+    assert.equal(replyRes.result.structuredContent.classification.intent, 'ready_to_sign');
 
     const dedupeRes = await handleCrmMcpRequest(runtime, baseCtx, {
       jsonrpc: '2.0',

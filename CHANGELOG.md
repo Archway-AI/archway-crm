@@ -2,6 +2,24 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.3.0] - 2026-12-23
+
+### Autonomous Reply-Intent Agent, Hybrid Search (RRF) & Zero-Write Simulation Sandbox
+- **Autonomous Deal-Room & Reply-Intent Classification Agent (`packages/workers`, `packages/db`, `apps/api`, `apps/app`)**:
+  - Added additive Postgres 18 migration `sql/0005_agent_proposals_and_search.sql` creating `public.crm_agent_proposals` under fail-closed `FORCE ROW LEVEL SECURITY` (`crm_app`) with automatic `crm_app` table grants.
+  - Added deterministic Buyer Reply-Intent Classifier (`classifyBuyerReplyIntent` / `processInboundReplyIntent`) supporting 6 canonical intents (`unsubscribe_optout`, `ready_to_sign`, `pricing_objection`, `procurement_handoff`, `timeline_delay`, `general_question`) with discount/Net-terms/PO/stakeholder extraction and draft reply generation.
+  - Zero-lag compliance: `unsubscribe_optout` immediately flips `crm_people.consent_state = 'withdrawn'`, halts active `crm_cadence_runs` (`stopped_consent`), writes an immutable audit event, and emits `crm_consent_optout_enforced`.
+  - Auto-triggered on inbound `POST /v1/mail/inbound/bcc` and `POST /v1/mailboxes/:id/sync`, exposed via `POST /v1/agents/classify-reply`, `GET /v1/agent-proposals`, `POST /v1/agent-proposals/:id/decide`, and rendered live as governed `<DecisionCard />` cards on `/today`.
+- **Tenant-Isolated Hybrid Search with Reciprocal Rank Fusion (`packages/db`, `apps/api`, `apps/app`)**:
+  - Added `pg_trgm` and `tsvector` GIN indexes across companies, people, deals, activities/transcripts, and quotes in `0005_agent_proposals_and_search.sql`.
+  - Added `POST /v1/search/hybrid` combining PostgreSQL 18 `ts_rank_cd` FTS + `pg_trgm` `word_similarity` + deterministic 128-dim L2-normalized semantic cosine similarity via Reciprocal Rank Fusion (RRF) inside a single `BEGIN READ ONLY` `FORCE RLS` transaction.
+  - Wired live debounced hybrid search directly into `Cmd+K` (`CommandBar.tsx`) with instant keyboard navigation to any Deal, Company, Person, Quote, or Activity.
+- **Zero-Write Agent Simulation & Dry-Run Sandbox (`packages/db`, `packages/mcp`, `apps/api`, `apps/app`)**:
+  - Added `POST /v1/agents/simulate` (`stage_move`, `quote_issue`, `merge`) executing strictly inside `BEGIN READ ONLY` with exact Rust/WASM `crm-kernel` Stage-Gate Blueprints, integer-cents weighted forecast deltas, dedupe blast radius, live Action Ledger `?dryRun=true` policy evaluation (`HttpActionLedgerClient.dryRun`), and RFC 8785 `simulation_digest`.
+  - Added inline **Simulate impact** button to `/pipeline` `422` and `403` callouts.
+- **21-Tool Risk-Tiered Governed MCP Server (`packages/mcp`)**:
+  - Expanded `/v1/mcp` from 18 → **21 tools** (`version: 0.3.0`), adding `crm_hybrid_search` (read-only), `crm_simulate_action` (read-only), and `crm_classify_reply_intent` (audited write).
+
 ## [0.2.0] - 2026-12-23
 
 ### Agent-First Governance & Full 18-Tool MCP Server

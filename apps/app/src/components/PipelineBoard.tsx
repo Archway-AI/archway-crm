@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Check, ExternalLink, Kanban, List, Lock, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 
@@ -23,6 +23,20 @@ interface BoardData {
   columns: StageColumn[];
 }
 
+interface SimulationSummary {
+  would_pass: boolean;
+  requires_approval: boolean;
+  impact: {
+    weighted_before_cents?: number;
+    weighted_after_cents?: number;
+    weighted_delta_cents?: number;
+    currency?: string;
+  };
+  downstream_flows: string[];
+  ledger_verdict: { verdict: string; reason?: string; source: string };
+  simulation_digest: string;
+}
+
 interface GateFeedback {
   kind: 'gate_failed' | 'approval_required';
   dealId: string;
@@ -32,6 +46,7 @@ interface GateFeedback {
   targetStage: string;
   message: string;
   violations?: Array<{ code: string; field: string | null; message: string }>;
+  simulation?: SimulationSummary;
   approvalRequest?: {
     status: 'pending_approval' | 'approved' | 'error';
     actionId?: string;
@@ -60,6 +75,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [feedback, setFeedback] = useState<GateFeedback | null>(null);
   const [remediateValues, setRemediateValues] = useState<Record<string, string>>({});
   const [remediating, setRemediating] = useState(false);
+  const [simulating, setSimulating] = useState(false);
   const [requestingApproval, setRequestingApproval] = useState(false);
   const [busyDealId, setBusyDealId] = useState<string | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -230,6 +246,43 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       await moveDealStage(feedback.deal, feedback.targetStageSlug, patch);
     } finally {
       setRemediating(false);
+    }
+  };
+
+  const handleSimulateMove = async () => {
+    if (!feedback || simulating) return;
+    setSimulating(true);
+    try {
+      const patch: Record<string, unknown> = {};
+      for (const [field, raw] of Object.entries(remediateValues)) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        if (field === 'amount_cents') {
+          const d = Number(trimmed);
+          if (!Number.isNaN(d)) patch.amount_cents = Math.round(d * 100);
+        } else if (field === 'probability_bps') {
+          const p = Number(trimmed);
+          if (!Number.isNaN(p)) patch.probability_bps = Math.round(p * 100);
+        } else {
+          patch[field] = trimmed;
+        }
+      }
+      const res = await fetch('/api/crm/agents/simulate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'stage_move',
+          deal_id: feedback.dealId,
+          target_stage: feedback.targetStageSlug,
+          patch,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; simulation?: SimulationSummary };
+      if (res.ok && json.ok && json.simulation) {
+        setFeedback((prev) => (prev ? { ...prev, simulation: json.simulation } : null));
+      }
+    } finally {
+      setSimulating(false);
     }
   };
 
@@ -445,6 +498,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     Open Deal 360 →
                   </Link>
                 )}
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  disabled={simulating}
+                  onClick={handleSimulateMove}
+                  title="Zero-write dry-run simulation of stage gate, forecast delta, and Action Ledger policy"
+                >
+                  <FlaskConical size={12} />
+                  {simulating ? 'Simulating...' : 'Simulate impact'}
+                </button>
                 <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setFeedback(null)}>
                   Dismiss
                 </button>
@@ -452,6 +515,43 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             </div>
 
             <div style={{ fontSize: '0.8125rem' }}>{feedback.message}</div>
+
+            {feedback.simulation && (
+              <div
+                style={{
+                  padding: '0.5rem 0.75rem',
+                  borderRadius: 'var(--ds-radius-sm)',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-card)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: '0.625rem',
+                  fontSize: '0.75rem',
+                }}
+              >
+                <span className="crm-pill crm-pill-agent crm-mono">Zero-Write Dry-Run</span>
+                <span className="crm-num">
+                  Weighted Δ:{' '}
+                  <strong>
+                    {(feedback.simulation.impact.weighted_delta_cents ?? 0) >= 0 ? '+' : ''}
+                    {formatCurrencyCents(
+                      feedback.simulation.impact.weighted_delta_cents ?? 0,
+                      feedback.simulation.impact.currency ?? 'USD',
+                    )}
+                  </strong>
+                </span>
+                <span className="crm-pill crm-mono">
+                  Ledger: {feedback.simulation.ledger_verdict.verdict} ({feedback.simulation.ledger_verdict.source})
+                </span>
+                <span className="crm-dim crm-mono">
+                  Flows: {feedback.simulation.downstream_flows.join(', ')}
+                </span>
+                <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                  {feedback.simulation.simulation_digest.slice(0, 20)}…
+                </span>
+              </div>
+            )}
 
             {feedback.approvalRequest?.status === 'pending_approval' && (
               <div style={{ fontSize: '0.8125rem', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>

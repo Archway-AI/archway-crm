@@ -247,6 +247,121 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (joined === 'search/hybrid' && req.method === 'POST') {
+    const q = String(parsedBody.query ?? '').trim().toLowerCase();
+    const limit = Math.min(Number(parsedBody.limit ?? 8), 20);
+    const hits: Array<Record<string, unknown>> = [];
+    for (const d of DEMO_DEALS) {
+      const hay = `${String(d.title)} ${String(d.stage_slug)} ${String(d.company_name ?? '')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          object_slug: 'deal',
+          record_id: String(d.id),
+          href: `/records/deal/${String(d.id)}`,
+          title: String(d.title),
+          subtitle: `${String(d.company_name ?? 'Deal')} · ${String(d.stage_slug)}`,
+          snippet: String(d.title),
+          rrf_score: 0.032,
+          match_signals: ['fts', 'semantic'],
+        });
+      }
+    }
+    for (const c of DEMO_COMPANIES) {
+      const hay = `${String(c.name)} ${String(c.domain_norm ?? '')} ${String(c.industry ?? '')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          object_slug: 'company',
+          record_id: String(c.id),
+          href: `/records/company/${String(c.id)}`,
+          title: String(c.name),
+          subtitle: `${String(c.domain_norm ?? '')} · ${String(c.industry ?? '')}`,
+          snippet: String(c.name),
+          rrf_score: 0.028,
+          match_signals: ['trigram', 'semantic'],
+        });
+      }
+    }
+    for (const p of DEMO_PEOPLE) {
+      const name = `${String(p.first_name ?? '')} ${String(p.last_name ?? '')}`.trim();
+      const hay = `${name} ${String(p.email_norm ?? '')} ${String(p.title ?? '')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          object_slug: 'person',
+          record_id: String(p.id),
+          href: `/records/person/${String(p.id)}`,
+          title: name || String(p.email_norm),
+          subtitle: `${String(p.title ?? 'Contact')} · ${String(p.email_norm ?? '')}`,
+          snippet: name,
+          rrf_score: 0.024,
+          match_signals: ['trigram'],
+        });
+      }
+    }
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      query: q,
+      expandedTerms: q ? q.split(/\s+/).slice(0, 5) : [],
+      totalCandidates: hits.length,
+      hits: hits.slice(0, limit),
+    });
+  }
+
+  if (joined === 'agents/simulate' && req.method === 'POST') {
+    const targetStage = String(parsedBody.target_stage ?? 'negotiation');
+    const deal = DEMO_DEALS.find((d) => String(d.id) === String(parsedBody.deal_id)) ?? DEMO_DEALS[0]!;
+    const amount = Number(deal.amount_cents ?? 0);
+    const weightedBefore = Math.round((amount * Number(deal.probability_bps ?? 5000)) / 10000);
+    const targetProb = targetStage === 'negotiation' ? 8000 : targetStage === 'closed_won' ? 10000 : 6000;
+    const weightedAfter = Math.round((amount * targetProb) / 10000);
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      simulation: {
+        dry_run: true,
+        zero_writes: true,
+        kind: String(parsedBody.kind ?? 'stage_move'),
+        would_pass: true,
+        requires_approval: targetStage === 'negotiation',
+        violations: [],
+        warnings: [],
+        impact: {
+          deal_id: String(deal.id),
+          from_stage: String(deal.stage_slug),
+          to_stage: targetStage,
+          weighted_before_cents: weightedBefore,
+          weighted_after_cents: weightedAfter,
+          weighted_delta_cents: weightedAfter - weightedBefore,
+          currency: String(deal.currency ?? 'USD'),
+        },
+        downstream_flows:
+          targetStage === 'closed_won'
+            ? ['crm_deal_stage_changed', 'crm_deal_won']
+            : ['crm_deal_stage_changed'],
+        ledger_verdict: {
+          verdict: targetStage === 'negotiation' ? 'require_approval' : 'auto_approve',
+          reason:
+            targetStage === 'negotiation'
+              ? 'Stage requires Action Ledger approval warrant'
+              : 'No approval gate on target stage',
+          source: 'local_policy',
+        },
+        simulation_digest: 'sha256:preview_dry_run_digest',
+        simulated_at: new Date().toISOString(),
+      },
+    });
+  }
+
+  const proposalDecideMatch = joined.match(/^agent-proposals\/([^/]+)\/decide$/);
+  if (proposalDecideMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      status: parsedBody.decision === 'decline' ? 'declined' : 'executed',
+      proposal: { id: proposalDecideMatch[1], status: parsedBody.decision === 'decline' ? 'declined' : 'executed' },
+    });
+  }
+
   const patchDealMatch = joined.match(/^objects\/deal\/records\/([^/]+)$/);
   if (patchDealMatch && req.method === 'PATCH') {
     const stageSlug = String(parsedBody.stage_slug ?? '');

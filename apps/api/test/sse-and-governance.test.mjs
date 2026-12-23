@@ -290,7 +290,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.ok(events.emitted.some((e) => e.event.event_name === 'crm_quote_declined'));
   });
 
-  it('executes closed-loop deal stage approval requests and advertises all 18 MCP tools', async () => {
+  it('executes closed-loop deal stage approval requests and advertises all 21 MCP tools', async () => {
     const repo = createMockRepo();
     const ledger = createMockLedger('pending_approval');
     const { app } = createCrmApp({
@@ -333,7 +333,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const updateCall = repo.calls.find((c) => c[0] === 'updateRecord');
     assert.equal(updateCall[4].hasApprovalWarrant, true);
 
-    // MCP tools/list advertises all 18 risk-tiered tools over HTTP
+    // MCP tools/list advertises all 21 risk-tiered tools over HTTP
     const mcpRes = await app.fetch(
       new Request('http://local/v1/mcp', {
         method: 'POST',
@@ -343,6 +343,24 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = await mcpRes.json();
-    assert.equal(mcpBody.result.tools.length, 18);
+    assert.equal(mcpBody.result.tools.length, 21);
+
+    // Reply-intent classification endpoint returns structured classification + SSE event
+    const classifyRes = await app.fetch(
+      new Request('http://local/v1/agents/classify-reply', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_test', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          from_email: 'maya@northstarroasters.com',
+          subject: 'Re: Quote v1',
+          body_text: 'Can we get a 10% discount and Net-45 terms? Slightly over budget.',
+        }),
+      }),
+    );
+    assert.equal(classifyRes.status, 201);
+    const classifyBody = await classifyRes.json();
+    assert.equal(classifyBody.classification.intent, 'pricing_objection');
+    assert.equal(classifyBody.classification.extractedSignals.mentionedDiscountPct, 10);
+    assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
   });
 });
