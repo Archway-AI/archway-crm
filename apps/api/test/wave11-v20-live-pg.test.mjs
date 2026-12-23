@@ -124,8 +124,8 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
         headers: authHeaders(ORG_A),
         body: JSON.stringify({
           title: 'Cascade Q1 Pallet Rollout',
-          pipeline_slug: 'wholesale_b2b',
-          stage_slug: 'qualification',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
           amount_cents: 5200000,
           currency: 'USD',
           company_id: company.id,
@@ -143,8 +143,8 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
         headers: authHeaders(ORG_A),
         body: JSON.stringify({
           title: 'Secret Enterprise Deal',
-          pipeline_slug: 'wholesale_b2b',
-          stage_slug: 'qualification',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
           amount_cents: 9900000,
           currency: 'USD',
           owner_id: 'rep_other',
