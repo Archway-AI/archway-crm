@@ -35,6 +35,7 @@ export default async function DirectorySlugPage({
         activeSlug="lists"
         objects={meta.objects}
         lists={meta.lists}
+        initialViews={meta.views ?? []}
         initialRows={[]}
         initialQuery=""
         initialChips={[]}
@@ -69,6 +70,7 @@ export default async function DirectorySlugPage({
       activeSlug={slug}
       objects={meta.objects}
       lists={meta.lists}
+      initialViews={meta.views ?? []}
       initialRows={rows}
       initialQuery={q}
       initialChips={parsed.chips}

@@ -22,6 +22,7 @@ import {
   createPriceBookSchema,
   createProductSchema,
   createQuoteRequestSchema,
+  createSavedViewSchema,
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
   csvBulkRequestSchema,
@@ -503,7 +504,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.2.1',
+      version: '1.3.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -1282,7 +1283,53 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot merge');
     const slug = c.req.param('slug');
     const parsed = mergeRecordsRequestSchema.parse(await c.req.json());
-    const out = await cfg.repo.mergeRecords(actor, slug, parsed.winner_id, parsed.loser_id, parsed.reason);
+    const out = await cfg.repo.mergeRecords(
+      actor,
+      slug,
+      parsed.winner_id,
+      parsed.loser_id,
+      parsed.reason,
+      parsed.winning_fields,
+    );
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/objects/:slug/duplicates', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const minScoreBps = c.req.query('min_score_bps') ? Number(c.req.query('min_score_bps')) : 6500;
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 25;
+    const candidates = await cfg.repo.findDuplicateCandidates(actor, slug, { minScoreBps, limit });
+    return c.json({ ok: true, object_slug: slug, count: candidates.length, candidates });
+  });
+
+  app.get('/v1/views', async (c) => {
+    const actor = c.get('actor');
+    const objectSlug = c.req.query('object_slug') || undefined;
+    const views = await cfg.repo.listViews(actor, objectSlug);
+    return c.json({ ok: true, views });
+  });
+
+  app.post('/v1/views', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot save views');
+    const parsed = createSavedViewSchema.parse(await c.req.json());
+    const view = await cfg.repo.upsertView(actor, {
+      slug: parsed.slug,
+      name: parsed.name,
+      object_slug: parsed.object_slug,
+      view_type: parsed.view_type,
+      filter_ast_json: parsed.filter_ast ?? null,
+      sort_json: parsed.sort ?? null,
+      visibility: parsed.visibility,
+    });
+    return c.json({ ok: true, view }, 201);
+  });
+
+  app.delete('/v1/views/:slug', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot delete views');
+    const out = await cfg.repo.deleteView(actor, c.req.param('slug'));
     return c.json({ ok: true, ...out });
   });
 

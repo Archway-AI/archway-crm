@@ -507,6 +507,38 @@
   font-size: 0.8125rem;
 }
 
+.crm-inline-trigger {
+  all: unset;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.125rem 0.3125rem;
+  margin: -0.125rem -0.3125rem;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  transition: background-color 110ms ease, border-color 110ms ease;
+}
+
+.crm-inline-trigger:hover {
+  background-color: var(--ds-subtle);
+  border-color: var(--ds-line);
+}
+
+.crm-sort-btn {
+  all: unset;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font: inherit;
+  color: inherit;
+}
+
+.crm-sort-btn:hover {
+  color: var(--ds-foreground);
+}
+
 .crm-deal-card[data-highlight='danger'] {
   border-color: color-mix(in srgb, var(--ds-danger) 45%, transparent);
   box-shadow: 0 0 0 2px var(--ds-danger-soft);

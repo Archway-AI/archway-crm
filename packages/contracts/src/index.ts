@@ -189,6 +189,25 @@ export const mergeRecordsRequestSchema = z.object({
   winner_id: z.string().uuid(),
   loser_id: z.string().uuid(),
   reason: z.string().max(300).optional(),
+  winning_fields: z.record(z.unknown()).optional(),
+}).strict();
+
+export const createSavedViewSchema = z.object({
+  slug: slugSchema,
+  name: z.string().min(1).max(160),
+  object_slug: slugSchema,
+  view_type: z.enum(['table', 'kanban', 'calendar']).default('table'),
+  filter_ast: z.record(z.unknown()).nullable().optional(),
+  sort: z
+    .object({
+      field: z.string().min(1).max(64).optional(),
+      direction: z.enum(['asc', 'desc']).optional(),
+      columns: z.array(z.string().min(1).max(64)).max(30).optional(),
+      query: z.string().max(400).optional(),
+    })
+    .nullable()
+    .optional(),
+  visibility: z.enum(['private', 'team', 'workspace']).default('workspace'),
 }).strict();
 
 export const createLinkRequestSchema = z.object({

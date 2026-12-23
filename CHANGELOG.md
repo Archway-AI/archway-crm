@@ -2,6 +2,14 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.3.0] - 2026-12-23
+
+### Saved Views, inline spreadsheet editing, column picker, CSV export, bulk enrichment, and side-by-side duplicate merge
+
+- **Saved Views CRUD (`GET/POST/DELETE /v1/views`) and UI bar.** Exposed `crm_views` under `FORCE ROW LEVEL SECURITY` to save named Directory filters, column visibility layouts, and sort configurations per object. Added one-click Saved View chips, inline save form, and view deletion in `DirectoryView.tsx`.
+- **Inline cell editing, column visibility toggles, sorting, and CSV export.** Click any editable Directory cell (owner, status, amount, close date, industry, ARR, lifecycle, title, consent, or custom object fields) to edit inline with optimistic `PATCH` persistence and rollback on rejection. Added a `Columns` visibility picker, clickable sort headers, RFC-4180 `Export CSV` downloads, and bulk `Enrich Selected` in the selection toolbar.
+- **Duplicate Hygiene Scanner (`GET /v1/objects/:slug/duplicates`) and Side-by-Side Merge UI.** Added pairwise Rust `crm-kernel` fuzzy deduplication scanning over active companies and people, extended `POST /v1/objects/:slug/merge` with atomic whitelisted `winning_fields` overrides, and added `DuplicateMergeDialog.tsx` with field-level radio winner pickers and swap-winner controls.
+
 ## [1.2.1] - 2026-12-23
 
 ### Closed-loop signed Reply-To buyer email ingestion via Cloudflare Email Routing

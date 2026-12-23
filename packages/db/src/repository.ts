@@ -1603,7 +1603,8 @@ export class CrmRepository {
     winnerId: string,
     loserId: string,
     reason?: string,
-  ): Promise<{ winnerId: string; loserId: string; redirectRecorded: boolean }> {
+    winningFields?: Record<string, unknown>,
+  ): Promise<{ winnerId: string; loserId: string; redirectRecorded: boolean; appliedFields: string[] }> {
     if (winnerId === loserId) {
       throw new CrmDomainError(422, 'SAME_RECORD_MERGE', 'Cannot merge a record into itself');
     }
@@ -1672,13 +1673,207 @@ export class CrmRepository {
         [ctx.orgId, objectSlug, loserId, winnerId, reason ?? null, ctx.actorId],
       );
 
+      const appliedFields: string[] = [];
+      if (winningFields && Object.keys(winningFields).length > 0) {
+        const companyCols = new Set(['name', 'domain_norm', 'industry', 'arr_cents', 'currency', 'lifecycle_stage', 'owner_id']);
+        const personCols = new Set(['first_name', 'last_name', 'title', 'primary_email_norm', 'consent_state', 'owner_id']);
+        const allowedCols = objectSlug === 'company' ? companyCols : objectSlug === 'person' ? personCols : null;
+        if (allowedCols && meta.kind !== 'custom') {
+          const sets: string[] = [];
+          const vals: unknown[] = [];
+          for (const [key, rawVal] of Object.entries(winningFields)) {
+            if (!allowedCols.has(key)) continue;
+            vals.push(rawVal ?? null);
+            sets.push(`${key} = $${vals.length}`);
+            appliedFields.push(key);
+          }
+          if (sets.length > 0) {
+            vals.push(winnerId);
+            await client.query(
+              `UPDATE public.${meta.storageTable}
+               SET ${sets.join(', ')}, updated_at = now()
+               WHERE id = $${vals.length}`,
+              vals,
+            );
+          }
+        }
+      }
+
       await appendAuditEvent(client, ctx, objectSlug, winnerId, 'record.merged', {
         merged_from_id: loserId,
         reason: reason ?? null,
+        applied_fields: appliedFields,
       });
 
-      return { winnerId, loserId, redirectRecorded: true };
+      return { winnerId, loserId, redirectRecorded: true, appliedFields };
     });
+  }
+
+  async listViews(ctx: ActorContext, objectSlug?: string): Promise<Array<Record<string, unknown>>> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = objectSlug
+        ? await client.query<Record<string, unknown>>(
+            `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+             FROM public.crm_views
+             WHERE object_slug = $1
+             ORDER BY name ASC`,
+            [objectSlug],
+          )
+        : await client.query<Record<string, unknown>>(
+            `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+             FROM public.crm_views
+             ORDER BY object_slug ASC, name ASC`,
+          );
+      return res.rows;
+    });
+  }
+
+  async upsertView(
+    ctx: ActorContext,
+    input: {
+      slug: string;
+      name: string;
+      object_slug: string;
+      view_type?: 'table' | 'kanban' | 'calendar';
+      filter_ast_json?: unknown;
+      sort_json?: unknown;
+      visibility?: 'private' | 'team' | 'workspace';
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_views (org_id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
+         ON CONFLICT (org_id, slug) DO UPDATE SET
+           name = EXCLUDED.name,
+           object_slug = EXCLUDED.object_slug,
+           view_type = EXCLUDED.view_type,
+           filter_ast_json = EXCLUDED.filter_ast_json,
+           sort_json = EXCLUDED.sort_json,
+           visibility = EXCLUDED.visibility,
+           updated_at = now()
+         RETURNING id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at`,
+        [
+          ctx.orgId,
+          input.slug,
+          input.name,
+          input.object_slug,
+          input.view_type ?? 'table',
+          input.filter_ast_json ? JSON.stringify(input.filter_ast_json) : null,
+          input.sort_json ? JSON.stringify(input.sort_json) : null,
+          input.visibility ?? 'workspace',
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async deleteView(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `DELETE FROM public.crm_views WHERE slug = $1 RETURNING slug`,
+        [slug],
+      );
+      if (res.rowCount === 0) {
+        throw new CrmDomainError(404, 'VIEW_NOT_FOUND', `Saved view '${slug}' not found`);
+      }
+      return { slug, deleted: true };
+    });
+  }
+
+  async findDuplicateCandidates(
+    ctx: ActorContext,
+    objectSlug: string,
+    opts: { minScoreBps?: number; limit?: number } = {},
+  ): Promise<
+    Array<{
+      object_slug: string;
+      score_bps: number;
+      match_band: string;
+      reason: string;
+      winner: Record<string, unknown>;
+      loser: Record<string, unknown>;
+      differing_fields: string[];
+    }>
+  > {
+    if (objectSlug !== 'company' && objectSlug !== 'person') {
+      return [];
+    }
+    const minScoreBps = Math.max(4000, Math.min(10000, opts.minScoreBps ?? 6500));
+    const limit = Math.max(1, Math.min(50, opts.limit ?? 25));
+
+    const rows = await withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const sql =
+        objectSlug === 'company'
+          ? `SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, owner_id, created_at, updated_at
+             FROM public.crm_companies
+             WHERE archived_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 150`
+          : `SELECT id, first_name, last_name, title, primary_email_norm, consent_state, relationship_score, owner_id, company_id, created_at, updated_at
+             FROM public.crm_people
+             WHERE archived_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 150`;
+      const res = await client.query<Record<string, unknown>>(sql);
+      return res.rows;
+    });
+
+    const compareFields =
+      objectSlug === 'company'
+        ? ['name', 'domain_norm', 'industry', 'arr_cents', 'lifecycle_stage', 'owner_id']
+        : ['first_name', 'last_name', 'title', 'primary_email_norm', 'consent_state', 'owner_id'];
+
+    const candidates: Array<{
+      object_slug: string;
+      score_bps: number;
+      match_band: string;
+      reason: string;
+      winner: Record<string, unknown>;
+      loser: Record<string, unknown>;
+      differing_fields: string[];
+    }> = [];
+
+    const kernel = await initKernel();
+    for (let i = 0; i < rows.length; i += 1) {
+      const a = rows[i]!;
+      const aName =
+        objectSlug === 'company'
+          ? String(a.name ?? '')
+          : `${String(a.first_name ?? '')} ${String(a.last_name ?? '')}`.trim();
+      for (let j = i + 1; j < rows.length; j += 1) {
+        const b = rows[j]!;
+        const bName =
+          objectSlug === 'company'
+            ? String(b.name ?? '')
+            : `${String(b.first_name ?? '')} ${String(b.last_name ?? '')}`.trim();
+        const scored = kernel.scoreDedupe({
+          a_name: aName,
+          b_name: bName,
+          a_domain: objectSlug === 'company' ? (a.domain_norm ? String(a.domain_norm) : null) : null,
+          b_domain: objectSlug === 'company' ? (b.domain_norm ? String(b.domain_norm) : null) : null,
+          a_email: objectSlug === 'person' ? (a.primary_email_norm ? String(a.primary_email_norm) : null) : null,
+          b_email: objectSlug === 'person' ? (b.primary_email_norm ? String(b.primary_email_norm) : null) : null,
+        });
+        if (scored.score_bps < minScoreBps) continue;
+        const aFilled = compareFields.filter((f) => a[f] !== null && a[f] !== undefined && String(a[f]).trim() !== '').length;
+        const bFilled = compareFields.filter((f) => b[f] !== null && b[f] !== undefined && String(b[f]).trim() !== '').length;
+        const [winner, loser] = aFilled >= bFilled ? [a, b] : [b, a];
+        const differingFields = compareFields.filter((f) => String(winner[f] ?? '') !== String(loser[f] ?? ''));
+        candidates.push({
+          object_slug: objectSlug,
+          score_bps: scored.score_bps,
+          match_band: scored.match_band,
+          reason: scored.reason,
+          winner,
+          loser,
+          differing_fields: differingFields,
+        });
+      }
+    }
+
+    candidates.sort((x, y) => y.score_bps - x.score_bps);
+    return candidates.slice(0, limit);
   }
 
   async getRecordHistory(

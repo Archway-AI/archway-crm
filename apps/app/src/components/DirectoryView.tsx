@@ -1,8 +1,26 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
-import { Archive, Check, Code2, Copy, ExternalLink, ListPlus, Plus, Search, Share2, Sparkles, Upload, UserCheck, X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import {
+  Archive,
+  Bookmark,
+  Check,
+  Code2,
+  Columns3,
+  Copy,
+  Download,
+  ExternalLink,
+  GitMerge,
+  ListPlus,
+  Plus,
+  Search,
+  Share2,
+  Sparkles,
+  Upload,
+  UserCheck,
+  X,
+} from 'lucide-react';
 import {
   buildFilterFromChips,
   type FilterChip,
@@ -16,6 +34,7 @@ import {
 } from '@/lib/format';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportDialog } from './CsvImportDialog';
+import { DuplicateMergeDialog } from './DuplicateMergeDialog';
 
 interface CuratedListEntry {
   record_id: string;
@@ -26,10 +45,61 @@ interface CuratedListEntry {
   values?: Record<string, string>;
 }
 
+interface SavedViewRow {
+  id?: string;
+  slug: string;
+  name: string;
+  object_slug: string;
+  view_type?: string;
+  filter_ast_json?: FilterNode | null;
+  sort_json?: {
+    field?: string;
+    direction?: 'asc' | 'desc';
+    columns?: string[];
+    query?: string;
+  } | null;
+  visibility?: string;
+}
+
+interface ColumnDef {
+  key: string;
+  label: string;
+  align?: 'left' | 'right';
+  locked?: boolean;
+}
+
+interface EditingCell {
+  recordId: string;
+  field: string;
+  value: string;
+  isCustom?: boolean;
+}
+
+function slugifyViewName(name: string): string {
+  const cleaned = name
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9_]+/g, '_')
+    .replace(/^_+/, '')
+    .replace(/_+$/, '');
+  if (!cleaned) return '';
+  return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `v_${cleaned}`.slice(0, 62);
+}
+
+function escapeCsvCell(val: unknown): string {
+  if (val === null || val === undefined) return '';
+  const str = String(val);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
 export function DirectoryView({
   activeSlug,
   objects,
   lists,
+  initialViews = [],
   initialRows,
   initialQuery,
   initialChips,
@@ -40,6 +110,7 @@ export function DirectoryView({
   activeSlug: string;
   objects: Array<Record<string, unknown>>;
   lists: Array<Record<string, unknown>>;
+  initialViews?: Array<Record<string, unknown>>;
   initialRows: Array<Record<string, unknown>>;
   initialQuery: string;
   initialChips: FilterChip[];
@@ -55,6 +126,7 @@ export function DirectoryView({
   const [loading, setLoading] = useState(false);
   const [csvOpen, setCsvOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [dupOpen, setDupOpen] = useState(false);
   const [createdBanner, setCreatedBanner] = useState<{ slug: string; id: string; label: string } | null>(null);
   const [intakeLink, setIntakeLink] = useState<{ url: string; copied: boolean } | null>(null);
   const [mintingIntake, setMintingIntake] = useState(false);
@@ -69,9 +141,132 @@ export function DirectoryView({
     lists[0] ? String(lists[0].slug) : '',
   );
 
+  const [savedViews, setSavedViews] = useState<SavedViewRow[]>(
+    () =>
+      initialViews
+        .filter((v) => String(v.object_slug ?? '') === activeSlug)
+        .map((v) => ({
+          id: v.id ? String(v.id) : undefined,
+          slug: String(v.slug ?? ''),
+          name: String(v.name ?? ''),
+          object_slug: String(v.object_slug ?? activeSlug),
+          view_type: v.view_type ? String(v.view_type) : 'table',
+          filter_ast_json: (v.filter_ast_json as FilterNode | null | undefined) ?? null,
+          sort_json: (v.sort_json as SavedViewRow['sort_json']) ?? null,
+          visibility: v.visibility ? String(v.visibility) : 'workspace',
+        })),
+  );
+  const [activeViewSlug, setActiveViewSlug] = useState<string | null>(null);
+  const [savingViewOpen, setSavingViewOpen] = useState(false);
+  const [newViewName, setNewViewName] = useState('');
+  const [savingViewBusy, setSavingViewBusy] = useState(false);
+
   const activeObject = objects.find((o) => String(o.slug) === activeSlug);
   const isCustom = String(activeObject?.kind ?? '') === 'custom';
-  const customFields = (activeObject?.fields as Array<Record<string, unknown>> | undefined) ?? [];
+  const customFields = useMemo(
+    () => (activeObject?.fields as Array<Record<string, unknown>> | undefined) ?? [],
+    [activeObject],
+  );
+
+  const allColumns = useMemo<ColumnDef[]>(() => {
+    if (activeSlug === 'deal') {
+      return [
+        { key: 'title', label: 'Deal', locked: true },
+        { key: 'stage_slug', label: 'Stage' },
+        { key: 'status', label: 'Status' },
+        { key: 'amount_cents', label: 'Amount', align: 'right' },
+        { key: 'close_date', label: 'Close date', align: 'right' },
+        { key: 'owner_id', label: 'Owner', align: 'right' },
+      ];
+    }
+    if (activeSlug === 'company') {
+      return [
+        { key: 'name', label: 'Company', locked: true },
+        { key: 'domain_norm', label: 'Domain' },
+        { key: 'industry', label: 'Industry' },
+        { key: 'arr_cents', label: 'ARR', align: 'right' },
+        { key: 'lifecycle_stage', label: 'Lifecycle' },
+        { key: 'owner_id', label: 'Owner', align: 'right' },
+      ];
+    }
+    if (activeSlug === 'person') {
+      return [
+        { key: 'name', label: 'Person', locked: true },
+        { key: 'title', label: 'Title' },
+        { key: 'primary_email_norm', label: 'Email' },
+        { key: 'relationship_score', label: 'Warmth' },
+        { key: 'consent_state', label: 'Consent' },
+        { key: 'owner_id', label: 'Owner', align: 'right' },
+      ];
+    }
+    return [
+      { key: 'name', label: 'Record', locked: true },
+      ...customFields.slice(0, 6).map((f) => ({
+        key: `custom:${String(f.slug)}`,
+        label: String(f.label ?? f.slug),
+        align: (f.field_type === 'money' ? 'right' : 'left') as 'left' | 'right',
+      })),
+      { key: 'owner_id', label: 'Owner', align: 'right' },
+    ];
+  }, [activeSlug, customFields]);
+
+  const [hiddenCols, setHiddenCols] = useState<string[]>([]);
+  const [colsOpen, setColsOpen] = useState(false);
+  const [sortField, setSortField] = useState<string | null>(null);
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [editingCell, setEditingCell] = useState<EditingCell | null>(null);
+  const [savingCell, setSavingCell] = useState(false);
+
+  const visibleColumns = useMemo(
+    () => allColumns.filter((c) => c.locked || !hiddenCols.includes(c.key)),
+    [allColumns, hiddenCols],
+  );
+
+  const isColVisible = (key: string) => !hiddenCols.includes(key);
+
+  const toggleColumn = (key: string) => {
+    setHiddenCols((prev) => (prev.includes(key) ? prev.filter((k) => k !== key) : [...prev, key]));
+  };
+
+  const toggleSort = (key: string) => {
+    if (sortField === key) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortField(key);
+      setSortDir(key === 'amount_cents' || key === 'arr_cents' || key === 'relationship_score' ? 'desc' : 'asc');
+    }
+  };
+
+  const sortedRows = useMemo(() => {
+    if (!sortField) return rows;
+    const copy = [...rows];
+    const readSortVal = (row: Record<string, unknown>): string | number => {
+      if (sortField === 'name' && activeSlug === 'person') {
+        return recordDisplayTitle('person', row).toLowerCase();
+      }
+      if (sortField.startsWith('custom:')) {
+        const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
+        const v = vals[sortField.slice(7)];
+        return typeof v === 'number' ? v : String(v ?? '').toLowerCase();
+      }
+      const v = row[sortField];
+      if (typeof v === 'number') return v;
+      if (sortField === 'amount_cents' || sortField === 'arr_cents' || sortField === 'relationship_score') {
+        return Number(v ?? 0);
+      }
+      return String(v ?? '').toLowerCase();
+    };
+    copy.sort((a, b) => {
+      const av = readSortVal(a);
+      const bv = readSortVal(b);
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return sortDir === 'asc' ? av - bv : bv - av;
+      }
+      const cmp = String(av).localeCompare(String(bv));
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+    return copy;
+  }, [activeSlug, rows, sortDir, sortField]);
 
   const runQuery = async (nextFilter: FilterNode | null, nextSort?: unknown) => {
     setLoading(true);
@@ -94,6 +289,7 @@ export function DirectoryView({
 
   const handleNlSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setActiveViewSlug(null);
     setLoading(true);
     try {
       const res = await fetch('/api/crm/nl-filter', {
@@ -118,6 +314,7 @@ export function DirectoryView({
   };
 
   const removeChip = async (chipId: string) => {
+    setActiveViewSlug(null);
     const remaining = chips.filter((c) => c.id !== chipId);
     const nextFilter = buildFilterFromChips(remaining);
     setChips(remaining);
@@ -127,10 +324,171 @@ export function DirectoryView({
   };
 
   const clearAllFilters = async () => {
+    setActiveViewSlug(null);
     setChips([]);
     setFilterAst(null);
     setQueryText('');
     await runQuery(null);
+  };
+
+  const applySavedView = async (view: SavedViewRow) => {
+    setActiveViewSlug(view.slug);
+    const nextAst = view.filter_ast_json ?? null;
+    setFilterAst(nextAst);
+    setChips([]);
+    setQueryText(view.sort_json?.query ?? '');
+    if (Array.isArray(view.sort_json?.columns) && view.sort_json.columns.length > 0) {
+      const visibleSet = new Set(view.sort_json.columns);
+      setHiddenCols(allColumns.filter((c) => !c.locked && !visibleSet.has(c.key)).map((c) => c.key));
+    } else {
+      setHiddenCols([]);
+    }
+    if (view.sort_json?.field) {
+      setSortField(view.sort_json.field);
+      setSortDir(view.sort_json.direction === 'desc' ? 'desc' : 'asc');
+    } else {
+      setSortField(null);
+    }
+    await runQuery(nextAst);
+  };
+
+  const handleSaveCurrentView = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const slug = slugifyViewName(newViewName);
+    if (!newViewName.trim() || slug.length < 2) return;
+    setSavingViewBusy(true);
+    setBulkNotice(null);
+    try {
+      const res = await fetch('/api/crm/views', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug,
+          name: newViewName.trim(),
+          object_slug: activeSlug,
+          view_type: 'table',
+          filter_ast: filterAst,
+          sort: {
+            ...(sortField ? { field: sortField, direction: sortDir } : {}),
+            columns: visibleColumns.map((c) => c.key),
+            ...(queryText.trim() ? { query: queryText.trim() } : {}),
+          },
+          visibility: 'workspace',
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; view?: SavedViewRow; error?: { message?: string } };
+      if (!res.ok || !json.ok || !json.view) {
+        setBulkNotice(json.error?.message ?? `Could not save view (${res.status}).`);
+        return;
+      }
+      setSavedViews((prev) => [json.view!, ...prev.filter((v) => v.slug !== json.view!.slug)]);
+      setActiveViewSlug(json.view.slug);
+      setNewViewName('');
+      setSavingViewOpen(false);
+      setBulkNotice(`Saved view "${json.view.name}".`);
+    } finally {
+      setSavingViewBusy(false);
+    }
+  };
+
+  const handleDeleteView = async (slug: string) => {
+    const res = await fetch(`/api/crm/views/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => null);
+    if (res && res.ok) {
+      setSavedViews((prev) => prev.filter((v) => v.slug !== slug));
+      if (activeViewSlug === slug) {
+        setActiveViewSlug(null);
+      }
+    }
+  };
+
+  const handleExportCsv = () => {
+    const headerRow = visibleColumns.map((c) => escapeCsvCell(c.label)).join(',');
+    const dataRows = sortedRows.map((row) =>
+      visibleColumns
+        .map((col) => {
+          if (col.key === 'name' && activeSlug === 'person') {
+            return escapeCsvCell(recordDisplayTitle('person', row));
+          }
+          if (col.key === 'name' && isCustom) {
+            return escapeCsvCell(recordDisplayTitle(activeSlug, row));
+          }
+          if (col.key.startsWith('custom:')) {
+            const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
+            return escapeCsvCell(vals[col.key.slice(7)]);
+          }
+          if (col.key === 'amount_cents' || col.key === 'arr_cents') {
+            const cents = row[col.key];
+            return escapeCsvCell(cents !== null && cents !== undefined ? (Number(cents) / 100).toFixed(2) : '');
+          }
+          return escapeCsvCell(row[col.key]);
+        })
+        .join(','),
+    );
+    const csvContent = [headerRow, ...dataRows].join('\r\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `archway-crm-${activeSlug}-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    setBulkNotice(`Exported ${sortedRows.length} ${activeSlug} record${sortedRows.length === 1 ? '' : 's'} to CSV.`);
+  };
+
+  const commitInlineEdit = async (overrideVal?: string) => {
+    if (!editingCell || savingCell) return;
+    const { recordId, field, isCustom: isCustomField } = editingCell;
+    const rawVal = (overrideVal ?? editingCell.value).trim();
+    const row = rows.find((r) => String(r.id) === recordId);
+    if (!row) {
+      setEditingCell(null);
+      return;
+    }
+
+    let patch: Record<string, unknown>;
+    let localUpdate: Record<string, unknown>;
+    if (isCustomField) {
+      const existingVals = (row.values_json as Record<string, unknown> | undefined) ?? {};
+      const fieldDef = customFields.find((f) => String(f.slug) === field);
+      const parsedVal =
+        fieldDef?.field_type === 'money'
+          ? Math.max(0, Math.round((Number(rawVal) || 0) * 100))
+          : rawVal;
+      const nextValues = { ...existingVals, [field]: parsedVal };
+      patch = { values: nextValues };
+      localUpdate = { values_json: nextValues };
+    } else if (field === 'amount_cents' || field === 'arr_cents') {
+      const cents = Math.max(0, Math.round((Number(rawVal) || 0) * 100));
+      patch = { [field]: cents };
+      localUpdate = { [field]: cents };
+    } else {
+      patch = { [field]: rawVal || null };
+      localUpdate = { [field]: rawVal || null };
+    }
+
+    const previousRows = rows;
+    setRows((prev) => prev.map((r) => (String(r.id) === recordId ? { ...r, ...localUpdate } : r)));
+    setEditingCell(null);
+    setSavingCell(true);
+    try {
+      const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(recordId)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+        setRows(previousRows);
+        setBulkNotice(errJson?.error?.message ?? `Inline update rejected (${res.status}).`);
+      }
+    } catch {
+      setRows(previousRows);
+      setBulkNotice('Network error saving inline edit.');
+    } finally {
+      setSavingCell(false);
+    }
   };
 
   const handleShareIntakeLink = async () => {
@@ -178,7 +536,7 @@ export function DirectoryView({
   const activeListEntries = (activeList?.entries as CuratedListEntry[] | undefined) ?? [];
   const activeListTarget = activeList ? String(activeList.target_object_slug ?? 'company') : 'company';
   const eligibleLists = lists.filter((l) => String(l.target_object_slug ?? '') === activeSlug);
-  const allVisibleIds = rows.map((r) => String(r.id));
+  const allVisibleIds = sortedRows.map((r) => String(r.id));
   const allSelected = allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
 
   const toggleSelectAll = () => {
@@ -225,6 +583,52 @@ export function DirectoryView({
       setSelectedIds([]);
       setBulkOwner('');
       setBulkStatusVal('');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkEnrich = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let enriched = 0;
+    const updates = new Map<string, Record<string, unknown>>();
+    try {
+      for (const id of selectedIds) {
+        const row = rows.find((r) => String(r.id) === id);
+        const body =
+          activeSlug === 'company'
+            ? { domain: row?.domain_norm ? String(row.domain_norm) : undefined, apply_fields: true }
+            : { email: row?.primary_email_norm ? String(row.primary_email_norm) : undefined, apply_fields: true };
+        const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}/enrich`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }).catch(() => null);
+        if (res && res.ok) {
+          enriched += 1;
+          const json = (await res.json().catch(() => null)) as {
+            enrichment?: { industry?: string; title?: string };
+          } | null;
+          if (json?.enrichment) {
+            const patch: Record<string, unknown> = {};
+            if (activeSlug === 'company' && json.enrichment.industry) patch.industry = json.enrichment.industry;
+            if (activeSlug === 'person' && json.enrichment.title) patch.title = json.enrichment.title;
+            if (Object.keys(patch).length > 0) updates.set(id, patch);
+          }
+        }
+      }
+      if (updates.size > 0) {
+        setRows((prev) =>
+          prev.map((r) => {
+            const patch = updates.get(String(r.id));
+            return patch ? { ...r, ...patch } : r;
+          }),
+        );
+      }
+      setBulkNotice(`Enriched ${enriched} ${activeSlug} record${enriched === 1 ? '' : 's'}.`);
+      setSelectedIds([]);
     } finally {
       setBulkBusy(false);
     }
@@ -282,9 +686,20 @@ export function DirectoryView({
     }
   };
 
+  const renderSortHeader = (col: ColumnDef) => {
+    const active = sortField === col.key;
+    return (
+      <th key={col.key} style={col.align === 'right' ? { textAlign: 'right' } : undefined}>
+        <button type="button" className="crm-sort-btn" onClick={() => toggleSort(col.key)}>
+          <span>{col.label}</span>
+          {active && <span className="crm-mono" style={{ fontSize: '0.6875rem' }}>{sortDir === 'asc' ? '▲' : '▼'}</span>}
+        </button>
+      </th>
+    );
+  };
+
   return (
     <div className="crm-page">
-      {/* Estate underline object switcher + CSV import button */}
       <div className="crm-underline-bar">
         <div className="crm-underline-tabs" role="tablist" aria-label="CRM Directory Objects">
           {navTabs.map((t) => (
@@ -299,7 +714,7 @@ export function DirectoryView({
           ))}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
           {activeSlug !== 'lists' && (
             <>
               <button
@@ -316,8 +731,16 @@ export function DirectoryView({
                       ? 'Deal'
                       : String(activeObject?.singular_name ?? formatHumanLabel(activeSlug))}
               </button>
+              {(activeSlug === 'company' || activeSlug === 'person') && (
+                <button type="button" className="crm-btn crm-btn-sm" onClick={() => setDupOpen(true)}>
+                  <GitMerge size={13} /> Duplicates
+                </button>
+              )}
               <button type="button" className="crm-btn crm-btn-sm" onClick={() => setCsvOpen(true)}>
                 <Upload size={13} /> Import CSV
+              </button>
+              <button type="button" className="crm-btn crm-btn-sm" onClick={handleExportCsv} disabled={sortedRows.length === 0}>
+                <Download size={13} /> Export CSV
               </button>
               <button
                 type="button"
@@ -418,7 +841,6 @@ export function DirectoryView({
         </div>
       )}
 
-      {/* Folk-style Curated Lists Table View */}
       {activeSlug === 'lists' ? (
         lists.length === 0 ? (
           <div className="crm-empty-card">
@@ -548,8 +970,142 @@ export function DirectoryView({
         )
       ) : (
         <>
-          {/* Natural Language -> crm-kernel Filter AST Bar */}
-          <section className="crm-card" aria-label="Natural language filter">
+          <section className="crm-card" aria-label="Natural language filter and saved views">
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                <button
+                  type="button"
+                  className={`crm-btn crm-btn-sm ${activeViewSlug === null ? 'crm-btn-primary' : ''}`}
+                  style={{ borderRadius: '999px' }}
+                  onClick={() => void clearAllFilters()}
+                >
+                  All {activeSlug === 'company' ? 'Companies' : activeSlug === 'person' ? 'People' : activeSlug === 'deal' ? 'Deals' : formatHumanLabel(activeSlug)}
+                </button>
+                {savedViews.map((v) => (
+                  <span
+                    key={v.slug}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      borderRadius: '999px',
+                      border: `1px solid ${activeViewSlug === v.slug ? 'var(--ds-brand)' : 'var(--crm-line-control)'}`,
+                      backgroundColor: activeViewSlug === v.slug ? 'var(--ds-brand)' : 'var(--ds-card)',
+                      color: activeViewSlug === v.slug ? 'var(--ds-on-brand)' : 'var(--ds-foreground)',
+                      fontSize: '0.75rem',
+                    }}
+                  >
+                    <button
+                      type="button"
+                      style={{
+                        all: 'unset',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '0.3125rem',
+                        padding: '0.25rem 0.5rem 0.25rem 0.625rem',
+                        fontWeight: 500,
+                      }}
+                      onClick={() => void applySavedView(v)}
+                    >
+                      <Bookmark size={11} />
+                      {v.name}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`Delete view ${v.name}`}
+                      style={{
+                        all: 'unset',
+                        cursor: 'pointer',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        padding: '0.25rem 0.4375rem 0.25rem 0.125rem',
+                        opacity: 0.72,
+                      }}
+                      onClick={() => void handleDeleteView(v.slug)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </span>
+                ))}
+                {savingViewOpen ? (
+                  <form onSubmit={handleSaveCurrentView} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                    <input
+                      aria-label="New saved view name"
+                      className="crm-input"
+                      style={{ minHeight: '1.875rem', width: '10.5rem', fontSize: '0.75rem' }}
+                      placeholder="View name..."
+                      value={newViewName}
+                      onChange={(e) => setNewViewName(e.target.value)}
+                      autoFocus
+                    />
+                    <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingViewBusy || !newViewName.trim()}>
+                      Save
+                    </button>
+                    <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setSavingViewOpen(false)}>
+                      Cancel
+                    </button>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm"
+                    onClick={() => setSavingViewOpen(true)}
+                  >
+                    <Plus size={12} /> Save View
+                  </button>
+                )}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  aria-expanded={colsOpen}
+                  onClick={() => setColsOpen((v) => !v)}
+                >
+                  <Columns3 size={13} /> Columns ({visibleColumns.length}/{allColumns.length})
+                </button>
+              </div>
+            </div>
+
+            {colsOpen && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: '0.5rem',
+                  padding: '0.5rem 0.625rem',
+                  borderRadius: '6px',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-subtle)',
+                  fontSize: '0.75rem',
+                }}
+              >
+                <span className="crm-dim">Visible columns</span>
+                {allColumns.map((col) => (
+                  <label
+                    key={col.key}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.3125rem',
+                      cursor: col.locked ? 'not-allowed' : 'pointer',
+                      opacity: col.locked ? 0.6 : 1,
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={col.locked}
+                      checked={col.locked || isColVisible(col.key)}
+                      onChange={() => toggleColumn(col.key)}
+                    />
+                    {col.label}
+                  </label>
+                ))}
+              </div>
+            )}
+
             <form onSubmit={handleNlSubmit} style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
               <div
                 style={{
@@ -637,7 +1193,6 @@ export function DirectoryView({
             )}
           </section>
 
-          {/* Fast Paginated Calm Table / Loading Skeleton / Zero-Results Empty State */}
           {bulkNotice && (
             <div className="crm-subtle-banner" role="status">
               <span>{bulkNotice}</span>
@@ -683,6 +1238,12 @@ export function DirectoryView({
                     <UserCheck size={12} /> Assign
                   </button>
                 </form>
+
+                {(activeSlug === 'company' || activeSlug === 'person') && (
+                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
+                    <Sparkles size={12} /> Enrich Selected
+                  </button>
+                )}
 
                 {activeSlug === 'company' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
@@ -815,7 +1376,7 @@ export function DirectoryView({
             </div>
           )}
 
-          {!loading && rows.length === 0 ? (
+          {!loading && sortedRows.length === 0 ? (
             <div className="crm-empty-card">
               <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
                 No matching {activeSlug === 'company' ? 'companies' : activeSlug === 'person' ? 'people' : `${activeSlug}s`}
@@ -824,7 +1385,7 @@ export function DirectoryView({
                 Remove a filter chip above, clear all filters, or import records from a CSV.
               </p>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.25rem' }}>
-                {chips.length > 0 && (
+                {(chips.length > 0 || activeViewSlug) && (
                   <button type="button" className="crm-btn crm-btn-primary" onClick={clearAllFilters}>
                     Clear filters
                   </button>
@@ -838,80 +1399,140 @@ export function DirectoryView({
             <div className="crm-table-wrap">
               <table className="crm-table">
                 <thead>
-                  {activeSlug === 'deal' && (
-                    <tr>
-                      <th style={{ width: '2.25rem' }}>
-                        <input type="checkbox" aria-label="Select all deals" checked={allSelected} onChange={toggleSelectAll} />
-                      </th>
-                      <th>Deal</th>
-                      <th>Stage</th>
-                      <th>Status</th>
-                      <th style={{ textAlign: 'right' }}>Amount</th>
-                      <th style={{ textAlign: 'right' }}>Close date</th>
-                      <th style={{ textAlign: 'right' }}>Owner</th>
-                    </tr>
-                  )}
-                  {activeSlug === 'company' && (
-                    <tr>
-                      <th style={{ width: '2.25rem' }}>
-                        <input type="checkbox" aria-label="Select all companies" checked={allSelected} onChange={toggleSelectAll} />
-                      </th>
-                      <th>Company</th>
-                      <th>Domain</th>
-                      <th>Industry</th>
-                      <th style={{ textAlign: 'right' }}>ARR</th>
-                      <th>Lifecycle</th>
-                      <th style={{ textAlign: 'right' }}>Owner</th>
-                    </tr>
-                  )}
-                  {activeSlug === 'person' && (
-                    <tr>
-                      <th style={{ width: '2.25rem' }}>
-                        <input type="checkbox" aria-label="Select all people" checked={allSelected} onChange={toggleSelectAll} />
-                      </th>
-                      <th>Person</th>
-                      <th>Title</th>
-                      <th>Email</th>
-                      <th>Warmth</th>
-                      <th>Consent</th>
-                      <th style={{ textAlign: 'right' }}>Owner</th>
-                    </tr>
-                  )}
-                  {isCustom && (
-                    <tr>
-                      <th style={{ width: '2.25rem' }}>
-                        <input type="checkbox" aria-label={`Select all ${activeSlug}`} checked={allSelected} onChange={toggleSelectAll} />
-                      </th>
-                      <th>Record</th>
-                      {customFields.slice(0, 4).map((f) => (
-                        <th key={String(f.slug)} style={f.field_type === 'money' ? { textAlign: 'right' } : undefined}>
-                          {String(f.label ?? f.slug)}
-                        </th>
-                      ))}
-                      <th style={{ textAlign: 'right' }}>Owner</th>
-                    </tr>
-                  )}
+                  <tr>
+                    <th style={{ width: '2.25rem' }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`Select all ${activeSlug}`}
+                        checked={allSelected}
+                        onChange={toggleSelectAll}
+                      />
+                    </th>
+                    {visibleColumns.map(renderSortHeader)}
+                  </tr>
                 </thead>
                 <tbody>
                   {loading
                     ? [0, 1, 2].map((idx) => (
                         <tr key={`skel-${idx}`} aria-hidden="true">
                           <td />
-                          <td><div className="crm-skeleton-bar" style={{ width: '11rem' }} /></td>
-                          <td><div className="crm-skeleton-bar" style={{ width: '7rem' }} /></td>
-                          <td><div className="crm-skeleton-bar" style={{ width: '5rem' }} /></td>
-                          <td><div className="crm-skeleton-bar" style={{ width: '5.5rem', marginLeft: 'auto' }} /></td>
-                          <td><div className="crm-skeleton-bar" style={{ width: '5rem', marginLeft: 'auto' }} /></td>
-                          <td><div className="crm-skeleton-bar" style={{ width: '4rem', marginLeft: 'auto' }} /></td>
+                          {visibleColumns.map((col) => (
+                            <td key={col.key}>
+                              <div
+                                className="crm-skeleton-bar"
+                                style={{
+                                  width: col.locked ? '11rem' : '5.5rem',
+                                  marginLeft: col.align === 'right' ? 'auto' : undefined,
+                                }}
+                              />
+                            </td>
+                          ))}
                         </tr>
                       ))
-                    : rows.map((row) => {
+                    : sortedRows.map((row) => {
                         const id = String(row.id);
                         const href = `/records/${activeSlug}/${id}`;
                         const isChecked = selectedIds.includes(id);
 
+                        const renderInlineText = (
+                          field: string,
+                          display: string,
+                          opts: { type?: 'text' | 'number' | 'date'; initial?: string; isCustomField?: boolean; className?: string } = {},
+                        ) => {
+                          const isEditing =
+                            editingCell?.recordId === id && editingCell.field === field;
+                          if (isEditing) {
+                            return (
+                              <input
+                                aria-label={`Edit ${field}`}
+                                className="crm-input"
+                                type={opts.type ?? 'text'}
+                                step={opts.type === 'number' ? '0.01' : undefined}
+                                style={{
+                                  minHeight: '1.75rem',
+                                  width: opts.type === 'number' ? '6.75rem' : opts.type === 'date' ? '8.75rem' : '8.5rem',
+                                  fontSize: '0.75rem',
+                                  padding: '0.1875rem 0.4375rem',
+                                }}
+                                value={editingCell.value}
+                                autoFocus
+                                onChange={(e) => setEditingCell({ ...editingCell, value: e.target.value })}
+                                onBlur={() => void commitInlineEdit()}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void commitInlineEdit();
+                                  } else if (e.key === 'Escape') {
+                                    setEditingCell(null);
+                                  }
+                                }}
+                              />
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              className={`crm-inline-trigger ${opts.className ?? ''}`}
+                              title="Click to edit inline"
+                              onClick={() =>
+                                setEditingCell({
+                                  recordId: id,
+                                  field,
+                                  value: opts.initial ?? (display === '—' ? '' : display),
+                                  isCustom: opts.isCustomField,
+                                })
+                              }
+                            >
+                              {display}
+                            </button>
+                          );
+                        };
+
+                        const renderInlineSelect = (
+                          field: string,
+                          currentVal: string,
+                          options: Array<{ value: string; label: string }>,
+                          pillClass?: string,
+                        ) => {
+                          const isEditing = editingCell?.recordId === id && editingCell.field === field;
+                          if (isEditing) {
+                            return (
+                              <select
+                                aria-label={`Edit ${field}`}
+                                className="crm-select"
+                                style={{ minHeight: '1.75rem', fontSize: '0.75rem', padding: '0.125rem 1.5rem 0.125rem 0.4375rem' }}
+                                value={editingCell.value}
+                                autoFocus
+                                onChange={(e) => void commitInlineEdit(e.target.value)}
+                                onBlur={() => setEditingCell(null)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setEditingCell(null);
+                                }}
+                              >
+                                {options.map((o) => (
+                                  <option key={o.value} value={o.value}>
+                                    {o.label}
+                                  </option>
+                                ))}
+                              </select>
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              className="crm-inline-trigger"
+                              title="Click to edit inline"
+                              onClick={() => setEditingCell({ recordId: id, field, value: currentVal })}
+                            >
+                              <span className={pillClass ?? 'crm-muted'}>{formatHumanLabel(currentVal)}</span>
+                            </button>
+                          );
+                        };
+
                         if (activeSlug === 'deal') {
                           const stageSlug = String(row.stage_slug ?? '');
+                          const status = String(row.status ?? 'open');
+                          const amountCents = Number(row.amount_cents ?? 0);
                           return (
                             <tr key={id}>
                               <td>
@@ -934,27 +1555,52 @@ export function DirectoryView({
                                   )}
                                 </span>
                               </td>
-                              <td>
-                                <span className={`crm-pill ${stageSlug === 'negotiation' ? 'crm-pill-warn' : ''}`}>
-                                  {formatHumanLabel(stageSlug)}
-                                </span>
-                              </td>
-                              <td className="crm-muted">{formatHumanLabel(String(row.status ?? 'open'))}</td>
-                              <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                                {formatCurrencyCents(Number(row.amount_cents ?? 0), String(row.currency ?? 'USD'))}
-                              </td>
-                              <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
-                                {formatShortDate(row.close_date ? String(row.close_date) : null)}
-                              </td>
-                              <td className="crm-dim" style={{ textAlign: 'right' }}>
-                                {String(row.owner_id ?? '—')}
-                              </td>
+                              {isColVisible('stage_slug') && (
+                                <td>
+                                  <span className={`crm-pill ${stageSlug === 'negotiation' ? 'crm-pill-warn' : ''}`}>
+                                    {formatHumanLabel(stageSlug)}
+                                  </span>
+                                </td>
+                              )}
+                              {isColVisible('status') && (
+                                <td>
+                                  {renderInlineSelect('status', status, [
+                                    { value: 'open', label: 'Open' },
+                                    { value: 'won', label: 'Won' },
+                                    { value: 'lost', label: 'Lost' },
+                                  ])}
+                                </td>
+                              )}
+                              {isColVisible('amount_cents') && (
+                                <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                                  {renderInlineText(
+                                    'amount_cents',
+                                    formatCurrencyCents(amountCents, String(row.currency ?? 'USD')),
+                                    { type: 'number', initial: (amountCents / 100).toFixed(2) },
+                                  )}
+                                </td>
+                              )}
+                              {isColVisible('close_date') && (
+                                <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                                  {renderInlineText(
+                                    'close_date',
+                                    formatShortDate(row.close_date ? String(row.close_date) : null),
+                                    { type: 'date', initial: row.close_date ? String(row.close_date).slice(0, 10) : '' },
+                                  )}
+                                </td>
+                              )}
+                              {isColVisible('owner_id') && (
+                                <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                  {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+                                </td>
+                              )}
                             </tr>
                           );
                         }
 
                         if (activeSlug === 'company') {
                           const lifecycle = String(row.lifecycle_stage ?? 'prospect');
+                          const arrCents = Number(row.arr_cents ?? 0);
                           return (
                             <tr key={id}>
                               <td>
@@ -970,27 +1616,48 @@ export function DirectoryView({
                                   {String(row.name)}
                                 </Link>
                               </td>
-                              <td className="crm-mono crm-muted">{String(row.domain_norm ?? '—')}</td>
-                              <td>{String(row.industry ?? '—')}</td>
-                              <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                                {row.arr_cents
-                                  ? formatCurrencyCents(Number(row.arr_cents), String(row.currency ?? 'USD'))
-                                  : '—'}
-                              </td>
-                              <td>
-                                <span className={`crm-pill ${lifecycle === 'customer' ? 'crm-pill-ok' : ''}`}>
-                                  {formatHumanLabel(lifecycle)}
-                                </span>
-                              </td>
-                              <td className="crm-dim" style={{ textAlign: 'right' }}>
-                                {String(row.owner_id ?? '—')}
-                              </td>
+                              {isColVisible('domain_norm') && (
+                                <td className="crm-mono crm-muted">{String(row.domain_norm ?? '—')}</td>
+                              )}
+                              {isColVisible('industry') && (
+                                <td>{renderInlineText('industry', String(row.industry ?? '—'))}</td>
+                              )}
+                              {isColVisible('arr_cents') && (
+                                <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                                  {renderInlineText(
+                                    'arr_cents',
+                                    row.arr_cents ? formatCurrencyCents(arrCents, String(row.currency ?? 'USD')) : '—',
+                                    { type: 'number', initial: row.arr_cents ? (arrCents / 100).toFixed(2) : '' },
+                                  )}
+                                </td>
+                              )}
+                              {isColVisible('lifecycle_stage') && (
+                                <td>
+                                  {renderInlineSelect(
+                                    'lifecycle_stage',
+                                    lifecycle,
+                                    [
+                                      { value: 'prospect', label: 'Prospect' },
+                                      { value: 'customer', label: 'Customer' },
+                                      { value: 'partner', label: 'Partner' },
+                                      { value: 'churned', label: 'Churned' },
+                                    ],
+                                    `crm-pill ${lifecycle === 'customer' ? 'crm-pill-ok' : ''}`,
+                                  )}
+                                </td>
+                              )}
+                              {isColVisible('owner_id') && (
+                                <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                  {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+                                </td>
+                              )}
                             </tr>
                           );
                         }
 
                         if (activeSlug === 'person') {
                           const score = Number(row.relationship_score ?? 0);
+                          const consent = String(row.consent_state ?? 'unknown');
                           return (
                             <tr key={id}>
                               <td>
@@ -1006,21 +1673,39 @@ export function DirectoryView({
                                   {recordDisplayTitle('person', row)}
                                 </Link>
                               </td>
-                              <td className="crm-muted">{String(row.title ?? '—')}</td>
-                              <td className="crm-mono">{String(row.primary_email_norm ?? '—')}</td>
-                              <td>
-                                <span
-                                  className={`crm-pill crm-num ${
-                                    score >= 70 ? 'crm-pill-ok' : score >= 45 ? 'crm-pill-agent' : ''
-                                  }`}
-                                >
-                                  {score}/100
-                                </span>
-                              </td>
-                              <td>{formatHumanLabel(String(row.consent_state ?? 'unknown'))}</td>
-                              <td className="crm-dim" style={{ textAlign: 'right' }}>
-                                {String(row.owner_id ?? '—')}
-                              </td>
+                              {isColVisible('title') && (
+                                <td className="crm-muted">
+                                  {renderInlineText('title', String(row.title ?? '—'))}
+                                </td>
+                              )}
+                              {isColVisible('primary_email_norm') && (
+                                <td className="crm-mono">{String(row.primary_email_norm ?? '—')}</td>
+                              )}
+                              {isColVisible('relationship_score') && (
+                                <td>
+                                  <span
+                                    className={`crm-pill crm-num ${
+                                      score >= 70 ? 'crm-pill-ok' : score >= 45 ? 'crm-pill-agent' : ''
+                                    }`}
+                                  >
+                                    {score}/100
+                                  </span>
+                                </td>
+                              )}
+                              {isColVisible('consent_state') && (
+                                <td>
+                                  {renderInlineSelect('consent_state', consent, [
+                                    { value: 'granted', label: 'Granted' },
+                                    { value: 'unknown', label: 'Unknown' },
+                                    { value: 'withdrawn', label: 'Withdrawn' },
+                                  ])}
+                                </td>
+                              )}
+                              {isColVisible('owner_id') && (
+                                <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                  {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+                                </td>
+                              )}
                             </tr>
                           );
                         }
@@ -1041,28 +1726,38 @@ export function DirectoryView({
                                 {recordDisplayTitle(activeSlug, row)}
                               </Link>
                             </td>
-                            {customFields.slice(0, 4).map((f) => {
-                              const v = vals[String(f.slug)];
+                            {customFields.slice(0, 6).map((f) => {
+                              const fSlug = String(f.slug);
+                              if (!isColVisible(`custom:${fSlug}`)) return null;
+                              const v = vals[fSlug];
                               const isMoney = f.field_type === 'money';
+                              const formatted =
+                                isMoney && typeof v === 'number'
+                                  ? formatCurrencyCents(v)
+                                  : v !== undefined && v !== null
+                                    ? f.field_type === 'select'
+                                      ? formatHumanLabel(String(v))
+                                      : String(v)
+                                    : '—';
                               return (
                                 <td
-                                  key={String(f.slug)}
+                                  key={fSlug}
                                   className={isMoney || f.field_type === 'date' ? 'crm-num' : ''}
                                   style={isMoney ? { textAlign: 'right', fontWeight: 600 } : undefined}
                                 >
-                                  {isMoney && typeof v === 'number'
-                                    ? formatCurrencyCents(v)
-                                    : v !== undefined && v !== null
-                                      ? f.field_type === 'select'
-                                        ? formatHumanLabel(String(v))
-                                        : String(v)
-                                      : '—'}
+                                  {renderInlineText(fSlug, formatted, {
+                                    type: isMoney ? 'number' : f.field_type === 'date' ? 'date' : 'text',
+                                    initial: isMoney && typeof v === 'number' ? (v / 100).toFixed(2) : v ? String(v) : '',
+                                    isCustomField: true,
+                                  })}
                                 </td>
                               );
                             })}
-                            <td className="crm-dim" style={{ textAlign: 'right' }}>
-                              {String(row.owner_id ?? '—')}
-                            </td>
+                            {isColVisible('owner_id') && (
+                              <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+                              </td>
+                            )}
                           </tr>
                         );
                       })}
@@ -1072,7 +1767,7 @@ export function DirectoryView({
                 <span className="crm-mono">
                   {loading
                     ? 'Running crm-kernel keyset scan...'
-                    : `Showing 1–${rows.length} of ${rows.length} ${rows.length === 1 ? 'record' : 'records'}`}
+                    : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'} · Click any cell to edit inline`}
                 </span>
                 <span>Keyset pagination · Zero raw SQL</span>
               </div>
@@ -1084,6 +1779,20 @@ export function DirectoryView({
             open={csvOpen}
             onClose={() => setCsvOpen(false)}
             onImported={() => runQuery(filterAst)}
+          />
+
+          <DuplicateMergeDialog
+            open={dupOpen}
+            objectSlug={activeSlug}
+            onClose={() => setDupOpen(false)}
+            onMerged={(winnerId, loserId, winningFields) => {
+              setRows((prev) =>
+                prev
+                  .filter((r) => String(r.id) !== loserId)
+                  .map((r) => (String(r.id) === winnerId ? { ...r, ...winningFields } : r)),
+              );
+              setBulkNotice(`Merged duplicate record into winner ${winnerId.slice(0, 8)}.`);
+            }}
           />
 
           <CreateRecordDialog
