@@ -3,8 +3,13 @@ DECLARE
   app_role text := COALESCE(NULLIF(current_setting('crm.app_role', true), ''), 'crm_app');
   app_password text := NULLIF(current_setting('crm.app_password', true), '');
   table_name text;
+  seq_name text;
   role_record record;
-  all_tables text[] := ARRAY[
+  append_only_tables text[] := ARRAY[
+    'crm_audit_events',
+    'crm_config_revisions'
+  ];
+  known_tables text[] := ARRAY[
     'crm_object_definitions',
     'crm_field_definitions',
     'crm_relation_definitions',
@@ -49,6 +54,11 @@ DECLARE
     'crm_deal_documents',
     'crm_playbook_runs',
     'crm_bulk_jobs',
+    'crm_agent_leases',
+    'crm_agent_runs',
+    'crm_oauth_sealed_bindings',
+    'crm_oauth_states',
+    'crm_email_templates',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -83,7 +93,10 @@ BEGIN
     SELECT 1 FROM pg_catalog.pg_class c
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
-    WHERE n.nspname = 'public' AND r.rolname = app_role AND c.relname = ANY (all_tables)
+    WHERE n.nspname = 'public'
+      AND r.rolname = app_role
+      AND c.relkind IN ('r', 'p')
+      AND (c.relname LIKE 'crm\_%' ESCAPE '\' OR c.relname = ANY (known_tables))
   ) THEN
     RAISE EXCEPTION 'application role % must not own CRM tables', app_role;
   END IF;
@@ -91,12 +104,40 @@ BEGIN
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), app_role);
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', app_role);
 
-  FOREACH table_name IN ARRAY all_tables LOOP
+  -- Dynamically grant least-privilege access across all existing public.crm_* tables
+  -- (and any explicitly listed known_tables that exist), so setup-app-role.sql is
+  -- idempotent when run both before and after migrations 0001-0008 and future crm_* tables.
+  FOR table_name IN
+    SELECT DISTINCT c.relname
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relkind IN ('r', 'p')
+      AND (c.relname LIKE 'crm\_%' ESCAPE '\' OR c.relname = ANY (known_tables))
+    ORDER BY c.relname
+  LOOP
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', table_name, app_role);
-    IF table_name IN ('crm_audit_events', 'crm_config_revisions') THEN
+    IF table_name = ANY (append_only_tables) THEN
       EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', table_name, app_role);
     ELSE
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);
     END IF;
   END LOOP;
+
+  -- Revoke PUBLIC access on crm_* sequences and grant USAGE, SELECT across all public sequences.
+  FOR seq_name IN
+    SELECT c.relname
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public'
+      AND c.relkind = 'S'
+      AND c.relname LIKE 'crm\_%' ESCAPE '\'
+    ORDER BY c.relname
+  LOOP
+    EXECUTE format('REVOKE ALL ON SEQUENCE public.%I FROM PUBLIC, %I', seq_name, app_role);
+    EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE public.%I TO %I', seq_name, app_role);
+  END LOOP;
+
+  EXECUTE format('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO %I', app_role);
+  EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO %I', app_role);
 END $$;

@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, hkdfSync, randomBytes } from 'node:crypto';
-import type { FrameConsole } from '@archwayai/ui/frame';
+import type { FrameConsole, FrameLinks } from '@archwayai/ui/frame';
 import { verifyConsoleJwt, type VerifiedConsoleActor } from '@archwayai/crm-contracts/server';
 
 export const CONSOLE_FRAME_SCHEMA = 'archway.console-frame.v1' as const;
@@ -213,16 +213,139 @@ export async function readConsoleSessionFromCookie(
   return verified.ok ? { accessToken: payload.accessToken, actor: verified } : null;
 }
 
-export async function fetchConsoleFrame(cfg: ConsoleSignInConfig, accessToken: string): Promise<FrameConsole | null> {
+function resolveConsoleLink(
+  raw: unknown,
+  consoleOrigin: string,
+  allowLoopbackHttp: boolean,
+  nullable: false,
+): string | undefined;
+function resolveConsoleLink(
+  raw: unknown,
+  consoleOrigin: string,
+  allowLoopbackHttp: boolean,
+  nullable: true,
+): string | null | undefined;
+function resolveConsoleLink(
+  raw: unknown,
+  consoleOrigin: string,
+  allowLoopbackHttp: boolean,
+  nullable: boolean,
+): string | null | undefined {
+  if (raw === null) {
+    return nullable ? null : undefined;
+  }
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  let resolved: URL;
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.includes('\\')) return undefined;
+    try {
+      resolved = new URL(trimmed, consoleOrigin);
+    } catch {
+      return undefined;
+    }
+  } else {
+    try {
+      resolved = new URL(trimmed);
+    } catch {
+      return undefined;
+    }
+    if (resolved.protocol !== 'https:' && !(allowLoopbackHttp && resolved.protocol === 'http:')) {
+      return undefined;
+    }
+  }
+
+  if (resolved.origin !== consoleOrigin) return undefined;
+  return resolved.toString();
+}
+
+export function normalizeConsoleFrame(
+  body: unknown,
+  consoleUrl: string,
+  opts: { expectedOrgId?: string; allowLoopbackHttp?: boolean } = {},
+): FrameConsole | null {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  let consoleOrigin: string;
   try {
-    const res = await fetch(`${cfg.consoleUrl}/api/apps/v1/frame`, {
+    consoleOrigin = new URL(consoleUrl.replace(/\/+$/, '')).origin;
+  } catch {
+    return null;
+  }
+
+  const allowLoopbackHttp = Boolean(opts.allowLoopbackHttp);
+  const raw = body as Partial<FrameConsole> & { schema?: unknown };
+  if (raw.schema !== CONSOLE_FRAME_SCHEMA || !raw.org || !raw.links) return null;
+  if (
+    typeof raw.org.id !== 'string' ||
+    !raw.org.id ||
+    typeof raw.org.name !== 'string' ||
+    typeof raw.org.role !== 'string'
+  ) {
+    return null;
+  }
+  if (opts.expectedOrgId && raw.org.id !== opts.expectedOrgId) {
+    return null;
+  }
+
+  const rawLinks = raw.links as unknown as Record<string, unknown>;
+  const home = resolveConsoleLink(rawLinks.home, consoleOrigin, allowLoopbackHttp, false);
+  const stores = resolveConsoleLink(rawLinks.stores, consoleOrigin, allowLoopbackHttp, false);
+  const people = resolveConsoleLink(rawLinks.people, consoleOrigin, allowLoopbackHttp, true);
+  const attention = resolveConsoleLink(rawLinks.attention, consoleOrigin, allowLoopbackHttp, false);
+  const orgSettings = resolveConsoleLink(rawLinks.orgSettings, consoleOrigin, allowLoopbackHttp, true);
+  const mySettings = resolveConsoleLink(rawLinks.mySettings, consoleOrigin, allowLoopbackHttp, false);
+
+  if (
+    home === undefined ||
+    stores === undefined ||
+    people === undefined ||
+    attention === undefined ||
+    orgSettings === undefined ||
+    mySettings === undefined
+  ) {
+    return null;
+  }
+
+  const links: FrameLinks = {
+    home,
+    stores,
+    people,
+    attention,
+    orgSettings,
+    mySettings,
+  };
+
+  return {
+    org: raw.org,
+    otherOrgs: Array.isArray(raw.otherOrgs) ? raw.otherOrgs : [],
+    apps: Array.isArray(raw.apps) ? raw.apps : [],
+    stores: Array.isArray(raw.stores) ? raw.stores : [],
+    attention: raw.attention ?? { total: 0, byApp: {}, incomplete: [] },
+    links,
+  };
+}
+
+export async function fetchConsoleFrame(
+  cfg: ConsoleSignInConfig,
+  accessToken: string,
+  expectedOrgId?: string,
+  opts: { fetch?: typeof fetch } = {},
+): Promise<FrameConsole | null> {
+  try {
+    const origin = new URL(cfg.consoleUrl.replace(/\/+$/, '')).origin;
+    const fetchFn = opts.fetch ?? fetch;
+    const res = await fetchFn(`${origin}/api/apps/v1/frame`, {
       headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}` },
       cache: 'no-store',
     });
     if (!res.ok) return null;
-    const body = (await res.json()) as Partial<FrameConsole> & { schema?: string };
-    if (body.schema !== CONSOLE_FRAME_SCHEMA || !body.org || !body.links) return null;
-    return body as FrameConsole;
+    const body: unknown = await res.json();
+    return normalizeConsoleFrame(body, origin, {
+      expectedOrgId,
+      allowLoopbackHttp: cfg.allowLoopbackHttp,
+    });
   } catch {
     return null;
   }

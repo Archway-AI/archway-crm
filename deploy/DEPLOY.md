@@ -4,7 +4,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0007` (46 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0008` (50 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
 
 ```sh
 ./deploy/single-host/up.sh --seed
@@ -40,7 +40,7 @@ Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_A
 
 ### 1. Database on Neon Postgres 18
 
-Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0007_multi_agent_coordination.sql` (46 tenant-isolated `FORCE RLS` tables plus `pg_trgm` and `tsvector` GIN indexes) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
+Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0008_oauth_sealed_vault.sql` (50 tenant-isolated `FORCE RLS` tables plus `pg_trgm` and `tsvector` GIN indexes) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
@@ -61,7 +61,7 @@ doctl apps create --spec deploy/do-app.yaml
 
 Set encrypted secrets in DigitalOcean App Platform (`DATABASE_URL`, `ADMIN_DATABASE_URL`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, `CRM_PORTAL_SIGNING_SECRET`, `ARCHWAY_CRM_REPLY_SECRET`, `RESEND_API_KEY`, `ARCHWAY_ACTION_LEDGER_API_KEY`, and optionally `GEMINI_API_KEY` or `CRM_COMMERCE_WEBHOOK_SECRET`), then attach custom domains.
 
-- `api.crm.archwayai.com` routes `/v1` (including `/v1/docs`, `/v1/openapi.json`, and `/v1/mcp`), `/healthz`, and `/readyz` to `crm-api`.
+- `api.crm.archwayai.com` routes `/v1` (including `/v1/docs`, `/v1/openapi.json`, and `/v1/mcp`), `/.well-known/agent-card.json`, `/llms.txt`, `/healthz`, and `/readyz` to `crm-api`.
 - `portals.crm.archwayai.com` routes `/` to `crm-portals` (or deploy `apps/portals` to Cloudflare Workers with `apps/portals/wrangler.jsonc`).
 
 ### 3. Operator workspace on Vercel
@@ -75,7 +75,7 @@ Required Vercel environment variables
 - `ARCHWAY_CONSOLE_URL=https://console.archwayai.com`
 - `ARCHWAY_CONSOLE_CLIENT_ID=<console OIDC client ID>`
 - `ARCHWAY_CONSOLE_REDIRECT_URI=https://crm.archwayai.com/api/auth/callback`
-- `ARCHWAY_CONSOLE_COOKIE_KEYS=<openssl rand -hex 32>`
+- `ARCHWAY_CONSOLE_COOKIE_KEYS=<openssl rand -base64 32>`
 
 ### 4. Archway Console launcher registration
 

@@ -37,6 +37,28 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       '/healthz': {
         get: { tags: ['System'], summary: 'Health & AI gateway readiness probe', responses: okResponse('Healthy') },
       },
+      '/readyz': {
+        get: {
+          tags: ['System'],
+          summary: 'Database readiness probe executing SELECT 1 (200 ready, 503 unavailable)',
+          responses: {
+            ...okResponse('Ready'),
+            '503': { description: 'Database unavailable' },
+          },
+        },
+      },
+      '/llms.txt': {
+        get: {
+          tags: ['Agent Discovery'],
+          summary: 'Root plain-text quick-connect specification alias for /v1/llms.txt',
+          responses: {
+            '200': {
+              description: 'Plain-text llms.txt specification',
+              content: { 'text/plain': { schema: { type: 'string' } } },
+            },
+          },
+        },
+      },
       '/v1/openapi.json': {
         get: { tags: ['System'], summary: 'Machine-readable OpenAPI 3.1 specification', responses: okResponse('OpenAPI 3.1 JSON') },
       },
@@ -69,6 +91,37 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
               content: { 'text/plain': { schema: { type: 'string' } } },
             },
           },
+        },
+      },
+      '/v1/config': {
+        get: { tags: ['Config'], security: bearerSecurity, summary: 'Fetch latest applied archway.crm.config.v1 revision', responses: okResponse('Latest config revision') },
+        put: {
+          tags: ['Config'],
+          security: bearerSecurity,
+          summary: 'Plan (dryRun=true) or apply an archway.crm.config.v1 config pack',
+          requestBody: jsonBody('Config pack request', { type: 'object' }),
+          responses: okResponse('Config plan or apply result'),
+        },
+      },
+      '/v1/config/export': {
+        get: { tags: ['Config'], security: bearerSecurity, summary: 'Export active archway.crm.config.v1 pack and revision (Estate standard alias)', responses: okResponse('Exported config pack') },
+      },
+      '/v1/config/plan': {
+        post: {
+          tags: ['Config'],
+          security: bearerSecurity,
+          summary: 'Dry-run plan for an archway.crm.config.v1 config pack (Estate standard alias)',
+          requestBody: jsonBody('Config pack plan request', { type: 'object' }),
+          responses: okResponse('Dry-run config plan'),
+        },
+      },
+      '/v1/config/apply': {
+        post: {
+          tags: ['Config'],
+          security: bearerSecurity,
+          summary: 'Apply an archway.crm.config.v1 config pack with optional expectedPlanHash / expectedRevision CAS guards (Estate standard alias)',
+          requestBody: jsonBody('Config pack apply request', { type: 'object' }),
+          responses: okResponse('Config apply result'),
         },
       },
       '/v1/today': {

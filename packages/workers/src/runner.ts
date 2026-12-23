@@ -88,6 +88,33 @@ export async function runWorkerTickForOrg(
   };
 }
 
+export const DEV_WORKER_WEBHOOK_SECRET_FALLBACK = 'dev_worker_webhook_secret_32_bytes';
+export const MIN_WORKER_PRODUCTION_SECRET_BYTES = 32;
+
+export function resolveWorkerWebhookMasterSecret(env: NodeJS.ProcessEnv = process.env): string {
+  const isProduction = env.NODE_ENV === 'production';
+  const configured =
+    env.CRM_WEBHOOK_MASTER_SECRET?.trim() ||
+    env.ARCHWAY_CRM_REPLY_SECRET?.trim() ||
+    env.CRM_REPLY_SIGNING_SECRET?.trim() ||
+    '';
+
+  if (isProduction) {
+    if (
+      !configured ||
+      configured === DEV_WORKER_WEBHOOK_SECRET_FALLBACK ||
+      Buffer.byteLength(configured, 'utf8') < MIN_WORKER_PRODUCTION_SECRET_BYTES
+    ) {
+      throw new Error(
+        `CRM_WEBHOOK_MASTER_SECRET (or ARCHWAY_CRM_REPLY_SECRET / CRM_REPLY_SIGNING_SECRET) is required and must be at least ${MIN_WORKER_PRODUCTION_SECRET_BYTES} bytes in production`,
+      );
+    }
+    return configured;
+  }
+
+  return configured || DEV_WORKER_WEBHOOK_SECRET_FALLBACK;
+}
+
 async function main() {
   const dbUrl = process.env.DATABASE_URL;
   if (!dbUrl) {
@@ -98,11 +125,7 @@ async function main() {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const webhookMasterSecret =
-    process.env.CRM_WEBHOOK_MASTER_SECRET ??
-    process.env.ARCHWAY_CRM_REPLY_SECRET ??
-    process.env.CRM_REPLY_SIGNING_SECRET ??
-    'dev_worker_webhook_secret_32_bytes';
+  const webhookMasterSecret = resolveWorkerWebhookMasterSecret(process.env);
   const intervalMs = Math.max(10_000, Number(process.env.ARCHWAY_CRM_WORKER_INTERVAL_MS ?? 120_000));
   const runOnce = process.argv.includes('--once');
 

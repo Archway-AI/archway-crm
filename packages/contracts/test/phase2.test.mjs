@@ -69,6 +69,35 @@ test('verifyConsoleJwt verifies RS256 at+jwt against JWKS and maps Console roles
     assert.equal(verified.crmRole, 'rep');
   }
 
+  // Console FRAME_ROLES 'member' maps cleanly to CRM 'rep'
+  const memberToken = signJwt(
+    { alg: 'RS256', kid: 'console-k1', typ: 'at+jwt' },
+    {
+      iss: 'https://console.archwayai.com',
+      aud: 'https://api.crm.archwayai.com',
+      sub: 'usr_bob',
+      org_id: 'org_archway',
+      org_role: 'member',
+      actor_kind: 'person',
+      client_id: 'crm-studio',
+      scope: 'profile',
+      iat: nowSec - 5,
+      exp: nowSec + 3600,
+    },
+    privateKey,
+  );
+  const memberVerified = await verifyConsoleJwt(memberToken, {
+    issuerUrl: 'https://console.archwayai.com',
+    resourceUri: 'https://api.crm.archwayai.com',
+    jwks: { keys: [jwk] },
+    allowedClientIds: ['crm-studio'],
+  });
+  assert.equal(memberVerified.ok, true);
+  if (memberVerified.ok) {
+    assert.equal(memberVerified.orgRole, 'member');
+    assert.equal(memberVerified.crmRole, 'rep');
+  }
+
   // Expired token rejected fail-closed
   const expired = signJwt(
     { alg: 'RS256', kid: 'console-k1', typ: 'at+jwt' },
