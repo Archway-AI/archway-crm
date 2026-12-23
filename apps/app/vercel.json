@@ -1,0 +1,7 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "installCommand": "cd ../.. && pnpm install --frozen-lockfile --filter @archwayai/crm-app...",
+  "buildCommand": "cd ../.. && pnpm --filter @archwayai/crm-contracts build && pnpm --filter @archwayai/crm-app build",
+  "outputDirectory": ".next"
+}

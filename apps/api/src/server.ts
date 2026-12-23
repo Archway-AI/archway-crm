@@ -50,6 +50,8 @@ async function main() {
     mailFrom: process.env.CRM_MAIL_FROM ?? 'quotes@crm.archway.local',
     replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.archway.local',
     replySigningSecret: process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only',
+    portalSigningSecret: process.env.CRM_PORTAL_SIGNING_SECRET,
+    turnstileSecretKey: process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
     ledger,
     events: new ConnectionsEventEmitter({
       url: process.env.ARCHWAY_CONNECTIONS_URL,
@@ -76,8 +78,8 @@ async function main() {
     },
   });
 
-  const host = process.env.CRM_API_HOST ?? '127.0.0.1';
-  const port = Number(process.env.CRM_API_PORT ?? '4201');
+  const host = process.env.CRM_API_HOST ?? (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+  const port = Number(process.env.CRM_API_PORT ?? process.env.PORT ?? '4201');
   serve({ fetch: app.fetch, hostname: host, port }, () => {
     console.log(`archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider})`);
   });

@@ -2,6 +2,18 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.1.2] - 2026-12-22
+
+### Performance (Benchmark-Proven on Live Postgres 18 `FORCE RLS`)
+- **1-RTT PostgreSQL Wire-Protocol Pipelining (`packages/db`)**: Enabled `pg@8.23` `pipeline: true`, default pool `max: 20`, pipelined `BEGIN + set_config` in `withOrgTx()`, and 1-RTT `withOrgReadQuery()` preserving strict transaction-scoped `FORCE ROW LEVEL SECURITY` (`crm_app`).
+- **Single-CTE Reads & Bounded TTL Caches (`packages/db`)**: Collapsed `getTodayBriefing` (including `upcomingBookings`), `getShellSummary`, `getMetadata`, `getPipelineBoard`, and `getRecordContext` into single-CTE SQL queries; added bounded per-org TTL caches on schema metadata (`30s`), quotas (`30s`), and org metadata (`15s`) with write-path invalidation.
+- **Bulk `UNNEST` Write Paths & Dedupe Indexing (`packages/db`)**: Rewrote `batchUpsert` (**9.33 s → 44.9 ms, 208×**), `createBulkIngestJob`, `executeIncumbentMigration` (**10.43 s → 57.5 ms, 181×**), and `ingestMailboxMessages` (**2.86 s → 65.4 ms, 44×**) using bulk `UNNEST` SQL upserts/inserts and bulk audit append; replaced O(N×M) WASM crossings in `previewCsvDedupe` (**1.48 s → 13.2 ms, 112×**) with O(1) exact-key lookup + inverted token/prefix candidate blocking.
+- **API Middleware & Next.js SSR Deduplication (`apps/api`, `apps/app`)**: Replaced O(N) array rate-limit buckets with an O(1) bounded two-window sliding counter, pre-warmed `crm-kernel` WASM at server startup, added lightweight `GET /v1/shell` (**~143 ms → 5.95 ms, 24×**), wrapped SSR fetchers in React `cache()`, and parallelized unfiltered `/directory/[slug]` fetches. Added repeatable live Postgres 18 benchmark harness (`scripts/bench-runtime.mjs`).
+
+### Cloud & Container Deployment Kit
+- **Multi-Stage Production Dockerfiles (`deploy/Dockerfile.{api,app,portals}`, `.dockerignore`)**: Added Rust 1.100.1 WASM builder stage + CLI bundling to `Dockerfile.api`, fixed pnpm symlink layout in `Dockerfile.portals` and `.tsbuildinfo` caching in `.dockerignore`, wired `CRM_PORTAL_SIGNING_SECRET`, `CLOUDFLARE_TURNSTILE_SECRET_KEY`, and `PORT` auto-detection in `apps/api/src/server.ts` and `deploy/docker-compose.prod.yml`. All 3 images built and runtime-verified as non-root `node`.
+- **Turnkey Vercel + Neon + DigitalOcean App Platform Specs (`apps/app/vercel.json`, `deploy/do-app.yaml`, `deploy/DEPLOY.md`)**: Added monorepo Vercel config for `apps/app`, DigitalOcean App Platform spec (API + Public Portals + `PRE_DEPLOY` Neon Postgres 18 migration job), and Archway Console `OAUTH_APP_RESOURCES` launcher wiring guide.
+
 ## [0.1.1] - 2026-12-22
 
 ### Fixed & Polished

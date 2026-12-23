@@ -1,0 +1,105 @@
+# DigitalOcean App Platform specification for Archway CRM (Control Plane API + Public Buyer Portals)
+# Pairs with Neon Postgres 18 (FORCE RLS, least-privilege crm_app) and Vercel (apps/app).
+# Deploy: doctl apps create --spec deploy/do-app.yaml
+name: archway-crm
+region: nyc
+
+services:
+  - name: crm-api
+    github:
+      repo: Archway-AI/archway-crm
+      branch: main
+      deploy_on_push: true
+    dockerfile_path: deploy/Dockerfile.api
+    source_dir: /
+    http_port: 4201
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb
+    health_check:
+      http_path: /healthz
+      initial_delay_seconds: 10
+      period_seconds: 15
+      timeout_seconds: 3
+    envs:
+      - key: NODE_ENV
+        value: production
+      - key: CRM_API_HOST
+        value: 0.0.0.0
+      - key: CRM_API_PORT
+        value: "4201"
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+      - key: ARCHWAY_CRM_TOKEN
+        scope: RUN_TIME
+        type: SECRET
+      - key: ARCHWAY_CRM_ORG_ID
+        value: org_default
+      - key: CRM_REPLY_SIGNING_SECRET
+        scope: RUN_TIME
+        type: SECRET
+      - key: CRM_PORTAL_SIGNING_SECRET
+        scope: RUN_TIME
+        type: SECRET
+      - key: CRM_MAIL_PROVIDER
+        value: resend
+      - key: CRM_MAIL_FROM
+        value: quotes@crm.archwayai.com
+      - key: CRM_MAIL_REPLY_TO_DOMAIN
+        value: inbound.crm.archwayai.com
+      - key: RESEND_API_KEY
+        scope: RUN_TIME
+        type: SECRET
+      - key: ARCHWAY_CONSOLE_URL
+        value: https://console.archwayai.com
+      - key: ARCHWAY_CONSOLE_RESOURCE_URI
+        value: https://api.crm.archwayai.com
+      - key: ARCHWAY_ACTION_LEDGER_URL
+        value: https://ledger.archwayai.com
+      - key: ARCHWAY_ACTION_LEDGER_API_KEY
+        scope: RUN_TIME
+        type: SECRET
+
+  - name: crm-portals
+    github:
+      repo: Archway-AI/archway-crm
+      branch: main
+      deploy_on_push: true
+    dockerfile_path: deploy/Dockerfile.portals
+    source_dir: /
+    http_port: 4321
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-0.5gb
+    health_check:
+      http_path: /api/health
+      initial_delay_seconds: 10
+      period_seconds: 15
+      timeout_seconds: 3
+    envs:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "4321"
+      - key: CRM_API_URL
+        value: https://api.crm.archwayai.com
+
+jobs:
+  - name: crm-migrate
+    kind: PRE_DEPLOY
+    github:
+      repo: Archway-AI/archway-crm
+      branch: main
+    dockerfile_path: deploy/Dockerfile.api
+    source_dir: /
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-0.5gb
+    run_command: node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL" --app-password "$CRM_APP_PASSWORD"
+    envs:
+      - key: ADMIN_DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+      - key: CRM_APP_PASSWORD
+        scope: RUN_TIME
+        type: SECRET

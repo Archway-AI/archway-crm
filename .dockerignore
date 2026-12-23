@@ -1,0 +1,13 @@
+.git
+.gitignore
+node_modules
+**/node_modules
+target
+**/.next
+**/.astro
+**/dist
+**/*.tsbuildinfo
+.env
+.env.*
+*.log
+.DS_Store

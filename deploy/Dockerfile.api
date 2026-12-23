@@ -1,25 +1,49 @@
-FROM node:24-slim AS builder
+# syntax=docker/dockerfile:1.7
+# Archway CRM Control Plane API & CLI (Hono + Rust/WASM crm-kernel + Postgres 18 FORCE RLS).
+# Build from repository root:
+#   docker build -f deploy/Dockerfile.api -t archway/crm-api:local .
+
+ARG RUST_IMAGE=rust:1.100.1-slim
+ARG NODE_IMAGE=node:24-slim
+
+FROM ${RUST_IMAGE} AS wasm-builder
+WORKDIR /work
+RUN rustup target add wasm32-unknown-unknown
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+RUN cargo build -p crm-kernel --target wasm32-unknown-unknown --release --locked
+
+FROM ${NODE_IMAGE} AS node-builder
 WORKDIR /app
-RUN corepack enable
+ENV CI=true
+RUN corepack enable && corepack prepare pnpm@10 --activate
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
 COPY packages/ ./packages/
 COPY apps/api/ ./apps/api/
 COPY sql/ ./sql/
 COPY packs/ ./packs/
-RUN pnpm install --frozen-lockfile --ignore-scripts
-RUN pnpm -r --filter @archwayai/crm-api... build
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/crm-api... --filter @archwayai/crm-cli...
+RUN mkdir -p packages/kernel-wasm/dist
+COPY --from=wasm-builder /work/target/wasm32-unknown-unknown/release/crm_kernel.wasm packages/kernel-wasm/dist/crm_kernel.wasm
+RUN pnpm --filter @archwayai/crm-api... build && pnpm --filter @archwayai/crm-cli... build
 
-FROM node:24-slim AS runtime
+FROM ${NODE_IMAGE} AS runtime
+LABEL org.opencontainers.image.title="archway-crm-api" \
+      org.opencontainers.image.description="Archway CRM Control Plane API & MCP Server" \
+      org.opencontainers.image.source="https://github.com/Archway-AI/archway-crm" \
+      org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
-ENV NODE_ENV=production
-COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
-COPY --from=builder --chown=node:node /app/node_modules ./node_modules
-COPY --from=builder --chown=node:node /app/packages ./packages
-COPY --from=builder --chown=node:node /app/apps/api ./apps/api
-COPY --from=builder --chown=node:node /app/sql ./sql
-COPY --from=builder --chown=node:node /app/packs ./packs
+ENV NODE_ENV=production \
+    CRM_API_HOST=0.0.0.0 \
+    CRM_API_PORT=4201
+COPY --from=node-builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=node-builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=node-builder --chown=node:node /app/packages ./packages
+COPY --from=node-builder --chown=node:node /app/apps/api ./apps/api
+COPY --from=node-builder --chown=node:node /app/sql ./sql
+COPY --from=node-builder --chown=node:node /app/packs ./packs
 USER node
 EXPOSE 4201
-HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
-  CMD node -e "fetch('http://127.0.0.1:4201/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+HEALTHCHECK --interval=15s --timeout=3s --start-period=15s --retries=5 \
+  CMD ["node", "-e", "const p=process.env.CRM_API_PORT||process.env.PORT||'4201';fetch('http://127.0.0.1:'+p+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["node", "apps/api/dist/server.js"]
