@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.6.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (50 tables), 45-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
+      version: '1.7.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (55 tables), 48-tool MCP server, custom human RBAC policies, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -656,11 +656,65 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Shared binary deal-room file download'),
         },
       },
+      '/v1/rbac/policies': {
+        get: {
+          tags: ['Governance & RBAC'],
+          security: bearerSecurity,
+          summary: 'List custom human RBAC policies (object access, hidden fields, read-only fields, row scope)',
+          responses: okResponse('RBAC policies'),
+        },
+        post: {
+          tags: ['Governance & RBAC'],
+          security: bearerSecurity,
+          summary: 'Create or update a custom human RBAC policy (human admin only)',
+          requestBody: jsonBody('Role policy', { type: 'object', required: ['slug', 'name'] }),
+          responses: okResponse('Saved RBAC policy'),
+        },
+      },
+      '/v1/playbook-rules': {
+        get: {
+          tags: ['Automation'],
+          security: bearerSecurity,
+          summary: 'List declarative When -> If Filter AST -> Do Action automation rules',
+          responses: okResponse('Playbook rules'),
+        },
+        post: {
+          tags: ['Automation'],
+          security: bearerSecurity,
+          summary: 'Create or update a declarative automation rule (human admin only)',
+          requestBody: jsonBody('Playbook rule', { type: 'object', required: ['slug', 'name', 'trigger_event', 'actions_json'] }),
+          responses: okResponse('Saved playbook rule'),
+        },
+      },
+      '/v1/reports/widgets': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'List saved custom report widgets for /reports',
+          responses: okResponse('Report widgets'),
+        },
+        post: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Create or update a saved custom report widget',
+          requestBody: jsonBody('Report widget', { type: 'object', required: ['slug', 'title', 'widget_type', 'object_slug', 'metric'] }),
+          responses: okResponse('Saved report widget'),
+        },
+      },
+      '/v1/analytics/query': {
+        post: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Run a bounded zero-raw-SQL crm-kernel aggregate query over standard or custom objects under FORCE RLS and RBAC',
+          requestBody: jsonBody('Custom analytics query', { type: 'object', required: ['object_slug', 'metric'] }),
+          responses: okResponse('Analytics aggregate result'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (45 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (48 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

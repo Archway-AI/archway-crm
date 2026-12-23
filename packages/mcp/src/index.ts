@@ -377,6 +377,34 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['action'],
     },
   },
+  {
+    name: 'crm_run_custom_analytics',
+    description: 'Execute a bounded, zero-raw-SQL crm-kernel aggregate query (count, sum_amount_cents, avg_amount_cents, sum_arr_cents) grouped by standard or custom fields under FORCE RLS and RBAC hidden-field checks.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        metric: { type: 'string', enum: ['count', 'sum_amount_cents', 'avg_amount_cents', 'sum_arr_cents'] },
+        group_by: { type: 'string' },
+        filter_json: { type: 'object' },
+        limit: { type: 'integer', minimum: 1, maximum: 200 },
+      },
+      required: ['object_slug', 'metric'],
+    },
+  },
+  {
+    name: 'crm_list_rbac_policies',
+    description: 'Inspect configured custom human RBAC policies (object access, hidden fields, read-only fields, row scope) and effective caller permissions.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'crm_list_playbook_rules',
+    description: 'Inspect declarative When -> If Filter AST -> Do Action automation rules and saved custom report widgets configured in the workspace.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: { type: 'object', properties: {} },
+  },
 
   // =========================================================================
   // LOW/STANDARD-RISK AUDITED WRITE, COORDINATION & INBOX TOOLS (18)
@@ -973,6 +1001,9 @@ export interface CrmMcpRuntime {
     ctx: ActorContext,
     opts?: { quarter?: string; currency?: string },
   ) => Promise<Record<string, unknown>>;
+  runCustomAnalytics?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
+  listRbacPolicies?: (ctx: ActorContext) => Promise<unknown>;
+  listPlaybookRulesAndWidgets?: (ctx: ActorContext) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -1035,7 +1066,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '1.6.0' },
+        serverInfo: { name: 'archway-crm', version: '1.7.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -1812,6 +1843,28 @@ async function dispatchTool(
     const variables = extractTemplateVariables(`${parsed.subject_template}\n${parsed.body_template}`);
     const template = await runtime.upsertEmailTemplate(ctx, { ...parsed, variables });
     return { template };
+  }
+
+  if (name === 'crm_run_custom_analytics') {
+    if (!runtime.runCustomAnalytics) {
+      throw new CrmDomainError(501, 'ANALYTICS_NOT_CONFIGURED', 'Custom analytics engine is not enabled on this server');
+    }
+    const result = await runtime.runCustomAnalytics(ctx, args);
+    return { result };
+  }
+
+  if (name === 'crm_list_rbac_policies') {
+    if (!runtime.listRbacPolicies) {
+      throw new CrmDomainError(501, 'RBAC_NOT_CONFIGURED', 'Custom RBAC policies are not enabled on this server');
+    }
+    return runtime.listRbacPolicies(ctx);
+  }
+
+  if (name === 'crm_list_playbook_rules') {
+    if (!runtime.listPlaybookRulesAndWidgets) {
+      throw new CrmDomainError(501, 'RULES_NOT_CONFIGURED', 'Playbook rules are not enabled on this server');
+    }
+    return runtime.listPlaybookRulesAndWidgets(ctx);
   }
 
   if (name === 'crm_issue_quote') {

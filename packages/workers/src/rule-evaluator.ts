@@ -1,6 +1,4 @@
-import type { FilterNode } from '@archwayai/crm-contracts';
-// Import from '@archwayai/crm-contracts' once its barrel re-exports ./rbac.js.
-import type { PlaybookRuleAction } from '../../contracts/dist/rbac.js';
+import type { FilterNode, PlaybookRuleAction } from '@archwayai/crm-contracts';
 import type { PlaybookTriggerEvent } from './playbooks.js';
 
 const MAX_FILTER_DEPTH = 10;

@@ -2,6 +2,9 @@ import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
 import {
   acceptPublicQuoteSchema,
+  applyReadFieldMask,
+  assertFieldWriteAllowed,
+  assertObjectAccess,
   batchUpsertRequestSchema,
   cdpCohortSyncRequestSchema,
   chunkedCsvIngestRequestSchema,
@@ -39,6 +42,7 @@ import {
   inboundLeadRouteRequestSchema,
   listEntryRequestSchema,
   logAgentRunSchema,
+  matchesRowScope,
   mergeRecordsRequestSchema,
   migrationImportRequestSchema,
   nlFilterRequestSchema,
@@ -50,7 +54,9 @@ import {
   publicLeadFormSubmitSchema,
   publicQuoteCheckoutSchema,
   queueAgentProposalRequestSchema,
+  RbacDeniedError,
   releaseAgentLeaseSchema,
+  resolveEffectiveRolePolicy,
   runShadowEvalSchema,
   sendMailboxEmailRequestSchema,
   simulateActionRequestSchema,
@@ -80,6 +86,7 @@ import {
   CrmPhase2Repository,
   CrmPhase4Repository,
   CrmRevenueRepository,
+  CrmV17Repository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
   simulateCrmAction,
@@ -134,6 +141,7 @@ import {
   enrollRepCadence,
   evaluateAiMagicFields,
   evaluateAndRunPlaybooks,
+  evaluateCustomPlaybookRules,
   listCadenceRuns,
   listPlaybookRuns,
   OAuthTokenBroker,
@@ -205,6 +213,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const revenue = new CrmRevenueRepository(cfg.repo.pool);
   const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
   const coordination = new CrmCoordinationRepository(cfg.repo.pool);
+  const v17 = new CrmV17Repository(cfg.repo.pool);
+  const resolveActorPolicy = async (actor: ActorContext) => {
+    if (!cfg.repo.pool) {
+      return resolveEffectiveRolePolicy([], actor.actorId, actor.role);
+    }
+    return v17.getEffectivePolicyForActor(actor).catch(() =>
+      resolveEffectiveRolePolicy([], actor.actorId, actor.role),
+    );
+  };
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
@@ -247,6 +264,97 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
     events.addOnEmitHook(async (ev) => {
       await evaluateAndRunPlaybooks(workerDeps, ev);
+    });
+    events.addOnEmitHook(async (ev) => {
+      if (!cfg.repo.pool) return;
+      const sysActor: ActorContext = {
+        orgId: ev.org_id,
+        actorId: 'crm-playbook-rules',
+        actorKind: 'flow',
+        sourceKind: 'flow',
+        role: 'admin',
+      };
+      const rules = await v17.listPlaybookRules(sysActor).catch(() => []);
+      if (rules.length === 0) return;
+      const objSlug = String(ev.properties.object_slug ?? (ev.properties.deal_id ? 'deal' : 'deal'));
+      const recId = String(ev.properties.record_id ?? ev.properties.deal_id ?? '');
+      await evaluateCustomPlaybookRules(rules, ev, {
+        create_task: async (action) => {
+          const dueAt =
+            typeof action.due_in_hours === 'number'
+              ? new Date(Date.now() + action.due_in_hours * 3_600_000).toISOString()
+              : undefined;
+          await cfg.repo.createTask(sysActor, {
+            title: action.title,
+            priority: action.priority,
+            assignee_id: action.assignee_id,
+            due_at: dueAt,
+            object_slug: recId ? objSlug : undefined,
+            record_id: recId || undefined,
+          });
+        },
+        queue_proposal: async (action) => {
+          if (!recId) return;
+          await wave6.createAgentProposal(sysActor, {
+            kind: action.kind,
+            intent: `rule_${ev.event_name}`,
+            confidenceBps: 9000,
+            risk: action.risk,
+            objectSlug: objSlug,
+            recordId: recId,
+            dealId: objSlug === 'deal' ? recId : undefined,
+            headline: action.headline,
+            rationale: action.rationale,
+            payload: action.payload,
+          });
+        },
+        add_memory: async (action) => {
+          if (!recId) return;
+          await workspace.createAccountMemory(sysActor, {
+            object_slug: objSlug,
+            record_id: recId,
+            category: action.category,
+            summary: action.summary,
+            details: { source_event: ev.event_name },
+            confidence_bps: action.confidence_bps,
+          });
+        },
+        emit_webhook: async (action) => {
+          await enterprise.dispatchWebhookEvent(
+            ev.org_id,
+            {
+              event_id: `evt_rule_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+              org_id: ev.org_id,
+              event_name: action.event_type,
+              occurred_at: new Date().toISOString(),
+              properties: { ...action.payload, source_event_id: ev.event_id, record_id: recId || undefined },
+            },
+            webhookMasterSecret,
+            { fetchImpl: cfg.webhookFetch, allowPrivateUrls: cfg.allowPrivateWebhookUrls },
+          );
+        },
+        enroll_cadence: async (action) => {
+          const personId = String(ev.properties.person_id ?? '');
+          if (!personId) return;
+          const mailboxes = await phase2.listMailboxes(sysActor).catch(() => []);
+          const activeMailbox = mailboxes.find((m) => String(m.status ?? 'active') === 'active') ?? mailboxes[0];
+          if (!activeMailbox?.id) return;
+          await enrollRepCadence(workerDeps, sysActor, {
+            cadence_slug: action.cadence_slug,
+            mailbox_id: String(activeMailbox.id),
+            person_id: personId,
+            deal_id: ev.properties.deal_id ? String(ev.properties.deal_id) : undefined,
+            steps: [
+              {
+                delay_hours: 0,
+                subject: `Follow up: ${String(ev.properties.title ?? 'Next steps')}`,
+                body_text: 'Checking in on next steps from our team.',
+                requires_approval: true,
+              },
+            ],
+          });
+        },
+      });
     });
   }
   const workerDeps: CrmWorkerDeps = {
@@ -477,6 +585,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
         attribution,
       };
     },
+    runCustomAnalytics: (ctx: ActorContext, input: Record<string, unknown>) =>
+      v17.runCustomAnalyticsQuery(ctx, input as Parameters<CrmV17Repository['runCustomAnalyticsQuery']>[1]),
+    listRbacPolicies: async (ctx: ActorContext) => ({
+      policies: await v17.listRolePolicies(ctx),
+      effective: await resolveActorPolicy(ctx),
+    }),
+    listPlaybookRulesAndWidgets: async (ctx: ActorContext) => ({
+      rules: await v17.listPlaybookRules(ctx),
+      widgets: await v17.listReportWidgets(ctx),
+    }),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -497,6 +615,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
           },
         },
         err.status as 400 | 403 | 404 | 409 | 422 | 429 | 502 | 503,
+      );
+    }
+    if (err instanceof RbacDeniedError) {
+      return c.json(
+        {
+          ok: false,
+          error: { code: err.code, message: err.message, details: err.fields.length ? { fields: err.fields } : undefined },
+        },
+        403,
       );
     }
     if (err instanceof MailPolicyError) {
@@ -532,7 +659,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.6.0',
+      version: '1.7.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -1067,6 +1194,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/objects/:slug/query', async (c) => {
     const actor = c.get('actor');
     const slug = c.req.param('slug');
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'read');
     const body = (await c.req.json().catch(() => ({}))) as {
       filter?: FilterNode | null;
       sort?: SortSpec | null;
@@ -1081,35 +1210,48 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cursor: body.cursor ?? null,
       limit: body.limit ?? 50,
     });
-    const rows = projectQueryRows(slug, out.rows, { compact: body.compact, fields: body.fields });
+    const scopedRows = out.rows
+      .filter((row) => matchesRowScope(row, policy, slug, actor.actorId, actor.teamIds))
+      .map((row) => applyReadFieldMask(row, policy, slug));
+    const rows = projectQueryRows(slug, scopedRows, { compact: body.compact, fields: body.fields });
     return c.json({ ok: true, rows, nextCursor: out.nextCursor });
   });
 
   app.post('/v1/objects/:slug/records', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot create records');
-    await phase4.assertRecordQuotaAvailable(actor.orgId, 1);
     const slug = c.req.param('slug');
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'create');
+    await phase4.assertRecordQuotaAvailable(actor.orgId, 1);
     const body = (await c.req.json()) as Record<string, unknown>;
+    assertFieldWriteAllowed(body, policy, slug);
     const record = await cfg.repo.createRecord(actor, slug, body);
     await events.emit(actor.orgId, 'crm_record_created', {
       object_slug: slug,
       record_id: String(record.id),
       title: String(record.title ?? record.name ?? record.primary_email_norm ?? record.id),
+      amount_cents: typeof record.amount_cents === 'number' ? record.amount_cents : undefined,
+      stage_slug: typeof record.stage_slug === 'string' ? record.stage_slug : undefined,
       occurred_at: new Date().toISOString(),
     });
-    return c.json({ ok: true, record }, 201);
+    return c.json({ ok: true, record: applyReadFieldMask(record, policy, slug) }, 201);
   });
 
   app.get('/v1/objects/:slug/records/:id', async (c) => {
     const actor = c.get('actor');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'read');
     const { record, redirectedFrom } = await cfg.repo.getRecord(actor, slug, id);
+    if (!matchesRowScope(record, policy, slug, actor.actorId, actor.teamIds)) {
+      throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts access to '${slug}' record '${id}'`);
+    }
     if (redirectedFrom) {
       c.header('X-Merged-Into', String(record.id));
     }
-    return c.json({ ok: true, record, redirectedFrom });
+    return c.json({ ok: true, record: applyReadFieldMask(record, policy, slug), redirectedFrom });
   });
 
   app.patch('/v1/objects/:slug/records/:id', async (c) => {
@@ -1117,9 +1259,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update records');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'update');
     const body = (await c.req.json()) as Record<string, unknown>;
+    assertFieldWriteAllowed(body, policy, slug);
 
-    const before = slug === 'deal' ? (await cfg.repo.getRecord(actor, 'deal', id)).record : null;
+    const existing = policy.policy_slugs.length > 0 || slug === 'deal' ? (await cfg.repo.getRecord(actor, slug, id)).record : null;
+    if (existing && !matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
+      throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
+    }
+    const before = slug === 'deal' ? existing : null;
 
     // Optional Action Ledger warrant header for approval-gated stage moves
     const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
@@ -1153,7 +1302,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       });
     }
 
-    return c.json({ ok: true, record });
+    return c.json({ ok: true, record: applyReadFieldMask(record, policy, slug) });
   });
 
   app.delete('/v1/objects/:slug/records/:id', async (c) => {
@@ -1170,6 +1319,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const slug = c.req.param('slug');
     const id = c.req.param('id');
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'delete');
+    if (policy.policy_slugs.length > 0) {
+      const existing = (await cfg.repo.getRecord(actor, slug, id)).record;
+      if (!matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
+        throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts archiving '${slug}' record '${id}'`);
+      }
+    }
     const archived = await cfg.repo.archiveRecord(actor, slug, id);
     await events.emit(actor.orgId, 'crm_record_archived', {
       object_slug: slug,
@@ -3469,6 +3626,76 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const result = await oauthBroker.revokeBinding(actor, bindingRef);
     return c.json({ ok: true, ...result });
+  });
+
+  // =========================================================================
+  // V1.7.0: CUSTOM HUMAN RBAC POLICIES, PLAYBOOK RULES & CUSTOM REPORT WIDGETS
+  // =========================================================================
+
+  app.get('/v1/rbac/policies', async (c) => {
+    const actor = c.get('actor');
+    const policies = await v17.listRolePolicies(actor);
+    return c.json({ ok: true, policies });
+  });
+
+  app.post('/v1/rbac/policies', async (c) => {
+    const actor = c.get('actor');
+    const policy = await v17.upsertRolePolicy(actor, await c.req.json());
+    return c.json({ ok: true, policy }, 201);
+  });
+
+  app.delete('/v1/rbac/policies/:slug', async (c) => {
+    const actor = c.get('actor');
+    const out = await v17.deleteRolePolicy(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/rbac/effective', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    return c.json({ ok: true, policy });
+  });
+
+  app.get('/v1/playbook-rules', async (c) => {
+    const actor = c.get('actor');
+    const rules = await v17.listPlaybookRules(actor);
+    return c.json({ ok: true, rules });
+  });
+
+  app.post('/v1/playbook-rules', async (c) => {
+    const actor = c.get('actor');
+    const rule = await v17.upsertPlaybookRule(actor, await c.req.json());
+    return c.json({ ok: true, rule }, 201);
+  });
+
+  app.delete('/v1/playbook-rules/:slug', async (c) => {
+    const actor = c.get('actor');
+    const out = await v17.deletePlaybookRule(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/reports/widgets', async (c) => {
+    const actor = c.get('actor');
+    const widgets = await v17.listReportWidgets(actor);
+    return c.json({ ok: true, widgets });
+  });
+
+  app.post('/v1/reports/widgets', async (c) => {
+    const actor = c.get('actor');
+    const widget = await v17.upsertReportWidget(actor, await c.req.json());
+    return c.json({ ok: true, widget }, 201);
+  });
+
+  app.delete('/v1/reports/widgets/:slug', async (c) => {
+    const actor = c.get('actor');
+    const out = await v17.deleteReportWidget(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/analytics/query', async (c) => {
+    const actor = c.get('actor');
+    const result = await v17.runCustomAnalyticsQuery(actor, await c.req.json());
+    return c.json({ ok: true, result });
   });
 
   // =========================================================================

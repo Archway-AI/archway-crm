@@ -60,6 +60,9 @@ DECLARE
     'crm_oauth_states',
     'crm_email_templates',
     'crm_document_blobs',
+    'crm_role_policies',
+    'crm_playbook_rules',
+    'crm_report_widgets',
     'crm_audit_events',
     'crm_config_revisions'
   ];

@@ -2,11 +2,12 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Blocks, BookOpen, CalendarClock, Coins, Package, Plus, RefreshCw, Zap } from 'lucide-react';
+import { Blocks, BookOpen, CalendarClock, Coins, Lock, Package, Plus, RefreshCw, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
+import { RolesAndRulesPanel } from './RolesAndRulesPanel';
 import { WorkspaceStudioPanel } from './WorkspaceStudioPanel';
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'playbooks';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'playbooks' | 'rbac';
 
 interface VolumeTier {
   min_qty: number;
@@ -423,6 +424,17 @@ export function CatalogSettingsView() {
           >
             <Zap size={13} />
             Playbooks
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'rbac'}
+            data-active={tab === 'rbac'}
+            className="crm-underline-tab"
+            onClick={() => setTab('rbac')}
+          >
+            <Lock size={13} />
+            Roles &amp; RBAC
           </button>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
@@ -964,7 +976,13 @@ export function CatalogSettingsView() {
         </div>
       )}
       {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
-      {tab === 'playbooks' && <WorkspaceStudioPanel mode="playbooks" />}
+      {tab === 'playbooks' && (
+        <div style={{ display: 'grid', gap: '1rem' }}>
+          <RolesAndRulesPanel mode="rules" />
+          <WorkspaceStudioPanel mode="playbooks" />
+        </div>
+      )}
+      {tab === 'rbac' && <RolesAndRulesPanel mode="rbac" />}
     </div>
   );
 }

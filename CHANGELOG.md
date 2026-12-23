@@ -2,6 +2,16 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.7.0] - 2026-12-23
+
+### Visual AND/OR Filter Builder, Record Grouping, Calendar View, Custom Human RBAC, Declarative Playbook Rules, Custom Report Widgets, and IMAP/SMTP/CalDAV Adapter
+
+- **Visual `AND/OR` Filter Chip Builder, `Group By`, and Calendar View (`apps/app`).** Added [DirectoryFilterBuilder.tsx](apps/app/src/components/DirectoryFilterBuilder.tsx), [DirectoryCalendarView.tsx](apps/app/src/components/DirectoryCalendarView.tsx), and [directory-filter-ast.ts](apps/app/src/lib/directory-filter-ast.ts) wired into `DirectoryView.tsx`. Emits exact Rust `crm-kernel` `FilterNode` ASTs, supports collapsible `Group By` accordions with counts and per-currency totals, renders a Monday-first responsive Calendar view, and persists filters, grouping, and calendar layouts inside Saved Views (`crm_views`).
+- **Postgres 18 migration `0011_rbac_rules_widgets.sql` (55 `FORCE RLS` tables) & Declarative Custom Human RBAC.** Added `crm_role_policies`, `crm_playbook_rules`, and `crm_report_widgets` under `FORCE ROW LEVEL SECURITY` with least-privilege `crm_app` grants. Enforces object access, hidden field masking (including nested custom fields and analytics anti-probing), read-only field write rejection, and `owned / team / all` row scoping across record CRUD and analytics endpoints, with a Roles & RBAC Studio tab under `/catalog`.
+- **Declarative Playbook Rules (`When -> If Filter AST -> Do Action`) & Custom Report Widgets (`/reports`).** Added `GET/POST/DELETE /v1/playbook-rules`, `GET/POST/DELETE /v1/reports/widgets`, and bounded zero-raw-SQL `POST /v1/analytics/query` backed by `CrmV17Repository` and `evaluateCustomPlaybookRules`, plus the Custom Widget Builder on `/reports` and the Rule Builder with a 1-click "Open in Archway Flows" link in `/catalog`.
+- **SSRF-Hardened Generic IMAP / SMTP / CalDAV Protocol Adapter (`@archwayai/crm-mail`).** Added zero-dependency `ImapSmtpMailboxAdapter`, `SmtpMailTransport`, and `CalDavCalendarAdapter` with strict DNS-resolution and IPv4/IPv6 SSRF host blocking, CRLF injection guards, incremental `uid:<n>` privacy-tier mailbox sync, STARTTLS/SMTPS transport, and CalDAV `REPORT` Free-Busy window parsing.
+- **48-Tool MCP & Full SDK Parity + Wave 9 Live Postgres 18 E2E Suite.** Added `crm_run_custom_analytics`, `crm_list_rbac_policies`, and `crm_list_playbook_rules` (48 MCP tools), matching `@archwayai/crm-sdk` methods, and `apps/api/test/wave9-v17-live-pg.test.mjs`.
+
 ## [1.6.0] - 2026-12-23
 
 ### Buyer Portal Signed Document Downloads, 45-Tool Agent MCP & SDK Parity, Root `llms.txt` Proxy, and Wave 8 Live Postgres 18 FORCE RLS E2E Suite

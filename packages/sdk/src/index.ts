@@ -304,6 +304,24 @@ export function createCrmClient(cfg: CrmClientConfig) {
       };
     },
 
+    listRolePolicies: () => request('GET', '/v1/rbac/policies'),
+    saveRolePolicy: (input: Record<string, unknown>) => request('POST', '/v1/rbac/policies', { body: input }),
+    deleteRolePolicy: (slug: string) => request('DELETE', `/v1/rbac/policies/${encodeURIComponent(slug)}`),
+    getEffectiveRolePolicy: () => request('GET', '/v1/rbac/effective'),
+    listPlaybookRules: () => request('GET', '/v1/playbook-rules'),
+    savePlaybookRule: (input: Record<string, unknown>) => request('POST', '/v1/playbook-rules', { body: input }),
+    deletePlaybookRule: (slug: string) => request('DELETE', `/v1/playbook-rules/${encodeURIComponent(slug)}`),
+    listReportWidgets: () => request('GET', '/v1/reports/widgets'),
+    saveReportWidget: (input: Record<string, unknown>) => request('POST', '/v1/reports/widgets', { body: input }),
+    deleteReportWidget: (slug: string) => request('DELETE', `/v1/reports/widgets/${encodeURIComponent(slug)}`),
+    runCustomAnalyticsQuery: (input: {
+      object_slug: string;
+      metric: 'count' | 'sum_amount_cents' | 'avg_amount_cents' | 'sum_arr_cents';
+      group_by?: string | null;
+      filter_json?: Record<string, unknown> | null;
+      limit?: number;
+    }) => request('POST', '/v1/analytics/query', { body: input }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BarChart3, Camera, Download, RefreshCw, Target, TrendingUp } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+import { CustomWidgetsSection } from './CustomWidgetsSection';
 
 interface RevenueMeasures {
   open_pipeline_cents: number;
@@ -388,6 +389,8 @@ export function ReportsDashboardView() {
           </div>
         )}
       </div>
+
+      <CustomWidgetsSection />
     </div>
   );
 }

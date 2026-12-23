@@ -1230,6 +1230,114 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'rbac/policies' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      policies: [
+        {
+          slug: 'regional_ae',
+          name: 'Regional AE',
+          base_role: 'rep',
+          rules_json: {
+            deal: {
+              object_access: { read: true, create: true, update: true, delete: false },
+              hidden_fields: [],
+              readonly_fields: ['amount_cents'],
+              row_scope: 'team',
+            },
+          },
+          assigned_actor_ids_json: ['rep_elena', 'rep_marcus'],
+        },
+      ],
+    });
+  }
+
+  if (joined === 'rbac/policies' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, policy: parsedBody }, { status: 201 });
+  }
+
+  if (joined === 'playbook-rules' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      rules: [
+        {
+          slug: 'legal_msa_review',
+          name: 'Legal Review Alert on Negotiation',
+          trigger_event: 'crm_deal_stage_changed',
+          object_slug: 'deal',
+          enabled: true,
+          filter_json: { op: 'eq', field: 'to_stage', value: 'negotiation' },
+          actions_json: [{ type: 'create_task', title: 'Review MSA redlines before closing', priority: 'high' }],
+        },
+      ],
+    });
+  }
+
+  if (joined === 'playbook-rules' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, rule: parsedBody }, { status: 201 });
+  }
+
+  if (joined === 'reports/widgets' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      widgets: [
+        {
+          slug: 'pipeline_by_stage',
+          title: 'Open Pipeline by Stage',
+          widget_type: 'bar',
+          object_slug: 'deal',
+          metric: 'sum_amount_cents',
+          group_by: 'stage_slug',
+          filter_json: null,
+        },
+        {
+          slug: 'arr_by_industry',
+          title: 'Account ARR by Industry',
+          widget_type: 'bar',
+          object_slug: 'company',
+          metric: 'sum_arr_cents',
+          group_by: 'industry',
+          filter_json: null,
+        },
+      ],
+    });
+  }
+
+  if (joined === 'reports/widgets' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, widget: parsedBody }, { status: 201 });
+  }
+
+  if (joined === 'analytics/query' && req.method === 'POST') {
+    const objSlug = String(parsedBody.object_slug ?? 'deal');
+    const groupBy = parsedBody.group_by ? String(parsedBody.group_by) : null;
+    const rows =
+      objSlug === 'company'
+        ? [
+            { group_key: 'Specialty Beverage', value: 18_400_000, record_count: 4, currencies: ['USD'] },
+            { group_key: 'Cold-Chain Logistics', value: 11_200_000, record_count: 3, currencies: ['USD'] },
+            { group_key: 'Organic Retail', value: 6_500_000, record_count: 2, currencies: ['USD'] },
+          ]
+        : [
+            { group_key: 'proposal', value: 14_800_000, record_count: 4, currencies: ['USD'] },
+            { group_key: 'negotiation', value: 9_600_000, record_count: 2, currencies: ['USD'] },
+            { group_key: 'qualified', value: 5_200_000, record_count: 3, currencies: ['USD'] },
+          ];
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      result: {
+        object_slug: objSlug,
+        metric: String(parsedBody.metric ?? 'count'),
+        group_by: groupBy,
+        rows: groupBy ? rows : [{ group_key: null, value: rows.reduce((s, r) => s + r.value, 0), record_count: 9, currencies: ['USD'] }],
+        truncated: false,
+      },
+    });
+  }
+
   return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });
 }
 

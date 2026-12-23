@@ -1,6 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
 import { initKernel, type CompiledQuery } from '@archwayai/crm-kernel-wasm';
-// Import from '@archwayai/crm-contracts' once its barrel re-exports ./rbac.js.
 import {
   assertObjectAccess,
   collectFilterFields,
@@ -21,7 +20,7 @@ import {
   type UpsertPlaybookRuleInput,
   type UpsertReportWidget,
   type UpsertReportWidgetInput,
-} from '../../contracts/dist/rbac.js';
+} from '@archwayai/crm-contracts';
 import { withOrgRead, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { loadObjectMeta, type LoadedObjectMeta } from './schema-meta.js';

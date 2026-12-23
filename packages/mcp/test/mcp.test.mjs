@@ -13,7 +13,7 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 45 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 48 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
@@ -60,18 +60,21 @@ describe('@archwayai/crm-mcp', () => {
         forecast: { quarter: opts?.quarter ?? '2026-Q4', commit_cents: 12000000 },
         attribution: [{ channel: 'inbound_portal', attributed_cents: 4800000 }],
       }),
+      runCustomAnalytics: async () => ({ object_slug: 'deal', metric: 'sum_amount_cents', rows: [{ group_key: 'proposal', value: 4800000, record_count: 1, currencies: ['USD'] }], truncated: false }),
+      listRbacPolicies: async () => ({ policies: [], effective: { base_role: 'rep', policy_slugs: [], rules: {} } }),
+      listPlaybookRulesAndWidgets: async () => ({ rules: [], widgets: [] }),
       getOpenApiSpec: () => ({ openapi: '3.1.0', info: { title: 'Archway CRM API' } }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.protocolVersion, '2025-06-18');
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '1.6.0');
+    assert.equal(initRes.result.serverInfo.version, '1.7.0');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 45);
+    assert.equal(listRes.result.tools.length, 48);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
 
     const viewsCall = await handleCrmMcpRequest(runtime, baseCtx, {

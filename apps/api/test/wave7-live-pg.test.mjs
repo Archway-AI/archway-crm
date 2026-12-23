@@ -797,7 +797,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
         }),
       )
       .then((r) => r.json());
-    assert.equal(mcpList.result.tools.length, 45);
+    assert.equal(mcpList.result.tools.length, 48);
 
     // Revoking sealed OAuth binding wipes ciphertext and pauses linked mailbox & calendar
     const revokeRes = await app.fetch(
