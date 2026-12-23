@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { classifyBuyerReplyIntent } from '../dist/index.js';
+import { classifyBuyerReplyIntent, classifyBuyerReplyWithAi } from '../dist/index.js';
 
 describe('@archwayai/crm-workers Buyer Reply-Intent Classifier', () => {
   it('prioritizes unsubscribe_optout above all other cues for zero-lag compliance', () => {
@@ -64,5 +64,76 @@ describe('@archwayai/crm-workers Buyer Reply-Intent Classifier', () => {
     });
     assert.equal(res.intent, 'timeline_delay');
     assert.equal(res.proposalKind, 'reply_response');
+  });
+
+  it('enforces compliance opt-out BEFORE calling any LLM even if an LLM is configured', async () => {
+    let llmCalled = false;
+    const mockAi = {
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      configured: true,
+      completeJson: async () => {
+        llmCalled = true;
+        return { provider: 'gemini', model: 'gemini-2.5-flash', latencyMs: 5, json: { intent: 'general_question' } };
+      },
+    };
+    const out = await classifyBuyerReplyWithAi(mockAi, {
+      fromEmail: 'optout@acme.com',
+      subject: 'Stop',
+      bodyText: 'Please unsubscribe me immediately.',
+    });
+    assert.equal(llmCalled, false);
+    assert.equal(out.classification.intent, 'unsubscribe_optout');
+    assert.equal(out.aiMeta.usedLlm, false);
+  });
+
+  it('uses LLM classification when configured and falls back cleanly on gateway failure', async () => {
+    const okAi = {
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      configured: true,
+      completeJson: async () => ({
+        provider: 'gemini',
+        model: 'gemini-2.5-flash',
+        latencyMs: 42,
+        json: {
+          intent: 'ready_to_sign',
+          confidenceBps: 9600,
+          headline: 'CFO gave green light — send Quote Room',
+          rationale: 'Buyer confirmed final internal approval and asked for execution docs.',
+          draftReplySubject: 'Re: Rollout Agreement',
+          draftReplyText: 'Sending your Quote Room link right now!',
+        },
+      }),
+    };
+    const llmOut = await classifyBuyerReplyWithAi(okAi, {
+      fromEmail: 'maya@northstar.io',
+      subject: 'Rollout Agreement',
+      bodyText: 'Our CFO gave the green light this morning, what is the quickest way to formalize?',
+      dealTitle: 'Northstar Q2',
+    });
+    assert.equal(llmOut.aiMeta.usedLlm, true);
+    assert.equal(llmOut.aiMeta.provider, 'gemini');
+    assert.equal(llmOut.classification.intent, 'ready_to_sign');
+    assert.equal(llmOut.classification.risk, 'high');
+    assert.equal(llmOut.classification.headline, 'CFO gave green light — send Quote Room');
+
+    const failingAi = {
+      provider: 'gemini',
+      model: 'gemini-2.5-flash',
+      configured: true,
+      completeJson: async () => {
+        throw new Error('503 upstream timeout');
+      },
+    };
+    const fallbackOut = await classifyBuyerReplyWithAi(failingAi, {
+      fromEmail: 'cfo@northstar.io',
+      subject: 'Pricing',
+      bodyText: 'Can you give a 10% discount and Net-45 terms?',
+    });
+    assert.equal(fallbackOut.aiMeta.usedLlm, false);
+    assert.equal(fallbackOut.aiMeta.provider, 'deterministic');
+    assert.match(fallbackOut.aiMeta.fallbackReason ?? '', /503/);
+    assert.equal(fallbackOut.classification.intent, 'pricing_objection');
   });
 });

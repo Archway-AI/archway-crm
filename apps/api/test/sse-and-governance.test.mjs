@@ -362,5 +362,12 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.intent, 'pricing_objection');
     assert.equal(classifyBody.classification.extractedSignals.mentionedDiscountPct, 10);
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
+    assert.equal(classifyBody.aiMeta.provider, 'deterministic');
+
+    // /healthz surfaces version 0.4.0 and AI provider readiness
+    const healthRes = await app.fetch(new Request('http://local/healthz'));
+    const healthBody = await healthRes.json();
+    assert.equal(healthBody.version, '0.4.0');
+    assert.equal(healthBody.ai.provider, 'deterministic');
   });
 });

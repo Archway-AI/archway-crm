@@ -12,6 +12,7 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import { HttpActionLedgerClient } from '@archwayai/crm-mcp';
+import { resolveCrmAiClientFromEnv } from '@archwayai/crm-workers';
 import { createCrmApp } from './app.js';
 import { ConnectionsEventEmitter } from './events.js';
 
@@ -44,6 +45,8 @@ async function main() {
         })
       : undefined;
 
+  const ai = resolveCrmAiClientFromEnv(process.env);
+
   const { app } = createCrmApp({
     repo: new CrmRepository(pool),
     mail,
@@ -53,6 +56,7 @@ async function main() {
     portalSigningSecret: process.env.CRM_PORTAL_SIGNING_SECRET,
     turnstileSecretKey: process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
     ledger,
+    ai,
     events: new ConnectionsEventEmitter({
       url: process.env.ARCHWAY_CONNECTIONS_URL,
       webhookSecret: process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET,
@@ -81,7 +85,9 @@ async function main() {
   const host = process.env.CRM_API_HOST ?? (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
   const port = Number(process.env.CRM_API_PORT ?? process.env.PORT ?? '4201');
   serve({ fetch: app.fetch, hostname: host, port }, () => {
-    console.log(`archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider})`);
+    console.log(
+      `archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider}, ai=${ai ? `${ai.provider}:${ai.model}` : 'deterministic'})`,
+    );
   });
 }
 

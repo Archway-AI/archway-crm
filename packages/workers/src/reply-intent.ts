@@ -1,4 +1,5 @@
 import { CrmWave6Repository, type ActorContext } from '@archwayai/crm-db';
+import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 import type { CrmWorkerDeps } from './index.js';
 
 export type BuyerReplyIntent =
@@ -222,10 +223,148 @@ export function classifyBuyerReplyIntent(input: {
   };
 }
 
+const VALID_REPLY_INTENTS = new Set<BuyerReplyIntent>([
+  'unsubscribe_optout',
+  'ready_to_sign',
+  'pricing_objection',
+  'procurement_handoff',
+  'timeline_delay',
+  'general_question',
+]);
+
+function riskPolicyForIntent(intent: BuyerReplyIntent): {
+  urgency: ReplyIntentClassification['urgency'];
+  risk: ReplyIntentClassification['risk'];
+  proposalKind: ReplyIntentClassification['proposalKind'];
+} {
+  switch (intent) {
+    case 'unsubscribe_optout':
+      return { urgency: 'urgent', risk: 'low', proposalKind: 'opt_out_compliance' };
+    case 'ready_to_sign':
+      return { urgency: 'urgent', risk: 'high', proposalKind: 'portal_link_send' };
+    case 'pricing_objection':
+      return { urgency: 'high', risk: 'high', proposalKind: 'quote_revision' };
+    case 'procurement_handoff':
+      return { urgency: 'high', risk: 'standard', proposalKind: 'buying_committee_add' };
+    case 'timeline_delay':
+      return { urgency: 'normal', risk: 'standard', proposalKind: 'reply_response' };
+    default:
+      return { urgency: 'normal', risk: 'standard', proposalKind: 'reply_response' };
+  }
+}
+
+/**
+ * Classifies buyer reply intent via the configured AI Gateway / frontier LLM,
+ * enforcing two hard invariants:
+ *   1. Deterministic opt-out compliance ALWAYS runs first (an LLM can never suppress opt-out).
+ *   2. Risk tier & Action Ledger gating are derived deterministically from the classified intent.
+ * Transparently falls back to `classifyBuyerReplyIntent` on any provider error or malformed JSON.
+ */
+export async function classifyBuyerReplyWithAi(
+  ai: CrmAiClient | undefined,
+  input: {
+    fromEmail: string;
+    subject: string;
+    bodyText: string;
+    dealTitle?: string | null;
+    companyName?: string | null;
+  },
+): Promise<{ classification: ReplyIntentClassification; aiMeta: CrmAiExecutionMeta }> {
+  const deterministic = classifyBuyerReplyIntent(input);
+
+  // HARD COMPLIANCE GUARD: never let an LLM override explicit opt-out phrases
+  if (deterministic.intent === 'unsubscribe_optout') {
+    return {
+      classification: deterministic,
+      aiMeta: { provider: 'deterministic', model: 'compliance-guard-v1', usedLlm: false },
+    };
+  }
+
+  if (!ai) {
+    return {
+      classification: deterministic,
+      aiMeta: { provider: 'deterministic', model: 'rule-engine-v1', usedLlm: false },
+    };
+  }
+
+  try {
+    const res = await ai.completeJson({
+      systemPrompt:
+        'You are a B2B revenue operations classifier for Archway CRM. Classify the inbound buyer email into exactly one intent: unsubscribe_optout, ready_to_sign, pricing_objection, procurement_handoff, timeline_delay, or general_question. Return ONLY strict JSON with keys: intent (string), confidenceBps (integer 5000..9900), headline (string <= 140 chars), rationale (string <= 300 chars), draftReplySubject (string <= 180 chars), draftReplyText (string <= 1200 chars; empty if unsubscribe_optout). Never fabricate prices or promises not present in the email.',
+      userPrompt: JSON.stringify({
+        from_email: input.fromEmail,
+        subject: input.subject,
+        deal_title: input.dealTitle ?? null,
+        company_name: input.companyName ?? null,
+        body_text: input.bodyText.slice(0, 4000),
+      }),
+      temperature: 0.1,
+      maxOutputTokens: 600,
+    });
+
+    const rawIntent = String(res.json.intent ?? '').trim() as BuyerReplyIntent;
+    if (!VALID_REPLY_INTENTS.has(rawIntent)) {
+      throw new Error(`Invalid LLM intent '${rawIntent}'`);
+    }
+    const policy = riskPolicyForIntent(rawIntent);
+    const confNum = Number(res.json.confidenceBps);
+    const confidenceBps = Number.isFinite(confNum)
+      ? Math.max(5000, Math.min(9900, Math.round(confNum)))
+      : deterministic.confidenceBps;
+
+    const classification: ReplyIntentClassification = {
+      intent: rawIntent,
+      confidenceBps,
+      urgency: policy.urgency,
+      risk: policy.risk,
+      proposalKind: policy.proposalKind,
+      headline:
+        typeof res.json.headline === 'string' && res.json.headline.trim().length > 0
+          ? res.json.headline.trim().slice(0, 180)
+          : deterministic.headline,
+      rationale:
+        typeof res.json.rationale === 'string' && res.json.rationale.trim().length > 0
+          ? res.json.rationale.trim().slice(0, 400)
+          : deterministic.rationale,
+      extractedSignals: deterministic.extractedSignals,
+      draftReplySubject:
+        typeof res.json.draftReplySubject === 'string' && res.json.draftReplySubject.trim().length > 0
+          ? res.json.draftReplySubject.trim().slice(0, 200)
+          : deterministic.draftReplySubject,
+      draftReplyText:
+        rawIntent === 'unsubscribe_optout'
+          ? ''
+          : typeof res.json.draftReplyText === 'string' && res.json.draftReplyText.trim().length > 0
+            ? res.json.draftReplyText.trim().slice(0, 2000)
+            : deterministic.draftReplyText,
+    };
+
+    return {
+      classification,
+      aiMeta: {
+        provider: res.provider,
+        model: res.model,
+        usedLlm: true,
+        latencyMs: res.latencyMs,
+      },
+    };
+  } catch (err) {
+    return {
+      classification: deterministic,
+      aiMeta: {
+        provider: 'deterministic',
+        model: 'rule-engine-v1',
+        usedLlm: false,
+        fallbackReason: err instanceof Error ? err.message.slice(0, 200) : 'LLM call failed',
+      },
+    };
+  }
+}
+
 /**
  * Autonomous Deal-Room & Reply-Intent Agent Runner:
  * - Resolves contact + open deal under Postgres 18 FORCE RLS
- * - Classifies buyer intent (deterministic or injected LLM classifier)
+ * - Classifies buyer intent (frontier AI Gateway / LLM with deterministic compliance floor & fallback)
  * - Auto-executes opt-out compliance immediately (consent_state='withdrawn' + halts cadences)
  * - Persists governed `crm_agent_proposals` card onto `/today` + logs activity + emits SSE event
  */
@@ -252,6 +391,7 @@ export async function processInboundReplyIntent(
   } = {},
 ): Promise<{
   classification: ReplyIntentClassification;
+  aiMeta: CrmAiExecutionMeta;
   resolvedPersonId: string | null;
   resolvedDealId: string | null;
   proposal: Record<string, unknown> | null;
@@ -294,19 +434,27 @@ export async function processInboundReplyIntent(
   const resolvedDealId = deal ? String(deal.id) : null;
   const dealTitle = deal?.title ? String(deal.title) : null;
 
-  const classification = opts.classifier
-    ? await opts.classifier({
-        fromEmail: input.fromEmail,
-        subject: input.subject,
-        bodyText: input.bodyText,
-        dealTitle,
-      })
-    : classifyBuyerReplyIntent({
-        fromEmail: input.fromEmail,
-        subject: input.subject,
-        bodyText: input.bodyText,
-        dealTitle,
-      });
+  let classification: ReplyIntentClassification;
+  let aiMeta: CrmAiExecutionMeta;
+
+  if (opts.classifier) {
+    classification = await opts.classifier({
+      fromEmail: input.fromEmail,
+      subject: input.subject,
+      bodyText: input.bodyText,
+      dealTitle,
+    });
+    aiMeta = { provider: 'deterministic', model: 'injected-classifier', usedLlm: false };
+  } else {
+    const out = await classifyBuyerReplyWithAi(deps.ai, {
+      fromEmail: input.fromEmail,
+      subject: input.subject,
+      bodyText: input.bodyText,
+      dealTitle,
+    });
+    classification = out.classification;
+    aiMeta = out.aiMeta;
+  }
 
   const targetObjectSlug = resolvedDealId ? 'deal' : resolvedPersonId ? 'person' : null;
   const targetRecordId = resolvedDealId ?? resolvedPersonId;
@@ -338,6 +486,8 @@ export async function processInboundReplyIntent(
         payload: {
           from_email: input.fromEmail,
           subject: input.subject,
+          ai_provider: aiMeta.provider,
+          ai_model: aiMeta.model,
           extracted_signals: classification.extractedSignals,
           stopped_cadence_ids: complianceEnforcement?.stoppedCadenceIds ?? [],
         },
@@ -356,6 +506,7 @@ export async function processInboundReplyIntent(
 
     return {
       classification,
+      aiMeta,
       resolvedPersonId,
       resolvedDealId,
       proposal,
@@ -388,6 +539,8 @@ export async function processInboundReplyIntent(
         subject: input.subject,
         thread_id: input.threadId ?? null,
         external_message_id: input.externalMessageId ?? null,
+        ai_provider: aiMeta.provider,
+        ai_model: aiMeta.model,
         extracted_signals: classification.extractedSignals,
       },
     });
@@ -422,6 +575,7 @@ export async function processInboundReplyIntent(
       intent: classification.intent,
       confidence_bps: classification.confidenceBps,
       risk: classification.risk,
+      ai_provider: aiMeta.provider,
       from_email: input.fromEmail,
       deal_id: resolvedDealId,
       person_id: resolvedPersonId,
@@ -433,6 +587,7 @@ export async function processInboundReplyIntent(
 
   return {
     classification,
+    aiMeta,
     resolvedPersonId,
     resolvedDealId,
     proposal,

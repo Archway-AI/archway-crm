@@ -94,6 +94,7 @@ import {
   processTranscriptToCrm,
   runChunkedCsvIngest,
   runRottingDealSweep,
+  type CrmAiClient,
   type CrmWorkerDeps,
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
@@ -110,6 +111,7 @@ export interface CrmApiConfig {
   verifyTurnstile?: (token: string) => Promise<boolean>;
   mailboxAdapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   ledger?: ActionLedgerPort;
+  ai?: CrmAiClient;
   events?: EventEmitterPort;
   auth: {
     standaloneToken?: string;
@@ -137,6 +139,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     pool: cfg.repo.pool,
     repo: cfg.repo,
     phase2,
+    ai: cfg.ai,
     adapters: cfg.mailboxAdapters,
     onEvent: async (orgId, eventName, props) => {
       await events.emit(orgId, eventName, props);
@@ -189,7 +192,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
   });
 
-  app.get('/healthz', (c) => c.json({ ok: true, service: 'archway-crm-api', version: '0.3.1' }));
+  app.get('/healthz', (c) =>
+    c.json({
+      ok: true,
+      service: 'archway-crm-api',
+      version: '0.4.0',
+      ai: {
+        configured: Boolean(cfg.ai?.configured),
+        provider: cfg.ai?.provider ?? 'deterministic',
+        model: cfg.ai?.model ?? 'rule-engine-v1',
+      },
+    }),
+  );
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
   app.get('/v1/extensions/manifest', (c) => c.json(loadCrmFlowExtensionManifest()));
   app.get('/v1/extensions/templates', (c) => c.json({ ok: true, templates: loadCrmFlowTemplates() }));

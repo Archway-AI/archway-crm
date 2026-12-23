@@ -2,6 +2,17 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.4.0] - 2026-12-23
+
+### Universal AI Gateway / Frontier LLM Agent Routing (with Multi-Provider Failover & Deterministic Fallback)
+- **Zero-Dependency AI Gateway Client (`packages/workers/src/ai-gateway.ts`)**: Added `HttpCrmAiClient`, `FailoverCrmAiClient`, and `resolveCrmAiClientFromEnv()` supporting **Neon AI Gateway** (`NEON_AI_GATEWAY_BASE_URL` + `NEON_AI_GATEWAY_TOKEN`), **OpenAI / OpenAI-compatible gateways** (`CRM_AI_GATEWAY_URL` + `CRM_AI_GATEWAY_API_KEY` or `OPENAI_API_KEY`), **Google Gemini** (`GEMINI_API_KEY` via `x-goog-api-key` header + native JSON mode), and **Anthropic** (`ANTHROPIC_API_KEY` native Messages API) with 12s AbortSignal timeouts and automatic multi-provider failover.
+- **All 4 CRM Agents Upgraded with Grounded LLM Synthesis & Compliance Invariants (`packages/workers`)**:
+  - **Reply-Intent Classification Agent (`classifyBuyerReplyWithAi` / `processInboundReplyIntent`)**: Enforces deterministic opt-out compliance FIRST (an LLM can never suppress an explicit unsubscribe/opt-out), derives risk tier & Action Ledger gating deterministically from classified intent, enriches headlines/rationales/draft replies via LLM when configured, and records `ai_provider`/`ai_model` provenance.
+  - **Transcript-to-CRM (`processTranscriptToCrm`)**: Extracts grounded summaries, prioritized action items, objections, and budget/stage/quote cues via LLM with transparent deterministic fallback.
+  - **Pre-Meeting Brief (`assembleMeetingBrief`)**: Synthesizes concise executive summaries and sharp talking points strictly grounded in 360 CRM & Estate facts (Commerce, Subscriptions, Helpdesk).
+  - **`ai_magic` Fields (`evaluateAiMagicFields`)**: Evaluates declarative `ai_magic` fields using each field's `formula_expr` prompt hint with automatic deterministic fallback.
+- **Live Health & Provenance Observability (`apps/api`, `apps/app`, `deploy/do-app.yaml`)**: Exposed active AI provider & model status on `GET /healthz`, surfaced model provenance tags on `/today` Reply-Intent Decision Cards, and aligned all runtime versions (`api`, `app`, `portals`, `mcp`, `agent-pack`) to `0.4.0`.
+
 ## [0.3.1] - 2026-12-23
 
 ### Live Production QA Polish, Agent-Pack Sync & Version Alignment

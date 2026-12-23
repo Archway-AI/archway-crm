@@ -15,6 +15,7 @@ import {
   type RepMailboxAdapter,
   type RepMailboxProvider,
 } from '@archwayai/crm-mail';
+import type { CrmAiClient } from './ai-gateway.js';
 
 export const CRM_TEMPORAL_TASK_QUEUE = 'archway-crm-workers' as const;
 
@@ -69,6 +70,7 @@ export interface CrmWorkerDeps {
   pool: Pool;
   repo: CrmRepository;
   phase2: CrmPhase2Repository;
+  ai?: CrmAiClient;
   adapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   resolveConnectToken?: (bindingRef: string) => Promise<string | undefined>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
@@ -517,5 +519,6 @@ export async function runChunkedCsvIngest(
   };
 }
 
+export * from './ai-gateway.js';
 export * from './intelligence.js';
 export * from './reply-intent.js';

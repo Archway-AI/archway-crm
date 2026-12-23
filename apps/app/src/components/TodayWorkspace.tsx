@@ -587,6 +587,11 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 const confidencePct = Math.round(Number(prop.confidence_bps ?? 8500) / 100);
                 const isHighRisk = String(prop.risk ?? '') === 'high';
                 const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
+                const propPayload = (prop.payload_json as Record<string, unknown> | undefined) ?? {};
+                const aiModelTag =
+                  typeof propPayload.ai_model === 'string' && propPayload.ai_model !== 'rule-engine-v1'
+                    ? ` · ${propPayload.ai_model}`
+                    : '';
                 const approvalUrl = typeof prop.approval_url === 'string' ? prop.approval_url : undefined;
                 const detailsHref = prop.deal_id
                   ? `/records/deal/${String(prop.deal_id)}`
@@ -594,7 +599,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 return (
                   <div key={pid} style={{ display: 'grid', gap: '0.625rem' }}>
                     <DecisionCard
-                      eyebrow={`Reply Agent · ${intentLabel} (${confidencePct}% conf.)`}
+                      eyebrow={`Reply Agent · ${intentLabel} (${confidencePct}% conf.${aiModelTag})`}
                       urgencyLabel={isHighRisk ? 'Action Ledger gate' : 'Draft response'}
                       highRisk={isHighRisk}
                       headline={String(prop.headline)}

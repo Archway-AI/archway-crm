@@ -8,8 +8,9 @@ Archway CRM is an Apache-2.0, **agent-driven, zero-data-entry B2B CRM** built fo
 - **Control Plane API, Org-Scoped SSE & 21-Tool MCP**: `https://api.crm.archwayai.com`
 - **Public Buyer Portals (Quote Room, Wholesale Form, Booking)**: `https://portals.crm.archwayai.com`
 
-## Key Capabilities (`v0.3.1`)
+## Key Capabilities (`v0.4.0`)
 
+- **Universal AI Gateway / Frontier LLM Agent Routing**: Zero-dependency multi-provider AI client (`packages/workers/src/ai-gateway.ts`) supporting **Neon AI Gateway** (`NEON_AI_GATEWAY_BASE_URL` + `NEON_AI_GATEWAY_TOKEN`), **OpenAI / custom OpenAI-compatible gateways** (`CRM_AI_GATEWAY_URL` / `OPENAI_API_KEY`), **Google Gemini** (`GEMINI_API_KEY`), and **Anthropic** (`ANTHROPIC_API_KEY`) with automatic multi-provider failover and fail-safe deterministic fallback across Reply-Intent, Transcript-to-CRM, Pre-Meeting Brief, and `ai_magic` agents.
 - **21-Tool Risk-Tiered Governed MCP Server (`/v1/mcp`)**: 11 read-only intelligence/search/simulation tools, 7 audited standard writes, and 3 fail-closed Action-Ledger-gated tools (`crm_issue_quote`, `crm_advance_deal_stage`, `crm_propose_merge`) with MCP tool annotations.
 - **Autonomous Reply-Intent Classification Agent**: Classifies inbound buyer replies (`unsubscribe_optout`, `ready_to_sign`, `pricing_objection`, `procurement_handoff`, `timeline_delay`, `general_question`) across Lane 1 mailbox syncs and Cloudflare Signed-BCC capture; immediately enforces opt-out compliance (`consent_state = 'withdrawn'` + active cadences halted) and surfaces governed reply proposals onto `/today`.
 - **Tenant-Isolated Hybrid Search (RRF)**: Combines PostgreSQL 18 `ts_rank_cd` FTS, `pg_trgm` trigram similarity, and deterministic 128-dim semantic cosine similarity via Reciprocal Rank Fusion (`POST /v1/search/hybrid`, MCP `crm_hybrid_search`, and live `Cmd+K` search) inside a single `BEGIN READ ONLY` `FORCE RLS` transaction.
