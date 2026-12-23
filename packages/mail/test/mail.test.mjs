@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { describe, it } from 'node:test';
 import {
+  buildSignedRecordReplyTo,
   buildSignedReplyTo,
   MailPolicyError,
   ResendMailTransport,
   SandboxMailTransport,
   verifyResendSvixSignature,
+  verifySignedRecordReplyTo,
   verifySignedReplyTo,
 } from '../dist/index.js';
 
@@ -66,5 +68,29 @@ describe('@archwayai/crm-mail', () => {
       verifyResendSvixSignature(rawBody, { id: 'msg_1', timestamp: ts, signature: `v1,${sig}` }, svixSecret),
       true,
     );
+  });
+
+  it('builds and verifies RFC-5321-safe signed record Reply-To addresses', () => {
+    const secret = 'reply_hmac_secret_2026';
+    const dealId = '01944444-3000-7000-8000-000000000001';
+    const addr = buildSignedRecordReplyTo('org_archwayai', 'deal', dealId, 'inbound.crm.archwayai.com', secret);
+    const [localPart] = addr.split('@');
+    assert.ok(localPart.length <= 64, `Expected local-part <= 64 chars, got ${localPart.length}`);
+    assert.deepEqual(verifySignedRecordReplyTo(addr, secret), {
+      ok: true,
+      orgId: 'org_archwayai',
+      targetKind: 'deal',
+      recordId: dealId,
+    });
+    assert.deepEqual(verifySignedRecordReplyTo(addr.toLowerCase(), secret), {
+      ok: true,
+      orgId: 'org_archwayai',
+      targetKind: 'deal',
+      recordId: dealId,
+    });
+    assert.equal(verifySignedReplyTo(addr, secret).ok, true);
+    assert.deepEqual(verifySignedRecordReplyTo(addr, 'wrong_secret'), { ok: false });
+    const tampered = addr.replace('org_archwayai', 'org_other');
+    assert.deepEqual(verifySignedRecordReplyTo(tampered, secret), { ok: false });
   });
 });

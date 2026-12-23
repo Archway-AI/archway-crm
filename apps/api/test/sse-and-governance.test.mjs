@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { buildSignedRecordReplyTo } from '@archwayai/crm-mail';
 import { ConnectionsEventEmitter, createCrmApp } from '../dist/index.js';
 
 function createMockPool() {
@@ -364,10 +365,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 1.1.0 and AI provider readiness
+    // /healthz returns version 1.2.1 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '1.1.0');
+    assert.equal(healthBody.version, '1.2.1');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
     // Public A2A Agent Card and llms.txt discovery endpoints honor x-forwarded-proto
@@ -378,7 +379,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
-    assert.equal(cardJson.version, '1.1.0');
+    assert.equal(cardJson.version, '1.2.1');
     assert.equal(cardJson.capabilities.mcp_tools, 40);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
 
@@ -407,7 +408,8 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '1.1.0');
+    assert.equal(openapiJson.info.version, '1.2.1');
+    assert.ok(openapiJson.paths['/v1/mail/inbound/reply']);
     assert.ok(openapiJson.paths['/v1/docs']);
     assert.ok(openapiJson.paths['/v1/agent-card.json']);
     assert.ok(openapiJson.paths['/v1/llms.txt']);
@@ -545,5 +547,55 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(unlinkRes.status, 200);
     const unlinkJson = await unlinkRes.json();
     assert.equal(unlinkJson.deleted, true);
+
+    // Signed Reply-To inbound webhook verifies HMAC fail-closed and logs deal timeline activity
+    const badReplyRes = await app.fetch(
+      new Request('http://local/v1/mail/inbound/reply', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          reply_address: 'reply+org_archwayai.d.deal_1.aaaaaaaaaaaaa@replies.archwayai.com',
+          external_message_id: 'msg-bad-1',
+          from_email: 'maya@northstarroasters.com',
+          to_emails: ['quotes@archwayai.com'],
+          subject: 'Re: Quote v1',
+          body_text: 'Forged reply',
+        }),
+      }),
+    );
+    assert.equal(badReplyRes.status, 401);
+
+    const validReplyAddr = buildSignedRecordReplyTo(
+      'org_archwayai',
+      'deal',
+      'deal_1',
+      'replies.archwayai.com',
+      'test_secret_32_bytes_minimum_value',
+    );
+    const activitiesBefore = repo.activities.length;
+    const goodReplyRes = await app.fetch(
+      new Request('http://local/v1/mail/inbound/reply', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          reply_address: validReplyAddr,
+          external_message_id: 'msg-good-1',
+          from_email: 'maya@northstarroasters.com',
+          to_emails: ['quotes@archwayai.com'],
+          subject: 'Re: Wholesale Quote v2',
+          body_text: 'Approved on our end, ready to sign with PO-2026-99.',
+        }),
+      }),
+    );
+    assert.equal(goodReplyRes.status, 200);
+    const goodReplyJson = await goodReplyRes.json();
+    assert.equal(goodReplyJson.ok, true);
+    assert.equal(goodReplyJson.org_id, 'org_archwayai');
+    assert.equal(goodReplyJson.object_slug, 'deal');
+    assert.equal(goodReplyJson.record_id, 'deal_1');
+    assert.ok(repo.activities.length >= activitiesBefore + 1);
+    assert.ok(
+      repo.activities.some((a) => String(a.summary ?? '').includes('Inbound reply from maya@northstarroasters.com')),
+    );
   });
 });

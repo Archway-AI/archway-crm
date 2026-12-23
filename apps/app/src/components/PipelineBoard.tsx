@@ -3,7 +3,7 @@
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Plus, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertical, Kanban, List, Lock, Plus, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
@@ -124,6 +124,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [simulating, setSimulating] = useState(false);
   const [requestingApproval, setRequestingApproval] = useState(false);
   const [busyDealId, setBusyDealId] = useState<string | null>(null);
+  const [draggingDealId, setDraggingDealId] = useState<string | null>(null);
+  const [dragOverStage, setDragOverStage] = useState<string | null>(null);
   const [createDealOpen, setCreateDealOpen] = useState(false);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -758,8 +760,36 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               (gate.required_link_roles?.length ?? 0) > 0;
             const rottingDays = st.rotting_days ? Number(st.rotting_days) : null;
 
+            const stageSlug = String(st.slug);
+            const isDropTarget = dragOverStage === stageSlug && draggingDealId !== null;
             return (
-              <div key={String(st.slug)} className="crm-stage-col">
+              <div
+                key={stageSlug}
+                className="crm-stage-col"
+                data-drop-target={isDropTarget ? 'true' : undefined}
+                onDragOver={(e) => {
+                  if (!draggingDealId) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverStage !== stageSlug) setDragOverStage(stageSlug);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dragOverStage === stageSlug) {
+                    setDragOverStage(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const droppedId = e.dataTransfer.getData('text/plain') || draggingDealId;
+                  setDragOverStage(null);
+                  setDraggingDealId(null);
+                  if (!droppedId) return;
+                  const dealObj = allDeals.find((d) => String(d.id) === droppedId);
+                  if (dealObj && String(dealObj.stage_slug) !== stageSlug) {
+                    void moveDealStage(dealObj, stageSlug);
+                  }
+                }}
+              >
                 <div className="crm-stage-head">
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.375rem' }}>
                     <span style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(st.name)}</span>
@@ -821,17 +851,42 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                           : 'danger'
                         : undefined;
                     return (
-                      <article key={dealId} className="crm-deal-card" data-highlight={highlight}>
-                        <div style={{ display: 'grid', gap: '0.125rem' }}>
-                          <span className="crm-dim" style={{ fontSize: '0.6875rem', fontWeight: 500 }}>
-                            {String(deal.company_name ?? 'Unlinked company')}
-                          </span>
-                          <Link
-                            href={`/records/deal/${dealId}`}
-                            style={{ fontWeight: 600, fontSize: '0.8125rem', lineHeight: 1.35, textDecoration: 'none' }}
+                      <article
+                        key={dealId}
+                        className="crm-deal-card"
+                        data-highlight={highlight}
+                        data-dragging={draggingDealId === dealId ? 'true' : undefined}
+                        draggable={busyDealId !== dealId}
+                        onDragStart={(e) => {
+                          setDraggingDealId(dealId);
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', dealId);
+                        }}
+                        onDragEnd={() => {
+                          setDraggingDealId(null);
+                          setDragOverStage(null);
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.25rem' }}>
+                          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+                            <span className="crm-dim" style={{ fontSize: '0.6875rem', fontWeight: 500 }}>
+                              {String(deal.company_name ?? 'Unlinked company')}
+                            </span>
+                            <Link
+                              href={`/records/deal/${dealId}`}
+                              style={{ fontWeight: 600, fontSize: '0.8125rem', lineHeight: 1.35, textDecoration: 'none' }}
+                            >
+                              {String(deal.title)}
+                            </Link>
+                          </div>
+                          <span
+                            className="crm-dim"
+                            aria-hidden="true"
+                            title="Drag card onto another stage column"
+                            style={{ flexShrink: 0, paddingTop: '0.125rem', opacity: 0.65 }}
                           >
-                            {String(deal.title)}
-                          </Link>
+                            <GripVertical size={13} />
+                          </span>
                         </div>
 
                         <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '0.5rem' }}>

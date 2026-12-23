@@ -39,6 +39,7 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { CpqQuoteBuilder } from './CpqQuoteBuilder';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 
@@ -108,10 +109,6 @@ export function Record360View({
   const [noteSummary, setNoteSummary] = useState('');
   const [noteBody, setNoteBody] = useState('');
   const [newTaskTitle, setNewTaskTitle] = useState('');
-  const [quoteTitle, setQuoteTitle] = useState('');
-  const [quoteItemName, setQuoteItemName] = useState('Annual Wholesale Package');
-  const [quoteUnitDollars, setQuoteUnitDollars] = useState('12000');
-  const [quoteQty, setQuoteQty] = useState('1');
   const [busy, setBusy] = useState(false);
   const [transcriptText, setTranscriptText] = useState('');
   const [proposals, setProposals] = useState<Array<{ headline: string; rationale: string; risk: string }>>([]);
@@ -359,43 +356,6 @@ export function Record360View({
       body: JSON.stringify({ status: nextStatus }),
     }).catch(() => {});
     setTasks((prev) => prev.map((t) => (String(t.id) === tid ? { ...t, status: nextStatus } : t)));
-  };
-
-  const handleCreateQuote = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (slug !== 'deal') return;
-    const unitCents = Math.max(0, Math.round(Number(quoteUnitDollars) * 100));
-    const quantity = Math.max(1, Math.round(Number(quoteQty)));
-    setBusy(true);
-    try {
-      const nextVer = quotes.length + 1;
-      const res = await fetch(`/api/crm/deals/${encodeURIComponent(recordId)}/quotes`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          title: quoteTitle.trim() || `${title} — Quote v${nextVer}`,
-          currency: String(record.currency ?? 'USD'),
-          sync_to_deal: true,
-          line_items: [{ name: quoteItemName.trim() || 'Line Item', quantity, unit_price_cents: unitCents }],
-        }),
-      });
-      const json = (await res.json()) as { quote?: Record<string, unknown>; line_items?: Array<Record<string, unknown>> };
-      const createdQuote = json.quote ?? {
-        id: `local-q-${Date.now()}`,
-        version_num: nextVer,
-        title: quoteTitle.trim() || `${title} — Quote v${nextVer}`,
-        status: 'draft',
-        total_cents: unitCents * quantity,
-        currency: String(record.currency ?? 'USD'),
-        synced_to_deal: true,
-        line_items: [{ id: 'li-new', name: quoteItemName, quantity, unit_price_cents: unitCents, line_total_cents: unitCents * quantity }],
-        created_at: new Date().toISOString(),
-      };
-      setQuotes((prev) => [{ ...createdQuote, line_items: json.line_items ?? createdQuote.line_items ?? [] }, ...prev]);
-      setQuoteTitle('');
-    } finally {
-      setBusy(false);
-    }
   };
 
   const handleIssueQuoteGoverned = (q: Record<string, unknown>) => {
@@ -1194,45 +1154,13 @@ export function Record360View({
                 </div>
               )}
 
-              <form className="crm-card" onSubmit={handleCreateQuote}>
-                <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Draft new quote version</h3>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-                  <input
-                    className="crm-input"
-                    placeholder="Quote title (optional)"
-                    value={quoteTitle}
-                    onChange={(e) => setQuoteTitle(e.target.value)}
-                  />
-                  <input
-                    className="crm-input"
-                    placeholder="Line item name"
-                    value={quoteItemName}
-                    onChange={(e) => setQuoteItemName(e.target.value)}
-                  />
-                  <input
-                    className="crm-input crm-num"
-                    type="number"
-                    min="0"
-                    step="0.01"
-                    placeholder="Unit price ($)"
-                    value={quoteUnitDollars}
-                    onChange={(e) => setQuoteUnitDollars(e.target.value)}
-                  />
-                  <input
-                    className="crm-input crm-num"
-                    type="number"
-                    min="1"
-                    placeholder="Qty"
-                    value={quoteQty}
-                    onChange={(e) => setQuoteQty(e.target.value)}
-                  />
-                </div>
-                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-                    <Plus size={13} /> Create draft quote
-                  </button>
-                </div>
-              </form>
+              <CpqQuoteBuilder
+                dealId={recordId}
+                dealTitle={title}
+                defaultCurrency={String(record.currency ?? 'USD')}
+                nextVersionNum={quotes.length + 1}
+                onCreated={(createdQuote) => setQuotes((prev) => [createdQuote, ...prev])}
+              />
 
               {quotes.map((q) => {
                 const items = (q.line_items as Array<Record<string, unknown>> | undefined) ?? [];

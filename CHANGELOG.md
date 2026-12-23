@@ -2,6 +2,23 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.2.1] - 2026-12-23
+
+### Closed-loop signed Reply-To buyer email ingestion via Cloudflare Email Routing
+
+- **RFC-5321-safe signed Reply-To codecs (`@archwayai/crm-mail`).** Added `buildSignedRecordReplyTo` and `verifySignedRecordReplyTo` encoding full UUIDs and HMAC-SHA256 tags in case-insensitive base32 (`<= 62` char local-parts for standard org IDs) while keeping `verifySignedReplyTo` backward-compatible. Updated outbound quote, proposal, and Record 360 emails to emit tenant-scoped signed `reply+` addresses.
+- **HMAC-verified `POST /v1/mail/inbound/reply` webhook.** Added `inboundReplyWebhookSchema` and `POST /v1/mail/inbound/reply` (documented in OpenAPI 3.1 alongside `/v1/mail/inbound/bcc`). Verifies the `reply+` HMAC signature before database access, resolves target Deal/Quote/Proposal/Record under `FORCE RLS`, logs inbound buyer emails on the Record 360 timeline, emits `crm_email_received`, and triggers `processInboundReplyIntent` for immediate opt-out enforcement and governed `/today` proposals.
+- **Dual-route Cloudflare Email Worker (`workers/bcc-router`).** Extended `archway-crm-bcc-router` to route both `bcc+` (`POST /v1/mail/inbound/bcc`) and `reply+` (`POST /v1/mail/inbound/reply`) via Cloudflare subaddressing on `inbound.crm.archwayai.com`.
+
+## [1.2.0] - 2026-12-23
+
+### Interactive CPQ Quote Builder, Pipeline drag-and-drop, Directory bulk actions, and Catalog & Settings UI
+
+- **Interactive CPQ Quote Builder on Record 360.** Added `CpqQuoteBuilder.tsx` inside the Deal Record 360 Quotes tab. Reps and operators pick catalog SKUs or custom line items, select regional price books and target currencies, see live volume-tier savings and BigInt FX conversion from `POST /v1/quotes/price-preview`, and create deal-synced draft quotes in integer cents.
+- **Pipeline Kanban drag-and-drop.** Added native HTML5 drag-and-drop (`draggable` deal cards, drag handles, stage drop-target highlights) to `PipelineBoard.tsx`. Dropping a card onto another stage enforces Stage-Gate `422` remediation prompts and Action Ledger `403` approval warrants identically to click moves.
+- **Directory multi-select bulk actions.** Added select-all and per-row selection checkboxes plus a contextual bulk toolbar to `DirectoryView.tsx` for Deals, Companies, People, and Custom Objects. Operators can batch-assign owners, update lifecycle/consent/deal status, add selected records to Curated Lists, or archive with inline confirmation.
+- **Catalog, Price Books, FX Rates, and Calendar Settings UI (`/catalog`).** Added `CatalogSettingsView.tsx` and `/catalog`, wired into the `Controls` sidebar navigation, `Cmd+K` Command Bar, and `console-app.manifest.json`. Operators manage catalog SKUs and volume tiers, regional price books, integer `rate_micros` FX pairs, and rep booking calendar working hours directly from the UI.
+
 ## [1.1.0] - 2026-12-23
 
 ### Sealed OAuth 2.0 rep connectors, live external calendar Free-Busy, 40-tool MCP, and 1-click buyer portal share links

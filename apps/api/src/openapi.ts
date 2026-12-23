@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.1.0',
+      version: '1.2.1',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (48 tables), 40-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -508,6 +508,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           summary: 'Revoke a sealed OAuth binding, wipe ciphertext, and pause associated mailboxes and calendars',
           requestBody: jsonBody('Binding reference', { type: 'object', required: ['binding_ref'] }),
           responses: okResponse('Revoked binding'),
+        },
+      },
+      '/v1/mail/inbound/bcc': {
+        post: {
+          tags: ['Integrations & OAuth'],
+          summary: 'HMAC-verified Cloudflare Email Routing webhook for signed bcc+ rep mailbox logging and buyer reply-intent classification',
+          requestBody: jsonBody('Inbound BCC payload', { type: 'object', required: ['bcc_address', 'external_message_id', 'from_email', 'to_emails'] }),
+          responses: okResponse('Ingested BCC message'),
+        },
+      },
+      '/v1/mail/inbound/reply': {
+        post: {
+          tags: ['Integrations & OAuth'],
+          summary: 'HMAC-verified Cloudflare Email Routing webhook for signed reply+ buyer responses, Record 360 timeline logging, and automated opt-out/proposal routing',
+          requestBody: jsonBody('Inbound reply payload', { type: 'object', required: ['reply_address', 'external_message_id', 'from_email', 'to_emails'] }),
+          responses: okResponse('Ingested buyer reply'),
         },
       },
       '/v1/portals/tokens': {

@@ -63,6 +63,137 @@ export function assertTransactionalPolicy(msg: TransactionalMailMessage): void {
   }
 }
 
+const B32_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
+const REPLY_KIND_TO_CODE: Record<string, string> = {
+  deal: 'd',
+  quote: 'q',
+  company: 'c',
+  person: 'p',
+  proposal: 'r',
+};
+const REPLY_CODE_TO_KIND: Record<string, string> = {
+  d: 'deal',
+  q: 'quote',
+  c: 'company',
+  p: 'person',
+  r: 'proposal',
+};
+
+function encodeBase32Lower(bytes: Uint8Array): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += B32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += B32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function decodeBase32Lower(input: string, expectedBytes: number): Uint8Array | null {
+  const lower = input.toLowerCase();
+  let bits = 0;
+  let value = 0;
+  const out: number[] = [];
+  for (const ch of lower) {
+    const idx = B32_ALPHABET.indexOf(ch);
+    if (idx < 0) return null;
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  if (bits > 0 && (value & ((1 << bits) - 1)) !== 0) return null;
+  if (out.length !== expectedBytes) return null;
+  return new Uint8Array(out);
+}
+
+function uuidToBase32(uuid: string): string {
+  const hex = uuid.replace(/-/g, '').toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(hex)) {
+    throw new MailPolicyError('INVALID_UUID', `Expected canonical UUID, received '${uuid}'`);
+  }
+  return encodeBase32Lower(Buffer.from(hex, 'hex'));
+}
+
+function base32ToUuid(b32: string): string | null {
+  const bytes = decodeBase32Lower(b32, 16);
+  if (!bytes) return null;
+  const hex = Buffer.from(bytes).toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function buildSignedRecordReplyTo(
+  orgId: string,
+  targetKind: string,
+  recordId: string,
+  replyDomain: string,
+  signingSecret: string,
+): string {
+  const normalizedKind = targetKind.trim().toLowerCase();
+  const kindCode = REPLY_KIND_TO_CODE[normalizedKind] ?? normalizedKind;
+  if (!/^[a-z][a-z0-9_]{0,24}$/.test(kindCode)) {
+    throw new MailPolicyError('INVALID_REPLY_KIND', `Invalid reply target kind '${targetKind}'`);
+  }
+  const trimmedId = recordId.trim();
+  let idToken: string;
+  let canonicalId: string;
+  if (UUID_RE.test(trimmedId)) {
+    idToken = uuidToBase32(trimmedId);
+    canonicalId = base32ToUuid(idToken)!;
+  } else if (/^[A-Za-z0-9_-]{1,36}$/.test(trimmedId)) {
+    idToken = trimmedId;
+    canonicalId = trimmedId;
+  } else {
+    throw new MailPolicyError('INVALID_RECORD_ID', `Invalid reply target record ID '${recordId}'`);
+  }
+  const mac = createHmac('sha256', signingSecret)
+    .update(`reply:${orgId}:${kindCode}:${canonicalId}`)
+    .digest();
+  const sigB32 = encodeBase32Lower(mac.subarray(0, 8));
+  return `reply+${orgId}.${kindCode}.${idToken}.${sigB32}@${replyDomain}`;
+}
+
+export function verifySignedRecordReplyTo(
+  address: string,
+  signingSecret: string,
+): { ok: true; orgId: string; targetKind: string; recordId: string } | { ok: false } {
+  const match =
+    /^reply\+([A-Za-z0-9_-]{1,64})\.([a-z][a-z0-9_]{0,24})\.([A-Za-z0-9_-]{1,36})\.([a-z2-7]{13})@/i.exec(
+      address.trim(),
+    );
+  if (!match) return { ok: false };
+  const [, orgId, rawKindCode, idToken, providedSig] = match;
+  if (!orgId || !rawKindCode || !idToken || !providedSig) return { ok: false };
+  const kindCode = rawKindCode.toLowerCase();
+  const decodedUuid = /^[a-z2-7]{26}$/i.test(idToken) ? base32ToUuid(idToken) : null;
+  const recordId = decodedUuid ?? idToken;
+  const mac = createHmac('sha256', signingSecret)
+    .update(`reply:${orgId}:${kindCode}:${recordId}`)
+    .digest();
+  const expectedSig = encodeBase32Lower(mac.subarray(0, 8));
+  const a = Buffer.from(providedSig.toLowerCase(), 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return { ok: false };
+  return {
+    ok: true,
+    orgId,
+    targetKind: REPLY_CODE_TO_KIND[kindCode] ?? kindCode,
+    recordId,
+  };
+}
+
 export function buildSignedReplyTo(
   threadToken: string,
   replyDomain: string,
@@ -76,6 +207,13 @@ export function verifySignedReplyTo(
   address: string,
   signingSecret: string,
 ): { ok: true; threadToken: string } | { ok: false } {
+  const structured = verifySignedRecordReplyTo(address, signingSecret);
+  if (structured.ok) {
+    return {
+      ok: true,
+      threadToken: `${structured.orgId}.${structured.targetKind}.${structured.recordId}`,
+    };
+  }
   const match = /^reply\+([A-Za-z0-9_-]{4,64})\.([0-9a-f]{16})@/i.exec(address.trim());
   if (!match) return { ok: false };
   const [, token, providedHex] = match;

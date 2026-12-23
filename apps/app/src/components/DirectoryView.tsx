@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { Check, Code2, Copy, ExternalLink, Plus, Search, Share2, Sparkles, Upload, X } from 'lucide-react';
+import { Archive, Check, Code2, Copy, ExternalLink, ListPlus, Plus, Search, Share2, Sparkles, Upload, UserCheck, X } from 'lucide-react';
 import {
   buildFilterFromChips,
   type FilterChip,
@@ -58,6 +58,13 @@ export function DirectoryView({
   const [createdBanner, setCreatedBanner] = useState<{ slug: string; id: string; label: string } | null>(null);
   const [intakeLink, setIntakeLink] = useState<{ url: string; copied: boolean } | null>(null);
   const [mintingIntake, setMintingIntake] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkOwner, setBulkOwner] = useState('');
+  const [bulkStatusVal, setBulkStatusVal] = useState('');
+  const [bulkListSlug, setBulkListSlug] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkConfirmArchive, setBulkConfirmArchive] = useState(false);
+  const [bulkNotice, setBulkNotice] = useState<string | null>(null);
   const [selectedListSlug, setSelectedListSlug] = useState<string>(
     lists[0] ? String(lists[0].slug) : '',
   );
@@ -68,6 +75,8 @@ export function DirectoryView({
 
   const runQuery = async (nextFilter: FilterNode | null, nextSort?: unknown) => {
     setLoading(true);
+    setSelectedIds([]);
+    setBulkConfirmArchive(false);
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/query`, {
         method: 'POST',
@@ -168,6 +177,110 @@ export function DirectoryView({
   const activeListColumns = (activeList?.columns as string[] | undefined) ?? [];
   const activeListEntries = (activeList?.entries as CuratedListEntry[] | undefined) ?? [];
   const activeListTarget = activeList ? String(activeList.target_object_slug ?? 'company') : 'company';
+  const eligibleLists = lists.filter((l) => String(l.target_object_slug ?? '') === activeSlug);
+  const allVisibleIds = rows.map((r) => String(r.id));
+  const allSelected = allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
+
+  const toggleSelectAll = () => {
+    setBulkConfirmArchive(false);
+    if (allSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(allVisibleIds);
+    }
+  };
+
+  const toggleSelectRow = (id: string) => {
+    setBulkConfirmArchive(false);
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const runBulkPatch = async (patch: Record<string, unknown>, label: string) => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let updated = 0;
+    let failed = 0;
+    try {
+      for (const id of selectedIds) {
+        const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(patch),
+        }).catch(() => null);
+        if (res && res.ok) {
+          updated += 1;
+        } else {
+          failed += 1;
+        }
+      }
+      if (updated > 0) {
+        setRows((prev) =>
+          prev.map((r) => (selectedIds.includes(String(r.id)) ? { ...r, ...patch } : r)),
+        );
+      }
+      setBulkNotice(
+        `${label}: updated ${updated} record${updated === 1 ? '' : 's'}${failed > 0 ? ` (${failed} blocked)` : ''}.`,
+      );
+      setSelectedIds([]);
+      setBulkOwner('');
+      setBulkStatusVal('');
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkAddToList = async () => {
+    const targetList = bulkListSlug || (eligibleLists[0] ? String(eligibleLists[0].slug) : '');
+    if (!targetList || selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let added = 0;
+    try {
+      for (const id of selectedIds) {
+        const res = await fetch(`/api/crm/lists/${encodeURIComponent(targetList)}/entries`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ record_id: id, values: {} }),
+        }).catch(() => null);
+        if (res && res.ok) added += 1;
+      }
+      setBulkNotice(`Added ${added} record${added === 1 ? '' : 's'} to list ${targetList}.`);
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkArchive = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    const archivedIds: string[] = [];
+    let failed = 0;
+    try {
+      for (const id of selectedIds) {
+        const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
+          method: 'DELETE',
+        }).catch(() => null);
+        if (res && res.ok) {
+          archivedIds.push(id);
+        } else {
+          failed += 1;
+        }
+      }
+      if (archivedIds.length > 0) {
+        setRows((prev) => prev.filter((r) => !archivedIds.includes(String(r.id))));
+      }
+      setBulkNotice(
+        `Archived ${archivedIds.length} record${archivedIds.length === 1 ? '' : 's'}${failed > 0 ? ` (${failed} failed)` : ''}.`,
+      );
+      setSelectedIds([]);
+      setBulkConfirmArchive(false);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
 
   return (
     <div className="crm-page">
@@ -525,6 +638,183 @@ export function DirectoryView({
           </section>
 
           {/* Fast Paginated Calm Table / Loading Skeleton / Zero-Results Empty State */}
+          {bulkNotice && (
+            <div className="crm-subtle-banner" role="status">
+              <span>{bulkNotice}</span>
+              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setBulkNotice(null)} aria-label="Dismiss bulk status">
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {selectedIds.length > 0 && (
+            <div className="crm-bulk-bar" role="region" aria-label="Bulk record actions">
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                <strong className="crm-mono">{selectedIds.length} selected</strong>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-ghost crm-btn-sm"
+                  onClick={() => {
+                    setSelectedIds([]);
+                    setBulkConfirmArchive(false);
+                  }}
+                >
+                  Clear
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                <form
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!bulkOwner.trim()) return;
+                    void runBulkPatch({ owner_id: bulkOwner.trim() }, 'Assign owner');
+                  }}
+                >
+                  <input
+                    className="crm-input"
+                    style={{ minHeight: '1.875rem', width: '8.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                    placeholder="Owner ID..."
+                    value={bulkOwner}
+                    onChange={(e) => setBulkOwner(e.target.value)}
+                  />
+                  <button type="submit" className="crm-btn crm-btn-sm" disabled={bulkBusy || !bulkOwner.trim()}>
+                    <UserCheck size={12} /> Assign
+                  </button>
+                </form>
+
+                {activeSlug === 'company' && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                    <select
+                      aria-label="Bulk lifecycle stage"
+                      className="crm-select"
+                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                      value={bulkStatusVal}
+                      onChange={(e) => setBulkStatusVal(e.target.value)}
+                    >
+                      <option value="">Lifecycle...</option>
+                      <option value="prospect">Prospect</option>
+                      <option value="customer">Customer</option>
+                      <option value="partner">Partner</option>
+                      <option value="churned">Churned</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={bulkBusy || !bulkStatusVal}
+                      onClick={() => void runBulkPatch({ lifecycle_stage: bulkStatusVal }, 'Lifecycle update')}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                )}
+
+                {activeSlug === 'person' && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                    <select
+                      aria-label="Bulk consent state"
+                      className="crm-select"
+                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                      value={bulkStatusVal}
+                      onChange={(e) => setBulkStatusVal(e.target.value)}
+                    >
+                      <option value="">Consent...</option>
+                      <option value="granted">Granted</option>
+                      <option value="unknown">Unknown</option>
+                      <option value="withdrawn">Withdrawn</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={bulkBusy || !bulkStatusVal}
+                      onClick={() => void runBulkPatch({ consent_state: bulkStatusVal }, 'Consent update')}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                )}
+
+                {activeSlug === 'deal' && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                    <select
+                      aria-label="Bulk deal status"
+                      className="crm-select"
+                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                      value={bulkStatusVal}
+                      onChange={(e) => setBulkStatusVal(e.target.value)}
+                    >
+                      <option value="">Status...</option>
+                      <option value="open">Open</option>
+                      <option value="won">Won</option>
+                      <option value="lost">Lost</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={bulkBusy || !bulkStatusVal}
+                      onClick={() => void runBulkPatch({ status: bulkStatusVal }, 'Status update')}
+                    >
+                      Apply
+                    </button>
+                  </div>
+                )}
+
+                {eligibleLists.length > 0 && (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                    <select
+                      aria-label="Target curated list"
+                      className="crm-select"
+                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                      value={bulkListSlug || String(eligibleLists[0]!.slug)}
+                      onChange={(e) => setBulkListSlug(e.target.value)}
+                    >
+                      {eligibleLists.map((l) => (
+                        <option key={String(l.slug)} value={String(l.slug)}>
+                          {String(l.name)}
+                        </option>
+                      ))}
+                    </select>
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkAddToList}>
+                      <ListPlus size={12} /> Add to List
+                    </button>
+                  </div>
+                )}
+
+                {bulkConfirmArchive ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      style={{ backgroundColor: 'var(--ds-danger)', color: '#fff', borderColor: 'var(--ds-danger)' }}
+                      disabled={bulkBusy}
+                      onClick={runBulkArchive}
+                    >
+                      Confirm Archive ({selectedIds.length})
+                    </button>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-ghost crm-btn-sm"
+                      onClick={() => setBulkConfirmArchive(false)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-sm"
+                    style={{ color: 'var(--ds-danger)' }}
+                    disabled={bulkBusy}
+                    onClick={() => setBulkConfirmArchive(true)}
+                  >
+                    <Archive size={12} /> Archive
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
           {!loading && rows.length === 0 ? (
             <div className="crm-empty-card">
               <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
@@ -550,6 +840,9 @@ export function DirectoryView({
                 <thead>
                   {activeSlug === 'deal' && (
                     <tr>
+                      <th style={{ width: '2.25rem' }}>
+                        <input type="checkbox" aria-label="Select all deals" checked={allSelected} onChange={toggleSelectAll} />
+                      </th>
                       <th>Deal</th>
                       <th>Stage</th>
                       <th>Status</th>
@@ -560,6 +853,9 @@ export function DirectoryView({
                   )}
                   {activeSlug === 'company' && (
                     <tr>
+                      <th style={{ width: '2.25rem' }}>
+                        <input type="checkbox" aria-label="Select all companies" checked={allSelected} onChange={toggleSelectAll} />
+                      </th>
                       <th>Company</th>
                       <th>Domain</th>
                       <th>Industry</th>
@@ -570,6 +866,9 @@ export function DirectoryView({
                   )}
                   {activeSlug === 'person' && (
                     <tr>
+                      <th style={{ width: '2.25rem' }}>
+                        <input type="checkbox" aria-label="Select all people" checked={allSelected} onChange={toggleSelectAll} />
+                      </th>
                       <th>Person</th>
                       <th>Title</th>
                       <th>Email</th>
@@ -580,6 +879,9 @@ export function DirectoryView({
                   )}
                   {isCustom && (
                     <tr>
+                      <th style={{ width: '2.25rem' }}>
+                        <input type="checkbox" aria-label={`Select all ${activeSlug}`} checked={allSelected} onChange={toggleSelectAll} />
+                      </th>
                       <th>Record</th>
                       {customFields.slice(0, 4).map((f) => (
                         <th key={String(f.slug)} style={f.field_type === 'money' ? { textAlign: 'right' } : undefined}>
@@ -594,6 +896,7 @@ export function DirectoryView({
                   {loading
                     ? [0, 1, 2].map((idx) => (
                         <tr key={`skel-${idx}`} aria-hidden="true">
+                          <td />
                           <td><div className="crm-skeleton-bar" style={{ width: '11rem' }} /></td>
                           <td><div className="crm-skeleton-bar" style={{ width: '7rem' }} /></td>
                           <td><div className="crm-skeleton-bar" style={{ width: '5rem' }} /></td>
@@ -605,11 +908,20 @@ export function DirectoryView({
                     : rows.map((row) => {
                         const id = String(row.id);
                         const href = `/records/${activeSlug}/${id}`;
+                        const isChecked = selectedIds.includes(id);
 
                         if (activeSlug === 'deal') {
                           const stageSlug = String(row.stage_slug ?? '');
                           return (
                             <tr key={id}>
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ${String(row.title)}`}
+                                  checked={isChecked}
+                                  onChange={() => toggleSelectRow(id)}
+                                />
+                              </td>
                               <td>
                                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
                                   <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
@@ -646,6 +958,14 @@ export function DirectoryView({
                           return (
                             <tr key={id}>
                               <td>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ${String(row.name)}`}
+                                  checked={isChecked}
+                                  onChange={() => toggleSelectRow(id)}
+                                />
+                              </td>
+                              <td>
                                 <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
                                   {String(row.name)}
                                 </Link>
@@ -674,6 +994,14 @@ export function DirectoryView({
                           return (
                             <tr key={id}>
                               <td>
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ${recordDisplayTitle('person', row)}`}
+                                  checked={isChecked}
+                                  onChange={() => toggleSelectRow(id)}
+                                />
+                              </td>
+                              <td>
                                 <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
                                   {recordDisplayTitle('person', row)}
                                 </Link>
@@ -700,6 +1028,14 @@ export function DirectoryView({
                         const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
                         return (
                           <tr key={id}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                aria-label={`Select ${recordDisplayTitle(activeSlug, row)}`}
+                                checked={isChecked}
+                                onChange={() => toggleSelectRow(id)}
+                              />
+                            </td>
                             <td>
                               <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
                                 {recordDisplayTitle(activeSlug, row)}

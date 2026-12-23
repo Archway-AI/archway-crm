@@ -159,6 +159,7 @@
 }
 
 .crm-card {
+  min-width: 0;
   padding: 1rem 1.125rem;
   border: 1px solid var(--ds-line);
   border-radius: var(--ds-radius-md);
@@ -444,6 +445,13 @@
   background-color: var(--ds-subtle);
   min-width: 0;
   overflow: hidden;
+  transition: border-color 120ms ease, background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.crm-stage-col[data-drop-target='true'] {
+  border-color: var(--ds-brand);
+  background-color: color-mix(in srgb, var(--ds-brand) 6%, var(--ds-subtle));
+  box-shadow: inset 0 0 0 1px var(--ds-brand);
 }
 
 .crm-stage-head {
@@ -473,7 +481,30 @@
   box-shadow: var(--ds-shadow-card);
   display: grid;
   gap: 0.5rem;
-  transition: border-color 110ms ease;
+  cursor: grab;
+  transition: border-color 110ms ease, opacity 110ms ease, transform 110ms ease;
+}
+
+.crm-deal-card:active {
+  cursor: grabbing;
+}
+
+.crm-deal-card[data-dragging='true'] {
+  opacity: 0.48;
+  border-style: dashed;
+}
+
+.crm-bulk-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.625rem;
+  padding: 0.625rem 0.875rem;
+  border: 1px solid color-mix(in srgb, var(--ds-brand) 30%, transparent);
+  border-radius: var(--ds-radius-md);
+  background-color: color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card));
+  font-size: 0.8125rem;
 }
 
 .crm-deal-card[data-highlight='danger'] {
@@ -529,6 +560,10 @@
   grid-template-columns: 16.75rem minmax(0, 1fr) 19.5rem;
   gap: 1.25rem;
   align-items: start;
+}
+
+.crm-360-grid > * {
+  min-width: 0;
 }
 
 .crm-360-grid-2col {
@@ -605,6 +640,8 @@
 
 /* Table */
 .crm-table-wrap {
+  min-width: 0;
+  max-width: 100%;
   overflow-x: auto;
   border: 1px solid var(--ds-line);
   border-radius: var(--ds-radius-md);
