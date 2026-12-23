@@ -35,6 +35,7 @@ import {
   type OAuthScopePreset,
   type SealedOAuthTokenBundle,
 } from '@archwayai/crm-mail';
+import { querySealedCalDavFreeBusy } from './imap-runtime.js';
 
 export interface OAuthTokenBrokerConfig {
   pool: Pool;
@@ -446,6 +447,30 @@ export class OAuthTokenBroker {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
     if (!cal || !cal.connect_binding_ref) {
       return { synced: false, provider: cal?.provider ?? null, busy: [] };
+    }
+    if (cal.provider === 'caldav') {
+      try {
+        const start = opts.fromDate ?? new Date();
+        const days = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
+        const end = new Date(start.getTime() + days * 86_400_000);
+        const busy = await querySealedCalDavFreeBusy(
+          {
+            vault: this.vault,
+            vaultMasterKey: this.vaultMasterKey,
+            fetchImpl: this.fetchImpl,
+          },
+          {
+            orgId,
+            bindingRef: cal.connect_binding_ref,
+            timeMin: start.toISOString(),
+            timeMax: end.toISOString(),
+            timezone: cal.timezone,
+          },
+        );
+        return { synced: true, provider: 'caldav', busy };
+      } catch {
+        return { synced: false, provider: 'caldav', busy: [] };
+      }
     }
     if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') {
       return { synced: false, provider: cal.provider, busy: [] };

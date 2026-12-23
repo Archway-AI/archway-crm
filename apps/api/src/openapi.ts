@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.9.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (59 tables), 52-tool MCP server, Deal Desk Autopilot, 5-provider MEDDPICC transcript connectors, Buyer Deal Room 2.0 (MAP, Q&A, multi-signer e-sign, Estate handoff), live Estate revenue graph signals, Agent Eval Promotion Bench, custom human RBAC, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
+      version: '2.0.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (61 tables), 55-tool MCP server, live IMAP/SMTP/CalDAV vault runtime, full-surface custom RBAC, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, rep notifications, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -756,11 +756,44 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       '/v1/webhooks/transcripts/{provider}': {
         post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Ingest Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim MEDDPICC memories, and queue Stage-Gate auto-fill diffs', requestBody: jsonBody('Transcript payload', { type: 'object', required: ['deal_id'] }), responses: okResponse('Processed transcript') },
       },
+      '/v1/webhooks/transcripts/config': {
+        get: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'List per-org direct public transcript webhook URLs and HMAC signing configuration across all 5 providers', responses: okResponse('Transcript webhook config') },
+      },
+      '/v1/public/webhooks/transcripts/{orgId}/{provider}': {
+        post: {
+          tags: ['Autopilot & AI'],
+          summary: 'Direct zero-middleware public per-org HMAC-verified call transcript webhook with automatic attendee-email and company-domain open-deal matching',
+          parameters: [
+            { name: 'orgId', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] } },
+          ],
+          responses: okResponse('Matched deal or queued review card'),
+        },
+      },
+      '/v1/notifications': {
+        get: { tags: ['Collaboration'], security: bearerSecurity, summary: 'List rep notifications (@mentions, buyer Deal Room Q&A, quote signatures, transcript review cards) with unread count', responses: okResponse('Notifications') },
+      },
+      '/v1/notifications/read': {
+        post: { tags: ['Collaboration'], security: bearerSecurity, summary: 'Mark specific notification IDs or all unread notifications as read', requestBody: jsonBody('Mark read request', { type: 'object' }), responses: okResponse('Updated count') },
+      },
+      '/v1/sequence-templates': {
+        get: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics', responses: okResponse('Sequence templates') },
+        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', { type: 'object', required: ['slug', 'name', 'steps'] }), responses: okResponse('Saved sequence template') },
+      },
+      '/v1/sequence-templates/{slug}': {
+        delete: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Delete a reusable multi-step sequence template by slug',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted sequence template'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (52 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (55 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

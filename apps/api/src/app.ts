@@ -36,6 +36,12 @@ import {
   estateHelpdeskTicketSchema,
   estateSubscriptionRenewalSchema,
   extractTemplateVariables,
+  filterAndMaskHybridSearchHits,
+  filterAndMaskPipelineBoard,
+  filterAndMaskRecordContext,
+  filterAndMaskRevenueReport,
+  filterAndMaskTodayBriefing,
+  getObjectRule,
   hybridSearchRequestSchema,
   inboundBccWebhookSchema,
   inboundReplyWebhookSchema,
@@ -91,6 +97,7 @@ import {
   CrmPhase4Repository,
   CrmRevenueRepository,
   CrmV17Repository,
+  CrmV20Repository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
   simulateCrmAction,
@@ -115,6 +122,7 @@ import {
   buildSignedBccAddress,
   buildSignedRecordReplyTo,
   CloudflareBccAdapter,
+  dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   GmailWorkspaceAdapter,
   MailPolicyError,
@@ -147,6 +155,7 @@ import {
   assembleMeetingBrief,
   CRM_BUILTIN_PLAYBOOKS,
   CRM_WORKFLOW_SPECS,
+  deriveOrgTranscriptWebhookSecret,
   enrichRecordWaterfall,
   enrollRepCadence,
   evaluateAiMagicFields,
@@ -160,12 +169,16 @@ import {
   processInboundReplyIntent,
   processProviderTranscript,
   processTranscriptToCrm,
+  resolveTranscriptTargetDeal,
   runChunkedCsvIngest,
   runPricingObjectionAutopilot,
   runReplyIntentShadowEval,
   runRottingDealSweep,
   runStaleDealRescueAutopilot,
+  sendViaSealedImapSmtp,
+  syncSealedImapMailbox,
   TRANSCRIPT_PROVIDERS,
+  verifyPublicTranscriptWebhook,
   verifyTranscriptWebhookSignature,
   type CrmAiClient,
   type CrmWorkerDeps,
@@ -242,6 +255,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
   const coordination = new CrmCoordinationRepository(cfg.repo.pool);
   const v17 = new CrmV17Repository(cfg.repo.pool);
+  const v20 = new CrmV20Repository(cfg.repo.pool);
   const dealRoom = new CrmDealRoomRepository(cfg.repo.pool);
   const estateEvals = new CrmEstateEvalRepository(cfg.repo.pool);
   const oauthVault = new CrmOAuthVaultRepository(cfg.repo.pool);
@@ -419,6 +433,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     adapters: mailboxAdapters,
     shadow,
     shadowFetch: cfg.shadowFetch,
+    vaultMasterKey: cfg.vaultMasterKey,
     resolveConnectToken: (bindingRef, targetOrgId) =>
       oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
     onEvent: async (orgId, eventName, props) => {
@@ -483,7 +498,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }));
     let nextCursor = opts.nextCursor;
 
-    if (rawMessages.length === 0 && mailboxAdapters[provider]) {
+    if (rawMessages.length === 0 && provider === 'imap_smtp' && !cfg.mailboxAdapters?.imap_smtp && mailbox.connect_binding_ref) {
+      const adapterRes = await syncSealedImapMailbox(
+        { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
+        {
+          orgId: actor.orgId,
+          bindingRef: String(mailbox.connect_binding_ref),
+          cursor: (mailbox.cursor_json as Record<string, unknown>) ?? {},
+          privacyTier: tier,
+          selfAddresses: [String(mailbox.email_address)],
+        },
+      );
+      rawMessages = adapterRes.messages.map((m) => ({
+        externalMessageId: m.externalMessageId,
+        threadId: m.threadId ?? null,
+        direction: m.direction,
+        fromEmail: m.fromEmail,
+        toEmails: m.toEmails,
+        subject: m.subject,
+        bodyText: m.bodyText ?? null,
+        occurredAt: m.occurredAt,
+      }));
+      nextCursor = adapterRes.nextCursor;
+    } else if (rawMessages.length === 0 && mailboxAdapters[provider]) {
       const resolvedToken =
         opts.explicitAccessToken ??
         (mailbox.connect_binding_ref
@@ -792,6 +829,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
       return { ...processed, created_memories: createdMemories, queued_proposal: proposal };
     },
+    listNotifications: (ctx: ActorContext, opts?: { unreadOnly?: boolean; limit?: number }) =>
+      v20.listNotifications(ctx, opts),
+    manageSequenceTemplates: async (ctx: ActorContext, input: Record<string, unknown>) => {
+      const action = String(input.action ?? 'list');
+      if (action === 'list') {
+        return { templates: await v20.listSequenceTemplates(ctx) };
+      }
+      if (action === 'delete') {
+        return v20.deleteSequenceTemplate(ctx, String(input.slug ?? ''));
+      }
+      if (action === 'upsert') {
+        const template = await v20.upsertSequenceTemplate(ctx, {
+          slug: String(input.slug ?? ''),
+          name: String(input.name ?? ''),
+          description: typeof input.description === 'string' ? input.description : undefined,
+          status: typeof input.status === 'string' ? (input.status as 'active' | 'paused' | 'archived') : undefined,
+          steps: input.steps,
+          stop_on_reply: typeof input.stop_on_reply === 'boolean' ? input.stop_on_reply : undefined,
+          stop_on_deal_close: typeof input.stop_on_deal_close === 'boolean' ? input.stop_on_deal_close : undefined,
+        });
+        return { template };
+      }
+      throw new CrmDomainError(422, 'INVALID_REQUEST', `Unsupported sequence template action '${action}'`);
+    },
+    getTranscriptWebhookConfig: async (ctx: ActorContext, baseUrl?: string) => {
+      const origin = (baseUrl ?? cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
+      const includeSecret = ctx.role === 'admin' && !ctx.agentPrincipal;
+      const providers = TRANSCRIPT_PROVIDERS.map((provider) => {
+        const derived = deriveOrgTranscriptWebhookSecret(webhookMasterSecret, ctx.orgId, provider);
+        return {
+          provider,
+          public_webhook_url: `${origin}/v1/public/webhooks/transcripts/${encodeURIComponent(ctx.orgId)}/${provider}`,
+          signature_headers: ['x-archway-signature', 'x-hub-signature-256'],
+          signing_secret_prefix: `${derived.slice(0, 10)}...`,
+          ...(includeSecret ? { signing_secret: derived } : {}),
+        };
+      });
+      return { org_id: ctx.orgId, providers };
+    },
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -856,7 +932,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.9.0',
+      version: '2.0.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2004,28 +2080,65 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/today', async (c) => {
     const actor = c.get('actor');
-    const briefing = await cfg.repo.getTodayBriefing(actor);
-    return c.json({ ok: true, ...briefing });
+    const [briefing, policy] = await Promise.all([
+      cfg.repo.getTodayBriefing(actor),
+      resolveActorPolicy(actor),
+    ]);
+    const filtered = filterAndMaskTodayBriefing(
+      briefing as unknown as Record<string, unknown>,
+      policy,
+      actor.actorId,
+      actor.teamIds ?? [],
+    );
+    return c.json({ ok: true, ...filtered });
   });
 
   app.get('/v1/pipelines/board', async (c) => {
     const actor = c.get('actor');
-    const board = await cfg.repo.getPipelineBoard(actor, c.req.query('pipeline'));
-    return c.json({ ok: true, ...board });
+    const [board, policy] = await Promise.all([
+      cfg.repo.getPipelineBoard(actor, c.req.query('pipeline')),
+      resolveActorPolicy(actor),
+    ]);
+    const filtered = filterAndMaskPipelineBoard(
+      board as unknown as Record<string, unknown>,
+      policy,
+      actor.actorId,
+      actor.teamIds ?? [],
+    );
+    return c.json({ ok: true, ...filtered });
   });
 
   app.get('/v1/pipelines/:slug/board', async (c) => {
     const actor = c.get('actor');
-    const board = await cfg.repo.getPipelineBoard(actor, c.req.param('slug'));
-    return c.json({ ok: true, ...board });
+    const [board, policy] = await Promise.all([
+      cfg.repo.getPipelineBoard(actor, c.req.param('slug')),
+      resolveActorPolicy(actor),
+    ]);
+    const filtered = filterAndMaskPipelineBoard(
+      board as unknown as Record<string, unknown>,
+      policy,
+      actor.actorId,
+      actor.teamIds ?? [],
+    );
+    return c.json({ ok: true, ...filtered });
   });
 
   const buildContextPayload = async (actor: ActorContext, slug: string, id: string, compact: boolean) => {
-    const ctxOut = await cfg.repo.getRecordContext(actor, slug, id);
+    const [ctxOut, policy] = await Promise.all([
+      cfg.repo.getRecordContext(actor, slug, id),
+      resolveActorPolicy(actor),
+    ]);
+    const filteredCtx = filterAndMaskRecordContext(
+      ctxOut as unknown as Record<string, unknown>,
+      slug,
+      policy,
+      actor.actorId,
+      actor.teamIds ?? [],
+    ) as unknown as typeof ctxOut;
     return {
-      redirectedFrom: ctxOut.redirectedFrom,
-      redirectTargetId: String(ctxOut.record.id),
-      body: compact ? { ok: true, ...compactRecordContext(ctxOut) } : { ok: true, ...ctxOut },
+      redirectedFrom: filteredCtx.redirectedFrom,
+      redirectTargetId: String(filteredCtx.record.id),
+      body: compact ? { ok: true, ...compactRecordContext(filteredCtx) } : { ok: true, ...filteredCtx },
     };
   };
   app.get('/v1/objects/:slug/records/:id/context', async (c) => {
@@ -2070,7 +2183,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       summary: parsed.summary,
       occurred_at: new Date().toISOString(),
     });
-    return c.json({ ok: true, activity }, 201);
+    const mentionText = [parsed.summary, parsed.body_text ?? ''].filter(Boolean).join('\n');
+    const mentions = await v20
+      .notifyMentionsInText(actor, {
+        text: mentionText,
+        objectSlug: parsed.object_slug,
+        recordId: parsed.record_id,
+        href: `/records/${parsed.object_slug}/${parsed.record_id}`,
+        contextLabel: `${parsed.object_slug} activity`,
+      })
+      .catch(() => []);
+    return c.json({ ok: true, activity, mentions_notified: mentions.length }, 201);
   });
 
   app.post('/v1/tasks', async (c) => {
@@ -2312,14 +2435,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
-    if (shadow?.enabled && mailboxAdapters[provider]) {
-      const sent = await mailboxAdapters[provider]!.send({
-        fromEmail: String(mailbox.email_address),
-        toEmail: parsed.to_email,
-        subject: parsed.subject,
-        text: parsed.text,
-        idempotencyKey,
-      });
+    if (shadow?.enabled) {
+      if (mailboxAdapters[provider]) {
+        const sent = await mailboxAdapters[provider]!.send({
+          fromEmail: String(mailbox.email_address),
+          toEmail: parsed.to_email,
+          subject: parsed.subject,
+          text: parsed.text,
+          idempotencyKey,
+        });
+        externalMessageId = sent.externalMessageId;
+      } else {
+        const sunk = await dispatchCrmShadowWebhook(
+          shadow,
+          'mailbox_send',
+          {
+            mailboxId,
+            provider,
+            fromEmail: String(mailbox.email_address),
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            idempotencyKey,
+          },
+          { idempotencyKey, fetch: cfg.shadowFetch },
+        );
+        if (!sunk.ok) {
+          throw new Error(sunk.error ?? 'CRM shadow mailbox send failed');
+        }
+        externalMessageId = sunk.receiptId;
+      }
+    } else if (provider === 'imap_smtp' && !cfg.mailboxAdapters?.imap_smtp && mailbox.connect_binding_ref) {
+      const sent = await sendViaSealedImapSmtp(
+        { vault: oauthVault, vaultMasterKey: cfg.vaultMasterKey },
+        {
+          orgId: actor.orgId,
+          bindingRef: String(mailbox.connect_binding_ref),
+          message: {
+            fromEmail: String(mailbox.email_address),
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            idempotencyKey,
+          },
+        },
+      );
       externalMessageId = sent.externalMessageId;
     } else {
       const resolvedAccessToken =
@@ -2593,6 +2753,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
       author_name: comment.author_name,
       occurred_at: new Date().toISOString(),
     });
+    const notifyActor: ActorContext = {
+      orgId: verified.orgId,
+      actorId: comment.author_name || 'buyer',
+      actorKind: 'sync',
+      sourceKind: 'sync',
+      role: 'admin',
+    };
+    await v20
+      .createNotification(notifyActor, {
+        recipient_actor_id: room.deal.owner_id ? String(room.deal.owner_id) : 'operator',
+        kind: 'deal_room_question',
+        title: `${comment.author_name} asked a question on ${String(room.deal.title ?? 'a deal')}`,
+        body: comment.body_text,
+        object_slug: 'deal',
+        record_id: String(room.deal.id),
+        href: `/records/deal/${String(room.deal.id)}`,
+      })
+      .catch(() => null);
     const { org_id: _org, author_email: _em, ...safeComment } = comment;
     return c.json({ ok: true, comment: safeComment }, 201);
   });
@@ -2692,6 +2870,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
       });
       finalSigners = signerResult.signers;
       if (!signerResult.allSigned) {
+        await v20
+          .createNotification(
+            {
+              orgId: verified.orgId,
+              actorId: parsed.signer_name,
+              actorKind: 'sync',
+              sourceKind: 'sync',
+              role: 'admin',
+            },
+            {
+              recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
+              kind: 'quote_signed',
+              title: `${parsed.signer_name} (${signerResult.signer.signer_role}) signed ${String(room.quote.title)}`,
+              body: signerResult.nextPendingSigner
+                ? `Waiting on ${signerResult.nextPendingSigner.signer_name} (${signerResult.nextPendingSigner.signer_role}).`
+                : 'Signer approval recorded.',
+              object_slug: room.deal?.id ? 'deal' : 'quote',
+              record_id: room.deal?.id ? String(room.deal.id) : quoteId,
+              href: room.deal?.id ? `/records/deal/${String(room.deal.id)}` : '/today',
+            },
+          )
+          .catch(() => null);
         return c.json({
           ok: true,
           allSigned: false,
@@ -2796,6 +2996,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ],
       occurred_at: new Date().toISOString(),
     });
+    await v20
+      .createNotification(
+        {
+          orgId: verified.orgId,
+          actorId: parsed.signer_name,
+          actorKind: 'sync',
+          sourceKind: 'sync',
+          role: 'admin',
+        },
+        {
+          recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
+          kind: 'quote_signed',
+          title: `${parsed.signer_name} signed ${String(out.quote.title)}`,
+          body: `Quote v${out.quote.version_num} accepted (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}).`,
+          object_slug: 'deal',
+          record_id: out.dealId,
+          href: `/records/deal/${out.dealId}`,
+        },
+      )
+      .catch(() => null);
     return c.json({ ok: true, allSigned: true, ...out, estate_handoff: estateHandoff });
   });
 
@@ -3044,8 +3264,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/analytics/revenue', async (c) => {
     const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide revenue analytics',
+      );
+    }
     const analytics = await phase2.getRevenueAnalytics(actor);
-    return c.json({ ok: true, ...analytics });
+    const filtered = filterAndMaskRevenueReport(analytics as unknown as Record<string, unknown>, policy);
+    return c.json({ ok: true, ...filtered });
   });
 
   // =========================================================================
@@ -3075,7 +3303,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/cadences/enroll', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enroll cadences');
-    const parsed = enrollCadenceRequestSchema.parse(await c.req.json());
+    const raw = (await c.req.json()) as Record<string, unknown>;
+    let payload: Record<string, unknown> = raw;
+    if (typeof raw.sequence_slug === 'string' && raw.sequence_slug.trim() && !Array.isArray(raw.steps)) {
+      const tpl = await v20.getSequenceTemplateBySlug(actor, raw.sequence_slug.trim());
+      if (!tpl) {
+        throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${raw.sequence_slug.trim()}' not found`);
+      }
+      const { sequence_slug: _omit, ...rest } = raw;
+      payload = {
+        ...rest,
+        cadence_slug: typeof raw.cadence_slug === 'string' && raw.cadence_slug.trim() ? raw.cadence_slug.trim() : tpl.slug,
+        steps: tpl.steps_json.map((step) => ({
+          delay_hours: step.delay_days * 24,
+          subject: step.subject,
+          body_text: step.body_template,
+          requires_approval: false,
+        })),
+      };
+    }
+    const parsed = enrollCadenceRequestSchema.parse(payload);
     const run = await enrollRepCadence(workerDeps, actor, parsed);
     return c.json({ ok: true, run }, 201);
   });
@@ -3220,12 +3467,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/search/hybrid', async (c) => {
     const actor = c.get('actor');
     const parsed = hybridSearchRequestSchema.parse(await c.req.json());
-    const result = await wave6.hybridSearch(actor, {
-      query: parsed.query,
-      objectSlugs: parsed.object_slugs,
-      limit: parsed.limit,
-    });
-    return c.json({ ok: true, ...result });
+    const [result, policy] = await Promise.all([
+      wave6.hybridSearch(actor, {
+        query: parsed.query,
+        objectSlugs: parsed.object_slugs,
+        limit: parsed.limit,
+      }),
+      resolveActorPolicy(actor),
+    ]);
+    const hits = filterAndMaskHybridSearchHits(result.hits, policy, actor.actorId, actor.teamIds ?? []);
+    return c.json({ ok: true, ...result, hits });
   });
 
   app.post('/v1/agents/simulate', async (c) => {
@@ -4362,6 +4613,192 @@ export function createCrmApp(cfg: CrmApiConfig) {
       })
       .catch(() => null);
     return c.json({ ok: true, ...out, activity_id: activity ? String(activity.id) : null }, 201);
+  });
+
+  // =========================================================================
+  // V2.0.0: DIRECT PUBLIC TRANSCRIPT WEBHOOKS, NOTIFICATIONS & SEQUENCE TEMPLATES
+  // =========================================================================
+
+  app.get('/v1/webhooks/transcripts/config', async (c) => {
+    const actor = c.get('actor');
+    const origin = resolveOrigin(c.req.url, c.req.raw.headers);
+    const config = await mcpRuntime.getTranscriptWebhookConfig(actor, origin);
+    return c.json({ ok: true, ...config });
+  });
+
+  app.post('/v1/public/webhooks/transcripts/:orgId/:provider', async (c) => {
+    const orgId = c.req.param('orgId');
+    const provider = c.req.param('provider') as TranscriptProvider;
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) {
+      throw new CrmDomainError(422, 'INVALID_ORG_ID', 'Invalid orgId in webhook path');
+    }
+    if (!(TRANSCRIPT_PROVIDERS as readonly string[]).includes(provider)) {
+      throw new CrmDomainError(422, 'INVALID_PROVIDER', `Unsupported transcript provider '${provider}'`);
+    }
+    const rawBody = await c.req.text();
+    const sigHeader =
+      c.req.header('x-archway-signature') ??
+      c.req.header('x-hub-signature-256') ??
+      c.req.header('x-granola-signature') ??
+      c.req.header('x-fireflies-signature') ??
+      c.req.header('x-zm-signature') ??
+      c.req.header('x-recall-signature') ??
+      undefined;
+    const valid = verifyPublicTranscriptWebhook({
+      masterSecret: webhookMasterSecret,
+      orgId,
+      provider,
+      rawBody,
+      signatureHeader: sigHeader,
+    });
+    if (!valid) {
+      return c.json(
+        { ok: false, error: { code: 'INVALID_WEBHOOK_SIGNATURE', message: 'Missing or invalid transcript webhook HMAC signature' } },
+        401,
+      );
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = JSON.parse(rawBody || '{}') as Record<string, unknown>;
+    } catch {
+      throw new CrmDomainError(400, 'INVALID_JSON', 'Webhook body must be valid JSON');
+    }
+    const normalized = normalizeCallTranscriptWebhook(provider, body.payload ?? body);
+    const webhookActor: ActorContext = {
+      orgId,
+      actorId: `webhook:${provider}`,
+      actorKind: 'sync',
+      sourceKind: 'sync',
+      role: 'admin',
+    };
+    const candidates = await v20.listOpenDealMatchCandidates(orgId);
+    const resolution = resolveTranscriptTargetDeal(normalized, candidates);
+
+    if (resolution.status === 'matched') {
+      const matchedCandidate = candidates.find((cand) => cand.deal_id === resolution.deal_id);
+      const out = await mcpRuntime.ingestProviderTranscript(webhookActor, {
+        provider,
+        deal_id: resolution.deal_id,
+        deal_title: resolution.deal_title,
+        payload: body.payload ?? body,
+      });
+      const activity = await cfg.repo
+        .createActivity(webhookActor, {
+          object_slug: 'deal',
+          record_id: resolution.deal_id,
+          kind: 'call',
+          summary: `${provider} call: ${out.normalized.title}`.slice(0, 240),
+          body_text: out.normalized.transcriptText.slice(0, 12000),
+          occurred_at: out.normalized.occurredAt ?? undefined,
+        })
+        .catch(() => null);
+      await v20
+        .createNotification(webhookActor, {
+          recipient_actor_id: matchedCandidate?.owner_id ?? 'operator',
+          kind: 'transcript_review',
+          title: `Call transcript attached to ${resolution.deal_title}`,
+          body: `${provider} matched by ${resolution.matched_by} (${resolution.matched_value}).`,
+          object_slug: 'deal',
+          record_id: resolution.deal_id,
+          href: `/records/deal/${resolution.deal_id}`,
+        })
+        .catch(() => null);
+      return c.json(
+        {
+          ok: true,
+          matched: true,
+          resolution,
+          ...out,
+          activity_id: activity ? String(activity.id) : null,
+        },
+        201,
+      );
+    }
+
+    const meddpicc = extractMeddpiccSignals(normalized.transcriptText);
+    const primaryCandidateId = resolution.candidate_deal_ids[0];
+    const queuedProposal = await wave6
+      .createAgentProposal(webhookActor, {
+        kind: 'reply_response',
+        intent: 'transcript_deal_review',
+        confidenceBps: 6500,
+        risk: 'low',
+        objectSlug: primaryCandidateId ? 'deal' : 'transcript',
+        recordId: primaryCandidateId ?? '00000000-0000-0000-0000-000000000000',
+        dealId: primaryCandidateId,
+        headline: resolution.review_card.headline,
+        rationale: resolution.review_card.rationale,
+        payload: {
+          ...resolution.review_card.payload,
+          meddpicc_confidence_bps: meddpicc.confidence_bps,
+        },
+      })
+      .catch(() => null);
+    await v20
+      .createNotification(webhookActor, {
+        recipient_actor_id: 'operator',
+        kind: 'transcript_review',
+        title: resolution.review_card.headline,
+        body: resolution.review_card.rationale,
+        object_slug: primaryCandidateId ? 'deal' : null,
+        record_id: primaryCandidateId ?? null,
+        href: '/today',
+      })
+      .catch(() => null);
+    return c.json(
+      {
+        ok: true,
+        matched: false,
+        resolution,
+        normalized,
+        meddpicc,
+        queued_proposal: queuedProposal,
+      },
+      202,
+    );
+  });
+
+  app.get('/v1/notifications', async (c) => {
+    const actor = c.get('actor');
+    const unreadOnly = c.req.query('unread_only') === '1' || c.req.query('unread_only') === 'true';
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : undefined;
+    const recipientActorId = c.req.query('recipient_actor_id') || undefined;
+    const out = await v20.listNotifications(actor, { unreadOnly, limit, recipientActorId });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/notifications/read', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      ids?: string[];
+      all?: boolean;
+      recipient_actor_id?: string;
+    };
+    const out = await v20.markNotificationsRead(actor, {
+      ids: body.ids,
+      all: body.all,
+      recipientActorId: body.recipient_actor_id,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/sequence-templates', async (c) => {
+    const actor = c.get('actor');
+    const templates = await v20.listSequenceTemplates(actor);
+    return c.json({ ok: true, templates });
+  });
+
+  app.post('/v1/sequence-templates', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json()) as Parameters<CrmV20Repository['upsertSequenceTemplate']>[1];
+    const template = await v20.upsertSequenceTemplate(actor, body);
+    return c.json({ ok: true, template }, 201);
+  });
+
+  app.delete('/v1/sequence-templates/:slug', async (c) => {
+    const actor = c.get('actor');
+    const out = await v20.deleteSequenceTemplate(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
   });
 
   // =========================================================================

@@ -376,7 +376,7 @@ const enrich = (deps) => enrichRecordWaterfall(deps, CTX, 'company', 'rec-1');
 
 describe('enrichRecordWaterfall with live signals', () => {
   it('grounds the summary and memory in fetched facts', async () => {
-    const { deps, memories } = waterfallDeps({ domainInspector: async () => LIVE });
+    const { deps, memories } = waterfallDeps({ liveDomainFetch: true, domainInspector: async () => LIVE });
     const out = await enrich(deps);
     assert.deepEqual(out.sources_used, ['deterministic_domain', 'live_web_dns']);
     assert.deepEqual(out.live_signals, LIVE);
@@ -397,7 +397,7 @@ describe('enrichRecordWaterfall with live signals', () => {
         return { json: { summary: 'A coffee roaster.' }, provider: 'p', model: 'm' };
       },
     };
-    const { deps, memories } = waterfallDeps({ ai, domainInspector: async () => LIVE });
+    const { deps, memories } = waterfallDeps({ ai, liveDomainFetch: true, domainInspector: async () => LIVE });
     const out = await enrich(deps);
     const prompt = JSON.parse(request.userPrompt);
     assert.equal(prompt.live_signals.description, LIVE.description);

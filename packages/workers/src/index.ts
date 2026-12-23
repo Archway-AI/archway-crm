@@ -2,6 +2,7 @@ import type { Pool } from 'pg';
 import { parseCsvRecords } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
+  CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
   withOrgTx,
@@ -13,11 +14,13 @@ import {
   enforceRepSendPolicy,
   MailPolicyError,
   type CrmShadowConfig,
+  type ImapPrivacyTier,
   type MailboxPrivacyTier,
   type RepMailboxAdapter,
   type RepMailboxProvider,
 } from '@archwayai/crm-mail';
 import type { CrmAiClient } from './ai-gateway.js';
+import { sendViaSealedImapSmtp, syncSealedImapMailbox } from './imap-runtime.js';
 
 export const CRM_TEMPORAL_TASK_QUEUE = 'archway-crm-workers' as const;
 
@@ -73,6 +76,7 @@ export interface CrmWorkerDeps {
   repo: CrmRepository;
   phase2: CrmPhase2Repository;
   ai?: CrmAiClient;
+  vaultMasterKey?: string;
   adapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   shadow?: CrmShadowConfig;
   shadowFetch?: typeof fetch;
@@ -198,12 +202,41 @@ export async function runOrgMailboxSyncSweep(
   let messagesSynced = 0;
   let deduplicated = 0;
 
+  const vault = new CrmOAuthVaultRepository(deps.pool);
   for (const mb of mailboxes) {
     if (mb.status !== 'active') continue;
     const provider = String(mb.provider) as RepMailboxProvider;
+    if (provider === 'bcc') continue;
+    const tier = String(mb.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
     const adapter = deps.adapters?.[provider];
-    if (!adapter || provider === 'bcc') continue;
 
+    if (provider === 'imap_smtp' && !adapter) {
+      if (!mb.connect_binding_ref || !deps.vaultMasterKey) continue;
+      try {
+        mailboxesPolled += 1;
+        const imapTier: ImapPrivacyTier =
+          tier === 'full_content' ? 'full_body' : tier === 'subject_and_metadata' ? 'snippet' : 'metadata_only';
+        const syncOut = await syncSealedImapMailbox(
+          { vault, vaultMasterKey: deps.vaultMasterKey },
+          {
+            orgId,
+            bindingRef: String(mb.connect_binding_ref),
+            cursor: (mb.cursor_json as Record<string, unknown>) ?? {},
+            privacyTier: imapTier,
+            selfAddresses: [String(mb.email_address)],
+          },
+        );
+        const redacted = syncOut.messages.map((m) => applyPrivacyTier(m, tier));
+        const ingested = await deps.phase2.ingestMailboxMessages(actor, String(mb.id), redacted, syncOut.nextCursor);
+        messagesSynced += ingested.syncedCount;
+        deduplicated += ingested.deduplicatedCount;
+      } catch {
+        // Isolate bad/unreachable IMAP bindings so one mailbox never halts the org sweep.
+      }
+      continue;
+    }
+
+    if (!adapter) continue;
     const accessToken =
       mb.connect_binding_ref && deps.resolveConnectToken
         ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
@@ -211,7 +244,6 @@ export async function runOrgMailboxSyncSweep(
     if ((provider === 'gmail' || provider === 'm365') && !accessToken) continue;
     mailboxesPolled += 1;
     const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, { accessToken });
-    const tier = String(mb.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
     const redacted = syncOut.messages.map((m) => applyPrivacyTier(m, tier));
     const ingested = await deps.phase2.ingestMailboxMessages(actor, String(mb.id), redacted, syncOut.nextCursor);
     messagesSynced += ingested.syncedCount;
@@ -309,9 +341,18 @@ export async function advanceRepCadenceStep(
 
     const personRes = await client.query<{
       id: string;
+      first_name: string | null;
+      last_name: string | null;
       primary_email_norm: string | null;
       consent_state: string;
-    }>(`SELECT id, primary_email_norm, consent_state FROM public.crm_people WHERE id = $1`, [run.person_id]);
+      company_name: string | null;
+    }>(
+      `SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.consent_state, c.name AS company_name
+       FROM public.crm_people p
+       LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
+       WHERE p.id = $1`,
+      [run.person_id],
+    );
     const person = personRes.rows[0];
     if (!person || !person.primary_email_norm) {
       throw new CrmDomainError(422, 'MISSING_EMAIL', 'Person has no normalized email address');
@@ -405,6 +446,21 @@ export async function advanceRepCadenceStep(
     throw err;
   }
 
+  const renderVars = (tpl: string): string => {
+    const first = person.first_name?.trim() || 'there';
+    const last = person.last_name?.trim() || '';
+    const full = `${person.first_name ?? ''} ${person.last_name ?? ''}`.trim() || first;
+    const company = person.company_name?.trim() || 'your team';
+    return tpl
+      .replace(/\{\{\s*first_name\s*\}\}/gi, first)
+      .replace(/\{\{\s*last_name\s*\}\}/gi, last)
+      .replace(/\{\{\s*full_name\s*\}\}/gi, full)
+      .replace(/\{\{\s*company_name\s*\}\}/gi, company)
+      .replace(/\{\{\s*email\s*\}\}/gi, toEmail);
+  };
+  const renderedSubject = renderVars(step.subject);
+  const renderedBody = renderVars(step.body_text);
+
   const provider = String(state.mailbox.provider) as RepMailboxProvider;
   const idempotencyKey = `cadence_${cadenceRunId}_step_${stepIdx}`;
   let externalMessageId = `cadence_sbx_${idempotencyKey}`;
@@ -425,8 +481,8 @@ export async function advanceRepCadenceStep(
         provider,
         fromEmail: String(state.mailbox.email_address),
         toEmail,
-        subject: step.subject,
-        text: step.body_text,
+        subject: renderedSubject,
+        text: renderedBody,
         idempotencyKey,
       },
       {
@@ -438,6 +494,22 @@ export async function advanceRepCadenceStep(
       throw new Error(sunk.error ?? 'CRM shadow cadence send failed');
     }
     externalMessageId = sunk.receiptId;
+  } else if (provider === 'imap_smtp' && !deps.adapters?.imap_smtp && state.mailbox.connect_binding_ref && deps.vaultMasterKey) {
+    const sent = await sendViaSealedImapSmtp(
+      { vault: new CrmOAuthVaultRepository(deps.pool), vaultMasterKey: deps.vaultMasterKey },
+      {
+        orgId: ctx.orgId,
+        bindingRef: String(state.mailbox.connect_binding_ref),
+        message: {
+          fromEmail: String(state.mailbox.email_address),
+          toEmail,
+          subject: renderedSubject,
+          text: renderedBody,
+          idempotencyKey,
+        },
+      },
+    );
+    externalMessageId = sent.externalMessageId;
   } else if (deps.adapters?.[provider]) {
     const accessToken =
       state.mailbox.connect_binding_ref && deps.resolveConnectToken
@@ -448,8 +520,8 @@ export async function advanceRepCadenceStep(
         {
           fromEmail: String(state.mailbox.email_address),
           toEmail,
-          subject: step.subject,
-          text: step.body_text,
+          subject: renderedSubject,
+          text: renderedBody,
           idempotencyKey,
         },
         { accessToken },
@@ -465,8 +537,8 @@ export async function advanceRepCadenceStep(
       direction: 'outbound',
       fromEmail: String(state.mailbox.email_address),
       toEmails: [toEmail],
-      subject: step.subject,
-      bodyText: step.body_text,
+      subject: renderedSubject,
+      bodyText: renderedBody,
       occurredAt: now.toISOString(),
     },
     tier,
@@ -564,6 +636,9 @@ export * from './playbooks.js';
 export * from './rule-evaluator.js';
 export * from './deal-desk-autopilot.js';
 export * from './transcript-connectors.js';
+export * from './imap-runtime.js';
+export * from './live-domain-enricher.js';
+export * from './public-transcript-ingress.js';
 export * from './eval-harness.js';
 export * from './oauth-broker.js';
 export * from './runner.js';

@@ -13,7 +13,7 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 52 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 55 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
@@ -67,19 +67,46 @@ describe('@archwayai/crm-mcp', () => {
       manageDealRoom: async () => ({ milestones: [] }),
       runDealDeskAutopilot: async () => ({ outcome: 'counter_offer' }),
       ingestProviderTranscript: async () => ({ meddpicc: { confidence_bps: 8800 } }),
+      listNotifications: async () => ({ notifications: [{ id: 'ntf_1', kind: 'mention', title: 'Mentioned on Northstar' }], unread_count: 1 }),
+      manageSequenceTemplates: async (_ctx, input) => ({ action: input.action, templates: [{ slug: 'post_demo_followup', name: 'Post-Demo Follow-up' }] }),
+      getTranscriptWebhookConfig: async () => ({ org_id: 'org_test', providers: [{ provider: 'granola', public_webhook_url: 'https://api.crm.archwayai.com/v1/public/webhooks/transcripts/org_test/granola' }] }),
       getOpenApiSpec: () => ({ openapi: '3.1.0', info: { title: 'Archway CRM API' } }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.protocolVersion, '2025-06-18');
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '1.9.0');
+    assert.equal(initRes.result.serverInfo.version, '2.0.0');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 52);
+    assert.equal(listRes.result.tools.length, 55);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
+
+    const notifCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2010,
+      method: 'tools/call',
+      params: { name: 'crm_list_notifications', arguments: { unread_only: true } },
+    });
+    assert.equal(notifCall.result.structuredContent.unread_count, 1);
+
+    const seqTplCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2011,
+      method: 'tools/call',
+      params: { name: 'crm_manage_sequence_templates', arguments: { action: 'list' } },
+    });
+    assert.equal(seqTplCall.result.structuredContent.templates[0].slug, 'post_demo_followup');
+
+    const trCfgCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2012,
+      method: 'tools/call',
+      params: { name: 'crm_get_transcript_webhook_config', arguments: {} },
+    });
+    assert.equal(trCfgCall.result.structuredContent.providers[0].provider, 'granola');
 
     const viewsCall = await handleCrmMcpRequest(runtime, baseCtx, {
       jsonrpc: '2.0',

@@ -348,6 +348,29 @@ export function createCrmClient(cfg: CrmClientConfig) {
       input: { deal_id: string; payload: Record<string, unknown>; missing_stage_gate_fields?: string[] },
     ) => request('POST', `/v1/webhooks/transcripts/${encodeURIComponent(provider)}`, { body: input }),
 
+    getTranscriptWebhookConfig: () => request('GET', '/v1/webhooks/transcripts/config'),
+    listNotifications: (opts: { unread_only?: boolean; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.unread_only) qs.set('unread_only', '1');
+      if (opts.limit) qs.set('limit', String(opts.limit));
+      const q = qs.toString();
+      return request('GET', `/v1/notifications${q ? `?${q}` : ''}`);
+    },
+    markNotificationsRead: (input: { ids?: string[]; all?: boolean }) =>
+      request('POST', '/v1/notifications/read', { body: input }),
+    listSequenceTemplates: () => request('GET', '/v1/sequence-templates'),
+    saveSequenceTemplate: (input: {
+      slug: string;
+      name: string;
+      description?: string;
+      status?: 'active' | 'paused' | 'archived';
+      steps: Array<{ delay_days: number; subject: string; body_template: string }>;
+      stop_on_reply?: boolean;
+      stop_on_deal_close?: boolean;
+    }) => request('POST', '/v1/sequence-templates', { body: input }),
+    deleteSequenceTemplate: (slug: string) =>
+      request('DELETE', `/v1/sequence-templates/${encodeURIComponent(slug)}`),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

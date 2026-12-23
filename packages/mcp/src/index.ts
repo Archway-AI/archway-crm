@@ -777,6 +777,57 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['object_slug', 'record_id'],
     },
   },
+  {
+    name: 'crm_list_notifications',
+    description: 'List rep notifications (@mentions, buyer Deal Room Q&A, quote signatures, transcript review cards) with unread_count.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        unread_only: { type: 'boolean' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: 'crm_manage_sequence_templates',
+    description: 'List, create/update, or delete reusable multi-step sequence templates (1 to 10 steps with {{first_name}} and {{company_name}} variables) and live reply-rate metrics.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'upsert', 'delete'] },
+        slug: { type: 'string' },
+        name: { type: 'string' },
+        description: { type: 'string' },
+        status: { type: 'string', enum: ['active', 'paused', 'archived'] },
+        steps: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              delay_days: { type: 'integer', minimum: 0, maximum: 90 },
+              subject: { type: 'string' },
+              body_template: { type: 'string' },
+            },
+            required: ['delay_days', 'subject', 'body_template'],
+          },
+        },
+        stop_on_reply: { type: 'boolean' },
+        stop_on_deal_close: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_get_transcript_webhook_config',
+    description: 'Fetch per-org direct public HMAC call transcript webhook URLs across Granola, Fireflies, Zoom, Google Meet, and Recall.ai (raw HMAC secrets are redacted for non-admin agents).',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
 
   // =========================================================================
   // HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS (3)
@@ -1072,6 +1123,9 @@ export interface CrmMcpRuntime {
   manageDealRoom?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
   runDealDeskAutopilot?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
   ingestProviderTranscript?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
+  listNotifications?: (ctx: ActorContext, opts?: { unreadOnly?: boolean; limit?: number }) => Promise<unknown>;
+  manageSequenceTemplates?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
+  getTranscriptWebhookConfig?: (ctx: ActorContext) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -1134,7 +1188,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '1.9.0' },
+        serverInfo: { name: 'archway-crm', version: '2.0.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -1961,6 +2015,30 @@ async function dispatchTool(
       throw new CrmDomainError(501, 'TRANSCRIPTS_NOT_CONFIGURED', 'Provider transcript ingestion is not enabled on this server');
     }
     return runtime.ingestProviderTranscript(ctx, args);
+  }
+
+  if (name === 'crm_list_notifications') {
+    if (!runtime.listNotifications) {
+      throw new CrmDomainError(501, 'NOTIFICATIONS_NOT_CONFIGURED', 'Rep notifications are not enabled on this server');
+    }
+    return runtime.listNotifications(ctx, {
+      unreadOnly: Boolean(args.unread_only),
+      limit: typeof args.limit === 'number' ? args.limit : undefined,
+    });
+  }
+
+  if (name === 'crm_manage_sequence_templates') {
+    if (!runtime.manageSequenceTemplates) {
+      throw new CrmDomainError(501, 'SEQUENCES_NOT_CONFIGURED', 'Sequence templates are not enabled on this server');
+    }
+    return runtime.manageSequenceTemplates(ctx, args);
+  }
+
+  if (name === 'crm_get_transcript_webhook_config') {
+    if (!runtime.getTranscriptWebhookConfig) {
+      throw new CrmDomainError(501, 'TRANSCRIPTS_NOT_CONFIGURED', 'Transcript webhook configuration is not enabled on this server');
+    }
+    return runtime.getTranscriptWebhookConfig(ctx);
   }
 
   if (name === 'crm_issue_quote') {

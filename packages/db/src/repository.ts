@@ -2470,6 +2470,7 @@ export class CrmRepository {
     pendingQuotes: Array<Record<string, unknown>>;
     agentProposals: Array<Record<string, unknown>>;
     rottingDeals: Array<Record<string, unknown>>;
+    openDeals?: Array<Record<string, unknown>>;
     openTasks: Array<Record<string, unknown>>;
     recentActivities: Array<Record<string, unknown>>;
     upcomingBookings: Array<Record<string, unknown>>;
@@ -2509,7 +2510,7 @@ export class CrmRepository {
              FROM (
                SELECT q.id, q.deal_id, q.version_num, q.title, q.status, q.total_cents, q.currency,
                       q.recipient_email, q.expires_at, q.created_at,
-                      d.title AS deal_title, d.stage_slug,
+                      d.title AS deal_title, d.stage_slug, d.owner_id AS deal_owner_id,
                       c.name AS company_name
                FROM public.crm_quotes q
                JOIN public.crm_deals d ON d.org_id = q.org_id AND d.id = q.deal_id
@@ -2561,6 +2562,7 @@ export class CrmRepository {
                       ap.headline, ap.rationale, ap.draft_reply_subject, ap.draft_reply_text,
                       ap.payload_json, ap.ledger_action_id, ap.created_by, ap.created_at,
                       d.title AS deal_title, d.stage_slug AS deal_stage_slug,
+                      d.owner_id AS deal_owner_id,
                       d.amount_cents AS deal_amount_cents, d.currency AS deal_currency,
                       c.name AS company_name,
                       pe.primary_email_norm AS person_email,
@@ -2599,6 +2601,7 @@ export class CrmRepository {
 
       const pendingQuotes = p.pendingQuotes.map(hydrateNumericCols);
       const agentProposals = (p.agentProposals ?? []).map(hydrateNumericCols);
+      const openDeals = p.deals.map(hydrateNumericCols);
 
       return {
         generatedAt: new Date().toISOString(),
@@ -2613,6 +2616,7 @@ export class CrmRepository {
         },
         pendingQuotes,
         agentProposals,
+        openDeals,
         rottingDeals,
         openTasks: p.openTasks,
         recentActivities: p.recentActivities,
@@ -2813,14 +2817,14 @@ export class CrmRepository {
           ? `'company', NULL,
              'people', COALESCE((
                SELECT jsonb_agg(row_to_json(t)) FROM (
-                 SELECT id, first_name, last_name, primary_email_norm, title, relationship_score, last_contacted_at
+                 SELECT id, first_name, last_name, primary_email_norm, title, owner_id, relationship_score, last_contacted_at
                  FROM public.crm_people WHERE company_id = $2::uuid AND archived_at IS NULL
                  ORDER BY relationship_score DESC, created_at DESC
                ) t
              ), '[]'::jsonb),
              'deals', COALESCE((
                SELECT jsonb_agg(row_to_json(t)) FROM (
-                 SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date
+                 SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, owner_id
                  FROM public.crm_deals WHERE company_id = $2::uuid AND archived_at IS NULL
                  ORDER BY amount_cents DESC
                ) t
@@ -2829,7 +2833,7 @@ export class CrmRepository {
           : objectSlug === 'person'
             ? `'company', (
                  SELECT row_to_json(c) FROM (
-                   SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage
+                   SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, owner_id
                    FROM public.crm_companies
                    WHERE id = (SELECT company_id FROM target_rec LIMIT 1) AND archived_at IS NULL
                  ) c
@@ -2837,7 +2841,7 @@ export class CrmRepository {
                'people', '[]'::jsonb,
                'deals', COALESCE((
                  SELECT jsonb_agg(row_to_json(t)) FROM (
-                   SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency
+                   SELECT d.id, d.title, d.pipeline_slug, d.stage_slug, d.status, d.amount_cents, d.currency, d.owner_id
                    FROM public.crm_deals d
                    WHERE d.archived_at IS NULL AND (
                      d.primary_person_id = $2::uuid OR EXISTS (
@@ -2853,14 +2857,14 @@ export class CrmRepository {
             : objectSlug === 'deal'
               ? `'company', (
                    SELECT row_to_json(c) FROM (
-                     SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage
+                     SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, owner_id
                      FROM public.crm_companies
                      WHERE id = (SELECT company_id FROM target_rec LIMIT 1) AND archived_at IS NULL
                    ) c
                  ),
                  'people', COALESCE((
                    SELECT jsonb_agg(row_to_json(t)) FROM (
-                     SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.relationship_score, l.role AS committee_role, l.id AS link_id
+                     SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.owner_id, p.relationship_score, l.role AS committee_role, l.id AS link_id
                      FROM public.crm_record_links l
                      JOIN public.crm_people p ON p.org_id = l.org_id AND p.id = l.target_record_id
                      WHERE l.source_object_slug = 'deal' AND l.source_record_id = $2::uuid

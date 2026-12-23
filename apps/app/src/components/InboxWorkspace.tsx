@@ -17,6 +17,7 @@ import {
 import { renderTemplateVariables } from '@archwayai/crm-contracts';
 import { DealRoomReplyComposer, postDealRoomReply } from '@/components/DealRoomSellerPanel';
 import type { DealRoomReply } from '@/components/DealRoomSellerPanel';
+import { SequenceTemplatesPanel } from '@/components/SequenceTemplatesPanel';
 import { isDealRoomActivity, isDealRoomThread } from '@/lib/deal-room-helpers';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
@@ -865,6 +866,8 @@ export function InboxWorkspace() {
 
       {tab === 'sequences' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
+          <SequenceTemplatesPanel onEnrolled={() => void loadAll()} />
+
           <form className="crm-card" onSubmit={handleEnrollSequence} style={{ display: 'grid', gap: '0.75rem' }}>
             <div>
               <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Multi-Step Sequence Builder &amp; Enrollment</h2>

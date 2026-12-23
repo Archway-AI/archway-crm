@@ -23,6 +23,7 @@ import {
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 import { CommandBar } from './CommandBar';
 import { CreateRecordDialog } from './CreateRecordDialog';
+import { NotificationBell } from './NotificationBell';
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
   { href, ...rest },
@@ -337,7 +338,22 @@ export function CrmAppFrame({
         account={account}
         LinkComponent={FrameLink}
       >
-        <div className="crm-frame-body">{children}</div>
+        <div className="crm-frame-body">
+          <div
+            style={{
+              width: '100%',
+              maxWidth: '82rem',
+              margin: '0 auto 0.25rem',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'flex-end',
+              gap: '0.5rem',
+            }}
+          >
+            <NotificationBell dataSource={dataSource} />
+          </div>
+          {children}
+        </div>
       </AppFrame>
 
       {consoleConfigured && signedIn && (

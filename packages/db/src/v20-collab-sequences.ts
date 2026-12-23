@@ -260,8 +260,61 @@ async function insertNotifications(
   return res.rows;
 }
 
+export interface OpenDealMatchCandidateRow {
+  deal_id: string;
+  deal_title: string;
+  stage_slug: string;
+  owner_id: string | null;
+  company_domain: string | null;
+  participant_emails: string[];
+}
+
 export class CrmV20Repository {
   constructor(private readonly pool: Pool) {}
+
+  async listOpenDealMatchCandidates(orgId: string): Promise<OpenDealMatchCandidateRow[]> {
+    return withOrgRead(this.pool, orgId, async (client) => {
+      const res = await client.query<OpenDealMatchCandidateRow>(
+        `SELECT
+           d.id AS deal_id,
+           d.title AS deal_title,
+           d.stage_slug,
+           d.owner_id,
+           c.domain_norm AS company_domain,
+           COALESCE(
+             array_remove(
+               array_agg(DISTINCT lower(p_all.primary_email_norm))
+                 FILTER (WHERE p_all.primary_email_norm IS NOT NULL),
+               NULL
+             ),
+             '{}'::text[]
+           ) AS participant_emails
+         FROM public.crm_deals d
+         LEFT JOIN public.crm_companies c
+           ON c.org_id = d.org_id AND c.id = d.company_id AND c.archived_at IS NULL
+         LEFT JOIN public.crm_people p_all
+           ON p_all.org_id = d.org_id
+          AND p_all.archived_at IS NULL
+          AND (
+            p_all.id = d.primary_person_id
+            OR (d.company_id IS NOT NULL AND p_all.company_id = d.company_id)
+            OR EXISTS (
+              SELECT 1 FROM public.crm_record_links l
+              WHERE l.org_id = d.org_id
+                AND (
+                  (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person' AND l.target_record_id = p_all.id)
+                  OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person' AND l.source_record_id = p_all.id)
+                )
+            )
+          )
+         WHERE d.status = 'open' AND d.archived_at IS NULL
+         GROUP BY d.id, d.title, d.stage_slug, d.owner_id, c.domain_norm
+         ORDER BY d.updated_at DESC
+         LIMIT 500`,
+      );
+      return res.rows;
+    });
+  }
 
   async createNotification(ctx: ActorContext, input: CreateNotificationInput): Promise<NotificationRow> {
     const recipient = trimmed(input.recipient_actor_id);

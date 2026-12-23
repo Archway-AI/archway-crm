@@ -2,6 +2,16 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.0.0] - 2026-12-23
+
+### Runtime Completion & Collaboration Release: Live IMAP/SMTP/CalDAV Vault Runtime, Full-Surface Custom RBAC, Direct Public HMAC Transcript Webhooks, Live Web & DNS Domain Enrichment, Rep Notifications, and Reusable Multi-Step Sequence Templates
+
+- **Live IMAP/SMTP/CalDAV Vault Runtime (`packages/workers/src/imap-runtime.ts`, `packages/workers/src/oauth-broker.ts`, `apps/api/src/app.ts`).** Unseals AES-256-GCM `imap_smtp` vault credentials on demand with secret-redacted errors for live incremental IMAP mailbox sync (`POST /v1/mailboxes/:id/sync` and periodic worker sweeps), outbound SMTP send (`POST /v1/mailboxes/:id/send` and cadence step execution), and live CalDAV `REPORT` free-busy availability merging.
+- **Full-Surface Custom Human RBAC Enforcement (`packages/contracts/src/rbac-surfaces.ts`, `packages/db/src/repository.ts`, `packages/db/src/search.ts`, `apps/api/src/app.ts`).** Enforces object access, `owned / team / all` row scope, and hidden-field masking across `GET /v1/pipelines/board`, `GET /v1/objects/:slug/records/:id/context`, `POST /v1/search/hybrid`, `GET /v1/today`, and `GET /v1/analytics/revenue` with recomputed scoped totals and anti-leak redaction.
+- **Direct Zero-Middleware Public Per-Org HMAC Call Transcript Webhooks (`packages/workers/src/public-transcript-ingress.ts`, `apps/api/src/app.ts`, `TranscriptConnectorsPanel.tsx`).** Added `GET /v1/webhooks/transcripts/config` and `POST /v1/public/webhooks/transcripts/:orgId/:provider` with fail-closed per-org HMAC verification, deterministic attendee-email and company-domain open-deal matching, and `/today` review-card plus notification fallback for unmatched or ambiguous calls.
+- **SSRF-Hardened Live Web & DNS Domain Enrichment (`packages/workers/src/live-domain-enricher.ts`, `packages/workers/src/enrichment.ts`).** Added real business-domain inspection over `node:https` with DNS-pinned public-IP validation (preventing private-IP SSRF and DNS rebinding), HTML metadata extraction, and MX/TXT stack fingerprinting wired into `enrichRecordWaterfall`.
+- **Rep Notifications, `@mentions`, and Reusable Multi-Step Sequence Templates (`sql/0014_notifications_and_sequences.sql`, `CrmV20Repository`, `NotificationBell.tsx`, `SequenceTemplatesPanel.tsx`).** Added `crm_notifications` and `crm_sequence_templates` under `FORCE ROW LEVEL SECURITY` (61 total tables), automatic rep alerts for `@mentions`, buyer Deal Room Q&A, quote signatures, and transcript reviews, a top-bar Notification Bell, a reusable 1-to-10-step Sequence Template library in `/inbox` with live reply-rate metrics and `{{first_name}}` / `{{company_name}}` merge rendering, 55 MCP tools, matching `@archwayai/crm-sdk` methods, and the Wave 11 live Postgres 18 E2E suite.
+
 ## [1.9.0] - 2026-12-23
 
 ### Daily-Driver UX Release: Seller Deal Room 2.0 Controls, One-Click Deal Desk Autopilot, Inline Directory Grid & CSV Export, Self-Serve Transcript & IMAP/SMTP/CalDAV Setup, Unified Eval Console, and First-Run Checklist

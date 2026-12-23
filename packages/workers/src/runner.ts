@@ -166,6 +166,7 @@ async function main() {
     phase2,
     ai,
     shadow,
+    vaultMasterKey: process.env.CRM_VAULT_MASTER_KEY,
     adapters: {
       gmail: wrapShadowRepMailboxAdapter(new GmailWorkspaceAdapter(), shadow, { topic: 'cadence_send' }),
       m365: wrapShadowRepMailboxAdapter(new Microsoft365GraphAdapter(), shadow, { topic: 'cadence_send' }),
@@ -191,7 +192,7 @@ async function main() {
   console.log(
     JSON.stringify({
       service: 'archway-crm-worker',
-      version: '1.9.0',
+      version: '2.0.0',
       pg_role: role,
       orgs,
       ai_provider: ai?.provider ?? 'deterministic',

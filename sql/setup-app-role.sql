@@ -67,6 +67,8 @@ DECLARE
     'crm_deal_room_comments',
     'crm_quote_signers',
     'crm_agent_eval_runs',
+    'crm_notifications',
+    'crm_sequence_templates',
     'crm_audit_events',
     'crm_config_revisions'
   ];

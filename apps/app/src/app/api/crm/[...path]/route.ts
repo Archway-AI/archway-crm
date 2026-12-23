@@ -1749,6 +1749,130 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (joined === 'notifications' && req.method === 'GET') {
+    const now = Date.now();
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      unread_count: 2,
+      notifications: [
+        {
+          id: '01890000-0000-7000-8000-000000000901',
+          kind: 'deal_room_question',
+          title: 'Maya Chen asked a question on Northstar Q1 Wholesale Rollout',
+          body: 'Can we confirm Net-30 invoicing starts after first pallet delivery?',
+          object_slug: 'deal',
+          record_id: String(DEMO_DEALS[0]?.id ?? ''),
+          href: `/records/deal/${String(DEMO_DEALS[0]?.id ?? '')}`,
+          read_at: null,
+          created_at: new Date(now - 14 * 60_000).toISOString(),
+        },
+        {
+          id: '01890000-0000-7000-8000-000000000902',
+          kind: 'mention',
+          title: 'alex mentioned you in deal activity',
+          body: '@operator Please review the revised 5% volume tier before Friday close.',
+          object_slug: 'deal',
+          record_id: String(DEMO_DEALS[0]?.id ?? ''),
+          href: `/records/deal/${String(DEMO_DEALS[0]?.id ?? '')}`,
+          read_at: null,
+          created_at: new Date(now - 55 * 60_000).toISOString(),
+        },
+        {
+          id: '01890000-0000-7000-8000-000000000903',
+          kind: 'quote_signed',
+          title: 'Priya Raman (legal) signed Northstar Quote v1',
+          body: 'Waiting on Daniel Ortiz (finance).',
+          object_slug: 'deal',
+          record_id: String(DEMO_DEALS[0]?.id ?? ''),
+          href: `/records/deal/${String(DEMO_DEALS[0]?.id ?? '')}`,
+          read_at: new Date(now - 3 * 3600_000).toISOString(),
+          created_at: new Date(now - 5 * 3600_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (joined === 'notifications/read' && req.method === 'POST') {
+    const ids = Array.isArray(parsedBody.ids) ? parsedBody.ids.length : 0;
+    return NextResponse.json({ ok: true, previewMode: true, updated: parsedBody.all ? 2 : ids });
+  }
+
+  if (joined === 'sequence-templates' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      templates: [
+        {
+          id: '01890000-0000-7000-8000-000000000801',
+          slug: 'post_demo_followup',
+          name: 'Post-Demo Wholesale Follow-up',
+          description: 'Three-step rep follow-up with automatic reply and deal-close stop.',
+          status: 'active',
+          stop_on_reply: true,
+          stop_on_deal_close: true,
+          steps_json: [
+            {
+              step_number: 1,
+              delay_days: 0,
+              subject: 'Next steps for {{company_name}}',
+              body_template: 'Hi {{first_name}},\n\nThanks for walking through wholesale rollouts for {{company_name}}. Sending over the quote room link shortly.',
+            },
+            {
+              step_number: 2,
+              delay_days: 3,
+              subject: 'Quick check-in on {{company_name}} timing',
+              body_template: 'Hi {{first_name}},\n\nAny questions from procurement or finance on the Net-30 tier?',
+            },
+            {
+              step_number: 3,
+              delay_days: 7,
+              subject: 'Should I keep the Q1 slot open?',
+              body_template: 'Hi {{first_name}},\n\nLet me know if {{company_name}} wants to hold allocation for Q1.',
+            },
+          ],
+          metrics: { enrolled: 14, active: 5, replied: 6, completed: 2, opted_out: 1, reply_rate_bps: 4286 },
+        },
+      ],
+    });
+  }
+
+  if (joined === 'sequence-templates' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        template: {
+          id: `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`,
+          slug: String(parsedBody.slug ?? 'custom_sequence'),
+          name: String(parsedBody.name ?? 'Custom Sequence'),
+          description: typeof parsedBody.description === 'string' ? parsedBody.description : null,
+          status: 'active',
+          stop_on_reply: parsedBody.stop_on_reply !== false,
+          stop_on_deal_close: parsedBody.stop_on_deal_close !== false,
+          steps_json: Array.isArray(parsedBody.steps) ? parsedBody.steps : [],
+          metrics: { enrolled: 0, active: 0, replied: 0, completed: 0, opted_out: 0, reply_rate_bps: 0 },
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const deleteSeqTplMatch = joined.match(/^sequence-templates\/([^/]+)$/);
+  if (deleteSeqTplMatch && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, deleted: true, slug: deleteSeqTplMatch[1]! });
+  }
+
+  if (joined === 'webhooks/transcripts/config' && req.method === 'GET') {
+    const providers = ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'].map((provider) => ({
+      provider,
+      public_webhook_url: `https://api.crm.archwayai.com/v1/public/webhooks/transcripts/org_demo/${provider}`,
+      signature_headers: ['x-archway-signature', 'x-hub-signature-256'],
+      signing_secret_prefix: 'preview_hm...',
+    }));
+    return NextResponse.json({ ok: true, previewMode: true, org_id: 'org_demo', providers });
+  }
+
   const transcriptMatch = joined.match(/^webhooks\/transcripts\/([a-z_]+)$/);
   if (transcriptMatch && req.method === 'POST') {
     return NextResponse.json({

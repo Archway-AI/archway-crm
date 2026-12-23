@@ -16,6 +16,7 @@ export interface HybridSearchHit {
   trigram_score: number;
   semantic_score: number;
   match_signals: Array<'fts' | 'trigram' | 'semantic'>;
+  owner_id?: string | null;
   metadata: Record<string, unknown>;
 }
 
@@ -224,6 +225,7 @@ export function computeHybridRrfRanking(
       trigram_score: item.trigramScore,
       semantic_score: item.semanticScore,
       match_signals: matchSignals,
+      owner_id: typeof item.metadata.owner_id === 'string' ? item.metadata.owner_id : null,
       metadata: item.metadata,
     });
   }
@@ -316,7 +318,8 @@ export class CrmWave6Repository {
                'status', d.status,
                'amount_cents', d.amount_cents,
                'currency', d.currency,
-               'company_name', c.name
+               'company_name', c.name,
+               'owner_id', d.owner_id
              ) AS metadata_json
            FROM public.crm_deals d
            LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
@@ -346,7 +349,8 @@ export class CrmWave6Repository {
                'domain_norm', c.domain_norm,
                'industry', c.industry,
                'arr_cents', c.arr_cents,
-               'lifecycle_stage', c.lifecycle_stage
+               'lifecycle_stage', c.lifecycle_stage,
+               'owner_id', c.owner_id
              ) AS metadata_json
            FROM public.crm_companies c
            CROSS JOIN q
@@ -376,7 +380,8 @@ export class CrmWave6Repository {
                'title', p.title,
                'company_name', c.name,
                'relationship_score', p.relationship_score,
-               'consent_state', p.consent_state
+               'consent_state', p.consent_state,
+               'owner_id', p.owner_id
              ) AS metadata_json
            FROM public.crm_people p
            LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
@@ -403,7 +408,8 @@ export class CrmWave6Repository {
                'parent_object_slug', a.object_slug,
                'parent_record_id', a.record_id,
                'kind', a.kind,
-               'occurred_at', a.occurred_at
+               'occurred_at', a.occurred_at,
+               'owner_id', a.actor_id
              ) AS metadata_json
            FROM public.crm_activities a
            CROSS JOIN q
@@ -427,9 +433,11 @@ export class CrmWave6Repository {
                'version_num', qt.version_num,
                'status', qt.status,
                'total_cents', qt.total_cents,
-               'currency', qt.currency
+               'currency', qt.currency,
+               'owner_id', d.owner_id
              ) AS metadata_json
            FROM public.crm_quotes qt
+           LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
            CROSS JOIN q
            WHERE $6::boolean
            ORDER BY fts_score DESC, trgm_score DESC, qt.updated_at DESC
@@ -450,7 +458,8 @@ export class CrmWave6Repository {
                'parent_object_slug', m.object_slug,
                'parent_record_id', m.record_id,
                'category', m.category,
-               'confidence_bps', m.confidence_bps
+               'confidence_bps', m.confidence_bps,
+               'owner_id', m.created_by
              ) AS metadata_json
            FROM public.crm_account_memories m
            CROSS JOIN q

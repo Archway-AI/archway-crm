@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Copy, FileText, Sparkles } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 import {
@@ -133,13 +133,23 @@ function ExtractionReport({ result }: { result: ExtractionResult }) {
   );
 }
 
+interface DirectWebhookProviderConfig {
+  provider: string;
+  public_webhook_url: string;
+  signature_headers: string[];
+  signing_secret_prefix: string;
+  signing_secret?: string;
+}
+
 export function TranscriptConnectorsPanel({
   apiBaseUrl = 'https://api.crm.archwayai.com',
 }: {
   apiBaseUrl?: string;
 }) {
   const [preset, setPreset] = useState<TranscriptProviderPreset>(TRANSCRIPT_PROVIDER_PRESETS[0]!);
+  const [directConfig, setDirectConfig] = useState<Record<string, DirectWebhookProviderConfig>>({});
   const [copied, setCopied] = useState(false);
+  const [copiedSecret, setCopiedSecret] = useState(false);
   const [dealId, setDealId] = useState('');
   const [missingFields, setMissingFields] = useState('');
   const [transcript, setTranscript] = useState('');
@@ -147,7 +157,24 @@ export function TranscriptConnectorsPanel({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ExtractionResult | null>(null);
 
-  const webhookUrl = `${apiBaseUrl.replace(/\/+$/, '')}${preset.webhookPath}`;
+  useEffect(() => {
+    let active = true;
+    fetch('/api/crm/webhooks/transcripts/config')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: { ok?: boolean; providers?: DirectWebhookProviderConfig[] } | null) => {
+        if (!active || !json?.ok || !Array.isArray(json.providers)) return;
+        const byProvider: Record<string, DirectWebhookProviderConfig> = {};
+        for (const item of json.providers) byProvider[item.provider] = item;
+        setDirectConfig(byProvider);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const activeDirect = directConfig[preset.id];
+  const webhookUrl = activeDirect?.public_webhook_url ?? `${apiBaseUrl.replace(/\/+$/, '')}${preset.webhookPath}`;
 
   const handleCopy = async () => {
     try {
@@ -156,6 +183,17 @@ export function TranscriptConnectorsPanel({
       setTimeout(() => setCopied(false), 1500);
     } catch {
       setError('Could not copy. Select the URL and copy it by hand.');
+    }
+  };
+
+  const handleCopySecret = async () => {
+    if (!activeDirect?.signing_secret) return;
+    try {
+      await navigator.clipboard.writeText(activeDirect.signing_secret);
+      setCopiedSecret(true);
+      setTimeout(() => setCopiedSecret(false), 1500);
+    } catch {
+      setError('Could not copy signing secret.');
     }
   };
 
@@ -217,7 +255,9 @@ export function TranscriptConnectorsPanel({
       </div>
 
       <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
-        <span className="crm-kpi-label">Production webhook URL</span>
+        <span className="crm-kpi-label">
+          {activeDirect ? 'Direct public webhook URL (zero middleware)' : 'Production webhook URL'}
+        </span>
         <div className="crm-subtle-banner">
           <code className="crm-mono" style={{ flex: '1 1 14rem', minWidth: 0, wordBreak: 'break-all', fontSize: '0.75rem' }}>
             {webhookUrl}
@@ -226,8 +266,26 @@ export function TranscriptConnectorsPanel({
             {copied ? <Check size={12} /> : <Copy size={12} />} {copied ? 'Copied' : 'Copy URL'}
           </button>
         </div>
+        {activeDirect && (
+          <div className="crm-subtle-banner">
+            <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+              Org HMAC secret: <code className="crm-mono">{activeDirect.signing_secret_prefix}</code>
+            </span>
+            {activeDirect.signing_secret && (
+              <button type="button" className="crm-btn crm-btn-sm" onClick={() => void handleCopySecret()}>
+                {copiedSecret ? <Check size={12} /> : <Copy size={12} />} {copiedSecret ? 'Copied secret' : 'Copy HMAC Secret'}
+              </button>
+            )}
+          </div>
+        )}
         <ol className="crm-muted" style={{ margin: 0, paddingLeft: '1.25rem', listStyle: 'decimal', fontSize: '0.8125rem' }}>
-          {preset.setupSteps.map((step) => (
+          {(activeDirect
+            ? [
+                ...preset.setupSteps.slice(0, -1),
+                'Send the signed JSON payload directly to the public webhook URL above (no bearer token or wrapper needed). Attendee emails and company domains auto-match open deals; unmatched calls land in Today.',
+              ]
+            : preset.setupSteps
+          ).map((step) => (
             <li key={step} style={{ overflowWrap: 'anywhere' }}>{step}</li>
           ))}
         </ol>
