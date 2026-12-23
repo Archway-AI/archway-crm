@@ -20,6 +20,16 @@ export interface ParsedBccPayload {
   occurred_at: string;
 }
 
+export interface ParsedReplyPayload {
+  reply_address: string;
+  external_message_id: string;
+  from_email: string;
+  to_emails: string[];
+  subject: string;
+  body_text: string;
+  occurred_at: string;
+}
+
 export function extractEmailAddresses(headerValue: string | null): string[] {
   if (!headerValue) return [];
   const matches = headerValue.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) ?? [];
@@ -95,39 +105,67 @@ async function readStreamUtf8(stream: ReadableStream<Uint8Array>, maxBytes = 256
   return new TextDecoder('utf-8', { fatal: false }).decode(merged);
 }
 
+export function buildInboundReplyPayload(input: {
+  envelopeTo: string;
+  envelopeFrom: string;
+  headers: Headers;
+  rawText: string;
+}): ParsedReplyPayload {
+  const bcc = buildInboundBccPayload(input);
+  return {
+    reply_address: bcc.bcc_address,
+    external_message_id: bcc.external_message_id,
+    from_email: bcc.from_email,
+    to_emails: bcc.to_emails,
+    subject: bcc.subject,
+    body_text: bcc.body_text,
+    occurred_at: bcc.occurred_at,
+  };
+}
+
 export async function handleEmailEvent(
   message: EmailMessageLike,
   env: Env,
   fetchImpl: typeof fetch = fetch,
-): Promise<{ forwarded: boolean; status: number }> {
+): Promise<{ forwarded: boolean; status: number; route?: 'bcc' | 'reply' }> {
   const localPart = (message.to.split('@')[0] ?? '').toLowerCase();
-  if (!localPart.startsWith('bcc+')) {
-    message.setReject?.('Address is not a signed Archway CRM BCC route');
+  const isBcc = localPart.startsWith('bcc+');
+  const isReply = localPart.startsWith('reply+');
+  if (!isBcc && !isReply) {
+    message.setReject?.('Address is not a signed Archway CRM inbound route');
     return { forwarded: false, status: 400 };
   }
 
   const rawText = await readStreamUtf8(message.raw);
-  const payload = buildInboundBccPayload({
-    envelopeTo: message.to,
-    envelopeFrom: message.from,
-    headers: message.headers,
-    rawText,
-  });
-
   const apiUrl = env.CRM_API_URL.replace(/\/+$/, '');
-  const resp = await fetchImpl(`${apiUrl}/v1/mail/inbound/bcc`, {
+  const endpoint = isReply ? '/v1/mail/inbound/reply' : '/v1/mail/inbound/bcc';
+  const payload = isReply
+    ? buildInboundReplyPayload({
+        envelopeTo: message.to,
+        envelopeFrom: message.from,
+        headers: message.headers,
+        rawText,
+      })
+    : buildInboundBccPayload({
+        envelopeTo: message.to,
+        envelopeFrom: message.from,
+        headers: message.headers,
+        rawText,
+      });
+
+  const resp = await fetchImpl(`${apiUrl}${endpoint}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'user-agent': 'Archway-CRM-CF-BCC-Router/1.1',
+      'user-agent': 'Archway-CRM-CF-Inbound-Router/1.2.1',
     },
     body: JSON.stringify(payload),
   });
 
   if (!resp.ok && resp.status === 401) {
-    message.setReject?.('Invalid signed BCC address signature');
+    message.setReject?.(isReply ? 'Invalid signed Reply-To address signature' : 'Invalid signed BCC address signature');
   }
-  return { forwarded: resp.ok, status: resp.status };
+  return { forwarded: resp.ok, status: resp.status, route: isReply ? 'reply' : 'bcc' };
 }
 
 export function handleFetchRequest(request: Request, env: Env): Response {
@@ -137,7 +175,8 @@ export function handleFetchRequest(request: Request, env: Env): Response {
       JSON.stringify({
         ok: true,
         service: 'archway-crm-bcc-router',
-        version: '1.2.0',
+        version: '1.2.1',
+        supported_routes: ['bcc+', 'reply+'],
         target: env.CRM_API_URL,
       }),
       { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },

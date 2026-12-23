@@ -33,6 +33,7 @@ import {
   estateSubscriptionRenewalSchema,
   hybridSearchRequestSchema,
   inboundBccWebhookSchema,
+  inboundReplyWebhookSchema,
   inboundLeadRouteRequestSchema,
   listEntryRequestSchema,
   logAgentRunSchema,
@@ -96,13 +97,14 @@ import {
 import {
   applyPrivacyTier,
   buildSignedBccAddress,
-  buildSignedReplyTo,
+  buildSignedRecordReplyTo,
   CloudflareBccAdapter,
   enforceRepSendPolicy,
   GmailWorkspaceAdapter,
   MailPolicyError,
   Microsoft365GraphAdapter,
   verifySignedBccAddress,
+  verifySignedRecordReplyTo,
   type ExternalCalendarAdapter,
   type ExternalCalendarProvider,
   type MailboxPrivacyTier,
@@ -500,7 +502,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.2.0',
+      version: '1.2.1',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -557,6 +559,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/extensions/manifest' ||
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
+      c.req.path === '/v1/mail/inbound/reply' ||
       c.req.path === '/v1/commerce/payments/webhook' ||
       c.req.path === '/v1/oauth/google/callback' ||
       c.req.path === '/v1/oauth/microsoft/callback' ||
@@ -1372,8 +1375,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
         'Admin role or configured Action Ledger is required to issue quotes',
       );
     }
-    const replyTo = buildSignedReplyTo(
-      `quote_${String(quote.id).replace(/-/g, '').slice(0, 16)}`,
+    const replyTo = buildSignedRecordReplyTo(
+      actor.orgId,
+      'quote',
+      String(quote.id),
       cfg.replyToDomain,
       cfg.replySigningSecret,
     );
@@ -1792,6 +1797,102 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mailbox_id: verified.mailboxId,
       privacy_tier: tier,
       ...out,
+      reply_intent: replyIntent,
+    });
+  });
+
+  app.post('/v1/mail/inbound/reply', async (c) => {
+    const parsed = inboundReplyWebhookSchema.parse(await c.req.json());
+    const verified = verifySignedRecordReplyTo(parsed.reply_address, cfg.replySigningSecret);
+    if (!verified.ok) {
+      return c.json(
+        { ok: false, error: { code: 'INVALID_REPLY_SIGNATURE', message: 'Invalid signed Reply-To address' } },
+        401,
+      );
+    }
+
+    const actor: ActorContext = {
+      orgId: verified.orgId,
+      actorId: 'cloudflare-reply-worker',
+      actorKind: 'sync',
+      sourceKind: 'sync',
+      role: 'admin',
+    };
+
+    let targetObjectSlug: string = verified.targetKind;
+    let targetRecordId: string = verified.recordId;
+    let dealId: string | undefined = verified.targetKind === 'deal' ? verified.recordId : undefined;
+    let personId: string | undefined = verified.targetKind === 'person' ? verified.recordId : undefined;
+
+    if (verified.targetKind === 'quote') {
+      const quote = await cfg.repo.getQuote(actor, verified.recordId).catch(() => null);
+      if (quote?.deal_id) {
+        targetObjectSlug = 'deal';
+        targetRecordId = String(quote.deal_id);
+        dealId = targetRecordId;
+      }
+    } else if (verified.targetKind === 'proposal') {
+      const proposal = await wave6.getAgentProposal(actor, verified.recordId).catch(() => null);
+      if (proposal?.object_slug && proposal?.record_id) {
+        targetObjectSlug = String(proposal.object_slug);
+        targetRecordId = String(proposal.record_id);
+        if (proposal.deal_id) dealId = String(proposal.deal_id);
+        if (proposal.person_id) personId = String(proposal.person_id);
+      }
+    }
+
+    let activity: Record<string, unknown> | null = null;
+    if (targetObjectSlug !== 'quote' && targetObjectSlug !== 'proposal') {
+      activity = await cfg.repo
+        .createActivity(actor, {
+          object_slug: targetObjectSlug,
+          record_id: targetRecordId,
+          kind: 'email',
+          summary: `Inbound reply from ${parsed.from_email}: ${parsed.subject || '(No subject)'}`.slice(0, 240),
+          body_text: parsed.body_text ?? parsed.subject ?? '',
+          visibility_level: 'workspace',
+          occurred_at: parsed.occurred_at,
+        })
+        .catch(() => null);
+    }
+
+    await events.emit(actor.orgId, 'crm_email_received', {
+      object_slug: targetObjectSlug,
+      record_id: targetRecordId,
+      from_email: parsed.from_email,
+      subject: parsed.subject,
+      external_message_id: parsed.external_message_id,
+      activity_id: activity ? String(activity.id) : null,
+      occurred_at: parsed.occurred_at ?? new Date().toISOString(),
+    });
+
+    let replyIntent: Record<string, unknown> | null = null;
+    if (parsed.body_text || parsed.subject) {
+      const classified = await processInboundReplyIntent(workerDeps, actor, {
+        fromEmail: parsed.from_email,
+        subject: parsed.subject,
+        bodyText: parsed.body_text || parsed.subject,
+        dealId,
+        personId,
+        externalMessageId: parsed.external_message_id,
+      }).catch(() => null);
+      if (classified) {
+        replyIntent = {
+          intent: classified.classification.intent,
+          confidence_bps: classified.classification.confidenceBps,
+          proposal_id: classified.proposal ? String(classified.proposal.id) : null,
+          compliance_enforced: Boolean(classified.complianceEnforcement?.personUpdated),
+        };
+      }
+    }
+
+    return c.json({
+      ok: true,
+      org_id: verified.orgId,
+      target_kind: verified.targetKind,
+      object_slug: targetObjectSlug,
+      record_id: targetRecordId,
+      activity_id: activity ? String(activity.id) : null,
       reply_intent: replyIntent,
     });
   });
@@ -2572,8 +2673,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     let mailResult: { provider: string; messageId: string } | null = null;
     if (recipient && replyText && String(proposal.kind) !== 'opt_out_compliance') {
-      const replyTo = buildSignedReplyTo(
-        `prop_${proposalId.replace(/-/g, '').slice(0, 16)}`,
+      const replyTo = buildSignedRecordReplyTo(
+        actor.orgId,
+        'proposal',
+        proposalId,
         cfg.replyToDomain,
         cfg.replySigningSecret,
       );
@@ -2884,8 +2987,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
 
-    const replyTo = buildSignedReplyTo(
-      `rec_${recordId.replace(/-/g, '').slice(0, 16)}`,
+    const replyTo = buildSignedRecordReplyTo(
+      actor.orgId,
+      slug,
+      recordId,
       cfg.replyToDomain,
       cfg.replySigningSecret,
     );

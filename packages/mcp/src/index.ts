@@ -29,7 +29,7 @@ import {
   type SimulationInput,
 } from '@archwayai/crm-db';
 import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
-import { buildSignedReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
+import { buildSignedRecordReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
 import type { ActionLedgerPort } from './ledger.js';
 
 export * from './ledger.js';
@@ -941,7 +941,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '1.2.0' },
+        serverInfo: { name: 'archway-crm', version: '1.2.1' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -1879,8 +1879,10 @@ export async function executeGovernedQuoteSend(
     throw new CrmDomainError(403, 'INVALID_WARRANT', `Warrant verification failed: ${verified.reason ?? 'invalid'}`);
   }
 
-  const replyTo = buildSignedReplyTo(
-    `quote_${String(quote.id).replace(/-/g, '').slice(0, 16)}`,
+  const replyTo = buildSignedRecordReplyTo(
+    ctx.orgId,
+    'quote',
+    String(quote.id),
     runtime.replyToDomain,
     runtime.replySigningSecret,
   );

@@ -76,8 +76,36 @@ test('handleEmailEvent rejects non-bcc addresses and forwards valid signed BCC m
     },
   );
   assert.equal(okRes.forwarded, true);
+  assert.equal(okRes.route, 'bcc');
   assert.equal(postedUrl, 'https://api.crm.archwayai.com/v1/mail/inbound/bcc');
   assert.equal(postedBody.body_text, 'Send over the PO link.');
+
+  let replyUrl = null;
+  let replyBody = null;
+  const replyRes = await handleEmailEvent(
+    {
+      from: 'maya@northstar.io',
+      to: 'reply+org_archwayai.d.afkeirccabyaaaiaaaaaaaaaaa.abcdefg234567@inbound.crm.archwayai.com',
+      headers: new Headers({ from: 'maya@northstar.io', to: 'reply+org_archwayai.d.afkeirccabyaaaiaaaaaaaaaaa.abcdefg234567@inbound.crm.archwayai.com', subject: 'Re: Quote v2' }),
+      raw: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('Subject: Re: Quote v2\r\n\r\nReady to sign with PO-4411.'));
+          c.close();
+        },
+      }),
+    },
+    { CRM_API_URL: 'https://api.crm.archwayai.com' },
+    async (url, init) => {
+      replyUrl = String(url);
+      replyBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  );
+  assert.equal(replyRes.forwarded, true);
+  assert.equal(replyRes.route, 'reply');
+  assert.equal(replyUrl, 'https://api.crm.archwayai.com/v1/mail/inbound/reply');
+  assert.equal(replyBody.reply_address, 'reply+org_archwayai.d.afkeirccabyaaaiaaaaaaaaaaa.abcdefg234567@inbound.crm.archwayai.com');
+  assert.equal(replyBody.body_text, 'Ready to sign with PO-4411.');
 });
 
 test('handleFetchRequest serves /healthz and 404 for unknown paths', async () => {
@@ -88,6 +116,7 @@ test('handleFetchRequest serves /healthz and 404 for unknown paths', async () =>
   const json = await health.json();
   assert.equal(json.ok, true);
   assert.equal(json.service, 'archway-crm-bcc-router');
+  assert.deepEqual(json.supported_routes, ['bcc+', 'reply+']);
 
   const miss = handleFetchRequest(new Request('https://bcc.example/nope'), {
     CRM_API_URL: 'https://api.crm.archwayai.com',

@@ -361,6 +361,16 @@ export const inboundBccWebhookSchema = z.object({
   occurred_at: z.string().datetime().optional(),
 }).strict();
 
+export const inboundReplyWebhookSchema = z.object({
+  reply_address: z.string().email(),
+  external_message_id: z.string().min(1).max(256),
+  from_email: z.string().min(3).max(255),
+  to_emails: z.array(z.string().min(3).max(255)).min(1),
+  subject: z.string().max(500).default(''),
+  body_text: z.string().max(20000).optional(),
+  occurred_at: z.string().datetime().optional(),
+}).strict();
+
 export const createPortalTokenRequestSchema = z.object({
   kind: z.enum(['quote_room', 'lead_form', 'booking_link']),
   slug: slugSchema.optional(),

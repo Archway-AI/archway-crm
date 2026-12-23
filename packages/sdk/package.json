@@ -1,6 +1,6 @@
 {
   "name": "@archwayai/crm-sdk",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-dependency TypeScript SDK and webhook verifier for Archway CRM (REST, 38-tool MCP, multi-agent leases, and Idempotency-Key retries).",
   "license": "Apache-2.0",
   "type": "module",
