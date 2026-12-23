@@ -322,6 +322,32 @@ export function createCrmClient(cfg: CrmClientConfig) {
       limit?: number;
     }) => request('POST', '/v1/analytics/query', { body: input }),
 
+    getEstateSignals: (objectSlug: string, recordId: string) =>
+      request(
+        'GET',
+        `/v1/estate/signals?object_slug=${encodeURIComponent(objectSlug)}&record_id=${encodeURIComponent(recordId)}`,
+      ),
+    listEvalRuns: (agentSlug?: string) =>
+      request('GET', `/v1/agents/eval/runs${agentSlug ? `?agent_slug=${encodeURIComponent(agentSlug)}` : ''}`),
+    runAgentEval: (input: { agent_slug: string; mode?: 'deterministic' | 'shadow_ai' }) =>
+      request('POST', '/v1/agents/eval/runs', { body: input }),
+    listDealMilestones: (dealId: string) => request('GET', `/v1/deals/${encodeURIComponent(dealId)}/milestones`),
+    upsertDealMilestone: (dealId: string, input: Record<string, unknown>) =>
+      request('POST', `/v1/deals/${encodeURIComponent(dealId)}/milestones`, { body: input }),
+    listDealComments: (dealId: string) => request('GET', `/v1/deals/${encodeURIComponent(dealId)}/comments`),
+    postDealComment: (dealId: string, input: { body_text: string; author_name?: string; quote_id?: string }) =>
+      request('POST', `/v1/deals/${encodeURIComponent(dealId)}/comments`, { body: input }),
+    setQuoteSigners: (quoteId: string, signers: Array<Record<string, unknown>>) =>
+      request('PUT', `/v1/quotes/${encodeURIComponent(quoteId)}/signers`, { body: { signers } }),
+    runPricingObjectionAutopilot: (input: Record<string, unknown>) =>
+      request('POST', '/v1/autopilot/pricing-objection', { body: input }),
+    runStaleDealRescue: (input: Record<string, unknown>) =>
+      request('POST', '/v1/autopilot/stale-deal-rescue', { body: input }),
+    ingestProviderTranscript: (
+      provider: 'granola' | 'fireflies' | 'zoom' | 'google_meet' | 'recall_ai',
+      input: { deal_id: string; payload: Record<string, unknown>; missing_stage_gate_fields?: string[] },
+    ) => request('POST', `/v1/webhooks/transcripts/${encodeURIComponent(provider)}`, { body: input }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

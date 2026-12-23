@@ -528,6 +528,8 @@ export * from './reply-intent.js';
 export * from './enrichment.js';
 export * from './playbooks.js';
 export * from './rule-evaluator.js';
+export * from './deal-desk-autopilot.js';
+export * from './transcript-connectors.js';
 export * from './eval-harness.js';
 export * from './oauth-broker.js';
 export * from './runner.js';

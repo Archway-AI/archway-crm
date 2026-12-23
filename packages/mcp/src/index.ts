@@ -405,6 +405,70 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'crm_get_estate_signals',
+    description: 'Fetch live Archway Estate revenue graph signals (Commerce GMV, Subscription MRR & churn risk, open Helpdesk P1 tickets with automatic upsell guard, and Campaign touches) for any deal, company, or person.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+      },
+      required: ['object_slug', 'record_id'],
+    },
+  },
+  {
+    name: 'crm_manage_deal_room',
+    description: 'Manage Buyer Deal Room 2.0 Mutual Action Plan milestones, seller Q&A comments, and sequential multi-signer chains.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list_milestones', 'upsert_milestone', 'add_comment', 'set_signers'] },
+        deal_id: { type: 'string' },
+        quote_id: { type: 'string' },
+        milestone: { type: 'object' },
+        body_text: { type: 'string' },
+        signers: { type: 'array', items: { type: 'object' } },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_run_deal_desk_autopilot',
+    description: 'Execute a closed-loop Deal Desk Autopilot recipe (pricing_objection or stale_deal_rescue) respecting policy discount ceilings, buyer opt-out compliance, and /today human approval gates.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        recipe: { type: 'string', enum: ['pricing_objection', 'stale_deal_rescue'] },
+        deal_id: { type: 'string' },
+        buyer_email: { type: 'string' },
+        requested_discount_bps: { type: 'integer' },
+        max_auto_discount_bps: { type: 'integer' },
+        objection_summary: { type: 'string' },
+        days_since_activity: { type: 'integer' },
+      },
+      required: ['recipe', 'deal_id'],
+    },
+  },
+  {
+    name: 'crm_ingest_provider_transcript',
+    description: 'Normalize a Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim-cited MEDDPICC fields and risk flags, store deal memories, and queue Stage-Gate auto-fill proposals into /today.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        provider: { type: 'string', enum: ['granola', 'fireflies', 'zoom', 'google_meet', 'recall_ai'] },
+        deal_id: { type: 'string' },
+        deal_title: { type: 'string' },
+        missing_stage_gate_fields: { type: 'array', items: { type: 'string' } },
+        payload: { type: 'object' },
+      },
+      required: ['provider', 'deal_id', 'payload'],
+    },
+  },
 
   // =========================================================================
   // LOW/STANDARD-RISK AUDITED WRITE, COORDINATION & INBOX TOOLS (18)
@@ -1004,6 +1068,10 @@ export interface CrmMcpRuntime {
   runCustomAnalytics?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
   listRbacPolicies?: (ctx: ActorContext) => Promise<unknown>;
   listPlaybookRulesAndWidgets?: (ctx: ActorContext) => Promise<unknown>;
+  getEstateSignals?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
+  manageDealRoom?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
+  runDealDeskAutopilot?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
+  ingestProviderTranscript?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -1066,7 +1134,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '1.7.0' },
+        serverInfo: { name: 'archway-crm', version: '1.8.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -1865,6 +1933,34 @@ async function dispatchTool(
       throw new CrmDomainError(501, 'RULES_NOT_CONFIGURED', 'Playbook rules are not enabled on this server');
     }
     return runtime.listPlaybookRulesAndWidgets(ctx);
+  }
+
+  if (name === 'crm_get_estate_signals') {
+    if (!runtime.getEstateSignals) {
+      throw new CrmDomainError(501, 'ESTATE_SIGNALS_NOT_CONFIGURED', 'Estate signals are not enabled on this server');
+    }
+    return runtime.getEstateSignals(ctx, String(args.object_slug ?? 'deal'), String(args.record_id ?? ''));
+  }
+
+  if (name === 'crm_manage_deal_room') {
+    if (!runtime.manageDealRoom) {
+      throw new CrmDomainError(501, 'DEAL_ROOM_NOT_CONFIGURED', 'Deal room 2.0 is not enabled on this server');
+    }
+    return runtime.manageDealRoom(ctx, args);
+  }
+
+  if (name === 'crm_run_deal_desk_autopilot') {
+    if (!runtime.runDealDeskAutopilot) {
+      throw new CrmDomainError(501, 'AUTOPILOT_NOT_CONFIGURED', 'Deal desk autopilot is not enabled on this server');
+    }
+    return runtime.runDealDeskAutopilot(ctx, args);
+  }
+
+  if (name === 'crm_ingest_provider_transcript') {
+    if (!runtime.ingestProviderTranscript) {
+      throw new CrmDomainError(501, 'TRANSCRIPTS_NOT_CONFIGURED', 'Provider transcript ingestion is not enabled on this server');
+    }
+    return runtime.ingestProviderTranscript(ctx, args);
   }
 
   if (name === 'crm_issue_quote') {

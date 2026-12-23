@@ -18,7 +18,6 @@ import {
   FileText,
   FolderOpen,
   History,
-  Layers,
   Link2,
   Lock,
   Mail,
@@ -40,6 +39,7 @@ import {
   recordDisplayTitle,
 } from '@/lib/format';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
+import { EstateSignalsCard } from './EstateSignalsCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 
@@ -479,9 +479,6 @@ export function Record360View({
     activities.find((a) => Boolean(a.ledger_receipt_id)) ??
     history.find((h) => Boolean(h.ledger_receipt_id)) ??
     null;
-
-  const commerceOrders = activities.filter((a) => a.kind === 'commerce_order');
-  const helpdeskTickets = activities.filter((a) => a.kind === 'helpdesk_ticket');
 
   const handleLoadBrief = async () => {
     setBusy(true);
@@ -1581,50 +1578,10 @@ export function Record360View({
           )}
         </section>
 
-        {/* Right Rail: Archway Estate 360 + Pre-Meeting Brief + Transcript -> CRM */}
+        {/* Right Rail: Live Estate Signals + Pre-Meeting Brief + Transcript -> CRM */}
         {!isCustom && (
           <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
-            <section className="crm-card">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <Layers size={14} /> Archway Estate 360
-                </h2>
-                <span className="crm-dim">Live sync</span>
-              </div>
-              <div style={{ display: 'grid', gap: '0.5rem', fontSize: '0.8125rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', color: 'var(--ds-muted)' }}>
-                    <span className="crm-estate-dot crm-estate-dot-commerce" aria-hidden="true" />
-                    Commerce
-                  </span>
-                  <span className="crm-mono" style={{ fontSize: '0.75rem', fontWeight: 500 }}>
-                    {record.commerce_company_id || related.company?.commerce_company_id
-                      ? `${commerceOrders.length} orders`
-                      : `${commerceOrders.length} synced`}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', color: 'var(--ds-muted)' }}>
-                    <span className="crm-estate-dot crm-estate-dot-subscriptions" aria-hidden="true" />
-                    Subscriptions
-                  </span>
-                  <span style={{ fontSize: '0.75rem', color: record.subscription_contract_id ? 'var(--ds-foreground)' : 'var(--ds-dim)' }}>
-                    {record.subscription_contract_id ? String(record.subscription_contract_id) : 'No linked contract'}
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', color: 'var(--ds-muted)' }}>
-                    <span className="crm-estate-dot crm-estate-dot-helpdesk" aria-hidden="true" />
-                    Help Desk
-                  </span>
-                  {helpdeskTickets.length > 0 ? (
-                    <span className="crm-pill crm-pill-warn">{helpdeskTickets.length} urgent</span>
-                  ) : (
-                    <span className="crm-pill crm-pill-ok">Clear</span>
-                  )}
-                </div>
-              </div>
-            </section>
+            <EstateSignalsCard objectSlug={slug} recordId={recordId} />
 
             <section className="crm-card crm-card-agent">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>

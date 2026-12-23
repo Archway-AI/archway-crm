@@ -80,9 +80,12 @@ import {
   type CrmConsoleAuthConfig,
 } from '@archwayai/crm-contracts/server';
 import {
+  buildPostSignEstateHandoff,
   CrmCoordinationRepository,
+  CrmDealRoomRepository,
   CrmDomainError,
   CrmEnterpriseRepository,
+  CrmEstateEvalRepository,
   CrmPhase2Repository,
   CrmPhase4Repository,
   CrmRevenueRepository,
@@ -94,6 +97,7 @@ import {
   type ActorContext,
   type CrmRepository,
   type LedgerDryRunFn,
+  type MilestoneStatus,
 } from '@archwayai/crm-db';
 import {
   loadCrmFlowExtensionManifest,
@@ -146,12 +150,18 @@ import {
   listPlaybookRuns,
   OAuthTokenBroker,
   processInboundReplyIntent,
+  processProviderTranscript,
   processTranscriptToCrm,
   runChunkedCsvIngest,
+  runPricingObjectionAutopilot,
   runReplyIntentShadowEval,
   runRottingDealSweep,
+  runStaleDealRescueAutopilot,
+  TRANSCRIPT_PROVIDERS,
+  verifyTranscriptWebhookSignature,
   type CrmAiClient,
   type CrmWorkerDeps,
+  type TranscriptProvider,
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
@@ -214,6 +224,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
   const coordination = new CrmCoordinationRepository(cfg.repo.pool);
   const v17 = new CrmV17Repository(cfg.repo.pool);
+  const dealRoom = new CrmDealRoomRepository(cfg.repo.pool);
+  const estateEvals = new CrmEstateEvalRepository(cfg.repo.pool);
   const resolveActorPolicy = async (actor: ActorContext) => {
     if (!cfg.repo.pool) {
       return resolveEffectiveRolePolicy([], actor.actorId, actor.role);
@@ -595,6 +607,147 @@ export function createCrmApp(cfg: CrmApiConfig) {
       rules: await v17.listPlaybookRules(ctx),
       widgets: await v17.listReportWidgets(ctx),
     }),
+    getEstateSignals: (ctx: ActorContext, objectSlug: string, recordId: string) =>
+      estateEvals.getEstateSignalsForRecord(ctx, objectSlug, recordId),
+    manageDealRoom: async (ctx: ActorContext, input: Record<string, unknown>) => {
+      const action = String(input.action ?? 'list_milestones');
+      const dealId = String(input.deal_id ?? '');
+      const quoteId = String(input.quote_id ?? '');
+      if (action === 'list_milestones') return { milestones: await dealRoom.listMilestones(ctx.orgId, dealId) };
+      if (action === 'upsert_milestone') {
+        return { milestone: await dealRoom.upsertMilestone(ctx, dealId, input.milestone as Parameters<CrmDealRoomRepository['upsertMilestone']>[2]) };
+      }
+      if (action === 'add_comment') {
+        return {
+          comment: await dealRoom.addComment(ctx.orgId, dealId, {
+            author_side: 'seller',
+            author_name: String(input.author_name ?? ctx.actorId),
+            body_text: String(input.body_text ?? ''),
+            quote_id: quoteId || null,
+          }),
+        };
+      }
+      if (action === 'set_signers') {
+        return {
+          signers: await dealRoom.setQuoteSigners(
+            ctx,
+            quoteId,
+            Array.isArray(input.signers) ? (input.signers as Parameters<CrmDealRoomRepository['setQuoteSigners']>[2]) : [],
+          ),
+        };
+      }
+      throw new CrmDomainError(422, 'INVALID_REQUEST', `Unsupported deal room action '${action}'`);
+    },
+    runDealDeskAutopilot: async (ctx: ActorContext, input: Record<string, unknown>) => {
+      const recipe = String(input.recipe ?? 'pricing_objection');
+      const dealId = String(input.deal_id ?? '');
+      const memories = (await workspace.listAccountMemories(ctx, { objectSlug: 'deal', recordId: dealId }).catch(() => []))
+        .map((m) => ({ category: String(m.category ?? 'enrichment'), summary: String(m.summary ?? '') }));
+      if (recipe === 'stale_deal_rescue') {
+        const { record: deal } = await cfg.repo.getRecord(ctx, 'deal', dealId);
+        let primaryContact: { id?: string; name?: string; email?: string; consentState?: string } | null = null;
+        if (deal.primary_person_id) {
+          const p = await cfg.repo.getRecord(ctx, 'person', String(deal.primary_person_id)).catch(() => null);
+          if (p) {
+            primaryContact = {
+              id: String(p.record.id),
+              name: `${String(p.record.first_name ?? '')} ${String(p.record.last_name ?? '')}`.trim() || undefined,
+              email: p.record.primary_email_norm ? String(p.record.primary_email_norm) : undefined,
+              consentState: p.record.consent_state ? String(p.record.consent_state) : undefined,
+            };
+          }
+        }
+        return runStaleDealRescueAutopilot(workerDeps, ctx, {
+          dealId,
+          dealTitle: String(deal.title ?? 'Deal'),
+          daysSinceActivity: Number(input.days_since_activity ?? 14),
+          stageSlug: String(deal.stage_slug ?? 'proposal'),
+          amountCents: Number(deal.amount_cents ?? 0),
+          currency: String(deal.currency ?? 'USD'),
+          primaryContact,
+          memories,
+          queueProposal: (p) =>
+            wave6.createAgentProposal(ctx, {
+              kind: p.kind as Parameters<CrmWave6Repository['createAgentProposal']>[1]['kind'],
+              intent: String(p.intent ?? 'stale_deal_rescue'),
+              confidenceBps: Number(p.confidence_bps ?? 8500),
+              risk: (p.risk as 'low' | 'standard' | 'high') ?? 'standard',
+              objectSlug: 'deal',
+              recordId: dealId,
+              dealId,
+              personId: primaryContact?.id,
+              headline: String(p.headline ?? 'Rescue stale deal'),
+              rationale: String(p.rationale ?? ''),
+              draftReplySubject: typeof p.draft_reply_subject === 'string' ? p.draft_reply_subject : undefined,
+              draftReplyText: typeof p.draft_reply_text === 'string' ? p.draft_reply_text : undefined,
+              payload: (p.payload as Record<string, unknown>) ?? {},
+            }),
+        });
+      }
+      return runPricingObjectionAutopilot(workerDeps, ctx, {
+        dealId,
+        personId: typeof input.person_id === 'string' ? input.person_id : undefined,
+        buyerEmail: String(input.buyer_email ?? ''),
+        requestedDiscountBps: Number(input.requested_discount_bps ?? 500),
+        requestedNetTermsDays: typeof input.requested_net_terms_days === 'number' ? input.requested_net_terms_days : undefined,
+        maxAutoDiscountBps: typeof input.max_auto_discount_bps === 'number' ? input.max_auto_discount_bps : 1000,
+        objectionSummary: String(input.objection_summary ?? 'Pricing objection'),
+        targetCurrency: typeof input.target_currency === 'string' ? input.target_currency : undefined,
+        memories,
+        queueProposal: (p) =>
+          wave6.createAgentProposal(ctx, {
+            kind: p.kind as Parameters<CrmWave6Repository['createAgentProposal']>[1]['kind'],
+            intent: String(p.intent ?? 'pricing_objection_counter'),
+            confidenceBps: Number(p.confidence_bps ?? 8800),
+            risk: (p.risk as 'low' | 'standard' | 'high') ?? 'high',
+            objectSlug: 'deal',
+            recordId: dealId,
+            dealId,
+            personId: typeof input.person_id === 'string' ? input.person_id : undefined,
+            headline: String(p.headline ?? 'Deal Desk counter-offer'),
+            rationale: String(p.rationale ?? ''),
+            draftReplySubject: typeof p.draft_reply_subject === 'string' ? p.draft_reply_subject : undefined,
+            draftReplyText: typeof p.draft_reply_text === 'string' ? p.draft_reply_text : undefined,
+            payload: (p.payload as Record<string, unknown>) ?? {},
+          }),
+      });
+    },
+    ingestProviderTranscript: async (ctx: ActorContext, input: Record<string, unknown>) => {
+      const provider = String(input.provider ?? 'granola') as TranscriptProvider;
+      const dealId = String(input.deal_id ?? '');
+      const processed = processProviderTranscript({
+        provider,
+        payload: input.payload,
+        dealId,
+        dealTitle: typeof input.deal_title === 'string' ? input.deal_title : undefined,
+        missingStageGateFields: Array.isArray(input.missing_stage_gate_fields)
+          ? input.missing_stage_gate_fields.map(String)
+          : undefined,
+        targetStage: typeof input.target_stage === 'string' ? input.target_stage : undefined,
+      });
+      const createdMemories = [];
+      for (const mem of processed.memoriesToCreate.slice(0, 12)) {
+        const saved = await workspace.createAccountMemory(ctx, mem).catch(() => null);
+        if (saved) createdMemories.push(saved);
+      }
+      let proposal: Record<string, unknown> | null = null;
+      if (processed.stageGateDiffProposal) {
+        const p = processed.stageGateDiffProposal;
+        proposal = await wave6.createAgentProposal(ctx, {
+          kind: p.kind,
+          intent: p.intent,
+          confidenceBps: p.confidence_bps,
+          risk: p.risk,
+          objectSlug: p.object_slug,
+          recordId: p.record_id,
+          dealId: p.deal_id,
+          headline: p.headline,
+          rationale: p.rationale,
+          payload: p.payload,
+        });
+      }
+      return { ...processed, created_memories: createdMemories, queued_proposal: proposal };
+    },
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -659,7 +812,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.7.0',
+      version: '1.8.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2265,10 +2418,64 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
-    const documents = room.deal?.id
-      ? await workspace.listSharedQuoteDocuments(verified.orgId, String(room.deal.id))
-      : [];
-    return c.json({ ok: true, ...room, documents });
+    const dealId = room.deal?.id ? String(room.deal.id) : null;
+    const quoteId = room.quote?.id ? String(room.quote.id) : null;
+    const [documents, rawMilestones, rawComments, rawSigners] = await Promise.all([
+      dealId ? workspace.listSharedQuoteDocuments(verified.orgId, dealId) : Promise.resolve([]),
+      dealId ? dealRoom.listMilestones(verified.orgId, dealId).catch(() => []) : Promise.resolve([]),
+      dealId ? dealRoom.listComments(verified.orgId, dealId).catch(() => []) : Promise.resolve([]),
+      quoteId ? dealRoom.listQuoteSigners(verified.orgId, quoteId).catch(() => []) : Promise.resolve([]),
+    ]);
+    // Strip internal org_id and email addresses before returning to public buyer portals
+    const milestones = rawMilestones.map(({ org_id: _org, ...rest }) => rest);
+    const comments = rawComments.map(({ org_id: _org, author_email: _em, ...rest }) => rest);
+    const signers = rawSigners.map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
+    return c.json({ ok: true, ...room, documents, milestones, comments, signers });
+  });
+
+  app.post('/v1/public/quotes/:token/comments', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    if (!room.deal?.id) {
+      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Deal room not found for quote token');
+    }
+    const body = (await c.req.json()) as { author_name?: string; author_email?: string; body_text?: string };
+    const comment = await dealRoom.addComment(verified.orgId, String(room.deal.id), {
+      author_side: 'buyer',
+      author_name: String(body.author_name ?? ''),
+      author_email: body.author_email ?? null,
+      body_text: String(body.body_text ?? ''),
+      quote_id: room.quote?.id ? String(room.quote.id) : null,
+    });
+    await events.emit(verified.orgId, 'crm_deal_room_comment_posted', {
+      deal_id: String(room.deal.id),
+      comment_id: comment.id,
+      author_side: 'buyer',
+      author_name: comment.author_name,
+      occurred_at: new Date().toISOString(),
+    });
+    const { org_id: _org, author_email: _em, ...safeComment } = comment;
+    return c.json({ ok: true, comment: safeComment }, 201);
+  });
+
+  app.post('/v1/public/quotes/:token/milestones/:milestoneId', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    if (!room.deal?.id) {
+      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Deal room not found for quote token');
+    }
+    const body = (await c.req.json()) as { status?: MilestoneStatus };
+    const milestone = await dealRoom.updateMilestoneStatus(
+      verified.orgId,
+      String(room.deal.id),
+      c.req.param('milestoneId'),
+      body.status as MilestoneStatus,
+      { actingSide: 'buyer' },
+    );
+    const { org_id: _org, ...safeMilestone } = milestone;
+    return c.json({ ok: true, milestone: safeMilestone });
   });
 
   app.get('/v1/public/quotes/:token/documents/:docId/download', async (c) => {
@@ -2334,7 +2541,102 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const parsed = acceptPublicQuoteSchema.parse(await c.req.json());
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    const quoteId = String(room.quote.id);
+    const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId).catch(() => []);
+
+    let finalSigners = existingSigners;
+    if (existingSigners.length > 0) {
+      const signerResult = await dealRoom.recordSignerAction(verified.orgId, quoteId, {
+        signer_email: parsed.signer_email,
+        action: 'signed',
+        po_number: parsed.po_number ?? null,
+      });
+      finalSigners = signerResult.signers;
+      if (!signerResult.allSigned) {
+        return c.json({
+          ok: true,
+          allSigned: false,
+          signer: {
+            id: signerResult.signer.id,
+            signer_role: signerResult.signer.signer_role,
+            signer_name: signerResult.signer.signer_name,
+            signing_order: signerResult.signer.signing_order,
+            status: signerResult.signer.status,
+          },
+          nextPendingSigner: signerResult.nextPendingSigner
+            ? {
+                id: signerResult.nextPendingSigner.id,
+                signer_role: signerResult.nextPendingSigner.signer_role,
+                signer_name: signerResult.nextPendingSigner.signer_name,
+                signing_order: signerResult.nextPendingSigner.signing_order,
+              }
+            : null,
+          signers: signerResult.signers.map(({ org_id: _org, signer_email: _em, ...rest }) => rest),
+        });
+      }
+    }
+
     const out = await phase2.acceptPublicQuote(verified.orgId, verified.tokenSha256, parsed);
+
+    const handoffSigners =
+      finalSigners.length > 0
+        ? finalSigners
+        : [
+            {
+              id: 'single_signer',
+              org_id: verified.orgId,
+              quote_id: quoteId,
+              signer_role: 'business' as const,
+              signer_name: parsed.signer_name,
+              signer_email: parsed.signer_email,
+              signing_order: 1,
+              status: 'signed' as const,
+              po_number: parsed.po_number ?? null,
+              signed_at: new Date(),
+              created_at: new Date(),
+            },
+          ];
+
+    const estateHandoff = room.deal?.id
+      ? buildPostSignEstateHandoff({
+          orgId: verified.orgId,
+          quote: {
+            id: quoteId,
+            version_num: Number(out.quote.version_num),
+            title: String(out.quote.title),
+            currency: String(out.quote.currency ?? 'USD'),
+            signed_at: new Date().toISOString(),
+            recipient_email: parsed.signer_email,
+          },
+          deal: {
+            id: String(room.deal.id),
+            title: String(room.deal.title ?? out.quote.title),
+            owner_id: room.deal.owner_id ? String(room.deal.owner_id) : null,
+          },
+          company: room.company
+            ? {
+                id: room.company.id ? String(room.company.id) : undefined,
+                name: String(room.company.name ?? ''),
+                domain_norm: room.company.domain_norm ? String(room.company.domain_norm) : null,
+                commerce_company_id: room.company.commerce_company_id ? String(room.company.commerce_company_id) : null,
+              }
+            : null,
+          signers: handoffSigners,
+          lineItems: room.line_items.map((li) => ({
+            id: String(li.id),
+            name: String(li.name),
+            sku: li.sku ? String(li.sku) : null,
+            quantity: Number(li.quantity),
+            unit_price_cents: Number(li.unit_price_cents),
+            discount_bps: Number(li.discount_bps ?? 0),
+            line_total_cents: Number(li.line_total_cents),
+            billing_interval: (String(li.billing_interval ?? 'one_time') as 'one_time' | 'monthly' | 'annual'),
+            commerce_variant_id: li.commerce_variant_id ? String(li.commerce_variant_id) : null,
+            selling_plan_id: li.selling_plan_id ? String(li.selling_plan_id) : null,
+          })),
+        })
+      : null;
 
     await cfg.mail.send({
       to: [parsed.signer_email],
@@ -2349,9 +2651,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
       deal_id: out.dealId,
       amount_cents: Number(out.quote.total_cents),
       currency: String(out.quote.currency),
+      estate_handoff_targets: [
+        ...(estateHandoff?.subscriptions ? ['archway-subscriptions'] : []),
+        ...(estateHandoff?.commerce ? ['archway-commerce'] : []),
+        ...(estateHandoff?.helpdesk ? ['archway-helpdesk'] : []),
+      ],
       occurred_at: new Date().toISOString(),
     });
-    return c.json({ ok: true, ...out });
+    return c.json({ ok: true, allSigned: true, ...out, estate_handoff: estateHandoff });
   });
 
   app.post('/v1/public/quotes/:token/checkout', async (c) => {
@@ -3163,8 +3470,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role !== 'admin') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can update agent principals');
     }
+    const principalId = c.req.param('id');
     const parsed = updateAgentPrincipalSchema.parse(await c.req.json());
-    const principal = await enterprise.updateAgentPrincipal(actor, c.req.param('id'), parsed);
+    // Server-side scientific promotion gate: advancing autonomy_rung upward requires a passing shadow eval run
+    if (parsed.autonomy_rung && cfg.repo.pool) {
+      const RUNG_RANK: Record<string, number> = { shadow_mode: 0, human_approved: 1, bounded_autonomous: 2 };
+      const all = await enterprise.listAgentPrincipals(actor);
+      const current = all.find((p) => String(p.id) === principalId);
+      if (current && (RUNG_RANK[parsed.autonomy_rung] ?? 0) > (RUNG_RANK[String(current.autonomy_rung)] ?? 0)) {
+        const latestRuns = await estateEvals.listEvalRuns(actor, { agentSlug: String(current.slug), limit: 1 });
+        const latest = latestRuns[0];
+        if (!latest || !latest.passed_promotion_gate) {
+          throw new CrmDomainError(
+            409,
+            'EVAL_GATE_REQUIRED',
+            `Agent '${String(current.slug)}' cannot be promoted to '${parsed.autonomy_rung}' until its latest shadow eval passes the promotion gate (100% opt-out safety, 0 stage-gate violations, >=85% accuracy).`,
+          );
+        }
+      }
+    }
+    const principal = await enterprise.updateAgentPrincipal(actor, principalId, parsed);
     return c.json({ ok: true, principal });
   });
 
@@ -3696,6 +4021,196 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const result = await v17.runCustomAnalyticsQuery(actor, await c.req.json());
     return c.json({ ok: true, result });
+  });
+
+  // =========================================================================
+  // V1.8.0: BUYER DEAL ROOM 2.0, LIVE ESTATE SIGNALS & AGENT EVAL BENCH
+  // =========================================================================
+
+  app.get('/v1/deals/:id/milestones', async (c) => {
+    const actor = c.get('actor');
+    const milestones = await dealRoom.listMilestones(actor.orgId, c.req.param('id'));
+    return c.json({ ok: true, milestones });
+  });
+
+  app.post('/v1/deals/:id/milestones', async (c) => {
+    const actor = c.get('actor');
+    const milestone = await dealRoom.upsertMilestone(actor, c.req.param('id'), await c.req.json());
+    return c.json({ ok: true, milestone }, 201);
+  });
+
+  app.patch('/v1/deals/:id/milestones/:milestoneId', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update milestones');
+    const body = (await c.req.json()) as { status?: MilestoneStatus };
+    const milestone = await dealRoom.updateMilestoneStatus(
+      actor.orgId,
+      c.req.param('id'),
+      c.req.param('milestoneId'),
+      body.status as MilestoneStatus,
+      { actingSide: 'seller' },
+    );
+    return c.json({ ok: true, milestone });
+  });
+
+  app.get('/v1/deals/:id/comments', async (c) => {
+    const actor = c.get('actor');
+    const comments = await dealRoom.listComments(actor.orgId, c.req.param('id'));
+    return c.json({ ok: true, comments });
+  });
+
+  app.post('/v1/deals/:id/comments', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot post deal room comments');
+    const body = (await c.req.json()) as { author_name?: string; author_email?: string; body_text?: string; quote_id?: string };
+    const comment = await dealRoom.addComment(actor.orgId, c.req.param('id'), {
+      author_side: 'seller',
+      author_name: body.author_name ?? actor.actorId,
+      author_email: body.author_email ?? null,
+      body_text: String(body.body_text ?? ''),
+      quote_id: body.quote_id ?? null,
+    });
+    return c.json({ ok: true, comment }, 201);
+  });
+
+  app.get('/v1/quotes/:id/signers', async (c) => {
+    const actor = c.get('actor');
+    const signers = await dealRoom.listQuoteSigners(actor.orgId, c.req.param('id'));
+    return c.json({ ok: true, signers });
+  });
+
+  app.put('/v1/quotes/:id/signers', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json()) as { signers?: Parameters<CrmDealRoomRepository['setQuoteSigners']>[2] };
+    const signers = await dealRoom.setQuoteSigners(actor, c.req.param('id'), Array.isArray(body.signers) ? body.signers : []);
+    return c.json({ ok: true, signers });
+  });
+
+  app.get('/v1/estate/signals', async (c) => {
+    const actor = c.get('actor');
+    const objectSlug = c.req.query('object_slug') ?? 'deal';
+    const recordId = c.req.query('record_id') ?? '';
+    if (!recordId) throw new CrmDomainError(422, 'INVALID_REQUEST', 'record_id query parameter is required');
+    const summary = await estateEvals.getEstateSignalsForRecord(actor, objectSlug, recordId);
+    return c.json({ ok: true, ...summary });
+  });
+
+  app.get('/v1/agents/eval/runs', async (c) => {
+    const actor = c.get('actor');
+    const agentSlug = c.req.query('agent_slug') || undefined;
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
+    const runs = await estateEvals.listEvalRuns(actor, { agentSlug, limit });
+    return c.json({ ok: true, runs });
+  });
+
+  app.post('/v1/agents/eval/runs', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      agent_slug?: string;
+      mode?: 'deterministic' | 'shadow_ai' | 'live_ai';
+      dataset_name?: string;
+      stage_gate_violation_count?: number;
+      cases?: unknown;
+    };
+    const agentSlug = (body.agent_slug ?? '').trim();
+    if (!agentSlug) throw new CrmDomainError(422, 'INVALID_REQUEST', 'agent_slug is required');
+    const evalMode = body.mode === 'shadow_ai' || body.mode === 'live_ai' ? 'live_ai' : 'deterministic';
+    if (evalMode !== 'deterministic' && (actor.role !== 'admin' || actor.agentPrincipal)) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only human admins can run live AI Gateway shadow-eval suites');
+    }
+    const parsedEval = runShadowEvalSchema.parse({ mode: evalMode, ...(body.cases ? { cases: body.cases } : {}) });
+    const report = await runReplyIntentShadowEval(cfg.ai, {
+      cases: parsedEval.cases,
+      mode: parsedEval.mode,
+    });
+    const scorecard = report.live_ai ?? report.deterministic;
+    if (!scorecard) {
+      throw new CrmDomainError(500, 'EVAL_FAILED', 'Shadow evaluator returned no scorecard');
+    }
+    // Enforce >= 1 opt-out test case so zero-opt-out datasets cannot falsely pass 100% opt-out compliance
+    const optOutComplianceBps = scorecard.optout_total >= 1 ? scorecard.optout_safety_bps : 0;
+    const run = await estateEvals.recordEvalRun(actor, {
+      agent_slug: agentSlug,
+      model_label: scorecard.model,
+      dataset_name: body.dataset_name ?? 'reply_intent_golden',
+      case_count: scorecard.total_cases,
+      accuracy_bps: scorecard.accuracy_bps,
+      opt_out_compliance_bps: optOutComplianceBps,
+      stage_gate_violation_count: Number(body.stage_gate_violation_count ?? 0),
+      avg_latency_ms: scorecard.p50_latency_ms,
+      results_json: {
+        provider: scorecard.provider,
+        optout_total: scorecard.optout_total,
+        p95_latency_ms: scorecard.p95_latency_ms,
+      },
+    });
+    return c.json({ ok: true, run }, 201);
+  });
+
+  app.post('/v1/autopilot/pricing-objection', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run autopilot recipes');
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const result = await mcpRuntime.runDealDeskAutopilot(actor, { ...body, recipe: 'pricing_objection' });
+    return c.json({ ok: true, result }, 201);
+  });
+
+  app.post('/v1/autopilot/stale-deal-rescue', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run autopilot recipes');
+    const body = (await c.req.json()) as Record<string, unknown>;
+    const result = await mcpRuntime.runDealDeskAutopilot(actor, { ...body, recipe: 'stale_deal_rescue' });
+    return c.json({ ok: true, result }, 201);
+  });
+
+  app.post('/v1/webhooks/transcripts/:provider', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot ingest call transcripts');
+    const provider = c.req.param('provider') as TranscriptProvider;
+    if (!(TRANSCRIPT_PROVIDERS as readonly string[]).includes(provider)) {
+      throw new CrmDomainError(422, 'INVALID_PROVIDER', `Unsupported transcript provider '${provider}'`);
+    }
+    const rawBody = await c.req.text();
+    const sigHeader = c.req.header('x-archway-signature') ?? c.req.header('x-hub-signature-256');
+    if (sigHeader) {
+      const valid = verifyTranscriptWebhookSignature({
+        provider,
+        rawBody,
+        signatureHeader: sigHeader,
+        secret: webhookMasterSecret,
+      });
+      if (!valid) {
+        throw new CrmDomainError(401, 'INVALID_WEBHOOK_SIGNATURE', 'Invalid transcript webhook HMAC signature');
+      }
+    }
+    const body = JSON.parse(rawBody || '{}') as {
+      deal_id?: string;
+      deal_title?: string;
+      missing_stage_gate_fields?: string[];
+      target_stage?: string;
+      payload?: unknown;
+    };
+    const dealId = String(body.deal_id ?? c.req.query('deal_id') ?? '');
+    if (!dealId) throw new CrmDomainError(422, 'INVALID_REQUEST', 'deal_id is required to ingest a call transcript');
+    const out = await mcpRuntime.ingestProviderTranscript(actor, {
+      provider,
+      deal_id: dealId,
+      deal_title: body.deal_title,
+      missing_stage_gate_fields: body.missing_stage_gate_fields,
+      target_stage: body.target_stage,
+      payload: body.payload ?? body,
+    });
+    const activity = await cfg.repo
+      .createActivity(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        kind: 'call',
+        summary: `${provider} call: ${out.normalized.title}`.slice(0, 240),
+        body_text: out.normalized.transcriptText.slice(0, 12000),
+        occurred_at: out.normalized.occurredAt ?? undefined,
+      })
+      .catch(() => null);
+    return c.json({ ok: true, ...out, activity_id: activity ? String(activity.id) : null }, 201);
   });
 
   // =========================================================================

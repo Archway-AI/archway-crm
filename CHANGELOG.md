@@ -2,6 +2,16 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.8.0] - 2026-12-23
+
+### Autonomous Deal Desk Autopilot, 5-Provider Call Transcript MEDDPICC Connectors, Buyer Deal Room 2.0, Live Estate Revenue Graph Signals, and Agent Replay & Promotion Console
+
+- **Postgres 18 migration `0012_deal_room_map_and_evals.sql` (59 `FORCE RLS` tables).** Added `crm_deal_room_milestones`, `crm_deal_room_comments`, `crm_quote_signers`, and `crm_agent_eval_runs` under `FORCE ROW LEVEL SECURITY` with least-privilege `crm_app` grants and `'buyer'` actor kind support on `crm_activities`.
+- **Buyer Deal Room 2.0 (`apps/portals`, `CrmDealRoomRepository`).** Upgraded `portals.crm.archwayai.com/q/:token` with interactive Mutual Action Plans (enforcing buyer vs seller milestone ownership), live Buyer Q&A threading synced atomically into `/inbox`, sequential Legal/Finance/Executive multi-signer e-sign (`POST /v1/public/quotes/:token/accept`), email/org scrubbing on public responses, and structured post-sign Estate handoff envelopes for Archway Subscriptions, Commerce, and Helpdesk.
+- **Autonomous Deal Desk Autopilot & 5-Provider Call Transcript MEDDPICC Connectors (`packages/workers`).** Added `POST /v1/autopilot/pricing-objection` (policy discount ceilings + memory citations + `/today` approval cards), `POST /v1/autopilot/stale-deal-rescue` (zero-lag opt-out compliance block), and `POST /v1/webhooks/transcripts/:provider` supporting HMAC-verified Granola, Fireflies, Zoom, Google Meet, and Recall.ai transcripts with verbatim-cited MEDDPICC memory extraction and Stage-Gate auto-fill proposals.
+- **Live Estate Revenue Graph Signals & Agent Eval Promotion Bench (`apps/app`, `CrmEstateEvalRepository`).** Added `GET /v1/estate/signals` and [EstateSignalsCard.tsx](apps/app/src/components/EstateSignalsCard.tsx) on Record 360 surfacing Commerce GMV, Subscription MRR/risk, Campaign touches, and automatic upsell blocking on open Helpdesk P1 tickets. Added `GET/POST /v1/agents/eval/runs`, [AgentEvalBenchPanel.tsx](apps/app/src/components/AgentEvalBenchPanel.tsx) in `/governance`, and strict server-side promotion gate enforcement on `PATCH /v1/agents/principals/:id` (`100%` opt-out safety with `>=1` opt-out case, `0` stage-gate violations, `>=85%` accuracy).
+- **52-Tool MCP, Full SDK Parity, and Wave 10 Live Postgres 18 E2E Suite.** Added `crm_get_estate_signals`, `crm_manage_deal_room`, `crm_run_deal_desk_autopilot`, and `crm_ingest_provider_transcript` (52 MCP tools), matching `@archwayai/crm-sdk` methods, and `apps/api/test/wave10-v18-live-pg.test.mjs`.
+
 ## [1.7.0] - 2026-12-23
 
 ### Visual AND/OR Filter Builder, Record Grouping, Calendar View, Custom Human RBAC, Declarative Playbook Rules, Custom Report Widgets, and IMAP/SMTP/CalDAV Adapter

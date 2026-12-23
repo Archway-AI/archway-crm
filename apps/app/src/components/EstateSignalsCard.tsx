@@ -165,9 +165,9 @@ function EstateSignalsBody({ data, expanded, onToggle }: { data: EstateSignals; 
         ))}
       </div>
 
-      {data.excluded_currencies.length > 0 && (
+      {(data.excluded_currencies?.length ?? 0) > 0 && (
         <p className="crm-dim" style={{ margin: 0 }}>
-          Totals are in {data.currency} and exclude {data.excluded_currencies.join(', ')} amounts.
+          Totals are in {data.currency} and exclude {(data.excluded_currencies ?? []).join(', ')} amounts.
         </p>
       )}
 

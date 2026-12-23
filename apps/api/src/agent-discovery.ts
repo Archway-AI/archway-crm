@@ -4,7 +4,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
     name: 'Archway CRM',
-    version: '1.7.0',
+    version: '1.8.0',
     license: 'Apache-2.0',
     description:
       'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',
@@ -54,7 +54,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     capabilities: {
       mcp_protocol_version: '2025-06-18',
       mcp_transport: 'streamable-http',
-      mcp_tools: 48,
+      mcp_tools: 52,
       mcp_resources: 6,
       mcp_prompts: 4,
       streaming_sse: true,
@@ -96,7 +96,7 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (55 tables), 48-tool MCP, custom human RBAC, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 rep connectors, signed buyer portals, CPQ, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (59 tables), 52-tool MCP, Deal Desk Autopilot, 5-provider MEDDPICC call transcripts, Buyer Deal Room 2.0, live Estate signals, Agent Eval Promotion Bench, custom human RBAC, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 rep connectors, CPQ, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,

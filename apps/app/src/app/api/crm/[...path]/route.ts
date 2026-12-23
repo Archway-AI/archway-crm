@@ -1338,6 +1338,93 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'estate/signals' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      currency: 'USD',
+      excluded_currencies: [],
+      commerce_orders_count: 3,
+      commerce_gmv_cents: 14_200_000,
+      subscription_mrr_cents: 1_850_000,
+      subscription_risk_band: 'watch',
+      open_critical_tickets: 1,
+      campaign_touches_count: 4,
+      upsell_blocked: true,
+      upsell_blocked_reason: 'Open critical Helpdesk ticket requires resolution before issuing upsell or renewal expansion quotes.',
+      signals: [
+        {
+          source: 'helpdesk',
+          severity: 'critical',
+          headline: 'P1 Cold-chain pallet delivery exception',
+          detail: 'Ticket #HD-4921 escalated for Northstar Roasters.',
+          occurred_at: new Date(Date.now() - 2 * 3600_000).toISOString(),
+        },
+        {
+          source: 'commerce',
+          severity: 'info',
+          headline: 'Wholesale Order #ORD-8821 ($48,000)',
+          detail: 'Paid via Net-30 ACH settlement.',
+          occurred_at: new Date(Date.now() - 36 * 3600_000).toISOString(),
+        },
+        {
+          source: 'subscriptions',
+          severity: 'warning',
+          headline: 'Annual replenishment contract renewal in 42 days',
+          detail: '$18,500/mo recurring wholesale tier.',
+          occurred_at: new Date(Date.now() - 72 * 3600_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (joined === 'agents/eval/runs' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      runs: [
+        {
+          id: 'eval-preview-1',
+          agent_slug: 'hermes-sdr',
+          model_label: 'deterministic',
+          dataset_name: 'reply_intent_golden',
+          case_count: 10,
+          accuracy_bps: 9400,
+          opt_out_compliance_bps: 10000,
+          stage_gate_violation_count: 0,
+          avg_latency_ms: 14,
+          passed_promotion_gate: true,
+          results_json: { gate_reasons: [] },
+          created_at: new Date(Date.now() - 1800_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (joined === 'agents/eval/runs' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        run: {
+          id: `eval-preview-${Date.now()}`,
+          agent_slug: String(parsedBody.agent_slug ?? 'hermes-sdr'),
+          model_label: parsedBody.mode === 'shadow_ai' ? 'gemini-3.5-flash-lite' : 'deterministic',
+          dataset_name: 'reply_intent_golden',
+          case_count: 10,
+          accuracy_bps: 9500,
+          opt_out_compliance_bps: 10000,
+          stage_gate_violation_count: 0,
+          avg_latency_ms: 18,
+          passed_promotion_gate: true,
+          results_json: { gate_reasons: [] },
+          created_at: new Date().toISOString(),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
   return NextResponse.json({ ok: true, previewMode: true, echo: parsedBody });
 }
 

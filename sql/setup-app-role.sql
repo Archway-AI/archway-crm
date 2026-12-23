@@ -63,6 +63,10 @@ DECLARE
     'crm_role_policies',
     'crm_playbook_rules',
     'crm_report_widgets',
+    'crm_deal_room_milestones',
+    'crm_deal_room_comments',
+    'crm_quote_signers',
+    'crm_agent_eval_runs',
     'crm_audit_events',
     'crm_config_revisions'
   ];

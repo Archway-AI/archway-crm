@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.7.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (55 tables), 48-tool MCP server, custom human RBAC policies, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 connectors, signed buyer portals, CPQ, and Action Ledger governance.',
+      version: '1.8.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (59 tables), 52-tool MCP server, Deal Desk Autopilot, 5-provider MEDDPICC transcript connectors, Buyer Deal Room 2.0 (MAP, Q&A, multi-signer e-sign, Estate handoff), live Estate revenue graph signals, Agent Eval Promotion Bench, custom human RBAC, declarative playbook rules, bounded custom analytics, IMAP/SMTP/CalDAV, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -710,11 +710,45 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Analytics aggregate result'),
         },
       },
+      '/v1/deals/{id}/milestones': {
+        get: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'List Mutual Action Plan milestones for a deal room', responses: okResponse('Milestones') },
+        post: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'Create or update a Mutual Action Plan milestone', requestBody: jsonBody('Milestone', { type: 'object', required: ['title'] }), responses: okResponse('Saved milestone') },
+      },
+      '/v1/deals/{id}/comments': {
+        get: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'List Buyer Deal Room 2.0 Q&A comments', responses: okResponse('Deal room comments') },
+        post: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'Post a seller reply to Buyer Deal Room 2.0 Q&A thread', requestBody: jsonBody('Comment', { type: 'object', required: ['body_text'] }), responses: okResponse('Posted comment') },
+      },
+      '/v1/quotes/{id}/signers': {
+        get: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'List sequential multi-signer approval chain on a quote', responses: okResponse('Quote signers') },
+        put: { tags: ['Buyer Portals'], security: bearerSecurity, summary: 'Configure sequential Legal / Finance / Executive e-sign chain on a quote', requestBody: jsonBody('Signers', { type: 'object', required: ['signers'] }), responses: okResponse('Updated quote signers') },
+      },
+      '/v1/public/quotes/{token}/comments': {
+        post: { tags: ['Buyer Portals'], summary: 'Post a live buyer Q&A comment from Buyer Deal Room 2.0 directly into Team Inbox (/inbox)', requestBody: jsonBody('Buyer comment', { type: 'object', required: ['author_name', 'body_text'] }), responses: okResponse('Posted buyer comment') },
+      },
+      '/v1/public/quotes/{token}/milestones/{milestoneId}': {
+        post: { tags: ['Buyer Portals'], summary: 'Toggle a buyer-owned or joint Mutual Action Plan milestone from Buyer Deal Room 2.0 (seller-owned milestones rejected 403)', requestBody: jsonBody('Status update', { type: 'object', required: ['status'] }), responses: okResponse('Updated milestone') },
+      },
+      '/v1/estate/signals': {
+        get: { tags: ['Estate & Analytics'], security: bearerSecurity, summary: 'Aggregate live Archway Estate revenue graph signals (Commerce GMV, Subscription MRR, Helpdesk P1 upsell guard, Campaign touches)', responses: okResponse('Estate revenue signals') },
+      },
+      '/v1/agents/eval/runs': {
+        get: { tags: ['Governance & RBAC'], security: bearerSecurity, summary: 'List recorded agent shadow-eval and promotion gate runs', responses: okResponse('Eval runs') },
+        post: { tags: ['Governance & RBAC'], security: bearerSecurity, summary: 'Execute and persist an agent shadow-eval run enforcing 100% opt-out safety and >=1 opt-out test case', requestBody: jsonBody('Eval run', { type: 'object', required: ['agent_slug'] }), responses: okResponse('Recorded eval run') },
+      },
+      '/v1/autopilot/pricing-objection': {
+        post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Run closed-loop Deal Desk Pricing Objection Autopilot respecting policy ceilings and /today approval gates', requestBody: jsonBody('Pricing objection', { type: 'object', required: ['deal_id', 'buyer_email', 'requested_discount_bps'] }), responses: okResponse('Autopilot result') },
+      },
+      '/v1/autopilot/stale-deal-rescue': {
+        post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Run Stale Deal Rescue Autopilot with zero-lag opt-out compliance enforcement', requestBody: jsonBody('Stale deal', { type: 'object', required: ['deal_id'] }), responses: okResponse('Autopilot result') },
+      },
+      '/v1/webhooks/transcripts/{provider}': {
+        post: { tags: ['Autopilot & AI'], security: bearerSecurity, summary: 'Ingest Granola, Fireflies, Zoom, Google Meet, or Recall.ai call transcript, extract verbatim MEDDPICC memories, and queue Stage-Gate auto-fill diffs', requestBody: jsonBody('Transcript payload', { type: 'object', required: ['deal_id'] }), responses: okResponse('Processed transcript') },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (48 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (52 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

@@ -11,3 +11,5 @@ export * from './workspace.js';
 export * from './coordination.js';
 export * from './oauth-vault.js';
 export * from './v17-engine.js';
+export * from './v18-deal-room.js';
+export * from './v18-estate-evals.js';
