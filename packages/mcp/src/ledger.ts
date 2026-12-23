@@ -89,10 +89,13 @@ export class HttpActionLedgerClient implements ActionLedgerPort {
       };
     }
     if (res.status === 202) {
+      const actionObj = body.action as Record<string, unknown> | undefined;
       return {
         status: 'pending_approval' as const,
-        actionId: String(body.actionId ?? (body.action as Record<string, unknown> | undefined)?.id ?? ''),
-        approvalUrl: String(body.approvalUrl ?? `${this.baseUrl}/requests`),
+        actionId: String(body.actionId ?? actionObj?.id ?? ''),
+        approvalUrl: String(
+          body.approvalUrl ?? actionObj?.approvalUrl ?? body.approval_url ?? `${this.baseUrl}/requests`,
+        ),
       };
     }
     return {
@@ -102,11 +105,11 @@ export class HttpActionLedgerClient implements ActionLedgerPort {
     };
   }
 
-  async verifyWarrant(warrantToken: string, expectedAction: string): Promise<WarrantVerificationResult> {
+  async verifyWarrant(warrantToken: string, _expectedAction: string): Promise<WarrantVerificationResult> {
     const res = await this.fetchImpl(`${this.baseUrl}/v1/warrants/verify`, {
       method: 'POST',
       headers: this.headers(),
-      body: JSON.stringify({ warrant: warrantToken, action: expectedAction }),
+      body: JSON.stringify({ warrant: warrantToken }),
     });
     if (!res.ok) {
       const text = await res.text();
