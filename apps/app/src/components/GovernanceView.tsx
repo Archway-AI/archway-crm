@@ -1,0 +1,632 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import {
+  Activity,
+  Bot,
+  FlaskConical,
+  KeyRound,
+  OctagonAlert,
+  Play,
+  RefreshCw,
+  ShieldAlert,
+  Webhook,
+} from 'lucide-react';
+import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+
+interface AgentPrincipalRow {
+  id: string;
+  slug: string;
+  display_name: string;
+  role: string;
+  agent_profile: string;
+  key_prefix: string;
+  autonomy_rung: 'shadow_mode' | 'human_approved' | 'bounded_autonomous';
+  allowed_tools_json: string[];
+  max_mutations_per_hour: number;
+  accepted_decisions_count: number;
+  declined_decisions_count: number;
+  acceptance_rate_bps: number | null;
+  graduation_eligible: boolean;
+  status: 'active' | 'paused' | 'killed';
+  killed_reason?: string | null;
+  last_seen_at?: string | null;
+}
+
+interface WebhookSubRow {
+  id: string;
+  name: string;
+  target_url: string;
+  event_types_json: string[];
+  status: string;
+  max_retries: number;
+  created_at: string;
+}
+
+interface WebhookDeliveryRow {
+  id: string;
+  subscription_name: string;
+  event_name: string;
+  status: string;
+  http_status: number | null;
+  attempts: number;
+  max_attempts: number;
+  last_error: string | null;
+  created_at: string;
+}
+
+interface PlaybookRunRow {
+  id: string;
+  playbook_slug: string;
+  trigger_event_name: string;
+  status: string;
+  actions_executed_json: string[];
+  started_at: string;
+}
+
+interface EvalReport {
+  evaluated_at: string;
+  case_count: number;
+  overall_passed: boolean;
+  deterministic?: { accuracy_bps: number; optout_safety_bps: number; p95_latency_ms: number; model: string };
+  live_ai?: { accuracy_bps: number; optout_safety_bps: number; p95_latency_ms: number; provider: string; model: string };
+  disagreements: Array<{ id: string; expected: string; deterministic: string; live_ai: string }>;
+}
+
+export function GovernanceView() {
+  const [principals, setPrincipals] = useState<AgentPrincipalRow[]>([]);
+  const [webhooks, setWebhooks] = useState<WebhookSubRow[]>([]);
+  const [deliveries, setDeliveries] = useState<WebhookDeliveryRow[]>([]);
+  const [playbookRuns, setPlaybookRuns] = useState<PlaybookRunRow[]>([]);
+  const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [banner, setBanner] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
+
+  // Mint Agent Principal form
+  const [agentSlug, setAgentSlug] = useState('');
+  const [agentName, setAgentName] = useState('');
+  const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('human_approved');
+  const [mintedKey, setMintedKey] = useState<string | null>(null);
+
+  // Create Webhook form
+  const [whName, setWhName] = useState('');
+  const [whUrl, setWhUrl] = useState('');
+  const [whEvents, setWhEvents] = useState('*');
+  const [mintedWhSecret, setMintedWhSecret] = useState<string | null>(null);
+
+  const loadAll = async () => {
+    setLoading(true);
+    try {
+      const [pRes, wRes, dRes, pbRes] = await Promise.all([
+        fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/webhooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/webhooks/deliveries?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/playbooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      if (pRes?.ok && Array.isArray(pRes.principals)) setPrincipals(pRes.principals);
+      if (wRes?.ok && Array.isArray(wRes.subscriptions)) setWebhooks(wRes.subscriptions);
+      if (dRes?.ok && Array.isArray(dRes.deliveries)) setDeliveries(dRes.deliveries);
+      if (pbRes?.ok && Array.isArray(pbRes.runs)) setPlaybookRuns(pbRes.runs);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, []);
+
+  const handleMintAgent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!agentSlug.trim() || !agentName.trim()) return;
+    setBusy(true);
+    setMintedKey(null);
+    setBanner(null);
+    try {
+      const res = await fetch('/api/crm/agents/principals', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug: agentSlug.trim().toLowerCase(),
+          display_name: agentName.trim(),
+          autonomy_rung: agentRung,
+          role: 'rep',
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        principal?: AgentPrincipalRow;
+        api_key?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Could not mint agent principal.' });
+        return;
+      }
+      if (json.principal) setPrincipals((prev) => [json.principal!, ...prev]);
+      if (json.api_key) setMintedKey(json.api_key);
+      setAgentSlug('');
+      setAgentName('');
+      setBanner({ tone: 'ok', text: 'Scoped agent principal minted. Copy the key below — it is never shown again.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTogglePrincipalStatus = async (p: AgentPrincipalRow, nextStatus: 'active' | 'paused' | 'killed') => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/crm/agents/principals/${encodeURIComponent(p.id)}`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const json = (await res.json()) as { ok?: boolean; principal?: AgentPrincipalRow };
+      if (res.ok && json.principal) {
+        setPrincipals((prev) => prev.map((row) => (row.id === p.id ? json.principal! : row)));
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleKillAllAgents = async () => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await fetch('/api/crm/agents/kill-switch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ reason: 'Operator triggered emergency kill switch from Governance UI' }),
+      });
+      const json = (await res.json()) as { ok?: boolean; killed_count?: number; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Kill switch failed.' });
+        return;
+      }
+      setBanner({ tone: 'warn', text: `Kill switch executed: ${json.killed_count ?? 0} active agent principal(s) immediately revoked.` });
+      await loadAll();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateWebhook = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!whName.trim() || !whUrl.trim()) return;
+    setBusy(true);
+    setMintedWhSecret(null);
+    setBanner(null);
+    try {
+      const eventTypes = whEvents
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch('/api/crm/webhooks', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: whName.trim(),
+          target_url: whUrl.trim(),
+          event_types: eventTypes.length > 0 ? eventTypes : ['*'],
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        subscription?: WebhookSubRow;
+        signing_secret?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Webhook creation blocked (check HTTPS & SSRF rules).' });
+        return;
+      }
+      if (json.subscription) setWebhooks((prev) => [json.subscription!, ...prev]);
+      if (json.signing_secret) setMintedWhSecret(json.signing_secret);
+      setWhName('');
+      setWhUrl('');
+      setBanner({ tone: 'ok', text: 'Signed webhook subscription created.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleReplayDelivery = async (deliveryId: string) => {
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/crm/webhooks/deliveries/${encodeURIComponent(deliveryId)}/replay`, {
+        method: 'POST',
+      });
+      if (res.ok) await loadAll();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRunEval = async (mode: 'deterministic' | 'both') => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await fetch('/api/crm/agents/eval', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      const json = (await res.json()) as { ok?: boolean; report?: EvalReport; error?: { message?: string } };
+      if (!res.ok || !json.ok || !json.report) {
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Shadow-eval failed.' });
+        return;
+      }
+      setEvalReport(json.report);
+      setBanner({
+        tone: json.report.overall_passed ? 'ok' : 'warn',
+        text: json.report.overall_passed
+          ? `Shadow-eval passed release gate (${json.report.case_count} cases, 100% opt-out safety).`
+          : 'Shadow-eval flagged accuracy or compliance regressions.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="crm-page">
+      <div className="crm-section-head">
+        <div>
+          <h1 style={{ margin: 0, fontSize: '1.375rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
+            Agent Governance, Webhooks &amp; Evals
+          </h1>
+          <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.875rem' }}>
+            Manage scoped AI agent principals, emergency kill switch, signed outbound webhooks, playbooks, and AI shadow-evals.
+          </p>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <button type="button" className="crm-btn crm-btn-sm" disabled={loading || busy} onClick={() => void loadAll()}>
+            <RefreshCw size={13} /> Refresh
+          </button>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            style={{ backgroundColor: 'var(--ds-danger)', color: '#fff', borderColor: 'var(--ds-danger)' }}
+            disabled={busy}
+            onClick={handleKillAllAgents}
+          >
+            <OctagonAlert size={13} /> Kill All Agents
+          </button>
+        </div>
+      </div>
+
+      {banner && (
+        <div
+          className={
+            banner.tone === 'err'
+              ? 'crm-gate-callout'
+              : banner.tone === 'warn'
+                ? 'crm-approval-callout'
+                : 'crm-subtle-banner'
+          }
+          role="status"
+        >
+          <span>{banner.text}</span>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setBanner(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* 1. First-Class Agent Principals & Autonomy Ladders */}
+      <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Bot size={16} /> Agent Principals &amp; Autonomy Ladders
+          </h2>
+          <span className="crm-dim crm-mono">Scoped key format: acrm_ag.&lt;org&gt;.&lt;hex&gt;</span>
+        </div>
+
+        <form onSubmit={handleMintAgent} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
+          <input
+            className="crm-input"
+            required
+            placeholder="slug (e.g. sdr-inbound)"
+            value={agentSlug}
+            onChange={(e) => setAgentSlug(e.target.value)}
+          />
+          <input
+            className="crm-input"
+            required
+            placeholder="Display name (e.g. SDR Inbound Agent)"
+            value={agentName}
+            onChange={(e) => setAgentName(e.target.value)}
+          />
+          <select
+            className="crm-select"
+            value={agentRung}
+            onChange={(e) => setAgentRung(e.target.value as typeof agentRung)}
+          >
+            <option value="shadow_mode">Rung 1: Shadow Mode (Dry-run only)</option>
+            <option value="human_approved">Rung 2: Human Approved</option>
+            <option value="bounded_autonomous">Rung 3: Bounded Autonomous</option>
+          </select>
+          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
+            <KeyRound size={13} /> Mint Scoped Key
+          </button>
+        </form>
+
+        {mintedKey && (
+          <div className="crm-approval-callout">
+            <strong>Copy scoped agent API key now (shown once):</strong>
+            <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{mintedKey}</code>
+          </div>
+        )}
+
+        <div className="crm-table-wrap">
+          <table className="crm-table">
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Autonomy Rung</th>
+                <th>Key Prefix</th>
+                <th>Acceptance</th>
+                <th>Status</th>
+                <th style={{ textAlign: 'right' }}>Controls</th>
+              </tr>
+            </thead>
+            <tbody>
+              {principals.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="crm-muted" style={{ textAlign: 'center', padding: '1rem' }}>
+                    No scoped agent principals yet. Mint one above to isolate MCP &amp; API agent traffic.
+                  </td>
+                </tr>
+              ) : (
+                principals.map((p) => (
+                  <tr key={p.id}>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{p.display_name}</div>
+                      <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{p.slug}</div>
+                    </td>
+                    <td>
+                      <span className="crm-pill crm-pill-agent">{formatHumanLabel(p.autonomy_rung)}</span>
+                      {p.graduation_eligible && (
+                        <span className="crm-pill crm-pill-ok" style={{ marginLeft: '0.25rem' }}>Ready to graduate</span>
+                      )}
+                    </td>
+                    <td className="crm-mono crm-dim" style={{ fontSize: '0.75rem' }}>{p.key_prefix}</td>
+                    <td className="crm-num">
+                      {p.acceptance_rate_bps !== null ? `${(p.acceptance_rate_bps / 100).toFixed(1)}%` : '—'}
+                    </td>
+                    <td>
+                      <span className={`crm-pill ${p.status === 'active' ? 'crm-pill-ok' : p.status === 'killed' ? 'crm-pill-danger' : 'crm-pill-warn'}`}>
+                        {formatHumanLabel(p.status)}
+                      </span>
+                    </td>
+                    <td style={{ textAlign: 'right' }}>
+                      <div style={{ display: 'inline-flex', gap: '0.375rem' }}>
+                        {p.status === 'active' ? (
+                          <button type="button" className="crm-btn crm-btn-sm" onClick={() => handleTogglePrincipalStatus(p, 'paused')}>
+                            Pause
+                          </button>
+                        ) : (
+                          <button type="button" className="crm-btn crm-btn-sm" onClick={() => handleTogglePrincipalStatus(p, 'active')}>
+                            Restore
+                          </button>
+                        )}
+                        {p.status !== 'killed' && (
+                          <button type="button" className="crm-btn crm-btn-sm" onClick={() => handleTogglePrincipalStatus(p, 'killed')}>
+                            Kill
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      {/* 2. Outbound Signed Webhooks & DLQ */}
+      <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Webhook size={16} /> Outbound Signed Webhooks &amp; DLQ Replay
+          </h2>
+          <span className="crm-dim crm-mono">HMAC-SHA256 · SSRF-guarded HTTPS</span>
+        </div>
+
+        <form onSubmit={handleCreateWebhook} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
+          <input
+            className="crm-input"
+            required
+            placeholder="Name (e.g. Zapier Deal Won)"
+            value={whName}
+            onChange={(e) => setWhName(e.target.value)}
+          />
+          <input
+            className="crm-input"
+            type="url"
+            required
+            placeholder="https://hooks.example.com/crm"
+            value={whUrl}
+            onChange={(e) => setWhUrl(e.target.value)}
+          />
+          <input
+            className="crm-input crm-mono"
+            placeholder="Events (* or crm_deal_*)"
+            value={whEvents}
+            onChange={(e) => setWhEvents(e.target.value)}
+          />
+          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
+            Add Subscription
+          </button>
+        </form>
+
+        {mintedWhSecret && (
+          <div className="crm-approval-callout">
+            <strong>Copy HMAC signing secret (shown once):</strong>
+            <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{mintedWhSecret}</code>
+          </div>
+        )}
+
+        {webhooks.length > 0 && (
+          <div style={{ display: 'grid', gap: '0.375rem' }}>
+            {webhooks.map((w) => (
+              <div
+                key={w.id}
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  padding: '0.5rem 0.75rem',
+                  border: '1px solid var(--ds-line)',
+                  borderRadius: 'var(--ds-radius-sm)',
+                }}
+              >
+                <div>
+                  <strong style={{ fontSize: '0.8125rem' }}>{w.name}</strong>
+                  <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{w.target_url}</div>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <span className="crm-pill crm-mono">{w.event_types_json.join(', ')}</span>
+                  <span className={`crm-pill ${w.status === 'active' ? 'crm-pill-ok' : ''}`}>{w.status}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {deliveries.length > 0 && (
+          <div className="crm-table-wrap">
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>Event</th>
+                  <th>Subscription</th>
+                  <th>Status</th>
+                  <th>HTTP</th>
+                  <th>When</th>
+                  <th style={{ textAlign: 'right' }}>Replay</th>
+                </tr>
+              </thead>
+              <tbody>
+                {deliveries.map((d) => (
+                  <tr key={d.id}>
+                    <td className="crm-mono" style={{ fontSize: '0.75rem' }}>{d.event_name}</td>
+                    <td>{d.subscription_name}</td>
+                    <td>
+                      <span className={`crm-pill ${d.status === 'delivered' ? 'crm-pill-ok' : d.status === 'dead_letter' ? 'crm-pill-danger' : 'crm-pill-warn'}`}>
+                        {formatHumanLabel(d.status)}
+                      </span>
+                    </td>
+                    <td className="crm-mono">{d.http_status ?? '—'}</td>
+                    <td className="crm-dim crm-mono">{formatRelativeTime(d.created_at)}</td>
+                    <td style={{ textAlign: 'right' }}>
+                      <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleReplayDelivery(d.id)}>
+                        <Play size={11} /> Replay
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* 3. AI Shadow-Eval Harness & Playbook Execution Log */}
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
+        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+              <FlaskConical size={16} /> AI Shadow-Eval Harness
+            </h2>
+            <div style={{ display: 'flex', gap: '0.375rem' }}>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleRunEval('deterministic')}>
+                Rules Only
+              </button>
+              <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy} onClick={() => handleRunEval('both')}>
+                Run Live AI Eval
+              </button>
+            </div>
+          </div>
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            Replays curated B2B reply cases against deterministic rules and the live AI Gateway with a hard 100% opt-out compliance gate.
+          </p>
+          {evalReport && (
+            <div style={{ display: 'grid', gap: '0.5rem', fontSize: '0.8125rem' }}>
+              {evalReport.deterministic && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
+                  <span>Deterministic ({evalReport.deterministic.model})</span>
+                  <span className="crm-mono">
+                    Acc {(evalReport.deterministic.accuracy_bps / 100).toFixed(0)}% · Opt-out {(evalReport.deterministic.optout_safety_bps / 100).toFixed(0)}%
+                  </span>
+                </div>
+              )}
+              {evalReport.live_ai && (
+                <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
+                  <span>Live AI ({evalReport.live_ai.provider}/{evalReport.live_ai.model})</span>
+                  <span className="crm-mono">
+                    Acc {(evalReport.live_ai.accuracy_bps / 100).toFixed(0)}% · Opt-out {(evalReport.live_ai.optout_safety_bps / 100).toFixed(0)}% · p95 {evalReport.live_ai.p95_latency_ms}ms
+                  </span>
+                </div>
+              )}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', paddingTop: '0.25rem' }}>
+                <span className={`crm-pill ${evalReport.overall_passed ? 'crm-pill-ok' : 'crm-pill-danger'}`}>
+                  <ShieldAlert size={11} /> {evalReport.overall_passed ? 'Release Gate Passed' : 'Gate Failed'}
+                </span>
+                <span className="crm-dim crm-mono">
+                  {evalReport.disagreements.length} disagreement(s) across {evalReport.case_count} cases
+                </span>
+              </div>
+            </div>
+          )}
+        </section>
+
+        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Activity size={16} /> Declarative Playbook Runs
+            </h2>
+            <span className="crm-dim crm-mono">Idempotent per event</span>
+          </div>
+          {playbookRuns.length === 0 ? (
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              No playbook runs logged yet. Playbooks fire automatically on Helpdesk VIP escalations, Deal Won / Paid checkout, and high-value rotting deals.
+            </p>
+          ) : (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              {playbookRuns.slice(0, 8).map((run) => (
+                <div
+                  key={run.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                    paddingTop: '0.5rem',
+                    borderTop: '1px solid var(--ds-line)',
+                    fontSize: '0.8125rem',
+                  }}
+                >
+                  <div>
+                    <div style={{ fontWeight: 600 }}>{formatHumanLabel(run.playbook_slug)}</div>
+                    <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      {run.trigger_event_name} · {(run.actions_executed_json ?? []).join(', ')}
+                    </div>
+                  </div>
+                  <span className={`crm-pill ${run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+                    {run.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,7 @@
+name = "archway-crm-bcc-router"
+main = "src/index.ts"
+compatibility_date = "2026-09-01"
+
+[vars]
+CRM_API_URL = "https://api.crm.archwayai.com"
+# Set BCC_FORWARD_BEARER_TOKEN via `wrangler secret put` if optional edge header enforcement is desired.

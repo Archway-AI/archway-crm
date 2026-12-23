@@ -448,10 +448,27 @@ export async function runCli(argv: string[]): Promise<number> {
     }
   }
 
+  if (command === 'eval') {
+    const apiUrl = (typeof flags['api-url'] === 'string' ? flags['api-url'] : process.env.CRM_API_URL ?? 'http://127.0.0.1:4201').replace(/\/+$/, '');
+    const token = typeof flags.token === 'string' ? flags.token : (process.env.ARCHWAY_CRM_TOKEN ?? '');
+    const mode = typeof flags.mode === 'string' ? flags.mode : 'both';
+    const res = await fetch(`${apiUrl}/v1/agents/eval`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({ mode }),
+    });
+    const json = (await res.json()) as { ok?: boolean; report?: { overall_passed?: boolean } };
+    console.log(JSON.stringify(json, null, 2));
+    return res.ok && json.ok && json.report?.overall_passed ? 0 : 1;
+  }
+
   console.log(
     JSON.stringify({
       cli: 'archway-crm',
-      version: '0.1.0',
+      version: '0.8.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo]',
@@ -461,6 +478,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'apply <pack.json> --dry-run=false',
         'export --database-url <appUrl> [--org org_demo]',
         'query <objectSlug> "<nl query>" --database-url <appUrl>',
+        'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
       ],
     }),
   );

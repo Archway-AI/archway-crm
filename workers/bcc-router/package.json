@@ -1,0 +1,9 @@
+{
+  "name": "@archwayai/crm-bcc-router",
+  "version": "0.8.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/bcc-router.test.mjs"
+  }
+}

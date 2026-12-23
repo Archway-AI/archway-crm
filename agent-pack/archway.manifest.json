@@ -1,12 +1,12 @@
 {
   "schema": "archway.agent_pack.v1",
   "package": "@archwayai/crm-cli",
-  "package_version": "0.4.0",
+  "package_version": "0.8.0",
   "config_schema": "archway.crm.config.v1",
   "files": {
     "AGENTS.md": {
-      "sha256": "sha256:ab1b0aa13496205195e15d5e11a8e91d31b815a4975c289f78aa9246d403357d",
-      "bytes": 1409
+      "sha256": "sha256:9c87c19bbc8bff03c73f0a5915668858b2eec481ba4943b3a33829065da8f367",
+      "bytes": 1847
     },
     "config.json": {
       "sha256": "sha256:3ed828186b59eb868328daea4c856abc9ffe823d84b9f5b8dacfc473cc944fa3",
@@ -17,8 +17,8 @@
       "bytes": 132
     },
     "permissions.json": {
-      "sha256": "sha256:70266e1ca404c84e72832f7a723c4232add85c7ec49d586c51fd37a6d4385b94",
-      "bytes": 1109
+      "sha256": "sha256:2ecc66705760773e603c009f2da2a70ca34c16ba9122e5d177d582a4f7328597",
+      "bytes": 1215
     }
   }
 }

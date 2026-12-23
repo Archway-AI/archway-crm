@@ -13,13 +13,17 @@
     "crm_get_meeting_brief",
     "crm_hybrid_search",
     "crm_simulate_action",
+    "crm_get_forecast",
+    "crm_list_deal_memories",
     "crm_composite",
     "crm_create_task",
     "crm_log_activity",
     "crm_create_link",
     "crm_create_quote",
     "crm_mint_portal_link",
-    "crm_classify_reply_intent"
+    "crm_classify_reply_intent",
+    "crm_add_deal_memory",
+    "crm_enrich_record"
   ],
   "approval_gates": {
     "crm_issue_quote": {

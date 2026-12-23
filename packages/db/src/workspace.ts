@@ -193,9 +193,9 @@ export class CrmWorkspaceRepository {
 
       const bookingsRes = await client.query<{
         slot_start_at: string;
-        duration_minutes: number;
+        slot_end_at: string;
       }>(
-        `SELECT slot_start_at::text, duration_minutes
+        `SELECT slot_start_at::text, slot_end_at::text
          FROM public.crm_bookings
          WHERE status <> 'cancelled'
            AND slot_start_at >= now() - interval '2 hours'
@@ -204,10 +204,10 @@ export class CrmWorkspaceRepository {
       return { cal, effectiveHost, bookings: bookingsRes.rows };
     });
 
-    const busyIntervals: Array<{ startMs: number; endMs: number }> = data.bookings.map((b) => {
-      const s = new Date(b.slot_start_at).getTime();
-      return { startMs: s, endMs: s + Number(b.duration_minutes ?? 30) * 60_000 };
-    });
+    const busyIntervals: Array<{ startMs: number; endMs: number }> = data.bookings.map((b) => ({
+      startMs: new Date(b.slot_start_at).getTime(),
+      endMs: new Date(b.slot_end_at).getTime(),
+    }));
     for (const ext of opts.externalBusy ?? []) {
       const s = new Date(ext.start).getTime();
       const e = new Date(ext.end).getTime();

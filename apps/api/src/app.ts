@@ -42,6 +42,7 @@ import {
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
   publicQuoteCheckoutSchema,
+  runShadowEvalSchema,
   sendMailboxEmailRequestSchema,
   simulateActionRequestSchema,
   syncMailboxRequestSchema,
@@ -105,14 +106,18 @@ import {
 import {
   advanceRepCadenceStep,
   assembleMeetingBrief,
+  CRM_BUILTIN_PLAYBOOKS,
   CRM_WORKFLOW_SPECS,
   enrichRecordWaterfall,
   enrollRepCadence,
   evaluateAiMagicFields,
+  evaluateAndRunPlaybooks,
   listCadenceRuns,
+  listPlaybookRuns,
   processInboundReplyIntent,
   processTranscriptToCrm,
   runChunkedCsvIngest,
+  runReplyIntentShadowEval,
   runRottingDealSweep,
   type CrmAiClient,
   type CrmWorkerDeps,
@@ -172,6 +177,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         fetchImpl: cfg.webhookFetch,
         allowPrivateUrls: cfg.allowPrivateWebhookUrls,
       });
+    });
+    events.addOnEmitHook(async (ev) => {
+      await evaluateAndRunPlaybooks(workerDeps, ev);
     });
   }
   const workerDeps: CrmWorkerDeps = {
@@ -249,7 +257,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '0.4.0',
+      version: '0.8.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2338,6 +2346,27 @@ export function createCrmApp(cfg: CrmApiConfig) {
       parsed,
     );
     return c.json({ ok: true, enrichment });
+  });
+
+  // =========================================================================
+  // WAVE 7 UNIT 4: DECLARATIVE PLAYBOOKS & AI SHADOW-EVAL HARNESS
+  // =========================================================================
+
+  app.get('/v1/playbooks', async (c) => {
+    const actor = c.get('actor');
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 40;
+    const runs = await listPlaybookRuns(cfg.repo.pool, actor.orgId, limit);
+    return c.json({ ok: true, playbooks: CRM_BUILTIN_PLAYBOOKS, runs });
+  });
+
+  app.post('/v1/agents/eval', async (c) => {
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = runShadowEvalSchema.parse(raw);
+    const report = await runReplyIntentShadowEval(cfg.ai, {
+      cases: parsed.cases,
+      mode: parsed.mode,
+    });
+    return c.json({ ok: true, report });
   });
 
   // =========================================================================

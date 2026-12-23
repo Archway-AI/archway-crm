@@ -1,0 +1,164 @@
+import {
+  assertNonPrivilegedRuntimeRole,
+  createCrmPool,
+  CrmEnterpriseRepository,
+  CrmPhase2Repository,
+  CrmRepository,
+  withOrgRead,
+  type ActorContext,
+} from '@archwayai/crm-db';
+import { resolveCrmAiClientFromEnv } from './ai-gateway.js';
+import {
+  advanceRepCadenceStep,
+  runOrgMailboxSyncSweep,
+  runRottingDealSweep,
+  type CrmWorkerDeps,
+} from './index.js';
+import { evaluateAndRunPlaybooks } from './playbooks.js';
+
+export interface WorkerTickSummary {
+  orgId: string;
+  webhooksRetried: number;
+  webhooksDelivered: number;
+  rottingEscalated: number;
+  mailboxesPolled: number;
+  cadencesAdvanced: number;
+}
+
+export async function runWorkerTickForOrg(
+  deps: CrmWorkerDeps,
+  enterprise: CrmEnterpriseRepository,
+  orgId: string,
+  webhookMasterSecret: string,
+): Promise<WorkerTickSummary> {
+  const wh = await enterprise.sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret).catch(() => ({
+    attempted: 0,
+    delivered: 0,
+    failed: 0,
+  }));
+  const rot = await runRottingDealSweep(deps, orgId).catch(() => ({
+    checkedCount: 0,
+    escalatedCount: 0,
+    skippedExistingCount: 0,
+    createdTaskIds: [],
+  }));
+  const mail = await runOrgMailboxSyncSweep(deps, orgId).catch(() => ({
+    mailboxesPolled: 0,
+    messagesSynced: 0,
+    deduplicated: 0,
+  }));
+
+  const dueCadences = await withOrgRead(deps.pool, orgId, async (client) => {
+    const res = await client.query<{ id: string }>(
+      `SELECT id FROM public.crm_cadence_runs
+       WHERE status = 'active' AND (next_run_at IS NULL OR next_run_at <= now())
+       ORDER BY next_run_at ASC NULLS FIRST
+       LIMIT 20`,
+    );
+    return res.rows.map((r) => r.id);
+  }).catch(() => []);
+
+  const sysActor: ActorContext = {
+    orgId,
+    actorId: 'crm-durable-worker',
+    actorKind: 'flow',
+    sourceKind: 'flow',
+    role: 'admin',
+  };
+  let cadencesAdvanced = 0;
+  for (const runId of dueCadences) {
+    const res = await advanceRepCadenceStep(deps, sysActor, runId).catch(() => null);
+    if (res && res.outcome !== 'noop') cadencesAdvanced += 1;
+  }
+
+  return {
+    orgId,
+    webhooksRetried: wh.attempted,
+    webhooksDelivered: wh.delivered,
+    rottingEscalated: rot.escalatedCount,
+    mailboxesPolled: mail.mailboxesPolled,
+    cadencesAdvanced,
+  };
+}
+
+async function main() {
+  const dbUrl = process.env.DATABASE_URL;
+  if (!dbUrl) {
+    console.error('[crm-worker] DATABASE_URL is required');
+    process.exit(1);
+  }
+  const orgs = (process.env.ARCHWAY_CRM_WORKER_ORGS ?? process.env.ARCHWAY_CRM_ORG_ID ?? 'org_archwayai')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const webhookMasterSecret = process.env.ARCHWAY_CRM_REPLY_SECRET ?? 'dev_worker_webhook_secret_32_bytes';
+  const intervalMs = Math.max(10_000, Number(process.env.ARCHWAY_CRM_WORKER_INTERVAL_MS ?? 120_000));
+  const runOnce = process.argv.includes('--once');
+
+  const pool = createCrmPool(dbUrl, { max: 8 });
+  const { role } = await assertNonPrivilegedRuntimeRole(pool);
+  const repo = new CrmRepository(pool);
+  const phase2 = new CrmPhase2Repository(pool, repo);
+  const enterprise = new CrmEnterpriseRepository(pool);
+  const ai = resolveCrmAiClientFromEnv();
+
+  const deps: CrmWorkerDeps = {
+    pool,
+    repo,
+    phase2,
+    ai,
+    onEvent: async (orgId, eventName, properties) => {
+      const event = {
+        event_id: `evt_wrk_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+        org_id: orgId,
+        event_name: eventName,
+        occurred_at: new Date().toISOString(),
+        properties,
+      };
+      await Promise.allSettled([
+        enterprise.dispatchWebhookEvent(orgId, event, webhookMasterSecret),
+        evaluateAndRunPlaybooks(deps, event),
+      ]);
+    },
+  };
+
+  console.log(
+    JSON.stringify({
+      service: 'archway-crm-worker',
+      version: '0.8.0',
+      pg_role: role,
+      orgs,
+      ai_provider: ai?.provider ?? 'deterministic',
+      mode: runOnce ? 'once' : `interval_${intervalMs}ms`,
+    }),
+  );
+
+  let stopping = false;
+  const shutdown = async () => {
+    stopping = true;
+    await pool.end().catch(() => {});
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+
+  do {
+    for (const orgId of orgs) {
+      if (stopping) break;
+      const summary = await runWorkerTickForOrg(deps, enterprise, orgId, webhookMasterSecret);
+      console.log(JSON.stringify({ tick: summary, at: new Date().toISOString() }));
+    }
+    if (runOnce || stopping) break;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  } while (!stopping);
+
+  await pool.end();
+}
+
+const isEntrypoint = process.argv[1]?.endsWith('runner.js') || process.argv[1]?.endsWith('runner.ts');
+if (isEntrypoint) {
+  main().catch((err) => {
+    console.error('[crm-worker] fatal:', err);
+    process.exit(1);
+  });
+}

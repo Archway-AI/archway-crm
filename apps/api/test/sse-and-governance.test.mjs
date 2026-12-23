@@ -290,7 +290,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.ok(events.emitted.some((e) => e.event.event_name === 'crm_quote_declined'));
   });
 
-  it('executes closed-loop deal stage approval requests and advertises all 21 MCP tools', async () => {
+  it('executes closed-loop deal stage approval requests and advertises all 25 MCP tools', async () => {
     const repo = createMockRepo();
     const ledger = createMockLedger('pending_approval');
     const { app } = createCrmApp({
@@ -333,7 +333,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const updateCall = repo.calls.find((c) => c[0] === 'updateRecord');
     assert.equal(updateCall[4].hasApprovalWarrant, true);
 
-    // MCP tools/list advertises all 21 risk-tiered tools over HTTP
+    // MCP tools/list advertises all 25 risk-tiered tools over HTTP
     const mcpRes = await app.fetch(
       new Request('http://local/v1/mcp', {
         method: 'POST',
@@ -343,7 +343,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = await mcpRes.json();
-    assert.equal(mcpBody.result.tools.length, 21);
+    assert.equal(mcpBody.result.tools.length, 25);
 
     // Reply-intent classification endpoint returns structured classification + SSE event
     const classifyRes = await app.fetch(
@@ -367,7 +367,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     // /healthz surfaces version 0.4.0 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '0.4.0');
+    assert.equal(healthBody.version, '0.8.0');
     assert.equal(healthBody.ai.provider, 'deterministic');
   });
 });

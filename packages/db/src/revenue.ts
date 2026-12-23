@@ -293,7 +293,7 @@ export class CrmRevenueRepository {
         `SELECT id, title, owner_id, status, stage_slug, forecast_category,
                 amount_cents, probability_bps, currency, close_date::text, updated_at::text
          FROM public.crm_deals
-         WHERE deleted_at IS NULL`,
+         WHERE archived_at IS NULL`,
       );
       const quotasRes = await client.query<{
         id: string;
@@ -510,7 +510,7 @@ export class CrmRevenueRepository {
       }>(
         `SELECT t.deal_id, d.status, d.amount_cents, d.currency, t.channel, t.campaign_slug, t.weight_bps
          FROM public.crm_deal_attribution_touches t
-         JOIN public.crm_deals d ON d.id = t.deal_id AND d.deleted_at IS NULL`,
+         JOIN public.crm_deals d ON d.id = t.deal_id AND d.archived_at IS NULL`,
       );
       return res.rows;
     });
@@ -794,7 +794,7 @@ export class CrmRevenueRepository {
          WHERE token_sha256 = $1
            AND kind = 'quote_room'
            AND revoked_at IS NULL
-           AND expires_at > now()`,
+           AND (expires_at IS NULL OR expires_at > now())`,
         [tokenSha256],
       );
       if (tokRes.rowCount === 0 || !tokRes.rows[0]!.target_record_id) {

@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1.7
+# Archway CRM Durable Background Worker (Webhook Retries, Rotting Deal Sweeps, Mailbox Sync, Cadences).
+# Build from repository root:
+#   docker build -f deploy/Dockerfile.worker -t archway/crm-worker:local .
+
+ARG RUST_IMAGE=rust:1.100.1-slim
+ARG NODE_IMAGE=node:24-slim
+
+FROM ${RUST_IMAGE} AS wasm-builder
+WORKDIR /work
+RUN rustup target add wasm32-unknown-unknown
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ ./crates/
+RUN cargo build -p crm-kernel --target wasm32-unknown-unknown --release --locked
+
+FROM ${NODE_IMAGE} AS node-builder
+WORKDIR /app
+ENV CI=true
+RUN corepack enable && corepack prepare pnpm@10 --activate
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/ ./packages/
+COPY sql/ ./sql/
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/crm-workers...
+RUN mkdir -p packages/kernel-wasm/dist
+COPY --from=wasm-builder /work/target/wasm32-unknown-unknown/release/crm_kernel.wasm packages/kernel-wasm/dist/crm_kernel.wasm
+RUN pnpm --filter @archwayai/crm-workers... build
+
+FROM ${NODE_IMAGE} AS runtime
+LABEL org.opencontainers.image.title="archway-crm-worker" \
+      org.opencontainers.image.description="Archway CRM Durable Background Worker" \
+      org.opencontainers.image.source="https://github.com/Archway-AI/archway-crm" \
+      org.opencontainers.image.licenses="Apache-2.0"
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=node-builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
+COPY --from=node-builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=node-builder --chown=node:node /app/packages ./packages
+USER node
+CMD ["node", "packages/workers/dist/runner.js"]

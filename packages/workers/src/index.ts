@@ -523,3 +523,6 @@ export * from './ai-gateway.js';
 export * from './intelligence.js';
 export * from './reply-intent.js';
 export * from './enrichment.js';
+export * from './playbooks.js';
+export * from './eval-harness.js';
+export * from './runner.js';

@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildInboundBccPayload,
+  extractEmailAddresses,
+  extractPlainTextFromRawMime,
+  handleEmailEvent,
+} from '../src/index.ts';
+
+test('extractEmailAddresses parses RFC-5322 headers cleanly', () => {
+  assert.deepEqual(
+    extractEmailAddresses('Maya Chen <Maya@Northstar.io>, "Ops" <ops@northstar.io>'),
+    ['maya@northstar.io', 'ops@northstar.io'],
+  );
+});
+
+test('buildInboundBccPayload strips BCC address from to_emails and extracts body text', () => {
+  const headers = new Headers({
+    from: 'Maya Chen <maya@northstar.io>',
+    to: 'Rep <rep@archwayai.com>, bcc+org_demo.mb1.sig@inbound.crm.archwayai.com',
+    subject: 'Re: Wholesale Quote v2',
+    'message-id': '<msg-123@northstar.io>',
+  });
+  const payload = buildInboundBccPayload({
+    envelopeTo: 'bcc+org_demo.mb1.sig@inbound.crm.archwayai.com',
+    envelopeFrom: 'maya@northstar.io',
+    headers,
+    rawText: 'From: maya@northstar.io\r\nSubject: Re: Wholesale Quote v2\r\n\r\nWe are ready to sign!',
+  });
+
+  assert.equal(payload.external_message_id, 'msg-123@northstar.io');
+  assert.equal(payload.from_email, 'maya@northstar.io');
+  assert.deepEqual(payload.to_emails, ['rep@archwayai.com']);
+  assert.equal(payload.body_text, 'We are ready to sign!');
+  assert.equal(extractPlainTextFromRawMime('H: 1\n\n<p>Hello world</p>'), 'Hello world');
+});
+
+test('handleEmailEvent rejects non-bcc addresses and forwards valid signed BCC messages', async () => {
+  let rejectedReason = null;
+  const badRes = await handleEmailEvent(
+    {
+      from: 'a@b.com',
+      to: 'random@inbound.crm.archwayai.com',
+      headers: new Headers(),
+      raw: new ReadableStream({ start(c) { c.close(); } }),
+      setReject(r) { rejectedReason = r; },
+    },
+    { CRM_API_URL: 'https://api.crm.archwayai.com' },
+  );
+  assert.equal(badRes.forwarded, false);
+  assert.ok(rejectedReason);
+
+  let postedUrl = null;
+  let postedBody = null;
+  const okRes = await handleEmailEvent(
+    {
+      from: 'maya@northstar.io',
+      to: 'bcc+org_demo.mb1.sig@inbound.crm.archwayai.com',
+      headers: new Headers({ from: 'maya@northstar.io', to: 'rep@archwayai.com', subject: 'Approved' }),
+      raw: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('Subject: Approved\r\n\r\nSend over the PO link.'));
+          c.close();
+        },
+      }),
+    },
+    { CRM_API_URL: 'https://api.crm.archwayai.com' },
+    async (url, init) => {
+      postedUrl = String(url);
+      postedBody = JSON.parse(String(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  );
+  assert.equal(okRes.forwarded, true);
+  assert.equal(postedUrl, 'https://api.crm.archwayai.com/v1/mail/inbound/bcc');
+  assert.equal(postedBody.body_text, 'Send over the PO link.');
+});
