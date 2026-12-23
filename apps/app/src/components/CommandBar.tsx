@@ -10,11 +10,21 @@ interface CustomObjectLink {
   pluralName: string;
 }
 
+interface HybridHit {
+  object_slug: string;
+  record_id: string;
+  href: string;
+  title: string;
+  subtitle: string;
+  match_signals?: string[];
+}
+
 interface CommandItem {
   id: string;
-  section: 'nl' | 'nav';
+  section: 'nl' | 'hybrid' | 'nav';
   label: string;
   detail?: string;
+  badge?: string;
   hint: string;
   href: string;
 }
@@ -32,6 +42,8 @@ export function CommandBar({
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const [focusIdx, setFocusIdx] = useState(0);
+  const [hybridHits, setHybridHits] = useState<HybridHit[]>([]);
+  const [searchingHybrid, setSearchingHybrid] = useState(false);
 
   const trimmed = query.trim();
   const inferredSlug = /\b(people|person|contact|warm|intro)\b/i.test(trimmed)
@@ -43,6 +55,42 @@ export function CommandBar({
     () => (trimmed ? parseNaturalLanguageFilter(inferredSlug, trimmed) : null),
     [inferredSlug, trimmed],
   );
+
+  // Debounced tenant-isolated Hybrid Search (FTS + Trigram + Semantic RRF)
+  useEffect(() => {
+    if (!open || trimmed.length < 2) {
+      setHybridHits([]);
+      setSearchingHybrid(false);
+      return;
+    }
+    const controller = new AbortController();
+    setSearchingHybrid(true);
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch('/api/crm/search/hybrid', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ query: trimmed, limit: 6 }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          setHybridHits([]);
+          return;
+        }
+        const json = (await res.json()) as { hits?: HybridHit[] };
+        setHybridHits(Array.isArray(json.hits) ? json.hits : []);
+      } catch {
+        // Aborted or offline
+      } finally {
+        if (!controller.signal.aborted) setSearchingHybrid(false);
+      }
+    }, 180);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, trimmed]);
 
   const items = useMemo<CommandItem[]>(() => {
     const out: CommandItem[] = [];
@@ -58,6 +106,16 @@ export function CommandBar({
         href: `/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`,
       });
     }
+
+    const hybridItems: CommandItem[] = hybridHits.map((h) => ({
+      id: `hybrid-${h.object_slug}-${h.record_id}`,
+      section: 'hybrid',
+      label: h.title,
+      detail: h.subtitle,
+      badge: h.object_slug,
+      hint: (h.match_signals ?? []).slice(0, 2).join('+') || 'rrf',
+      href: h.href,
+    }));
 
     const allNav: CommandItem[] = [
       { id: 'nav-today', section: 'nav', label: 'Today · Action & Briefing Inbox', hint: '/today', href: '/today' },
@@ -76,8 +134,8 @@ export function CommandBar({
     ];
     const nav = allNav.filter((item) => !trimmed || item.label.toLowerCase().includes(trimmed.toLowerCase()));
 
-    return [...out, ...nav];
-  }, [customObjects, inferredSlug, nlPreview, trimmed]);
+    return [...out, ...hybridItems, ...nav];
+  }, [customObjects, hybridHits, inferredSlug, nlPreview, trimmed]);
 
   const go = useCallback(
     (href: string) => {
@@ -109,6 +167,7 @@ export function CommandBar({
   if (!open) return null;
 
   const nlItems = items.filter((i) => i.section === 'nl');
+  const hybridItems = items.filter((i) => i.section === 'hybrid');
   const navItems = items.filter((i) => i.section === 'nav');
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -197,6 +256,46 @@ export function CommandBar({
                       </span>
                     </span>
                     <span className="crm-pill crm-mono" style={{ borderRadius: '4px', fontSize: '0.6875rem' }}>
+                      {item.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+
+          {(hybridItems.length > 0 || searchingHybrid) && (
+            <>
+              <div className="crm-cmd-section">
+                Hybrid Search · FTS + Trigram + Semantic RRF {searchingHybrid ? '(searching...)' : ''}
+              </div>
+              {hybridItems.map((item) => {
+                const idx = items.indexOf(item);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="crm-cmd-item"
+                    data-focused={idx === focusIdx}
+                    onMouseEnter={() => setFocusIdx(idx)}
+                    onClick={() => go(item.href)}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                      {item.badge && (
+                        <span className="crm-pill crm-mono" style={{ fontSize: '0.6875rem', padding: '0 0.4375rem' }}>
+                          {item.badge}
+                        </span>
+                      )}
+                      <span style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+                        <strong style={{ fontWeight: 600 }}>{item.label}</strong>
+                        {item.detail && (
+                          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                            {item.detail}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="crm-mono crm-dim" style={{ fontSize: '0.6875rem', flexShrink: 0 }}>
                       {item.hint}
                     </span>
                   </button>

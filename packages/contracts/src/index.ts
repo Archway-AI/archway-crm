@@ -482,6 +482,63 @@ export const updateQuotasRequestSchema = z.object({
   api_rpm_limit: z.number().int().min(10).max(100_000).optional(),
 }).strict();
 
+// =========================================================================
+// WAVE 6 (v0.3.0): REPLY-INTENT AGENT, HYBRID SEARCH & AGENT SIMULATION
+// =========================================================================
+
+export const classifyReplyRequestSchema = z.object({
+  from_email: z.string().email(),
+  subject: z.string().max(500).default(''),
+  body_text: z.string().min(1).max(20000),
+  deal_id: z.string().uuid().optional(),
+  person_id: z.string().uuid().optional(),
+  thread_id: z.string().max(256).optional(),
+  external_message_id: z.string().max(256).optional(),
+}).strict();
+
+export const decideAgentProposalRequestSchema = z.object({
+  decision: z.enum(['approve', 'decline']),
+  reason_code: z.string().max(64).optional(),
+  note: z.string().max(2000).optional(),
+  edited_reply_text: z.string().max(16000).optional(),
+  warrant_token: z.string().max(1024).optional(),
+}).strict();
+
+export const hybridSearchRequestSchema = z.object({
+  query: z.string().min(1).max(500),
+  object_slugs: z
+    .array(z.enum(['deal', 'company', 'person', 'activity', 'quote']))
+    .min(1)
+    .max(5)
+    .optional(),
+  limit: z.number().int().min(1).max(50).default(15),
+}).strict();
+
+export const simulateActionRequestSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('stage_move'),
+    deal_id: z.string().uuid(),
+    target_stage: slugSchema,
+    patch: z.record(z.unknown()).optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal('quote_issue'),
+    quote_id: z.string().uuid(),
+    recipient_email: z.string().email().optional(),
+  }).strict(),
+  z.object({
+    kind: z.literal('merge'),
+    object_slug: slugSchema,
+    winner_id: z.string().uuid(),
+    loser_id: z.string().uuid(),
+  }).strict(),
+]);
+
+export type ClassifyReplyRequest = z.infer<typeof classifyReplyRequestSchema>;
+export type DecideAgentProposalRequest = z.infer<typeof decideAgentProposalRequestSchema>;
+export type HybridSearchRequest = z.infer<typeof hybridSearchRequestSchema>;
+export type SimulateActionRequest = z.infer<typeof simulateActionRequestSchema>;
+
 export * from './filter-types.js';
 export * from './nl-filter.js';
 export * from './csv.js';

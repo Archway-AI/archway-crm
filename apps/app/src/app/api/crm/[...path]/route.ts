@@ -16,6 +16,8 @@ import {
   DEMO_PEOPLE,
 } from '@/lib/demo-data';
 
+export const dynamic = 'force-dynamic';
+
 function getUpstreamConfig() {
   return {
     baseUrl: (process.env.CRM_API_URL ?? '').replace(/\/+$/, ''),
@@ -93,17 +95,32 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       authHeaders['x-archway-role'] = 'admin';
     }
 
+    const isSseStream = joined === 'events/stream' && req.method === 'GET';
     try {
       const qs = req.nextUrl.search;
       const upstream = await fetch(`${baseUrl}/v1/${joined}${qs}`, {
         method: req.method,
         body: bodyText,
         cache: 'no-store',
+        signal: isSseStream ? req.signal : undefined,
         headers: {
-          'content-type': 'application/json',
+          ...(isSseStream
+            ? { accept: 'text/event-stream' }
+            : { 'content-type': 'application/json' }),
           ...authHeaders,
         },
       });
+      if (isSseStream && upstream.ok && upstream.body) {
+        return new Response(upstream.body, {
+          status: upstream.status,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+          },
+        });
+      }
       const text = await upstream.text();
       return new NextResponse(text, {
         status: upstream.status,
@@ -112,6 +129,32 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     } catch {
       // Fall through to deterministic preview handlers below when API is offline
     }
+  }
+
+  // Preview SSE handshake when API is offline/unconfigured
+  if (joined === 'events/stream' && req.method === 'GET') {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `event: ready\ndata: ${JSON.stringify({
+              org_id: 'preview',
+              mode: 'preview',
+              connected_at: new Date().toISOString(),
+            })}\n\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+      },
+    });
   }
 
   // Deterministic preview handlers so interactive UI works cleanly even without live API
@@ -163,6 +206,160 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       invalid: preview.filter((p) => p.disposition === 'invalid').length,
       preview,
       job: parsedBody.dry_run === false ? { id: 'preview-job', status: 'completed', processed_rows: csv.rawRowCount, failed_rows: 0 } : undefined,
+    });
+  }
+
+  const quoteDecideMatch = joined.match(/^quotes\/([^/]+)\/decide$/);
+  if (quoteDecideMatch && req.method === 'POST') {
+    const quoteId = quoteDecideMatch[1]!;
+    if (parsedBody.decision === 'decline') {
+      return NextResponse.json({
+        ok: true,
+        previewMode: true,
+        status: 'superseded',
+        quote: { id: quoteId, status: 'superseded' },
+      });
+    }
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        status: 'pending_approval',
+        actionId: `act_preview_${quoteId.slice(0, 8)}`,
+        approvalUrl: `https://ledger.archwayai.com/requests/act_preview_${quoteId.slice(0, 8)}`,
+      },
+      { status: 202 },
+    );
+  }
+
+  const stageApprovalMatch = joined.match(/^deals\/([^/]+)\/request-stage-approval$/);
+  if (stageApprovalMatch && req.method === 'POST') {
+    const dealId = stageApprovalMatch[1]!;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        status: 'pending_approval',
+        actionId: `act_stage_${dealId.slice(0, 8)}`,
+        approvalUrl: `https://ledger.archwayai.com/requests/act_stage_${dealId.slice(0, 8)}`,
+      },
+      { status: 202 },
+    );
+  }
+
+  if (joined === 'search/hybrid' && req.method === 'POST') {
+    const q = String(parsedBody.query ?? '').trim().toLowerCase();
+    const limit = Math.min(Number(parsedBody.limit ?? 8), 20);
+    const hits: Array<Record<string, unknown>> = [];
+    for (const d of DEMO_DEALS) {
+      const hay = `${String(d.title)} ${String(d.stage_slug)} ${String(d.company_name ?? '')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          object_slug: 'deal',
+          record_id: String(d.id),
+          href: `/records/deal/${String(d.id)}`,
+          title: String(d.title),
+          subtitle: `${String(d.company_name ?? 'Deal')} · ${String(d.stage_slug)}`,
+          snippet: String(d.title),
+          rrf_score: 0.032,
+          match_signals: ['fts', 'semantic'],
+        });
+      }
+    }
+    for (const c of DEMO_COMPANIES) {
+      const hay = `${String(c.name)} ${String(c.domain_norm ?? '')} ${String(c.industry ?? '')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          object_slug: 'company',
+          record_id: String(c.id),
+          href: `/records/company/${String(c.id)}`,
+          title: String(c.name),
+          subtitle: `${String(c.domain_norm ?? '')} · ${String(c.industry ?? '')}`,
+          snippet: String(c.name),
+          rrf_score: 0.028,
+          match_signals: ['trigram', 'semantic'],
+        });
+      }
+    }
+    for (const p of DEMO_PEOPLE) {
+      const name = `${String(p.first_name ?? '')} ${String(p.last_name ?? '')}`.trim();
+      const email = String(p.primary_email_norm ?? '');
+      const hay = `${name} ${email} ${String(p.title ?? '')}`.toLowerCase();
+      if (!q || hay.includes(q)) {
+        hits.push({
+          object_slug: 'person',
+          record_id: String(p.id),
+          href: `/records/person/${String(p.id)}`,
+          title: name || email,
+          subtitle: `${String(p.title ?? 'Contact')} · ${email}`,
+          snippet: name,
+          rrf_score: 0.024,
+          match_signals: ['trigram'],
+        });
+      }
+    }
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      query: q,
+      expandedTerms: q ? q.split(/\s+/).slice(0, 5) : [],
+      totalCandidates: hits.length,
+      hits: hits.slice(0, limit),
+    });
+  }
+
+  if (joined === 'agents/simulate' && req.method === 'POST') {
+    const targetStage = String(parsedBody.target_stage ?? 'negotiation');
+    const deal = DEMO_DEALS.find((d) => String(d.id) === String(parsedBody.deal_id)) ?? DEMO_DEALS[0]!;
+    const amount = Number(deal.amount_cents ?? 0);
+    const weightedBefore = Math.round((amount * Number(deal.probability_bps ?? 5000)) / 10000);
+    const targetProb = targetStage === 'negotiation' ? 8000 : targetStage === 'closed_won' ? 10000 : 6000;
+    const weightedAfter = Math.round((amount * targetProb) / 10000);
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      simulation: {
+        dry_run: true,
+        zero_writes: true,
+        kind: String(parsedBody.kind ?? 'stage_move'),
+        would_pass: true,
+        requires_approval: targetStage === 'negotiation',
+        violations: [],
+        warnings: [],
+        impact: {
+          deal_id: String(deal.id),
+          from_stage: String(deal.stage_slug),
+          to_stage: targetStage,
+          weighted_before_cents: weightedBefore,
+          weighted_after_cents: weightedAfter,
+          weighted_delta_cents: weightedAfter - weightedBefore,
+          currency: String(deal.currency ?? 'USD'),
+        },
+        downstream_flows:
+          targetStage === 'closed_won'
+            ? ['crm_deal_stage_changed', 'crm_deal_won']
+            : ['crm_deal_stage_changed'],
+        ledger_verdict: {
+          verdict: targetStage === 'negotiation' ? 'require_approval' : 'auto_approve',
+          reason:
+            targetStage === 'negotiation'
+              ? 'Stage requires Action Ledger approval warrant'
+              : 'No approval gate on target stage',
+          source: 'local_policy',
+        },
+        simulation_digest: 'sha256:preview_dry_run_digest',
+        simulated_at: new Date().toISOString(),
+      },
+    });
+  }
+
+  const proposalDecideMatch = joined.match(/^agent-proposals\/([^/]+)\/decide$/);
+  if (proposalDecideMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      status: parsedBody.decision === 'decline' ? 'declined' : 'executed',
+      proposal: { id: proposalDecideMatch[1], status: parsedBody.decision === 'decline' ? 'declined' : 'executed' },
     });
   }
 

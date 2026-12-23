@@ -35,6 +35,7 @@ DECLARE
     'crm_cadence_runs',
     'crm_pipeline_snapshots',
     'crm_org_quotas',
+    'crm_agent_proposals',
     'crm_bulk_jobs',
     'crm_audit_events',
     'crm_config_revisions'
@@ -53,7 +54,7 @@ BEGIN
     IF role_record.rolsuper OR role_record.rolbypassrls OR role_record.rolcreatedb OR role_record.rolcreaterole OR role_record.rolreplication THEN
       RAISE EXCEPTION 'existing application role % has privileged attributes', app_role;
     END IF;
-    EXECUTE format('ALTER ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD %L', app_role, app_password);
+    EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', app_role, app_password);
   ELSE
     EXECUTE format('CREATE ROLE %I LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD %L', app_role, app_password);
   END IF;

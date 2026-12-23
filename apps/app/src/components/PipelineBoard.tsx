@@ -2,9 +2,10 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useState } from 'react';
-import { AlertTriangle, Kanban, List, Lock, ShieldCheck, TrendingUp, Users } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, Check, ExternalLink, FlaskConical, Kanban, List, Lock, Radio, ShieldCheck, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { useCrmStream } from '@/lib/use-crm-stream';
 
 interface StageColumn {
   stage: Record<string, unknown>;
@@ -22,13 +23,49 @@ interface BoardData {
   columns: StageColumn[];
 }
 
+interface SimulationSummary {
+  would_pass: boolean;
+  requires_approval: boolean;
+  impact: {
+    weighted_before_cents?: number;
+    weighted_after_cents?: number;
+    weighted_delta_cents?: number;
+    currency?: string;
+  };
+  downstream_flows: string[];
+  ledger_verdict: { verdict: string; reason?: string; source: string };
+  simulation_digest: string;
+}
+
 interface GateFeedback {
   kind: 'gate_failed' | 'approval_required';
   dealId: string;
   dealTitle: string;
+  deal: Record<string, unknown>;
+  targetStageSlug: string;
   targetStage: string;
   message: string;
   violations?: Array<{ code: string; field: string | null; message: string }>;
+  simulation?: SimulationSummary;
+  approvalRequest?: {
+    status: 'pending_approval' | 'approved' | 'error';
+    actionId?: string;
+    approvalUrl?: string;
+    message?: string;
+  };
+}
+
+function fieldInputMeta(field: string): { label: string; type: 'date' | 'currency' | 'percent' | 'text'; placeholder: string } {
+  if (field === 'close_date') {
+    return { label: 'Expected close date', type: 'date', placeholder: 'YYYY-MM-DD' };
+  }
+  if (field === 'amount_cents') {
+    return { label: 'Deal amount (USD)', type: 'currency', placeholder: '25000' };
+  }
+  if (field === 'probability_bps') {
+    return { label: 'Win probability (%)', type: 'percent', placeholder: '60' };
+  }
+  return { label: formatHumanLabel(field), type: 'text', placeholder: `Enter ${formatHumanLabel(field).toLowerCase()}` };
 }
 
 export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
@@ -36,7 +73,30 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [viewMode, setViewMode] = useState<'board' | 'list'>('board');
   const [columns, setColumns] = useState<StageColumn[]>(initialBoard.columns);
   const [feedback, setFeedback] = useState<GateFeedback | null>(null);
+  const [remediateValues, setRemediateValues] = useState<Record<string, string>>({});
+  const [remediating, setRemediating] = useState(false);
+  const [simulating, setSimulating] = useState(false);
+  const [requestingApproval, setRequestingApproval] = useState(false);
   const [busyDealId, setBusyDealId] = useState<string | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setColumns(initialBoard.columns);
+  }, [initialBoard.columns]);
+
+  useEffect(() => {
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, []);
+
+  const stream = useCrmStream({
+    enabled: initialBoard.source === 'live',
+    onEvent: () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+      refreshTimerRef.current = setTimeout(() => router.refresh(), 300);
+    },
+  });
 
   const stageList = columns.map((c) => ({
     slug: String(c.stage.slug),
@@ -47,20 +107,88 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const stageNameOf = (slug: string) =>
     stageList.find((s) => s.slug === slug)?.name ?? formatHumanLabel(slug);
 
-  const moveDealStage = async (deal: Record<string, unknown>, targetStageSlug: string) => {
+  const applyOptimisticStageMove = (
+    deal: Record<string, unknown>,
+    targetStageSlug: string,
+    extraPatch: Record<string, unknown> = {},
+  ) => {
     const dealId = String(deal.id);
-    if (String(deal.stage_slug) === targetStageSlug) return;
+    const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
+    const mergedAmount =
+      extraPatch.amount_cents !== undefined ? Number(extraPatch.amount_cents) : Number(deal.amount_cents ?? 0);
+    const mergedProb =
+      extraPatch.probability_bps !== undefined
+        ? Number(extraPatch.probability_bps)
+        : targetMeta?.probabilityBps ?? Number(deal.probability_bps ?? 0);
+    const updatedDeal: Record<string, unknown> = {
+      ...deal,
+      ...extraPatch,
+      stage_slug: targetStageSlug,
+      days_in_stage: 0,
+      is_rotting: false,
+      weighted_cents: Math.round((mergedAmount * mergedProb) / 10000),
+    };
+
+    setColumns((prev) =>
+      prev.map((col) => {
+        const stSlug = String(col.stage.slug);
+        const filtered = col.deals.filter((d) => String(d.id) !== dealId);
+        const nextDeals = stSlug === targetStageSlug ? [updatedDeal, ...filtered] : filtered;
+        return {
+          ...col,
+          dealCount: nextDeals.length,
+          rawCents: nextDeals.reduce((sum, d) => sum + Number(d.amount_cents ?? 0), 0),
+          weightedCents: nextDeals.reduce((sum, d) => sum + Number(d.weighted_cents ?? 0), 0),
+          deals: nextDeals,
+        };
+      }),
+    );
+  };
+
+  const seedRemediationDefaults = (
+    deal: Record<string, unknown>,
+    violations?: Array<{ code: string; field: string | null; message: string }>,
+  ) => {
+    const defaults: Record<string, string> = {};
+    for (const v of violations ?? []) {
+      if (!v.field) continue;
+      if (v.field === 'close_date') {
+        const existing = deal.close_date ? String(deal.close_date).slice(0, 10) : '';
+        defaults[v.field] = existing || new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+      } else if (v.field === 'amount_cents') {
+        const cents = Number(deal.amount_cents ?? 0);
+        defaults[v.field] = cents > 0 ? String(Math.round(cents / 100)) : '';
+      } else if (v.field === 'probability_bps') {
+        const bps = Number(deal.probability_bps ?? 0);
+        defaults[v.field] = bps > 0 ? String(Math.round(bps / 100)) : '';
+      } else {
+        defaults[v.field] = deal[v.field] ? String(deal[v.field]) : '';
+      }
+    }
+    setRemediateValues(defaults);
+  };
+
+  const moveDealStage = async (
+    deal: Record<string, unknown>,
+    targetStageSlug: string,
+    extraPatch: Record<string, unknown> = {},
+  ) => {
+    const dealId = String(deal.id);
+    if (String(deal.stage_slug) === targetStageSlug && Object.keys(extraPatch).length === 0) return;
     setBusyDealId(dealId);
-    setFeedback(null);
+    if (Object.keys(extraPatch).length === 0) {
+      setFeedback(null);
+    }
 
     try {
       const res = await fetch(`/api/crm/objects/deal/records/${encodeURIComponent(dealId)}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ stage_slug: targetStageSlug }),
+        body: JSON.stringify({ ...extraPatch, stage_slug: targetStageSlug }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
+        record?: Record<string, unknown>;
         error?: {
           code?: string;
           message?: string;
@@ -69,45 +197,160 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       };
 
       if (!res.ok || !json.ok) {
+        const violations = json.error?.details?.violations;
+        const mergedDeal = { ...deal, ...extraPatch };
         setFeedback({
           kind: res.status === 403 ? 'approval_required' : 'gate_failed',
           dealId,
           dealTitle: String(deal.title),
+          deal: mergedDeal,
+          targetStageSlug,
           targetStage: stageNameOf(targetStageSlug),
           message: json.error?.message ?? `Stage transition blocked (${res.status})`,
-          violations: json.error?.details?.violations,
+          violations,
         });
+        seedRemediationDefaults(mergedDeal, violations);
         return;
       }
 
-      // Move card optimistically across columns and recompute integer-cents totals
-      const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
-      const updatedDeal: Record<string, unknown> = {
-        ...deal,
-        stage_slug: targetStageSlug,
-        days_in_stage: 0,
-        is_rotting: false,
-        weighted_cents: Math.round(
-          (Number(deal.amount_cents ?? 0) * (targetMeta?.probabilityBps ?? Number(deal.probability_bps ?? 0))) / 10000,
-        ),
-      };
-
-      setColumns((prev) =>
-        prev.map((col) => {
-          const stSlug = String(col.stage.slug);
-          const filtered = col.deals.filter((d) => String(d.id) !== dealId);
-          const nextDeals = stSlug === targetStageSlug ? [updatedDeal, ...filtered] : filtered;
-          return {
-            ...col,
-            dealCount: nextDeals.length,
-            rawCents: nextDeals.reduce((sum, d) => sum + Number(d.amount_cents ?? 0), 0),
-            weightedCents: nextDeals.reduce((sum, d) => sum + Number(d.weighted_cents ?? 0), 0),
-            deals: nextDeals,
-          };
-        }),
-      );
+      setFeedback(null);
+      setRemediateValues({});
+      applyOptimisticStageMove(deal, targetStageSlug, { ...extraPatch, ...(json.record ?? {}) });
     } finally {
       setBusyDealId(null);
+    }
+  };
+
+  const handleInlineRemediate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!feedback) return;
+    const missingFields = Array.from(
+      new Set((feedback.violations ?? []).map((v) => v.field).filter((f): f is string => Boolean(f))),
+    );
+    const patch: Record<string, unknown> = {};
+    for (const field of missingFields) {
+      const raw = (remediateValues[field] ?? '').trim();
+      if (!raw) continue;
+      if (field === 'amount_cents') {
+        const dollars = Number(raw);
+        if (!Number.isNaN(dollars)) patch.amount_cents = Math.round(dollars * 100);
+      } else if (field === 'probability_bps') {
+        const pct = Number(raw);
+        if (!Number.isNaN(pct)) patch.probability_bps = Math.round(pct * 100);
+      } else {
+        patch[field] = raw;
+      }
+    }
+    setRemediating(true);
+    try {
+      await moveDealStage(feedback.deal, feedback.targetStageSlug, patch);
+    } finally {
+      setRemediating(false);
+    }
+  };
+
+  const handleSimulateMove = async () => {
+    if (!feedback || simulating) return;
+    setSimulating(true);
+    try {
+      const patch: Record<string, unknown> = {};
+      for (const [field, raw] of Object.entries(remediateValues)) {
+        const trimmed = raw.trim();
+        if (!trimmed) continue;
+        if (field === 'amount_cents') {
+          const d = Number(trimmed);
+          if (!Number.isNaN(d)) patch.amount_cents = Math.round(d * 100);
+        } else if (field === 'probability_bps') {
+          const p = Number(trimmed);
+          if (!Number.isNaN(p)) patch.probability_bps = Math.round(p * 100);
+        } else {
+          patch[field] = trimmed;
+        }
+      }
+      const res = await fetch('/api/crm/agents/simulate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'stage_move',
+          deal_id: feedback.dealId,
+          target_stage: feedback.targetStageSlug,
+          patch,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; simulation?: SimulationSummary };
+      if (res.ok && json.ok && json.simulation) {
+        setFeedback((prev) => (prev ? { ...prev, simulation: json.simulation } : null));
+      }
+    } finally {
+      setSimulating(false);
+    }
+  };
+
+  const handleRequestStageApproval = async () => {
+    if (!feedback || requestingApproval) return;
+    setRequestingApproval(true);
+    try {
+      const res = await fetch(
+        `/api/crm/deals/${encodeURIComponent(feedback.dealId)}/request-stage-approval`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ target_stage: feedback.targetStageSlug }),
+        },
+      );
+      const json = (await res.json()) as {
+        ok?: boolean;
+        status?: string;
+        actionId?: string;
+        approvalUrl?: string;
+        record?: Record<string, unknown>;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setFeedback((prev) =>
+          prev
+            ? {
+                ...prev,
+                approvalRequest: {
+                  status: 'error',
+                  message: json.error?.message ?? `Approval request failed (${res.status})`,
+                },
+              }
+            : null,
+        );
+        return;
+      }
+      if (json.status === 'approved') {
+        applyOptimisticStageMove(feedback.deal, feedback.targetStageSlug, json.record ?? {});
+        setFeedback(null);
+        return;
+      }
+      setFeedback((prev) =>
+        prev
+          ? {
+              ...prev,
+              approvalRequest: {
+                status: 'pending_approval',
+                actionId: json.actionId,
+                approvalUrl: json.approvalUrl,
+              },
+            }
+          : null,
+      );
+    } catch {
+      setFeedback((prev) =>
+        prev
+          ? {
+              ...prev,
+              approvalRequest: {
+                status: 'error',
+                message: 'Could not reach Archway CRM API to request approval.',
+              },
+            }
+          : null,
+      );
+    } finally {
+      setRequestingApproval(false);
     }
   };
 
@@ -145,6 +388,15 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           <span className="crm-mono crm-muted" style={{ fontSize: '0.75rem' }}>
             {allDeals.length} {allDeals.length === 1 ? 'deal' : 'deals'}
           </span>
+          {initialBoard.source === 'live' && (
+            <span className="crm-pill" title="Org-scoped Server-Sent Events live stream">
+              <span
+                className={`crm-live-dot ${stream.connected ? '' : 'crm-live-dot-warn'}`}
+                aria-hidden="true"
+              />
+              {stream.connected ? 'Live' : 'Connecting'}
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -174,57 +426,214 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         </div>
       </div>
 
-      {/* Structured Stage-Gate Blueprint violation (422) or Action Ledger approval prompt (403) */}
-      {feedback && (
-        <div className={feedback.kind === 'approval_required' ? 'crm-approval-callout' : 'crm-gate-callout'} role="alert">
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
-            <strong
-              style={{
-                display: 'inline-flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                gap: '0.5rem',
-                color: feedback.kind === 'approval_required' ? 'var(--ds-warning)' : 'var(--ds-danger)',
-              }}
-            >
-              {feedback.kind === 'approval_required' ? <Lock size={15} /> : <AlertTriangle size={15} />}
-              <span>
-                {feedback.kind === 'approval_required'
-                  ? `Action Ledger approval required · ${feedback.dealTitle} → ${feedback.targetStage}`
-                  : `Stage-Gate Blueprint blocked · ${feedback.dealTitle} → ${feedback.targetStage}`}
-              </span>
-              <span
-                className={`crm-pill crm-mono ${feedback.kind === 'approval_required' ? 'crm-pill-warn' : 'crm-pill-danger'}`}
-                style={{ borderRadius: '4px', backgroundColor: 'var(--ds-card)' }}
-              >
-                {feedback.kind === 'approval_required' ? '403' : '422'}
-              </span>
-            </strong>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Link
-                href={feedback.kind === 'approval_required' ? '/today' : `/records/deal/${encodeURIComponent(feedback.dealId)}`}
-                className="crm-btn crm-btn-primary crm-btn-sm"
-              >
-                {feedback.kind === 'approval_required' ? 'Review in Today →' : 'Complete missing criteria →'}
-              </Link>
-              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setFeedback(null)}>
-                Dismiss
-              </button>
-            </div>
-          </div>
-          <div style={{ fontSize: '0.8125rem' }}>{feedback.message}</div>
-          {feedback.violations && feedback.violations.length > 0 && (
-            <ul style={{ margin: '0.125rem 0 0 1.25rem', padding: 0, fontSize: '0.8125rem', display: 'grid', gap: '0.25rem' }}>
-              {feedback.violations.map((v, i) => (
-                <li key={i}>
-                  {v.field ? <span className="crm-mono" style={{ fontWeight: 600 }}>{v.field}: </span> : null}
-                  {v.message}
-                </li>
-              ))}
-            </ul>
-          )}
+      {stream.lastToast && (
+        <div className="crm-redirect-banner" role="status">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Radio size={14} style={{ color: 'var(--ds-info)' }} />
+            <span>{stream.lastToast}</span>
+          </span>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={stream.clearToast}>
+            Dismiss
+          </button>
         </div>
       )}
+
+      {/* Structured Stage-Gate Blueprint remediation drawer (422) or Action Ledger approval prompt (403) */}
+      {feedback && (() => {
+        const missingFields = Array.from(
+          new Set((feedback.violations ?? []).map((v) => v.field).filter((f): f is string => Boolean(f))),
+        );
+        return (
+          <div className={feedback.kind === 'approval_required' ? 'crm-approval-callout' : 'crm-gate-callout'} role="alert">
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+              <strong
+                style={{
+                  display: 'inline-flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: '0.5rem',
+                  color: feedback.kind === 'approval_required' ? 'var(--ds-warning)' : 'var(--ds-danger)',
+                }}
+              >
+                {feedback.kind === 'approval_required' ? <Lock size={15} /> : <AlertTriangle size={15} />}
+                <span>
+                  {feedback.kind === 'approval_required'
+                    ? `Action Ledger approval required · ${feedback.dealTitle} → ${feedback.targetStage}`
+                    : `Stage-Gate Blueprint blocked · ${feedback.dealTitle} → ${feedback.targetStage}`}
+                </span>
+                <span
+                  className={`crm-pill crm-mono ${feedback.kind === 'approval_required' ? 'crm-pill-warn' : 'crm-pill-danger'}`}
+                  style={{ borderRadius: '4px', backgroundColor: 'var(--ds-card)' }}
+                >
+                  {feedback.kind === 'approval_required' ? '403' : '422'}
+                </span>
+              </strong>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                {feedback.kind === 'approval_required' ? (
+                  feedback.approvalRequest?.approvalUrl ? (
+                    <a
+                      href={feedback.approvalRequest.approvalUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="crm-btn crm-btn-primary crm-btn-sm"
+                    >
+                      Approve in Action Ledger
+                      <ExternalLink size={12} />
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-primary crm-btn-sm"
+                      disabled={requestingApproval}
+                      onClick={handleRequestStageApproval}
+                    >
+                      {requestingApproval ? 'Requesting warrant...' : 'Request Action Ledger approval'}
+                    </button>
+                  )
+                ) : (
+                  <Link
+                    href={`/records/deal/${encodeURIComponent(feedback.dealId)}`}
+                    className="crm-btn crm-btn-sm"
+                  >
+                    Open Deal 360 →
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  disabled={simulating}
+                  onClick={handleSimulateMove}
+                  title="Zero-write dry-run simulation of stage gate, forecast delta, and Action Ledger policy"
+                >
+                  <FlaskConical size={12} />
+                  {simulating ? 'Simulating...' : 'Simulate impact'}
+                </button>
+                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setFeedback(null)}>
+                  Dismiss
+                </button>
+              </div>
+            </div>
+
+            <div style={{ fontSize: '0.8125rem' }}>{feedback.message}</div>
+
+            {feedback.simulation && (
+              <div
+                style={{
+                  padding: '0.5rem 0.75rem',
+                  borderRadius: 'var(--ds-radius-sm)',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-card)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: '0.625rem',
+                  fontSize: '0.75rem',
+                }}
+              >
+                <span className="crm-pill crm-pill-agent crm-mono">Zero-Write Dry-Run</span>
+                <span className="crm-num">
+                  Weighted Δ:{' '}
+                  <strong>
+                    {(feedback.simulation.impact.weighted_delta_cents ?? 0) >= 0 ? '+' : ''}
+                    {formatCurrencyCents(
+                      feedback.simulation.impact.weighted_delta_cents ?? 0,
+                      feedback.simulation.impact.currency ?? 'USD',
+                    )}
+                  </strong>
+                </span>
+                <span className="crm-pill crm-mono">
+                  Ledger: {feedback.simulation.ledger_verdict.verdict} ({feedback.simulation.ledger_verdict.source})
+                </span>
+                <span className="crm-dim crm-mono">
+                  Flows: {feedback.simulation.downstream_flows.join(', ')}
+                </span>
+                <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                  {feedback.simulation.simulation_digest.slice(0, 20)}…
+                </span>
+              </div>
+            )}
+
+            {feedback.approvalRequest?.status === 'pending_approval' && (
+              <div style={{ fontSize: '0.8125rem', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                <span className="crm-pill crm-pill-warn crm-mono">
+                  Action {feedback.approvalRequest.actionId ?? 'pending'}
+                </span>
+                <span>Warrant queued in Action Ledger. Once approved, this deal moves automatically.</span>
+              </div>
+            )}
+            {feedback.approvalRequest?.status === 'error' && (
+              <div style={{ fontSize: '0.8125rem', color: 'var(--ds-danger)', fontWeight: 500 }}>
+                {feedback.approvalRequest.message}
+              </div>
+            )}
+
+            {feedback.violations && feedback.violations.length > 0 && (
+              <ul style={{ margin: '0.125rem 0 0 1.25rem', padding: 0, fontSize: '0.8125rem', display: 'grid', gap: '0.25rem' }}>
+                {feedback.violations.map((v, i) => (
+                  <li key={i}>
+                    {v.field ? <span className="crm-mono" style={{ fontWeight: 600 }}>{v.field}: </span> : null}
+                    {v.message}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            {/* 3-Second Inline Stage-Gate Remediation Drawer */}
+            {feedback.kind === 'gate_failed' && missingFields.length > 0 && (
+              <form
+                onSubmit={handleInlineRemediate}
+                style={{
+                  marginTop: '0.375rem',
+                  paddingTop: '0.625rem',
+                  borderTop: '1px solid color-mix(in srgb, var(--ds-danger) 20%, transparent)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'flex-end',
+                  gap: '0.625rem',
+                }}
+              >
+                {missingFields.map((field) => {
+                  const meta = fieldInputMeta(field);
+                  return (
+                    <label
+                      key={field}
+                      style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: '11rem' }}
+                    >
+                      <span>{meta.label}</span>
+                      <input
+                        className="crm-input"
+                        style={{ minHeight: '2rem', fontSize: '0.8125rem', backgroundColor: 'var(--ds-card)' }}
+                        type={meta.type === 'date' ? 'date' : meta.type === 'currency' || meta.type === 'percent' ? 'number' : 'text'}
+                        min={meta.type === 'currency' || meta.type === 'percent' ? 0 : undefined}
+                        max={meta.type === 'percent' ? 100 : undefined}
+                        step={meta.type === 'currency' ? '100' : '1'}
+                        required
+                        placeholder={meta.placeholder}
+                        value={remediateValues[field] ?? ''}
+                        onChange={(e) =>
+                          setRemediateValues((prev) => ({
+                            ...prev,
+                            [field]: e.target.value,
+                          }))
+                        }
+                      />
+                    </label>
+                  );
+                })}
+                <button
+                  type="submit"
+                  className="crm-btn crm-btn-primary crm-btn-sm"
+                  style={{ minHeight: '2rem' }}
+                  disabled={remediating}
+                >
+                  <Check size={13} />
+                  {remediating ? 'Saving & advancing...' : `Save & move to ${feedback.targetStage}`}
+                </button>
+              </form>
+            )}
+          </div>
+        );
+      })()}
 
       {allDeals.length === 0 ? (
         <div className="crm-empty-card">

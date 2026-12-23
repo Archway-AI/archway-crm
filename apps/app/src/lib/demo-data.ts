@@ -305,6 +305,7 @@ export function getDemoTodayBriefing() {
       pendingDecisionsCount: 2,
       currency: 'USD',
     },
+    agentProposals: [] as Array<Record<string, unknown>>,
     pendingQuotes: [
       {
         id: '01944444-5000-7000-8000-000000000001',

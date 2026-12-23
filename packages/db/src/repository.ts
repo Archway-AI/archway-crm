@@ -1798,6 +1798,93 @@ export class CrmRepository {
     });
   }
 
+  async markQuotePendingApproval(
+    ctx: ActorContext,
+    quoteId: string,
+    opts: { ledgerActionId: string; approvalUrl?: string },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes SET
+           status = 'pending_approval',
+           ledger_action_id = $2,
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [quoteId, opts.ledgerActionId],
+      );
+      const quote = res.rows[0];
+      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, ledger_action_id)
+         VALUES ($1, 'deal', $2, 'note', $3, $4, $5, $6)`,
+        [
+          ctx.orgId,
+          quote.deal_id,
+          `Requested Action Ledger approval for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)})`,
+          ctx.actorKind,
+          ctx.actorId,
+          opts.ledgerActionId,
+        ],
+      );
+
+      await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.pending_approval', {
+        status: { before: 'draft', after: 'pending_approval' },
+        ledger_action_id: opts.ledgerActionId,
+        approval_url: opts.approvalUrl ?? null,
+      });
+      return quote;
+    });
+  }
+
+  async markQuoteDeclined(
+    ctx: ActorContext,
+    quoteId: string,
+    opts: { reasonCode: string; note?: string },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{ status: string }>(
+        `SELECT status FROM public.crm_quotes WHERE id = $1`,
+        [quoteId],
+      );
+      const prevStatus = prevRes.rows[0]?.status ?? 'draft';
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes SET
+           status = 'superseded',
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [quoteId],
+      );
+      const quote = res.rows[0];
+      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+
+      const summary = `Declined Quote v${quote.version_num} (${opts.reasonCode})${opts.note ? `: ${opts.note}` : ''}`;
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id)
+         VALUES ($1, 'deal', $2, 'note', $3, $4, $5, $6)`,
+        [
+          ctx.orgId,
+          quote.deal_id,
+          summary,
+          opts.note ?? null,
+          ctx.actorKind,
+          ctx.actorId,
+        ],
+      );
+
+      await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.declined', {
+        status: { before: prevStatus, after: 'superseded' },
+        reason_code: opts.reasonCode,
+        note: opts.note ?? null,
+      });
+      return quote;
+    });
+  }
+
   async getQuote(ctx: ActorContext, quoteId: string): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<Record<string, unknown>>(
@@ -2083,12 +2170,14 @@ export class CrmRepository {
     const res = await withOrgReadQuery<{
       pending_quotes: number;
       rotting_deals: number;
+      pending_proposals: number;
       custom_objects: Array<{ slug: string; pluralName: string }>;
     }>(
       this.pool,
       orgId,
       `SELECT
          (SELECT COUNT(*)::int FROM public.crm_quotes WHERE status IN ('draft', 'pending_approval')) AS pending_quotes,
+         (SELECT COUNT(*)::int FROM public.crm_agent_proposals WHERE status = 'pending') AS pending_proposals,
          (SELECT COUNT(*)::int
           FROM public.crm_deals d
           LEFT JOIN public.crm_pipelines p ON p.org_id = d.org_id AND p.slug = d.pipeline_slug
@@ -2107,7 +2196,10 @@ export class CrmRepository {
     );
     const row = res.rows[0]!;
     return {
-      pendingDecisionsCount: Number(row.pending_quotes ?? 0) + Number(row.rotting_deals ?? 0),
+      pendingDecisionsCount:
+        Number(row.pending_quotes ?? 0) +
+        Number(row.pending_proposals ?? 0) +
+        Number(row.rotting_deals ?? 0),
       customObjects: row.custom_objects ?? [],
     };
   }
@@ -2124,6 +2216,7 @@ export class CrmRepository {
       currency: string;
     };
     pendingQuotes: Array<Record<string, unknown>>;
+    agentProposals: Array<Record<string, unknown>>;
     rottingDeals: Array<Record<string, unknown>>;
     openTasks: Array<Record<string, unknown>>;
     recentActivities: Array<Record<string, unknown>>;
@@ -2133,6 +2226,7 @@ export class CrmRepository {
       payload: {
         deals: Array<Record<string, unknown>>;
         pendingQuotes: Array<Record<string, unknown>>;
+        agentProposals: Array<Record<string, unknown>>;
         openTasks: Array<Record<string, unknown>>;
         recentActivities: Array<Record<string, unknown>>;
         upcomingBookings: Array<Record<string, unknown>>;
@@ -2206,6 +2300,27 @@ export class CrmRepository {
                ORDER BY slot_start_at ASC
                LIMIT 20
              ) t
+           ), '[]'::jsonb),
+           'agentProposals', COALESCE((
+             SELECT jsonb_agg(row_to_json(t))
+             FROM (
+               SELECT ap.id, ap.kind, ap.intent, ap.confidence_bps, ap.risk, ap.status,
+                      ap.object_slug, ap.record_id, ap.deal_id, ap.person_id,
+                      ap.headline, ap.rationale, ap.draft_reply_subject, ap.draft_reply_text,
+                      ap.payload_json, ap.ledger_action_id, ap.created_by, ap.created_at,
+                      d.title AS deal_title, d.stage_slug AS deal_stage_slug,
+                      d.amount_cents AS deal_amount_cents, d.currency AS deal_currency,
+                      c.name AS company_name,
+                      pe.primary_email_norm AS person_email,
+                      TRIM(COALESCE(pe.first_name, '') || ' ' || COALESCE(pe.last_name, '')) AS person_name
+               FROM public.crm_agent_proposals ap
+               LEFT JOIN public.crm_deals d ON d.org_id = ap.org_id AND d.id = ap.deal_id
+               LEFT JOIN public.crm_companies c ON c.org_id = ap.org_id AND c.id = d.company_id
+               LEFT JOIN public.crm_people pe ON pe.org_id = ap.org_id AND pe.id = ap.person_id
+               WHERE ap.status = 'pending'
+               ORDER BY ap.created_at DESC
+               LIMIT 20
+             ) t
            ), '[]'::jsonb)
          ) AS payload`,
       );
@@ -2231,6 +2346,7 @@ export class CrmRepository {
       }
 
       const pendingQuotes = p.pendingQuotes.map(hydrateNumericCols);
+      const agentProposals = (p.agentProposals ?? []).map(hydrateNumericCols);
 
       return {
         generatedAt: new Date().toISOString(),
@@ -2240,10 +2356,11 @@ export class CrmRepository {
           weightedPipelineCents,
           rottingDealsCount: rottingDeals.length,
           openTasksCount: p.openTasks.length,
-          pendingDecisionsCount: pendingQuotes.length + rottingDeals.length,
+          pendingDecisionsCount: pendingQuotes.length + agentProposals.length + rottingDeals.length,
           currency,
         },
         pendingQuotes,
+        agentProposals,
         rottingDeals,
         openTasks: p.openTasks,
         recentActivities: p.recentActivities,

@@ -518,3 +518,4 @@ export async function runChunkedCsvIngest(
 }
 
 export * from './intelligence.js';
+export * from './reply-intent.js';

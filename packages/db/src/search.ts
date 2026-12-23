@@ -1,0 +1,750 @@
+import type { Pool } from 'pg';
+import { withOrgRead, withOrgTx } from './pool.js';
+import { CrmDomainError, type ActorContext } from './repository.js';
+
+export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote';
+
+export interface HybridSearchHit {
+  object_slug: HybridSearchObjectSlug;
+  record_id: string;
+  href: string;
+  title: string;
+  subtitle: string;
+  snippet: string;
+  rrf_score: number;
+  fts_rank: number | null;
+  trigram_score: number;
+  semantic_score: number;
+  match_signals: Array<'fts' | 'trigram' | 'semantic'>;
+  metadata: Record<string, unknown>;
+}
+
+export interface HybridSearchResult {
+  query: string;
+  expandedTerms: string[];
+  totalCandidates: number;
+  hits: HybridSearchHit[];
+}
+
+export interface CreateAgentProposalInput {
+  kind:
+    | 'reply_response'
+    | 'quote_revision'
+    | 'stage_move'
+    | 'buying_committee_add'
+    | 'opt_out_compliance'
+    | 'portal_link_send';
+  intent: string;
+  confidenceBps: number;
+  risk: 'low' | 'standard' | 'high';
+  status?: 'pending' | 'approved' | 'declined' | 'executed' | 'expired';
+  objectSlug: string;
+  recordId: string;
+  dealId?: string | null;
+  personId?: string | null;
+  headline: string;
+  rationale: string;
+  draftReplySubject?: string | null;
+  draftReplyText?: string | null;
+  payload?: Record<string, unknown>;
+  ledgerActionId?: string | null;
+  ledgerReceiptId?: string | null;
+}
+
+/**
+ * Curated B2B CRM semantic concept expansion map so hybrid search matches
+ * conceptual buyer language even when exact lexical terms differ (e.g.
+ * "discount" <-> "pricing"/"quote"/"net-30", "churn" <-> "escalation"/"billing").
+ */
+const CRM_CONCEPT_EXPANSIONS: Record<string, string[]> = {
+  pricing: ['quote', 'discount', 'proposal', 'net', 'margin', 'tier', 'price'],
+  discount: ['pricing', 'quote', 'proposal', 'net', 'concession', 'tier'],
+  quote: ['proposal', 'pricing', 'discount', 'contract', 'esign', 'sign'],
+  proposal: ['quote', 'pricing', 'contract', 'negotiation'],
+  contract: ['agreement', 'legal', 'redlines', 'sign', 'procurement', 'quote'],
+  procurement: ['legal', 'security', 'vendor', 'onboarding', 'w9', 'soc2', 'contract'],
+  legal: ['procurement', 'redlines', 'contract', 'security', 'compliance'],
+  security: ['soc2', 'questionnaire', 'procurement', 'compliance', 'legal'],
+  renewal: ['subscription', 'billing', 'churn', 'expansion', 'contract'],
+  churn: ['renewal', 'escalation', 'ticket', 'billing', 'risk', 'rotting'],
+  support: ['helpdesk', 'ticket', 'escalation', 'issue', 'vip'],
+  wholesale: ['pallet', 'b2b', 'distributor', 'rollout', 'commerce', 'order'],
+  logistics: ['cold', 'chain', 'delivery', 'shipping', 'freight', 'pallet'],
+  cold: ['chain', 'logistics', 'delivery', 'roasters', 'wholesale'],
+  sign: ['esign', 'accept', 'purchase', 'order', 'po', 'won', 'quote'],
+  delay: ['quarter', 'timeline', 'budget', 'freeze', 'revisit', 'close'],
+  optout: ['unsubscribe', 'consent', 'withdrawn', 'remove', 'stop'],
+  unsubscribe: ['optout', 'consent', 'withdrawn', 'remove'],
+};
+
+const EMBED_DIM = 128;
+
+function fnv1a32(str: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+export function tokenizeAndExpand(text: string): { tokens: string[]; expanded: string[] } {
+  const rawTokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9@._-]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  const unique = Array.from(new Set(rawTokens));
+  const expanded = new Set<string>(unique);
+  for (const tok of unique) {
+    const syns = CRM_CONCEPT_EXPANSIONS[tok];
+    if (syns) {
+      for (const s of syns) expanded.add(s);
+    }
+  }
+  return { tokens: unique, expanded: Array.from(expanded) };
+}
+
+/**
+ * Deterministic 128-dim L2-normalized semantic hashing vector over expanded
+ * tokens + character 3-grams. Zero external embedding API dependency and
+ * fully compatible with standard Postgres 18 + Neon Postgres 18.
+ */
+export function computeDeterministicEmbedding(text: string): Float32Array {
+  const vec = new Float32Array(EMBED_DIM);
+  const { tokens, expanded } = tokenizeAndExpand(text);
+
+  const addFeature = (feature: string, weight: number) => {
+    const h = fnv1a32(feature);
+    const idx = h % EMBED_DIM;
+    const sign = (h & 0x80000000) === 0 ? 1 : -1;
+    vec[idx] = (vec[idx] ?? 0) + sign * weight;
+  };
+
+  for (const tok of tokens) {
+    addFeature(`w:${tok}`, 2.0);
+    if (tok.length >= 3) {
+      for (let i = 0; i <= tok.length - 3; i += 1) {
+        addFeature(`g:${tok.slice(i, i + 3)}`, 0.45);
+      }
+    }
+  }
+  for (const exp of expanded) {
+    if (!tokens.includes(exp)) {
+      addFeature(`w:${exp}`, 0.9);
+    }
+  }
+
+  let normSq = 0;
+  for (let i = 0; i < EMBED_DIM; i += 1) normSq += vec[i]! * vec[i]!;
+  const norm = Math.sqrt(normSq);
+  if (norm > 0) {
+    for (let i = 0; i < EMBED_DIM; i += 1) vec[i] = vec[i]! / norm;
+  }
+  return vec;
+}
+
+export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  let dot = 0;
+  for (let i = 0; i < EMBED_DIM; i += 1) dot += a[i]! * b[i]!;
+  return Math.max(0, Math.min(1, dot));
+}
+
+export function computeHybridRrfRanking(
+  query: string,
+  candidates: Array<{
+    object_slug: HybridSearchObjectSlug;
+    record_id: string;
+    href: string;
+    title: string;
+    subtitle: string;
+    snippet: string;
+    searchableText: string;
+    ftsScore: number;
+    trigramScore: number;
+    metadata: Record<string, unknown>;
+  }>,
+  limit = 15,
+): HybridSearchResult {
+  const { expanded } = tokenizeAndExpand(query);
+  const queryVec = computeDeterministicEmbedding(query);
+  const K = 60;
+
+  const scored = candidates.map((c) => {
+    const docVec = computeDeterministicEmbedding(c.searchableText);
+    const semanticScore = Number(cosineSimilarity(queryVec, docVec).toFixed(4));
+    const trigramScore = Number(Math.max(0, Math.min(1, c.trigramScore)).toFixed(4));
+    const ftsScore = Number(Math.max(0, c.ftsScore).toFixed(4));
+    return { ...c, ftsScore, trigramScore, semanticScore };
+  });
+
+  // Compute ordinal ranks for each signal independently
+  const ftsOrder = [...scored]
+    .filter((x) => x.ftsScore > 0)
+    .sort((a, b) => b.ftsScore - a.ftsScore);
+  const trgmOrder = [...scored]
+    .filter((x) => x.trigramScore >= 0.14)
+    .sort((a, b) => b.trigramScore - a.trigramScore);
+  const semOrder = [...scored]
+    .filter((x) => x.semanticScore >= 0.16)
+    .sort((a, b) => b.semanticScore - a.semanticScore);
+
+  const keyOf = (x: { object_slug: string; record_id: string }) => `${x.object_slug}:${x.record_id}`;
+  const ftsRankMap = new Map(ftsOrder.map((x, i) => [keyOf(x), i + 1]));
+  const trgmRankMap = new Map(trgmOrder.map((x, i) => [keyOf(x), i + 1]));
+  const semRankMap = new Map(semOrder.map((x, i) => [keyOf(x), i + 1]));
+
+  const hits: HybridSearchHit[] = [];
+  for (const item of scored) {
+    const key = keyOf(item);
+    const rFts = ftsRankMap.get(key) ?? null;
+    const rTrgm = trgmRankMap.get(key) ?? null;
+    const rSem = semRankMap.get(key) ?? null;
+    if (rFts === null && rTrgm === null && rSem === null) continue;
+
+    const rrf =
+      (rFts !== null ? 1 / (K + rFts) : 0) +
+      (rTrgm !== null ? 1 / (K + rTrgm) : 0) +
+      (rSem !== null ? 1 / (K + rSem) : 0);
+
+    const matchSignals: Array<'fts' | 'trigram' | 'semantic'> = [];
+    if (rFts !== null) matchSignals.push('fts');
+    if (rTrgm !== null) matchSignals.push('trigram');
+    if (rSem !== null) matchSignals.push('semantic');
+
+    hits.push({
+      object_slug: item.object_slug,
+      record_id: item.record_id,
+      href: item.href,
+      title: item.title,
+      subtitle: item.subtitle,
+      snippet: item.snippet,
+      rrf_score: Number(rrf.toFixed(6)),
+      fts_rank: rFts,
+      trigram_score: item.trigramScore,
+      semantic_score: item.semanticScore,
+      match_signals: matchSignals,
+      metadata: item.metadata,
+    });
+  }
+
+  hits.sort((a, b) => b.rrf_score - a.rrf_score || b.semantic_score - a.semantic_score);
+
+  return {
+    query,
+    expandedTerms: expanded.slice(0, 12),
+    totalCandidates: candidates.length,
+    hits: hits.slice(0, limit),
+  };
+}
+
+export class CrmWave6Repository {
+  constructor(private readonly pool: Pool) {}
+
+  /**
+   * Hybrid Cross-Object Search strictly isolated by Postgres 18 FORCE ROW LEVEL SECURITY.
+   * Executes a single read-only tenant transaction across deals, companies, people,
+   * activities/transcripts, and quotes, then fuses FTS + pg_trgm + semantic cosine via RRF.
+   */
+  async hybridSearch(
+    ctx: ActorContext,
+    input: {
+      query: string;
+      objectSlugs?: HybridSearchObjectSlug[];
+      limit?: number;
+    },
+  ): Promise<HybridSearchResult> {
+    const query = input.query.trim();
+    if (!query) {
+      return { query: '', expandedTerms: [], totalCandidates: 0, hits: [] };
+    }
+    const scopes = new Set<HybridSearchObjectSlug>(
+      input.objectSlugs && input.objectSlugs.length > 0
+        ? input.objectSlugs
+        : ['deal', 'company', 'person', 'activity', 'quote'],
+    );
+    const limit = Math.min(Math.max(input.limit ?? 15, 1), 50);
+
+    const candidates = await withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const out: Array<{
+        object_slug: HybridSearchObjectSlug;
+        record_id: string;
+        href: string;
+        title: string;
+        subtitle: string;
+        snippet: string;
+        searchableText: string;
+        ftsScore: number;
+        trigramScore: number;
+        metadata: Record<string, unknown>;
+      }> = [];
+
+      const qRes = await client.query<{
+        object_slug: HybridSearchObjectSlug;
+        record_id: string;
+        href: string;
+        title: string;
+        subtitle: string;
+        snippet: string;
+        searchable_text: string;
+        fts_score: number;
+        trgm_score: number;
+        metadata_json: Record<string, unknown>;
+      }>(
+        `WITH q AS (
+           SELECT websearch_to_tsquery('english', $1) AS tsq, $1::text AS raw_q
+         ),
+         deal_rows AS (
+           SELECT
+             'deal'::text AS object_slug,
+             d.id::text AS record_id,
+             ('/records/deal/' || d.id::text) AS href,
+             d.title AS title,
+             (COALESCE(c.name, 'Deal') || ' · ' || d.stage_slug || ' · $' || ROUND(d.amount_cents / 100.0)::text) AS subtitle,
+             (d.title || ' (' || d.pipeline_slug || ' / ' || d.stage_slug || ')') AS snippet,
+             (d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug || ' ' || d.pipeline_slug || ' ' || COALESCE(d.custom_fields::text, '')) AS searchable_text,
+             ts_rank_cd(
+               to_tsvector('english', d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug),
+               q.tsq
+             )::double precision AS fts_score,
+             GREATEST(
+               word_similarity(q.raw_q, d.title),
+               word_similarity(q.raw_q, COALESCE(c.name, ''))
+             )::double precision AS trgm_score,
+             jsonb_build_object(
+               'stage_slug', d.stage_slug,
+               'status', d.status,
+               'amount_cents', d.amount_cents,
+               'currency', d.currency,
+               'company_name', c.name
+             ) AS metadata_json
+           FROM public.crm_deals d
+           LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
+           CROSS JOIN q
+           WHERE $2::boolean AND d.archived_at IS NULL
+           ORDER BY fts_score DESC, trgm_score DESC, d.updated_at DESC
+           LIMIT 40
+         ),
+         company_rows AS (
+           SELECT
+             'company'::text AS object_slug,
+             c.id::text AS record_id,
+             ('/records/company/' || c.id::text) AS href,
+             c.name AS title,
+             (COALESCE(c.domain_norm, 'Account') || COALESCE(' · ' || c.industry, '')) AS subtitle,
+             (c.name || COALESCE(' (' || c.industry || ')', '') || COALESCE(' · ' || c.domain_norm, '')) AS snippet,
+             (c.name || ' ' || COALESCE(c.domain_norm, '') || ' ' || COALESCE(c.industry, '') || ' ' || c.lifecycle_stage || ' ' || COALESCE(c.custom_fields::text, '')) AS searchable_text,
+             ts_rank_cd(
+               to_tsvector('english', c.name || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')),
+               q.tsq
+             )::double precision AS fts_score,
+             GREATEST(
+               word_similarity(q.raw_q, c.name),
+               word_similarity(q.raw_q, COALESCE(c.domain_norm, ''))
+             )::double precision AS trgm_score,
+             jsonb_build_object(
+               'domain_norm', c.domain_norm,
+               'industry', c.industry,
+               'arr_cents', c.arr_cents,
+               'lifecycle_stage', c.lifecycle_stage
+             ) AS metadata_json
+           FROM public.crm_companies c
+           CROSS JOIN q
+           WHERE $3::boolean AND c.archived_at IS NULL
+           ORDER BY fts_score DESC, trgm_score DESC, c.updated_at DESC
+           LIMIT 40
+         ),
+         person_rows AS (
+           SELECT
+             'person'::text AS object_slug,
+             p.id::text AS record_id,
+             ('/records/person/' || p.id::text) AS href,
+             TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) AS title,
+             (COALESCE(p.title, 'Contact') || COALESCE(' · ' || p.primary_email_norm, '')) AS subtitle,
+             (TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) || COALESCE(' — ' || p.title, '') || COALESCE(' (' || c.name || ')', '')) AS snippet,
+             (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')) AS searchable_text,
+             ts_rank_cd(
+               to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')),
+               q.tsq
+             )::double precision AS fts_score,
+             word_similarity(
+               q.raw_q,
+               COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '')
+             )::double precision AS trgm_score,
+             jsonb_build_object(
+               'primary_email_norm', p.primary_email_norm,
+               'title', p.title,
+               'company_name', c.name,
+               'relationship_score', p.relationship_score,
+               'consent_state', p.consent_state
+             ) AS metadata_json
+           FROM public.crm_people p
+           LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
+           CROSS JOIN q
+           WHERE $4::boolean AND p.archived_at IS NULL
+           ORDER BY fts_score DESC, trgm_score DESC, p.updated_at DESC
+           LIMIT 40
+         ),
+         activity_rows AS (
+           SELECT
+             'activity'::text AS object_slug,
+             a.id::text AS record_id,
+             ('/records/' || a.object_slug || '/' || a.record_id::text) AS href,
+             a.summary AS title,
+             (a.kind || ' · ' || a.object_slug || ' · ' || a.actor_id) AS subtitle,
+             LEFT(COALESCE(a.body_text, a.summary), 200) AS snippet,
+             (a.summary || ' ' || COALESCE(a.body_text, '') || ' ' || a.kind) AS searchable_text,
+             ts_rank_cd(
+               to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')),
+               q.tsq
+             )::double precision AS fts_score,
+             word_similarity(q.raw_q, a.summary)::double precision AS trgm_score,
+             jsonb_build_object(
+               'parent_object_slug', a.object_slug,
+               'parent_record_id', a.record_id,
+               'kind', a.kind,
+               'occurred_at', a.occurred_at
+             ) AS metadata_json
+           FROM public.crm_activities a
+           CROSS JOIN q
+           WHERE $5::boolean
+           ORDER BY fts_score DESC, trgm_score DESC, a.occurred_at DESC
+           LIMIT 50
+         ),
+         quote_rows AS (
+           SELECT
+             'quote'::text AS object_slug,
+             qt.id::text AS record_id,
+             ('/records/deal/' || qt.deal_id::text) AS href,
+             qt.title AS title,
+             ('Quote v' || qt.version_num::text || ' · ' || qt.status || ' · $' || ROUND(qt.total_cents / 100.0)::text) AS subtitle,
+             (qt.title || ' (' || qt.status || COALESCE(' · ' || qt.recipient_email, '') || ')') AS snippet,
+             (qt.title || ' ' || COALESCE(qt.recipient_email, '') || ' ' || qt.status || ' quote proposal') AS searchable_text,
+             ts_rank_cd(to_tsvector('english', qt.title), q.tsq)::double precision AS fts_score,
+             word_similarity(q.raw_q, qt.title)::double precision AS trgm_score,
+             jsonb_build_object(
+               'deal_id', qt.deal_id,
+               'version_num', qt.version_num,
+               'status', qt.status,
+               'total_cents', qt.total_cents,
+               'currency', qt.currency
+             ) AS metadata_json
+           FROM public.crm_quotes qt
+           CROSS JOIN q
+           WHERE $6::boolean
+           ORDER BY fts_score DESC, trgm_score DESC, qt.updated_at DESC
+           LIMIT 30
+         )
+         SELECT * FROM deal_rows
+         UNION ALL SELECT * FROM company_rows
+         UNION ALL SELECT * FROM person_rows
+         UNION ALL SELECT * FROM activity_rows
+         UNION ALL SELECT * FROM quote_rows`,
+        [
+          query,
+          scopes.has('deal'),
+          scopes.has('company'),
+          scopes.has('person'),
+          scopes.has('activity'),
+          scopes.has('quote'),
+        ],
+      );
+
+      for (const row of qRes.rows) {
+        out.push({
+          object_slug: row.object_slug,
+          record_id: row.record_id,
+          href: row.href,
+          title: row.title || row.record_id,
+          subtitle: row.subtitle,
+          snippet: row.snippet,
+          searchableText: row.searchable_text,
+          ftsScore: Number(row.fts_score ?? 0),
+          trigramScore: Number(row.trgm_score ?? 0),
+          metadata: row.metadata_json ?? {},
+        });
+      }
+      return out;
+    });
+
+    return computeHybridRrfRanking(query, candidates, limit);
+  }
+
+  // =========================================================================
+  // AGENT PROPOSALS (REPLY-INTENT CARDS ON /TODAY) & CONSENT ENFORCEMENT
+  // =========================================================================
+
+  async createAgentProposal(
+    ctx: ActorContext,
+    input: CreateAgentProposalInput,
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_agent_proposals (
+           org_id, kind, intent, confidence_bps, risk, status,
+           object_slug, record_id, deal_id, person_id,
+           headline, rationale, draft_reply_subject, draft_reply_text,
+           payload_json, ledger_action_id, ledger_receipt_id, created_by
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, $10,
+           $11, $12, $13, $14,
+           $15::jsonb, $16, $17, $18
+         )
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.kind,
+          input.intent,
+          Math.max(0, Math.min(10000, Math.round(input.confidenceBps))),
+          input.risk,
+          input.status ?? 'pending',
+          input.objectSlug,
+          input.recordId,
+          input.dealId ?? null,
+          input.personId ?? null,
+          input.headline,
+          input.rationale,
+          input.draftReplySubject ?? null,
+          input.draftReplyText ?? null,
+          JSON.stringify(input.payload ?? {}),
+          input.ledgerActionId ?? null,
+          input.ledgerReceiptId ?? null,
+          ctx.actorId,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async listAgentProposals(
+    ctx: ActorContext,
+    opts: { status?: string; limit?: number } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    const status = opts.status ?? 'pending';
+    const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT p.*,
+                d.title AS deal_title,
+                d.stage_slug AS deal_stage_slug,
+                d.amount_cents::text AS deal_amount_cents,
+                d.currency AS deal_currency,
+                c.name AS company_name,
+                pe.primary_email_norm AS person_email,
+                TRIM(COALESCE(pe.first_name, '') || ' ' || COALESCE(pe.last_name, '')) AS person_name
+         FROM public.crm_agent_proposals p
+         LEFT JOIN public.crm_deals d ON d.org_id = p.org_id AND d.id = p.deal_id
+         LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = d.company_id
+         LEFT JOIN public.crm_people pe ON pe.org_id = p.org_id AND pe.id = p.person_id
+         WHERE ($1 = 'all' OR p.status = $1)
+         ORDER BY p.created_at DESC
+         LIMIT $2`,
+        [status, limit],
+      );
+      return res.rows.map((r) => ({
+        ...r,
+        deal_amount_cents: r.deal_amount_cents !== null && r.deal_amount_cents !== undefined ? Number(r.deal_amount_cents) : null,
+      }));
+    });
+  }
+
+  async getAgentProposal(ctx: ActorContext, proposalId: string): Promise<Record<string, unknown>> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_agent_proposals WHERE id = $1`,
+        [proposalId],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+      }
+      return row;
+    });
+  }
+
+  async updateAgentProposalDecision(
+    ctx: ActorContext,
+    proposalId: string,
+    opts: {
+      status: 'approved' | 'declined' | 'executed';
+      declineReason?: string | null;
+      ledgerActionId?: string | null;
+      ledgerReceiptId?: string | null;
+      activitySummary?: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_agent_proposals SET
+           status = $2,
+           decline_reason = COALESCE($3, decline_reason),
+           ledger_action_id = COALESCE($4, ledger_action_id),
+           ledger_receipt_id = COALESCE($5, ledger_receipt_id),
+           decided_by = $6,
+           decided_at = now(),
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          proposalId,
+          opts.status,
+          opts.declineReason ?? null,
+          opts.ledgerActionId ?? null,
+          opts.ledgerReceiptId ?? null,
+          ctx.actorId,
+        ],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+      }
+
+      if (opts.activitySummary) {
+        await client.query(
+          `INSERT INTO public.crm_activities
+             (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, ledger_action_id, ledger_receipt_id)
+           VALUES ($1, $2, $3, 'note', $4, $5, $6, $7, $8)`,
+          [
+            ctx.orgId,
+            String(row.object_slug),
+            String(row.record_id),
+            opts.activitySummary,
+            ctx.actorKind,
+            ctx.actorId,
+            opts.ledgerActionId ?? null,
+            opts.ledgerReceiptId ?? null,
+          ],
+        );
+      }
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json, ledger_receipt_id)
+         VALUES ($1, $2, $3, $4, 'agent_proposal', $5, $6, $7::jsonb, $8)`,
+        [
+          ctx.orgId,
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.sourceKind,
+          proposalId,
+          `agent_proposal.${opts.status}`,
+          JSON.stringify({
+            intent: row.intent,
+            kind: row.kind,
+            decline_reason: opts.declineReason ?? null,
+            ledger_action_id: opts.ledgerActionId ?? null,
+          }),
+          opts.ledgerReceiptId ?? null,
+        ],
+      );
+
+      return row;
+    });
+  }
+
+  /**
+   * Immediately enforces unsubscribe/opt-out compliance:
+   * flips person.consent_state = 'withdrawn', halts any active cadences for that person,
+   * and writes an immutable audit event — zero human lag.
+   */
+  async enforceOptOutCompliance(
+    ctx: ActorContext,
+    personId: string,
+    opts: { reason: string; dealId?: string | null },
+  ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const pRes = await client.query<{ id: string }>(
+        `UPDATE public.crm_people
+         SET consent_state = 'withdrawn', updated_at = now()
+         WHERE id = $1
+         RETURNING id`,
+        [personId],
+      );
+      const stoppedRes = await client.query<{ id: string }>(
+        `UPDATE public.crm_cadence_runs
+         SET status = 'stopped_consent',
+             stopped_reason = $2,
+             updated_at = now()
+         WHERE person_id = $1 AND status = 'active'
+         RETURNING id`,
+        [personId, opts.reason],
+      );
+      await client.query(
+        `INSERT INTO public.crm_activities
+           (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
+         VALUES ($1, 'person', $2, 'note', $3, $4, $5)`,
+        [
+          ctx.orgId,
+          personId,
+          `Auto-enforced opt-out compliance: consent set to 'withdrawn' (${stoppedRes.rows.length} active cadence(s) stopped)`,
+          ctx.actorKind,
+          ctx.actorId,
+        ],
+      );
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
+         VALUES ($1, $2, $3, $4, 'person', $5, 'person.consent_withdrawn', $6::jsonb)`,
+        [
+          ctx.orgId,
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.sourceKind,
+          personId,
+          JSON.stringify({
+            consent_state: { after: 'withdrawn' },
+            stopped_cadence_ids: stoppedRes.rows.map((r) => r.id),
+            reason: opts.reason,
+            deal_id: opts.dealId ?? null,
+          }),
+        ],
+      );
+      return {
+        personUpdated: pRes.rows.length > 0,
+        stoppedCadenceIds: stoppedRes.rows.map((r) => r.id),
+      };
+    });
+  }
+
+  /**
+   * Resolves a contact by email + their most recent open deal for inbound reply classification.
+   */
+  async resolveContactAndOpenDealByEmail(
+    ctx: ActorContext,
+    email: string,
+  ): Promise<{ person: Record<string, unknown> | null; deal: Record<string, unknown> | null }> {
+    const emailNorm = email.trim().toLowerCase();
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const pRes = await client.query<Record<string, unknown>>(
+        `SELECT * FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        [emailNorm],
+      );
+      const person = pRes.rows[0] ?? null;
+      if (!person) return { person: null, deal: null };
+
+      const dRes = await client.query<Record<string, unknown>>(
+        `SELECT d.*
+         FROM public.crm_deals d
+         WHERE d.archived_at IS NULL
+           AND d.status = 'open'
+           AND (
+             d.primary_person_id = $1
+             OR ($2::uuid IS NOT NULL AND d.company_id = $2::uuid)
+             OR EXISTS (
+               SELECT 1 FROM public.crm_record_links l
+               WHERE l.org_id = d.org_id
+                 AND (
+                   (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person' AND l.target_record_id = $1)
+                   OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person' AND l.source_record_id = $1)
+                 )
+             )
+           )
+         ORDER BY d.updated_at DESC
+         LIMIT 1`,
+        [String(person.id), person.company_id ?? null],
+      );
+      return { person, deal: dRes.rows[0] ?? null };
+    });
+  }
+}

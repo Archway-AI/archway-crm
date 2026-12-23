@@ -2,6 +2,52 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.3.0] - 2026-12-23
+
+### Autonomous Reply-Intent Agent, Hybrid Search (RRF) & Zero-Write Simulation Sandbox
+- **Autonomous Deal-Room & Reply-Intent Classification Agent (`packages/workers`, `packages/db`, `apps/api`, `apps/app`)**:
+  - Added additive Postgres 18 migration `sql/0005_agent_proposals_and_search.sql` creating `public.crm_agent_proposals` under fail-closed `FORCE ROW LEVEL SECURITY` (`crm_app`) with automatic `crm_app` table grants.
+  - Added deterministic Buyer Reply-Intent Classifier (`classifyBuyerReplyIntent` / `processInboundReplyIntent`) supporting 6 canonical intents (`unsubscribe_optout`, `ready_to_sign`, `pricing_objection`, `procurement_handoff`, `timeline_delay`, `general_question`) with discount/Net-terms/PO/stakeholder extraction and draft reply generation.
+  - Zero-lag compliance: `unsubscribe_optout` immediately flips `crm_people.consent_state = 'withdrawn'`, halts active `crm_cadence_runs` (`stopped_consent`), writes an immutable audit event, and emits `crm_consent_optout_enforced`.
+  - Auto-triggered on inbound `POST /v1/mail/inbound/bcc` and `POST /v1/mailboxes/:id/sync`, exposed via `POST /v1/agents/classify-reply`, `GET /v1/agent-proposals`, `POST /v1/agent-proposals/:id/decide`, and rendered live as governed `<DecisionCard />` cards on `/today`.
+- **Tenant-Isolated Hybrid Search with Reciprocal Rank Fusion (`packages/db`, `apps/api`, `apps/app`)**:
+  - Added `pg_trgm` and `tsvector` GIN indexes across companies, people, deals, activities/transcripts, and quotes in `0005_agent_proposals_and_search.sql`.
+  - Added `POST /v1/search/hybrid` combining PostgreSQL 18 `ts_rank_cd` FTS + `pg_trgm` `word_similarity` + deterministic 128-dim L2-normalized semantic cosine similarity via Reciprocal Rank Fusion (RRF) inside a single `BEGIN READ ONLY` `FORCE RLS` transaction.
+  - Wired live debounced hybrid search directly into `Cmd+K` (`CommandBar.tsx`) with instant keyboard navigation to any Deal, Company, Person, Quote, or Activity.
+- **Zero-Write Agent Simulation & Dry-Run Sandbox (`packages/db`, `packages/mcp`, `apps/api`, `apps/app`)**:
+  - Added `POST /v1/agents/simulate` (`stage_move`, `quote_issue`, `merge`) executing strictly inside `BEGIN READ ONLY` with exact Rust/WASM `crm-kernel` Stage-Gate Blueprints, integer-cents weighted forecast deltas, dedupe blast radius, live Action Ledger `?dryRun=true` policy evaluation (`HttpActionLedgerClient.dryRun`), and RFC 8785 `simulation_digest`.
+  - Added inline **Simulate impact** button to `/pipeline` `422` and `403` callouts.
+- **21-Tool Risk-Tiered Governed MCP Server (`packages/mcp`)**:
+  - Expanded `/v1/mcp` from 18 → **21 tools** (`version: 0.3.0`), adding `crm_hybrid_search` (read-only), `crm_simulate_action` (read-only), and `crm_classify_reply_intent` (audited write).
+
+## [0.2.0] - 2026-12-23
+
+### Agent-First Governance & Full 18-Tool MCP Server
+- **18 Risk-Tiered MCP Tools (`packages/mcp`, `POST /v1/mcp`)**: Expanded `/v1/mcp` from 6 to **18 typed tools** across 3 explicit risk tiers with MCP tool annotations (`readOnlyHint`, `idempotentHint`, `destructiveHint`, `requiresActionLedgerWarrant`):
+  - **9 Read-Only Intelligence Tools**: `crm_query_records`, `crm_get_record`, `crm_get_record_history`, `crm_score_dedupe`, `crm_get_today_briefing`, `crm_get_pipeline_board`, `crm_get_360_context`, `crm_compile_nl_filter`, `crm_assemble_meeting_brief`.
+  - **6 Audited Standard-Write Tools**: `crm_upsert_record`, `crm_composite_write`, `crm_log_activity`, `crm_create_task`, `crm_create_link`, `crm_mint_portal_link`.
+  - **3 High-Risk Action-Ledger-Governed Tools**: `crm_issue_quote`, `crm_advance_deal_stage`, `crm_propose_merge` — all fail-closed when Action Ledger is absent or denies, returning `pending_approval` + `approvalUrl` or executing atomically with single-use warrant verification and receipt completion.
+- **Closed-Loop Quote & Stage Decision API (`apps/api`, `packages/db`)**: Added `POST /v1/quotes/:quoteId/decide` (`approve` proposing to live Action Ledger + sending via Lane 2 Resend/SES with receipt, or `decline` marking quote `superseded` with structured `DeclineReasonCode` and audit trail) and `POST /v1/deals/:dealId/request-stage-approval`.
+- **Live `/today` Decision Execution (`apps/app`)**: Wired `<DecisionCard />` in `TodayWorkspace.tsx` directly to `/api/crm/quotes/:quoteId/decide` with inline Action Ledger approval links, warrant status badges, and sent-receipt feedback.
+
+### Real-Time Org-Scoped SSE & 3-Second Inline Stage-Gate Remediation
+- **Tenant-Isolated SSE Live Stream (`apps/api`, `apps/app`)**: Added org-scoped pubsub fan-out in `ConnectionsEventEmitter` and `GET /v1/events/stream` strictly bound to verified `actor.orgId` (zero cross-tenant leakage, 20s keep-alive heartbeats, zero open Postgres connections, clean disconnect unsubscribe), streamed unbuffered through Next.js BFF `/api/crm/events/stream`, and consumed by `TodayWorkspace` and `PipelineBoard` via `useCrmStream`.
+- **3-Second Inline Stage-Gate Remediation & 1-Click Approval (`apps/app`)**: Upgraded `PipelineBoard.tsx` so `422 STAGE_GATE_VIOLATION` renders an inline typed remediation form for missing exit-criteria fields (`close_date`, `amount_cents`, `probability_bps`, or custom fields) that atomically saves & advances in one click, and `403 APPROVAL_REQUIRED` offers a 1-click **Request Action Ledger approval** button with inline approval URL.
+
+## [0.1.3] - 2026-12-22
+
+### Design & UX Polish (Archway New v3 Paper Specs)
+- **App Shell & Command Bar (`CrmAppFrame.tsx`, `CommandBar.tsx`)**: Added ↑↓ keyboard focus traversal, section headers (`Natural language filter · crm-kernel AST` and `Jump to surface`), keyboard shortcut footer, and refined Revenue Agent drawer prompt starters.
+- **Today (`/today`, `TodayWorkspace.tsx`)**: Dedicated Rotting Deals watch strip (`Nd / Nd SLA` + `Add 24h follow-up`), live Upcoming Bookings section, upgraded zero-decisions `All caught up` card, and fail-closed error banners.
+- **Pipeline (`/pipeline`, `PipelineBoard.tsx`)**: Weighted stage totals (`Wt $…`) and rotting SLA thresholds in column headers, structured `422` Stage-Gate Blueprint & `403` Action Ledger callouts with direct recovery links and card highlights, plus empty stage & empty pipeline onboarding states.
+- **Record 360 (`/records/[slug]/[id]`, `Record360View.tsx`)**: Upgraded 3-column layout (Properties + 4-segment Warmest Intro decay bar + Buying Committee | Underline tabs with Tasks tab, `metadata_only` email badges, quote PDF & governed Issue actions, `<ReceiptAuditSection />` | Right rail with Archway Estate 360, Pre-Meeting Brief, and Transcript → CRM) plus top `X-Merged-Into` redirect banner.
+- **Directory & CSV Import (`DirectoryView.tsx`, `CsvImportDialog.tsx`)**: Estate underline tabs, Folk-style Lists table with custom list columns, loading skeleton rows, pagination summary footer, zero-results `Clear filters` card, and `.csv` file picker + detected column mapping preview.
+- **Public Buyer Portals (`apps/portals`)**: Aligned CSS variables to exact Archway New v3 Warm Stone & Ink tokens, sentence-case Quote Room headers with `Geist Mono` totals, and styled Turnstile slot on wholesale application.
+
+### Dual-Mode Standalone & Archway Console OAuth 2.1 Auth + Cloud Deploy Fixes
+- **Fail-Closed Console JWT Forwarding (`apps/app`)**: Forwarded verified Archway Console `RS256` `at+jwt` access tokens from `crmServerFetch()` and `/api/crm/[...path]` to `crm-api` for strict per-org Postgres 18 `FORCE RLS` isolation; renders a native `Sign in with Archway Console` gate when Console is configured without an active session while remaining 100% standalone when unconfigured; handles fresh Console orgs cleanly (`404 NO_PIPELINES` → empty live pipeline onboarding).
+- **Neon Postgres 18 & DigitalOcean App Platform (`sql/setup-app-role.sql`, `deploy/do-app.yaml`)**: Made `setup-app-role.sql` re-runs idempotent under Neon's non-superuser `neondb_owner` role and added explicit `ingress.rules` + `sh -c` pre-deploy migration wiring in `deploy/do-app.yaml`.
+
 ## [0.1.2] - 2026-12-22
 
 ### Performance (Benchmark-Proven on Live Postgres 18 `FORCE RLS`)
