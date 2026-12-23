@@ -194,7 +194,7 @@ export function DirectoryView({
                       onClick={() => setSelectedListSlug(lSlug)}
                     >
                       <span>{String(l.name)}</span>
-                      <span className="crm-mono" style={{ opacity: 0.78 }}>
+                      <span className="crm-mono" style={isActive ? undefined : { opacity: 0.78 }}>
                         {String(l.entry_count ?? 0)}
                       </span>
                     </button>
