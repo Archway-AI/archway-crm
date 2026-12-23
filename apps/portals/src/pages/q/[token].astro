@@ -195,6 +195,9 @@ function formatDay(value: string): string {
     : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
 }
 
+// A demo page rendered from a POST shows that request's change, which the sample snapshot would undo.
+const liveSync = result.ok && !(isPreview && Astro.request.method === 'POST');
+
 const subtotalCents = result.ok
   ? result.data.line_items.reduce((sum, li) => sum + li.unit_price_cents * li.quantity, 0)
   : 0;
@@ -249,6 +252,18 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
                 <span class="pill-dot" aria-hidden="true"></span>
                 {statusLabel}
               </span>
+              {liveSync && (
+                <span
+                  class="room-meta"
+                  id="live-sync"
+                  data-token={token}
+                  data-quote-status={result.data.quote.status}
+                  data-declined={String(chainDeclined)}
+                  hidden
+                >
+                  Live sync
+                </span>
+              )}
             </div>
             <h1>{result.data.quote.title}</h1>
             <p class="quote-subtitle">
@@ -364,10 +379,11 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
               <h2>Mutual Action Plan</h2>
               <p class="room-note">The steps both teams agreed to. Mark yours done as you finish them.</p>
             </div>
-            <span class="pill mono">{completedCount} of {milestones.length} done</span>
+            <span class="pill mono" id="milestone-count">{completedCount} of {milestones.length} done</span>
           </div>
           <div
             class="map-progress"
+            id="milestone-progress"
             role="progressbar"
             aria-label="Action plan completion"
             aria-valuemin="0"
@@ -384,7 +400,7 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
           )}
           <ul class="room-list">
             {milestones.map((m) => (
-              <li class="room-row">
+              <li class="room-row" data-milestone-id={m.id} data-title={m.title}>
                 <div class="room-row-main">
                   <strong>{m.title}</strong>
                   <span class="room-meta">
@@ -393,7 +409,10 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
                       .join(' · ')}
                   </span>
                 </div>
-                <span class={`pill ${m.status === 'completed' ? 'pill-ok' : m.status === 'blocked' ? 'pill-warn' : ''}`}>
+                <span
+                  class={`pill ${m.status === 'completed' ? 'pill-ok' : m.status === 'blocked' ? 'pill-warn' : ''}`}
+                  data-status-pill
+                >
                   {MILESTONE_LABELS[m.status]}
                 </span>
                 {m.owner_side !== 'seller' && (
@@ -473,21 +492,25 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
                   : 'Signatures are collected in this order. Each signer unlocks the next.'}
               </p>
             </div>
-            <span class="pill mono">{signedCount} of {signers.length} signed</span>
+            <span class="pill mono" id="signer-count">{signedCount} of {signers.length} signed</span>
           </div>
           <ol class="signer-chain">
             {signers.map((s) => (
-              <li class="signer-step" aria-current={s.signing_order === nextOrder && s.status === 'pending' ? 'step' : undefined}>
+              <li
+                class="signer-step"
+                data-signer-id={s.id}
+                aria-current={s.signing_order === nextOrder && s.status === 'pending' ? 'step' : undefined}
+              >
                 <span class="eyebrow">{ROLE_LABELS[s.signer_role]}</span>
                 <strong>{s.signer_name}</strong>
                 {s.status === 'signed' ? (
-                  <span class="pill pill-ok">Signed{s.signed_at ? ` ${formatDay(s.signed_at)}` : ''}</span>
+                  <span class="pill pill-ok" data-status-pill>Signed{s.signed_at ? ` ${formatDay(s.signed_at)}` : ''}</span>
                 ) : s.status === 'declined' ? (
-                  <span class="pill pill-warn">Declined</span>
+                  <span class="pill pill-warn" data-status-pill>Declined</span>
                 ) : s.signing_order === nextOrder ? (
-                  <span class="pill pill-warn">Ready to sign</span>
+                  <span class="pill pill-warn" data-status-pill>Ready to sign</span>
                 ) : (
-                  <span class="pill">Waiting</span>
+                  <span class="pill" data-status-pill>Waiting</span>
                 )}
               </li>
             ))}
@@ -591,21 +614,19 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
           <h2>Deal Room Q&amp;A Thread</h2>
           <p class="room-note">Ask about terms, delivery, or onboarding. Your message goes straight to the deal team.</p>
         </div>
-        {comments.length > 0 && (
-          <ol class="qa-thread">
-            {comments.map((comment) => (
-              <li class={`qa-comment ${comment.author_side === 'seller' ? 'qa-seller' : ''}`}>
-                <div class="qa-byline">
-                  <strong>{comment.author_name}</strong>
-                  <span class="room-meta">
-                    {comment.author_side === 'seller' ? 'Deal team' : 'Buyer'} · {formatDay(comment.created_at)}
-                  </span>
-                </div>
-                <p>{comment.body_text}</p>
-              </li>
-            ))}
-          </ol>
-        )}
+        <ol class="qa-thread" id="qa-thread" hidden={comments.length === 0}>
+          {comments.map((comment) => (
+            <li class={`qa-comment ${comment.author_side === 'seller' ? 'qa-seller' : ''}`} data-comment-id={comment.id}>
+              <div class="qa-byline">
+                <strong>{comment.author_name}</strong>
+                <span class="room-meta">
+                  {comment.author_side === 'seller' ? 'Deal team' : 'Buyer'} · {formatDay(comment.created_at)}
+                </span>
+              </div>
+              <p>{comment.body_text}</p>
+            </li>
+          ))}
+        </ol>
         {postedComment && (
           <div class="banner-ok" role="status">
             <strong>Question Sent to the Deal Team</strong>
@@ -644,6 +665,139 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
   )}
 </PortalLayout>
 
+<script is:inline>
+  // Progressive enhancement: without this script the page still works, it just needs a reload to update.
+  (() => {
+    const sync = document.getElementById('live-sync');
+    if (!sync) return;
+
+    const url = `/api/quote-state/${encodeURIComponent(sync.dataset.token)}`;
+    const MILESTONE_LABELS = { pending: 'Not started', in_progress: 'In progress', completed: 'Done', blocked: 'Blocked' };
+    let inFlight = false;
+
+    const setText = (el, text) => {
+      if (el && el.textContent.trim() !== text) el.textContent = text;
+    };
+    const setPill = (row, text, tone) => {
+      const pill = row.querySelector('[data-status-pill]');
+      setText(pill, text);
+      pill.classList.toggle('pill-ok', tone === 'ok');
+      pill.classList.toggle('pill-warn', tone === 'warn');
+    };
+    const formatDay = (value) => {
+      const date = new Date(value);
+      return Number.isNaN(date.getTime())
+        ? value
+        : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+    };
+    /** Maps rendered rows by id, or returns null when the server has different rows than the page. */
+    const matchRows = (attribute, items) => {
+      const rows = new Map([...document.querySelectorAll(`[${attribute}]`)].map((el) => [el.getAttribute(attribute), el]));
+      return rows.size === items.length && items.every((item) => rows.has(item.id)) ? rows : null;
+    };
+
+    function updateMilestones(milestones, progressPct) {
+      const rows = matchRows('data-milestone-id', milestones);
+      if (!rows) return false;
+      if (milestones.length === 0) return true;
+      for (const m of milestones) {
+        const row = rows.get(m.id);
+        const done = m.status === 'completed';
+        setPill(row, MILESTONE_LABELS[m.status] ?? m.status, done ? 'ok' : m.status === 'blocked' ? 'warn' : '');
+        const form = row.querySelector('form');
+        if (form) {
+          const action = done ? 'Reopen' : 'Mark done';
+          const button = form.querySelector('button');
+          form.querySelector('input[name="status"]').value = done ? 'pending' : 'completed';
+          setText(button, action);
+          button.setAttribute('aria-label', `${action}: ${row.dataset.title}`);
+        }
+      }
+      const completed = milestones.filter((m) => m.status === 'completed').length;
+      setText(document.getElementById('milestone-count'), `${completed} of ${milestones.length} done`);
+      const bar = document.getElementById('milestone-progress');
+      bar.setAttribute('aria-valuenow', String(progressPct));
+      bar.firstElementChild.style.width = `${progressPct}%`;
+      return true;
+    }
+
+    function updateSigners(signers) {
+      const rows = matchRows('data-signer-id', signers);
+      if (!rows) return false;
+      if (signers.length === 0) return true;
+      const declined = signers.some((s) => s.status === 'declined');
+      const nextOrder = declined ? undefined : signers.find((s) => s.status === 'pending')?.signing_order;
+      for (const s of signers) {
+        const row = rows.get(s.id);
+        const ready = s.status === 'pending' && s.signing_order === nextOrder;
+        if (s.status === 'signed') setPill(row, s.signed_at ? `Signed ${formatDay(s.signed_at)}` : 'Signed', 'ok');
+        else if (s.status === 'declined') setPill(row, 'Declined', 'warn');
+        else setPill(row, ready ? 'Ready to sign' : 'Waiting', ready ? 'warn' : '');
+        if (ready) row.setAttribute('aria-current', 'step');
+        else row.removeAttribute('aria-current');
+      }
+      const signed = signers.filter((s) => s.status === 'signed').length;
+      setText(document.getElementById('signer-count'), `${signed} of ${signers.length} signed`);
+      return true;
+    }
+
+    function appendComments(comments) {
+      const thread = document.getElementById('qa-thread');
+      const shown = new Set([...thread.children].map((el) => el.dataset.commentId));
+      for (const comment of comments) {
+        if (shown.has(comment.id)) continue;
+        const seller = comment.author_side === 'seller';
+        const item = document.createElement('li');
+        item.className = seller ? 'qa-comment qa-seller' : 'qa-comment';
+        item.dataset.commentId = comment.id;
+        const byline = document.createElement('div');
+        byline.className = 'qa-byline';
+        const author = document.createElement('strong');
+        author.textContent = comment.author_name;
+        const meta = document.createElement('span');
+        meta.className = 'room-meta';
+        meta.textContent = `${seller ? 'Deal team' : 'Buyer'} · ${formatDay(comment.created_at)}`;
+        const body = document.createElement('p');
+        body.textContent = comment.body_text;
+        byline.append(author, ' ', meta);
+        item.append(byline, body);
+        thread.append(item);
+      }
+      thread.hidden = thread.children.length === 0;
+    }
+
+    async function refresh() {
+      if (inFlight || document.visibilityState !== 'visible') return;
+      inFlight = true;
+      try {
+        const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+        if (!res.ok) throw new Error(`Quote state returned ${res.status}`);
+        const state = await res.json();
+        appendComments(state.comments);
+        const milestonesMatch = updateMilestones(state.milestones, state.progress_pct);
+        const signersMatch = updateSigners(state.signers);
+        // These change which sections and forms belong on the page. Reloading here could discard a half-typed form.
+        const needsReload =
+          !milestonesMatch ||
+          !signersMatch ||
+          state.status !== sync.dataset.quoteStatus ||
+          (state.signers.some((s) => s.status === 'declined') && sync.dataset.declined !== 'true');
+        const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+        sync.textContent = needsReload ? 'This quote changed. Reload to see the latest.' : `Live sync · Updated ${time}`;
+      } catch {
+        sync.textContent = 'Live sync · Reconnecting';
+      } finally {
+        sync.hidden = false;
+        inFlight = false;
+      }
+    }
+
+    setInterval(refresh, 15_000);
+    document.addEventListener('visibilitychange', refresh);
+    refresh();
+  })();
+</script>
+
 <style>
   .room-head {
     display: flex;
@@ -657,7 +811,7 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
     margin-top: 0.25rem;
   }
 
-  .room-meta {
+  :global(.room-meta) {
     font-size: 0.75rem;
     color: var(--muted);
   }
@@ -690,6 +844,10 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
     list-style: none;
     display: grid;
     gap: 0.5rem;
+  }
+
+  .qa-thread[hidden] {
+    display: none;
   }
 
   .room-row {
@@ -732,7 +890,8 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
     background: var(--tint);
   }
 
-  .qa-comment {
+  /* The live refresh script adds comments without Astro's scope attribute, so these rules are global. */
+  :global(.qa-comment) {
     min-width: 0;
     display: grid;
     gap: 0.25rem;
@@ -743,18 +902,18 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
     overflow-wrap: anywhere;
   }
 
-  .qa-seller {
+  :global(.qa-seller) {
     background: var(--tint);
   }
 
-  .qa-byline {
+  :global(.qa-byline) {
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
     gap: 0.25rem 0.5rem;
   }
 
-  .qa-comment p {
+  :global(.qa-comment p) {
     color: var(--ink-soft);
     white-space: pre-wrap;
   }
