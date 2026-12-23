@@ -423,7 +423,7 @@ describe('Wave 10 Live Postgres 18 FORCE RLS E2E: Deal Room 2.0, Estate Signals,
         }),
       }),
     );
-    assert.equal(ssrfBlocked.status, 422);
+    assert.equal(ssrfBlocked.status, 403);
 
     const imapOk = await app.fetch(
       new Request('http://local/v1/mailboxes/imap', {
