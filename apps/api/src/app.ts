@@ -121,8 +121,11 @@ import {
   Microsoft365GraphAdapter,
   parseImapSmtpConfig,
   sealImapSmtpCredentials,
+  ShadowSinkMailTransport,
   verifySignedBccAddress,
   verifySignedRecordReplyTo,
+  wrapShadowRepMailboxAdapter,
+  type CrmShadowConfig,
   type ExternalCalendarAdapter,
   type ExternalCalendarProvider,
   type MailboxPrivacyTier,
@@ -191,6 +194,8 @@ export interface CrmApiConfig {
   commerceWebhookSecret?: string;
   webhookFetch?: typeof fetch;
   allowPrivateWebhookUrls?: boolean;
+  shadow?: CrmShadowConfig;
+  shadowFetch?: typeof fetch;
   publicBaseUrl?: string;
   portalsBaseUrl?: string;
   appBaseUrl?: string;
@@ -224,7 +229,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const wave6 = new CrmWave6Repository(cfg.repo.pool);
-  const enterprise = new CrmEnterpriseRepository(cfg.repo.pool);
+  const shadow = cfg.shadow;
+  const mailTransport: TransactionalMailTransport =
+    shadow?.enabled && cfg.mail.provider !== 'shadow_sink'
+      ? new ShadowSinkMailTransport({ sinkUrl: shadow.sinkUrl, fetch: cfg.shadowFetch })
+      : cfg.mail;
+  const enterprise = new CrmEnterpriseRepository(cfg.repo.pool, {
+    shadow,
+    shadowFetch: cfg.shadowFetch ?? cfg.webhookFetch,
+  });
   const revenue = new CrmRevenueRepository(cfg.repo.pool);
   const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
   const coordination = new CrmCoordinationRepository(cfg.repo.pool);
@@ -245,12 +258,25 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
   const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
-  const mailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = {
+  const rawMailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = {
     gmail: new GmailWorkspaceAdapter({ fetch: cfg.oauthFetch }),
     m365: new Microsoft365GraphAdapter({ fetch: cfg.oauthFetch }),
     bcc: new CloudflareBccAdapter(),
     ...(cfg.mailboxAdapters ?? {}),
   };
+  const mailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = shadow?.enabled
+    ? (Object.fromEntries(
+        Object.entries(rawMailboxAdapters).map(([provider, adapter]) => [
+          provider,
+          adapter
+            ? wrapShadowRepMailboxAdapter(adapter, shadow, {
+                topic: 'mailbox_send',
+                fetch: cfg.shadowFetch,
+              })
+            : adapter,
+        ]),
+      ) as Partial<Record<RepMailboxProvider, RepMailboxAdapter>>)
+    : rawMailboxAdapters;
   const oauthBroker = new OAuthTokenBroker({
     pool: cfg.repo.pool,
     vaultMasterKey: cfg.vaultMasterKey,
@@ -260,6 +286,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     connectBrokerToken: cfg.connectBrokerToken,
     calendarAdapters: cfg.calendarAdapters,
     fetchImpl: cfg.oauthFetch,
+    shadow,
+    shadowFetch: cfg.shadowFetch,
   });
   const MAX_RATE_BUCKET_ORGS = 10_000;
   const RATE_WINDOW_MS = 60_000;
@@ -274,10 +302,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
   >();
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   if (events instanceof ConnectionsEventEmitter) {
+    if (shadow?.enabled) {
+      events.applyShadowConfig(shadow, cfg.shadowFetch);
+    }
     events.addOnEmitHook(async (ev) => {
       await enterprise.dispatchWebhookEvent(ev.org_id, ev, webhookMasterSecret, {
-        fetchImpl: cfg.webhookFetch,
+        fetchImpl: shadow?.enabled ? (cfg.shadowFetch ?? cfg.webhookFetch) : cfg.webhookFetch,
         allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+        shadow,
       });
     });
     events.addOnEmitHook(async (ev) => {
@@ -348,7 +380,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
               properties: { ...action.payload, source_event_id: ev.event_id, record_id: recId || undefined },
             },
             webhookMasterSecret,
-            { fetchImpl: cfg.webhookFetch, allowPrivateUrls: cfg.allowPrivateWebhookUrls },
+            {
+              fetchImpl: shadow?.enabled ? (cfg.shadowFetch ?? cfg.webhookFetch) : cfg.webhookFetch,
+              allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+              shadow,
+            },
           );
         },
         enroll_cadence: async (action) => {
@@ -381,6 +417,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     phase2,
     ai: cfg.ai,
     adapters: mailboxAdapters,
+    shadow,
+    shadowFetch: cfg.shadowFetch,
     resolveConnectToken: (bindingRef, targetOrgId) =>
       oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
     onEvent: async (orgId, eventName, props) => {
@@ -397,7 +435,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ok: true,
       oauth: oauthBroker.getStatus(),
       mail_transport: {
-        provider: cfg.mail.provider,
+        provider: mailTransport.provider,
         from: cfg.mailFrom,
         reply_to_domain: cfg.replyToDomain,
         cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
@@ -499,7 +537,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const mcpRuntime = {
     repo: cfg.repo,
     phase2,
-    mail: cfg.mail,
+    mail: mailTransport,
     mailFrom: cfg.mailFrom,
     replyToDomain: cfg.replyToDomain,
     replySigningSecret: cfg.replySigningSecret,
@@ -825,6 +863,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         model: cfg.ai?.model ?? 'rule-engine-v1',
       },
       oauth: oauthBroker.getStatus(),
+      ...(shadow?.enabled ? { shadow_mode: true } : {}),
     }),
   );
   app.get('/readyz', async (c) => {
@@ -1871,7 +1910,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       cfg.replyToDomain,
       cfg.replySigningSecret,
     );
-    const sendRes = await cfg.mail.send({
+    const sendRes = await mailTransport.send({
       to: [recipient],
       from: cfg.mailFrom,
       replyTo,
@@ -2273,23 +2312,34 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
-    const resolvedAccessToken =
-      c.req.header('x-connect-access-token') ??
-      (mailbox.connect_binding_ref
-        ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
-        : undefined);
-    if (mailboxAdapters[provider] && (cfg.mailboxAdapters?.[provider] || resolvedAccessToken)) {
-      const sent = await mailboxAdapters[provider]!.send(
-        {
-          fromEmail: String(mailbox.email_address),
-          toEmail: parsed.to_email,
-          subject: parsed.subject,
-          text: parsed.text,
-          idempotencyKey,
-        },
-        { accessToken: resolvedAccessToken },
-      );
+    if (shadow?.enabled && mailboxAdapters[provider]) {
+      const sent = await mailboxAdapters[provider]!.send({
+        fromEmail: String(mailbox.email_address),
+        toEmail: parsed.to_email,
+        subject: parsed.subject,
+        text: parsed.text,
+        idempotencyKey,
+      });
       externalMessageId = sent.externalMessageId;
+    } else {
+      const resolvedAccessToken =
+        c.req.header('x-connect-access-token') ??
+        (mailbox.connect_binding_ref
+          ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+          : undefined);
+      if (mailboxAdapters[provider] && (cfg.mailboxAdapters?.[provider] || resolvedAccessToken)) {
+        const sent = await mailboxAdapters[provider]!.send(
+          {
+            fromEmail: String(mailbox.email_address),
+            toEmail: parsed.to_email,
+            subject: parsed.subject,
+            text: parsed.text,
+            idempotencyKey,
+          },
+          { accessToken: resolvedAccessToken },
+        );
+        externalMessageId = sent.externalMessageId;
+      }
     }
 
     const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
@@ -2726,7 +2776,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         })
       : null;
 
-    await cfg.mail.send({
+    await mailTransport.send({
       to: [parsed.signer_email],
       from: cfg.mailFrom,
       subject: `Confirmation: Accepted ${String(out.quote.title)}`,
@@ -2861,7 +2911,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
 
-    await cfg.mail.send({
+    await mailTransport.send({
       to: [parsed.email],
       from: cfg.mailFrom,
       subject: `We received your inquiry for ${parsed.company_name}`,
@@ -2941,7 +2991,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       createConferenceLink: true,
     });
 
-    await cfg.mail.send({
+    await mailTransport.send({
       to: [parsed.guest_email],
       from: cfg.mailFrom,
       subject: `Meeting Confirmed (${parsed.duration_minutes} min)`,
@@ -3433,7 +3483,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         cfg.replyToDomain,
         cfg.replySigningSecret,
       );
-      const sent = await cfg.mail.send({
+      const sent = await mailTransport.send({
         to: [recipient],
         from: cfg.mailFrom,
         replyTo,
@@ -3531,8 +3581,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can replay webhook deliveries');
     }
     const delivery = await enterprise.replayWebhookDelivery(actor, c.req.param('id'), webhookMasterSecret, {
-      fetchImpl: cfg.webhookFetch,
+      fetchImpl: shadow?.enabled ? (cfg.shadowFetch ?? cfg.webhookFetch) : cfg.webhookFetch,
       allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+      shadow,
     });
     return c.json({ ok: true, delivery });
   });
@@ -3810,7 +3861,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .update(`${actor.orgId}:${recordId}:${parsed.to_email.toLowerCase()}:${parsed.subject}:${parsed.text}`)
         .digest('hex')
         .slice(0, 32)}`;
-    const sent = await cfg.mail.send({
+    const sent = await mailTransport.send({
       to: [parsed.to_email],
       from: cfg.mailFrom,
       replyTo,

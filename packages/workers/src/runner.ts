@@ -11,7 +11,10 @@ import {
   CloudflareBccAdapter,
   GmailWorkspaceAdapter,
   Microsoft365GraphAdapter,
+  readCrmShadowEnv,
   resolveOAuthProvidersFromEnv,
+  wrapShadowRepMailboxAdapter,
+  type CrmShadowConfig,
 } from '@archwayai/crm-mail';
 import { resolveCrmAiClientFromEnv } from './ai-gateway.js';
 import {
@@ -37,12 +40,19 @@ export async function runWorkerTickForOrg(
   enterprise: CrmEnterpriseRepository,
   orgId: string,
   webhookMasterSecret: string,
+  opts: { shadow?: CrmShadowConfig; shadowFetch?: typeof fetch } = {},
 ): Promise<WorkerTickSummary> {
-  const wh = await enterprise.sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret).catch(() => ({
-    attempted: 0,
-    delivered: 0,
-    failed: 0,
-  }));
+  const effectiveShadow = opts.shadow ?? deps.shadow;
+  const wh = await enterprise
+    .sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret, {
+      ...(effectiveShadow ? { shadow: effectiveShadow } : {}),
+      ...(opts.shadowFetch ? { fetchImpl: opts.shadowFetch } : {}),
+    })
+    .catch(() => ({
+      attempted: 0,
+      delivered: 0,
+      failed: 0,
+    }));
   const rot = await runRottingDealSweep(deps, orgId).catch(() => ({
     checkedCount: 0,
     escalatedCount: 0,
@@ -126,6 +136,7 @@ async function main() {
     .map((s) => s.trim())
     .filter(Boolean);
   const webhookMasterSecret = resolveWorkerWebhookMasterSecret(process.env);
+  const shadow = readCrmShadowEnv(process.env);
   const intervalMs = Math.max(10_000, Number(process.env.ARCHWAY_CRM_WORKER_INTERVAL_MS ?? 120_000));
   const runOnce = process.argv.includes('--once');
 
@@ -133,7 +144,7 @@ async function main() {
   const { role } = await assertNonPrivilegedRuntimeRole(pool);
   const repo = new CrmRepository(pool);
   const phase2 = new CrmPhase2Repository(pool, repo);
-  const enterprise = new CrmEnterpriseRepository(pool);
+  const enterprise = new CrmEnterpriseRepository(pool, { shadow });
   const ai = resolveCrmAiClientFromEnv();
   const publicBaseUrl =
     process.env.CRM_PUBLIC_BASE_URL ??
@@ -146,6 +157,7 @@ async function main() {
     providers: resolveOAuthProvidersFromEnv(process.env, publicBaseUrl),
     connectBrokerUrl: process.env.ARCHWAY_CONNECT_URL,
     connectBrokerToken: process.env.ARCHWAY_CONNECT_TOKEN,
+    shadow,
   });
 
   const deps: CrmWorkerDeps = {
@@ -153,9 +165,10 @@ async function main() {
     repo,
     phase2,
     ai,
+    shadow,
     adapters: {
-      gmail: new GmailWorkspaceAdapter(),
-      m365: new Microsoft365GraphAdapter(),
+      gmail: wrapShadowRepMailboxAdapter(new GmailWorkspaceAdapter(), shadow, { topic: 'cadence_send' }),
+      m365: wrapShadowRepMailboxAdapter(new Microsoft365GraphAdapter(), shadow, { topic: 'cadence_send' }),
       bcc: new CloudflareBccAdapter(),
     },
     resolveConnectToken: (bindingRef, targetOrgId) =>
@@ -169,7 +182,7 @@ async function main() {
         properties,
       };
       await Promise.allSettled([
-        enterprise.dispatchWebhookEvent(orgId, event, webhookMasterSecret),
+        enterprise.dispatchWebhookEvent(orgId, event, webhookMasterSecret, { shadow }),
         evaluateAndRunPlaybooks(deps, event),
       ]);
     },
@@ -183,6 +196,7 @@ async function main() {
       orgs,
       ai_provider: ai?.provider ?? 'deterministic',
       oauth_vault: oauthBroker.getStatus().vault_configured,
+      shadow_mode: shadow.enabled,
       mode: runOnce ? 'once' : `interval_${intervalMs}ms`,
     }),
   );

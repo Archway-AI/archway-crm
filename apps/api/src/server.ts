@@ -6,14 +6,11 @@ import {
 } from '@archwayai/crm-db';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import {
-  AmazonSesMailTransport,
   CloudflareBccAdapter,
   GmailWorkspaceAdapter,
   Microsoft365GraphAdapter,
-  ResendMailTransport,
+  resolveCrmMailTransportFromEnv,
   resolveOAuthProvidersFromEnv,
-  SandboxMailTransport,
-  type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import { HttpActionLedgerClient } from '@archwayai/crm-mcp';
 import { resolveCrmAiClientFromEnv } from '@archwayai/crm-workers';
@@ -29,19 +26,7 @@ async function main() {
   const pool = createCrmPool(databaseUrl);
   const [{ role }] = await Promise.all([assertNonPrivilegedRuntimeRole(pool), initKernel()]);
 
-  const mailProvider = process.env.CRM_MAIL_PROVIDER ?? 'sandbox';
-  let mail: TransactionalMailTransport;
-  if (mailProvider === 'resend' && process.env.RESEND_API_KEY) {
-    mail = new ResendMailTransport(process.env.RESEND_API_KEY);
-  } else if (mailProvider === 'ses' && process.env.AWS_SES_ACCESS_KEY_ID && process.env.AWS_SES_SECRET_ACCESS_KEY) {
-    mail = new AmazonSesMailTransport({
-      region: process.env.AWS_SES_REGION ?? 'us-east-1',
-      accessKeyId: process.env.AWS_SES_ACCESS_KEY_ID,
-      secretAccessKey: process.env.AWS_SES_SECRET_ACCESS_KEY,
-    });
-  } else {
-    mail = new SandboxMailTransport();
-  }
+  const { mail, shadow } = resolveCrmMailTransportFromEnv(process.env);
 
   const ledger =
     process.env.ARCHWAY_ACTION_LEDGER_URL && process.env.ARCHWAY_ACTION_LEDGER_API_KEY
@@ -60,6 +45,7 @@ async function main() {
   const { app } = createCrmApp({
     repo: new CrmRepository(pool),
     mail,
+    shadow,
     mailFrom: process.env.CRM_MAIL_FROM ?? 'quotes@crm.archway.local',
     replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.crm.archwayai.com',
     replySigningSecret: secrets.replySigningSecret,
@@ -84,6 +70,7 @@ async function main() {
     events: new ConnectionsEventEmitter({
       url: process.env.ARCHWAY_CONNECTIONS_URL,
       webhookSecret: process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET,
+      shadow,
     }),
     auth: {
       standaloneToken: process.env.ARCHWAY_CRM_TOKEN,
@@ -110,7 +97,7 @@ async function main() {
   const port = Number(process.env.CRM_API_PORT ?? process.env.PORT ?? '4201');
   serve({ fetch: app.fetch, hostname: host, port }, () => {
     console.log(
-      `archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider}, ai=${ai ? `${ai.provider}:${ai.model}` : 'deterministic'})`,
+      `archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider}, shadow=${shadow.enabled ? 'on' : 'off'}, ai=${ai ? `${ai.provider}:${ai.model}` : 'deterministic'})`,
     );
   });
 }

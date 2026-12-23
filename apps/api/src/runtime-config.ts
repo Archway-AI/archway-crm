@@ -1,3 +1,5 @@
+export { readCrmShadowEnv, resolveCrmMailTransportFromEnv } from '@archwayai/crm-mail';
+
 export const DEV_REPLY_SIGNING_SECRET_FALLBACK = 'dev_reply_signing_secret_only';
 export const MIN_PRODUCTION_SECRET_BYTES = 32;
 
