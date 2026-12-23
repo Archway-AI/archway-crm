@@ -1,6 +1,6 @@
 /**
  * Role policy enforcement for composite read surfaces: Pipeline board, Record 360 context,
- * hybrid search, Today and revenue reports.
+ * hybrid search, the team inbox, Today and revenue reports.
  *
  * `rbac.ts` decides one record at a time. These payloads also carry totals, joined columns, quote
  * money, audit diffs and search text derived from records, any of which can reveal a hidden value.
@@ -64,6 +64,10 @@ function isRowScoped(policy: EffectiveRolePolicy, objectSlug: string): boolean {
 
 function isFieldConcealed(policy: EffectiveRolePolicy, objectSlug: string, field: string): boolean {
   return !canRead(policy, objectSlug) || getObjectRule(policy, objectSlug).hidden_fields.includes(field);
+}
+
+function objectLabel(objectSlug: string): string {
+  return objectSlug.charAt(0).toUpperCase() + objectSlug.slice(1).replaceAll('_', ' ');
 }
 
 function sumCents(rows: Row[], centsOf: (row: Row) => number): number {
@@ -332,7 +336,7 @@ export function filterAndMaskHybridSearchHits<
       unverified ||
       (titleFields ? titleFields.some((field) => isFieldConcealed(policy, slug, field)) : redactText);
 
-    const label = slug.charAt(0).toUpperCase() + slug.slice(1).replaceAll('_', ' ');
+    const label = objectLabel(slug);
     if (redactTitle && 'title' in source) source.title = `Restricted ${label.toLowerCase()}`;
     if (redactText && 'subtitle' in source) source.subtitle = label;
     if (redactText && 'snippet' in source) source.snippet = `${label} details are restricted by your role policy`;
@@ -341,6 +345,69 @@ export function filterAndMaskHybridSearchHits<
       else source.metadata = slug === 'quote' ? maskQuote(metadata, policy) : maskRecord(metadata, policy, slug);
     }
     return [source as T];
+  });
+}
+
+// =========================================================================
+// TEAM INBOX
+// =========================================================================
+
+/** Custom records are titled by `display_name`, which can be filled from their `name` field. */
+const CUSTOM_TITLE_FIELDS: readonly string[] = ['display_name', 'name', 'title'];
+
+const RESTRICTED_EMAIL_TEXT = 'Email details are restricted by your role policy';
+
+/** A buyer's `actor_id` is their email address, or their name when they gave no address. */
+function redactInboxMessage(message: Row): Row {
+  const out: Row = { ...message };
+  if ('summary' in out) out.summary = RESTRICTED_EMAIL_TEXT;
+  if ('body_text' in out) out.body_text = null;
+  if (out.actor_kind === 'buyer' || String(out.actor_id ?? '').includes('@')) out.actor_id = 'restricted';
+  return out;
+}
+
+/**
+ * Drops threads the actor cannot read. A thread with no known owner is dropped under a restricted
+ * `row_scope`.
+ *
+ * Email text cannot be masked per field: summaries embed the contact's address, and bodies can
+ * quote any value. Hiding the contact email, or any field on the parent object or on activities,
+ * therefore replaces the subject and every message's text.
+ */
+export function filterAndMaskInboxThreads<
+  T extends {
+    object_slug: string;
+    record_id: string;
+    owner_id?: string | null;
+    record_title?: string;
+    contact_email?: string | null;
+    latest_subject?: string;
+    messages?: Array<Record<string, unknown>>;
+  },
+>(threads: T[], policy: EffectiveRolePolicy, actorId: string, teamMemberIds: readonly string[] = []): T[] {
+  if (!canRead(policy, 'activity')) return [];
+  const emailConcealed = isFieldConcealed(policy, 'person', 'primary_email_norm');
+
+  return threads.flatMap((thread) => {
+    const slug = thread.object_slug;
+    if (!canRead(policy, slug)) return [];
+    if (!matchesRowScope({ owner_id: thread.owner_id }, policy, slug, actorId, teamMemberIds)) return [];
+
+    const titleFields = Object.hasOwn(TITLE_FIELDS, slug) ? TITLE_FIELDS[slug]! : CUSTOM_TITLE_FIELDS;
+    const redactTitle =
+      titleFields.some((field) => isFieldConcealed(policy, slug, field)) ||
+      // A person without a name is titled by their email address.
+      (emailConcealed && Boolean(thread.record_title?.includes('@')));
+    const redactText =
+      emailConcealed || ['activity', slug].some((s) => getObjectRule(policy, s).hidden_fields.length > 0);
+
+    const out: Row = { ...thread };
+    if (isFieldConcealed(policy, slug, 'owner_id')) delete out.owner_id;
+    if (redactTitle && 'record_title' in out) out.record_title = `Restricted ${objectLabel(slug).toLowerCase()}`;
+    if (emailConcealed && 'contact_email' in out) out.contact_email = null;
+    if (redactText && 'latest_subject' in out) out.latest_subject = RESTRICTED_EMAIL_TEXT;
+    if (redactText && Array.isArray(out.messages)) out.messages = toRows(out.messages).map(redactInboxMessage);
+    return [out as T];
   });
 }
 

@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { customRolePolicySchema, RbacDeniedError, resolveEffectiveRolePolicy } from '../dist/rbac.js';
 import {
   filterAndMaskHybridSearchHits,
+  filterAndMaskInboxThreads,
   filterAndMaskPipelineBoard,
   filterAndMaskRecordContext,
   filterAndMaskRevenueReport,
@@ -395,6 +396,169 @@ describe('filterAndMaskHybridSearchHits', () => {
 });
 
 // =========================================================================
+
+describe('filterAndMaskInboxThreads', () => {
+  const EMAIL = 'maya@northstar.io';
+  const BODY = 'Can we do 111000111 for the first year?';
+
+  const message = (id, extra = {}) => ({
+    id,
+    direction: 'outbound',
+    summary: `Email to ${EMAIL}: Rollout pricing`,
+    body_text: BODY,
+    actor_id: ME,
+    actor_kind: 'person',
+    occurred_at: '2026-12-01T10:00:00Z',
+    ...extra,
+  });
+  // Text and actor ids follow the email activities written by the API and the deal room.
+  const thread = (object_slug, record_id, owner_id, extra = {}) => ({
+    thread_key: `${object_slug}:${record_id}`,
+    object_slug,
+    record_id,
+    owner_id,
+    record_title: `Title ${record_id}`,
+    contact_email: EMAIL,
+    latest_direction: 'inbound',
+    latest_subject: `Inbound deal room Q&A from Maya Chen (${EMAIL})`,
+    latest_occurred_at: '2026-12-02T10:00:00Z',
+    message_count: 2,
+    messages: [
+      message('m1'),
+      message('m2', {
+        direction: 'inbound',
+        summary: `Inbound deal room Q&A from Maya Chen (${EMAIL})`,
+        actor_id: EMAIL,
+        actor_kind: 'buyer',
+      }),
+    ],
+    ...extra,
+  });
+
+  const THREADS = [
+    thread('deal', 'd1', ME),
+    thread('deal', 'd2', PEER),
+    thread('deal', 'd3', null),
+    thread('company', 'c1', ME),
+    thread('person', 'p1', ME),
+    thread('subscription', 's1', PEER),
+  ];
+  const run = (policy, threads = THREADS, team) =>
+    pure(threads, (copy) => filterAndMaskInboxThreads(copy, policy, ME, team));
+  const ids = (threads) => threads.map((t) => t.record_id);
+
+  it('returns unrestricted threads unchanged and in order', () => {
+    assert.deepEqual(run(OPEN), THREADS);
+    assert.deepEqual(run(OPEN, []), []);
+  });
+
+  it('returns nothing when activities are unreadable, by name or by wildcard', () => {
+    assert.deepEqual(run(noRead('activity')), []);
+    assert.deepEqual(run(noRead('*')), []);
+  });
+
+  it('drops only the threads whose parent object is unreadable', () => {
+    assert.deepEqual(ids(run(noRead('deal'))), ['c1', 'p1', 's1']);
+    assert.deepEqual(ids(run(noRead('subscription'))), ['d1', 'd2', 'd3', 'c1', 'p1']);
+  });
+
+  it('keeps only the actor\'s own threads under owned scope', () => {
+    assert.deepEqual(ids(run(scoped('deal'))), ['d1', 'c1', 'p1', 's1']);
+    assert.deepEqual(ids(run(scoped('subscription'))), ['d1', 'd2', 'd3', 'c1', 'p1']);
+    assert.deepEqual(ids(run(scoped('*'))), ['d1', 'c1', 'p1']);
+  });
+
+  it('admits teammates under team scope only when team ids are supplied', () => {
+    assert.deepEqual(ids(run(scoped('deal', 'team'))), ['d1', 'c1', 'p1', 's1']);
+    assert.deepEqual(ids(run(scoped('deal', 'team'), THREADS, [PEER])), ['d1', 'd2', 'c1', 'p1', 's1']);
+  });
+
+  it('drops threads with a null, missing or empty owner under a restricted scope', () => {
+    const { owner_id: _owner, ...missing } = thread('deal', 'd4', ME);
+    const unowned = [missing, thread('deal', 'd5', undefined), thread('deal', 'd6', null), thread('deal', 'd7', '')];
+    assert.deepEqual(run(scoped('deal'), unowned), []);
+    assert.deepEqual(run(scoped('deal', 'team'), unowned, [PEER]), []);
+    assert.equal(run(OPEN, unowned).length, 4);
+  });
+
+  it('still applies row scope when owner_id is itself hidden, and removes it from that object only', () => {
+    const out = run(policyFor({ deal: { row_scope: 'owned', hidden_fields: ['owner_id'] } }));
+    assert.deepEqual(ids(out), ['d1', 'c1', 'p1', 's1']);
+    assert.deepEqual(out.map((t) => 'owner_id' in t), [false, true, true, true]);
+  });
+
+  it('removes a hidden contact email from every field that carries it', () => {
+    for (const policy of [hide('person', 'primary_email_norm'), hide('*', 'primary_email_norm')]) {
+      const out = run(policy);
+      assertNoLeak(out, EMAIL);
+      assert.deepEqual(ids(out), ids(THREADS));
+      assert.ok(out.every((t) => t.contact_email === null));
+      assert.equal(out[0].record_title, 'Title d1');
+      assert.equal(out[0].latest_subject, 'Email details are restricted by your role policy');
+      assert.deepEqual(out[0].messages[0], {
+        ...THREADS[0].messages[0],
+        summary: 'Email details are restricted by your role policy',
+        body_text: null,
+      });
+      assert.equal(out[0].messages[1].actor_id, 'restricted');
+    }
+  });
+
+  it('removes the contact email from other threads when people are unreadable', () => {
+    const out = run(noRead('person'));
+    assert.deepEqual(ids(out), ['d1', 'd2', 'd3', 'c1', 's1']);
+    assertNoLeak(out, EMAIL);
+  });
+
+  it('redacts the title of an unnamed person when their email is hidden', () => {
+    const [out] = run(hide('person', 'primary_email_norm'), [thread('person', 'p2', ME, { record_title: EMAIL })]);
+    assert.equal(out.record_title, 'Restricted person');
+    assertNoLeak(out, EMAIL);
+  });
+
+  it('redacts a title built from a hidden field, on that object only', () => {
+    const cases = [
+      ['deal', 'title', 'd1'],
+      ['company', 'name', 'c1'],
+      ['person', 'first_name', 'p1'],
+      ['person', 'last_name', 'p1'],
+      ['subscription', 'display_name', 's1'],
+      ['subscription', 'name', 's1'],
+    ];
+    for (const [object, field, id] of cases) {
+      const out = run(hide(object, field));
+      assert.equal(out.find((t) => t.record_id === id).record_title, `Restricted ${object}`, `${object}.${field}`);
+      const others = (threads) => threads.filter((t) => t.object_slug !== object);
+      assert.deepEqual(others(out), others(THREADS));
+    }
+  });
+
+  it('replaces message text, but not the title or contact, when another parent field is hidden', () => {
+    const [out] = run(hide('deal', 'amount_cents'));
+    assertNoLeak(out, '111000111', 'Rollout pricing');
+    assert.equal(out.record_title, 'Title d1');
+    assert.equal(out.contact_email, EMAIL);
+  });
+
+  it('replaces message text on every thread when an activity field is hidden', () => {
+    assertNoLeak(run(hide('activity', 'body_text')), '111000111');
+  });
+
+  it('does not add optional fields to a minimal thread', () => {
+    const minimal = [{ object_slug: 'deal', record_id: 'd1', owner_id: ME }];
+    assert.deepEqual(run(hide('*', 'title', 'primary_email_norm'), minimal), minimal);
+  });
+
+  it('accepts deeply frozen input', () => {
+    const freeze = (value) => {
+      if (value && typeof value === 'object') Object.values(value).forEach(freeze);
+      return Object.freeze(value);
+    };
+    const frozen = freeze(structuredClone(THREADS));
+    assertNoLeak(filterAndMaskInboxThreads(frozen, hide('*', 'title', 'primary_email_norm'), ME), EMAIL);
+    assert.deepEqual(frozen, THREADS);
+  });
+});
 
 describe('filterAndMaskTodayBriefing', () => {
   const quote = (id, deal_id) => ({

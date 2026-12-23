@@ -518,6 +518,8 @@ export class CrmWorkspaceRepository {
       thread_key: string;
       object_slug: string;
       record_id: string;
+      /** Owner of the parent record. Null when it is unowned or no longer resolves. */
+      owner_id: string | null;
       record_title: string;
       contact_email: string | null;
       latest_direction: 'inbound' | 'outbound';
@@ -574,6 +576,7 @@ export class CrmWorkspaceRepository {
       const dealIds = new Set<string>();
       const personIds = new Set<string>();
       const companyIds = new Set<string>();
+      const customIds = new Set<string>();
 
       for (const row of actRes.rows) {
         const key = `${row.object_slug}:${row.record_id}`;
@@ -590,6 +593,7 @@ export class CrmWorkspaceRepository {
           if (row.object_slug === 'deal') dealIds.add(row.record_id);
           else if (row.object_slug === 'person') personIds.add(row.record_id);
           else if (row.object_slug === 'company') companyIds.add(row.record_id);
+          else customIds.add(row.record_id);
         }
         entry.messages.push({
           id: row.id,
@@ -603,10 +607,16 @@ export class CrmWorkspaceRepository {
       }
 
       const titles = new Map<string, { title: string; email: string | null }>();
+      const owners = new Map<string, string | null>();
 
       if (dealIds.size > 0) {
-        const dRes = await client.query<{ id: string; title: string; primary_email_norm: string | null }>(
-          `SELECT d.id, d.title, p.primary_email_norm
+        const dRes = await client.query<{
+          id: string;
+          title: string;
+          owner_id: string | null;
+          primary_email_norm: string | null;
+        }>(
+          `SELECT d.id, d.title, d.owner_id, p.primary_email_norm
            FROM public.crm_deals d
            LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
            WHERE d.id = ANY($1::uuid[])`,
@@ -614,11 +624,18 @@ export class CrmWorkspaceRepository {
         );
         for (const r of dRes.rows) {
           titles.set(`deal:${r.id}`, { title: r.title, email: r.primary_email_norm });
+          owners.set(`deal:${r.id}`, r.owner_id);
         }
       }
       if (personIds.size > 0) {
-        const pRes = await client.query<{ id: string; first_name: string | null; last_name: string | null; primary_email_norm: string | null }>(
-          `SELECT id, first_name, last_name, primary_email_norm
+        const pRes = await client.query<{
+          id: string;
+          first_name: string | null;
+          last_name: string | null;
+          owner_id: string | null;
+          primary_email_norm: string | null;
+        }>(
+          `SELECT id, first_name, last_name, owner_id, primary_email_norm
            FROM public.crm_people
            WHERE id = ANY($1::uuid[])`,
           [Array.from(personIds)],
@@ -626,15 +643,29 @@ export class CrmWorkspaceRepository {
         for (const r of pRes.rows) {
           const name = `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim() || r.primary_email_norm || r.id;
           titles.set(`person:${r.id}`, { title: name, email: r.primary_email_norm });
+          owners.set(`person:${r.id}`, r.owner_id);
         }
       }
       if (companyIds.size > 0) {
-        const cRes = await client.query<{ id: string; name: string }>(
-          `SELECT id, name FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
+        const cRes = await client.query<{ id: string; name: string; owner_id: string | null }>(
+          `SELECT id, name, owner_id FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
           [Array.from(companyIds)],
         );
         for (const r of cRes.rows) {
           titles.set(`company:${r.id}`, { title: r.name, email: null });
+          owners.set(`company:${r.id}`, r.owner_id);
+        }
+      }
+      if (customIds.size > 0) {
+        const customRes = await client.query<{ id: string; object_slug: string; owner_id: string | null }>(
+          `SELECT r.id, o.slug AS object_slug, r.owner_id
+           FROM public.crm_custom_records r
+           JOIN public.crm_object_definitions o ON o.org_id = r.org_id AND o.id = r.object_id
+           WHERE r.id = ANY($1::uuid[])`,
+          [Array.from(customIds)],
+        );
+        for (const r of customRes.rows) {
+          owners.set(`${r.object_slug}:${r.id}`, r.owner_id);
         }
       }
 
@@ -647,6 +678,7 @@ export class CrmWorkspaceRepository {
           thread_key: key,
           object_slug: g.object_slug,
           record_id: g.record_id,
+          owner_id: owners.get(key) ?? null,
           record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
           contact_email: extractedEmail,
           latest_direction: latest.direction,
