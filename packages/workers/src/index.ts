@@ -553,7 +553,7 @@ export async function advanceRepCadenceStep(
     await client.query(
       `UPDATE public.crm_cadence_runs
        SET current_step = $2,
-           status = $3,
+           status = CASE WHEN status = 'active' THEN $3 ELSE status END,
            next_run_at = $4::timestamptz + make_interval(hours => $5),
            updated_at = now()
        WHERE id = $1`,
@@ -639,6 +639,7 @@ export * from './transcript-connectors.js';
 export * from './imap-runtime.js';
 export * from './live-domain-enricher.js';
 export * from './public-transcript-ingress.js';
+export * from './cadence-controls.js';
 export * from './eval-harness.js';
 export * from './oauth-broker.js';
 export * from './runner.js';

@@ -37,6 +37,7 @@ import {
   estateSubscriptionRenewalSchema,
   extractTemplateVariables,
   filterAndMaskHybridSearchHits,
+  filterAndMaskInboxThreads,
   filterAndMaskPipelineBoard,
   filterAndMaskRecordContext,
   filterAndMaskRevenueReport,
@@ -98,6 +99,7 @@ import {
   CrmRevenueRepository,
   CrmV17Repository,
   CrmV20Repository,
+  CrmV21WorkerRepository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
   simulateCrmAction,
@@ -153,6 +155,7 @@ import {
 import {
   advanceRepCadenceStep,
   assembleMeetingBrief,
+  cancelRepCadenceRun,
   CRM_BUILTIN_PLAYBOOKS,
   CRM_WORKFLOW_SPECS,
   deriveOrgTranscriptWebhookSecret,
@@ -166,10 +169,12 @@ import {
   listPlaybookRuns,
   normalizeCallTranscriptWebhook,
   OAuthTokenBroker,
+  pauseRepCadenceRun,
   processInboundReplyIntent,
   processProviderTranscript,
   processTranscriptToCrm,
   resolveTranscriptTargetDeal,
+  resumeRepCadenceRun,
   runChunkedCsvIngest,
   runPricingObjectionAutopilot,
   runReplyIntentShadowEval,
@@ -256,6 +261,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const coordination = new CrmCoordinationRepository(cfg.repo.pool);
   const v17 = new CrmV17Repository(cfg.repo.pool);
   const v20 = new CrmV20Repository(cfg.repo.pool);
+  const v21Worker = new CrmV21WorkerRepository(cfg.repo.pool);
   const dealRoom = new CrmDealRoomRepository(cfg.repo.pool);
   const estateEvals = new CrmEstateEvalRepository(cfg.repo.pool);
   const oauthVault = new CrmOAuthVaultRepository(cfg.repo.pool);
@@ -315,6 +321,36 @@ export function createCrmApp(cfg: CrmApiConfig) {
     { bodyHash: string; status: number; contentType: string; responseText: string; expiresAt: number }
   >();
   const events: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
+  const notifyAndBroadcast = async (
+    actor: ActorContext,
+    input: Parameters<CrmV20Repository['createNotification']>[1],
+  ) => {
+    const row = await v20.createNotification(actor, input).catch(() => null);
+    if (row) {
+      await events
+        .emit(actor.orgId, 'crm_notification_created', {
+          notification_id: row.id,
+          recipient_actor_id: row.recipient_actor_id,
+          kind: row.kind,
+          title: row.title,
+          href: row.href,
+          occurred_at: new Date().toISOString(),
+        })
+        .catch(() => {});
+    }
+    return row;
+  };
+  const assertDealRoomReadable = async (actor: ActorContext, dealId: string) => {
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, 'deal', 'read');
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      const { record } = await cfg.repo.getRecord(actor, 'deal', dealId);
+      if (!matchesRowScope(record, policy, 'deal', actor.actorId, actor.teamIds ?? [])) {
+        throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', `Role policy restricts access to deal '${dealId}'`);
+      }
+    }
+    return policy;
+  };
   if (events instanceof ConnectionsEventEmitter) {
     if (shadow?.enabled) {
       events.applyShadowConfig(shadow, cfg.shadowFetch);
@@ -656,7 +692,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     listViews: (ctx: ActorContext, objectSlug?: string) => cfg.repo.listViews(ctx, objectSlug),
     scanDuplicates: (ctx: ActorContext, objectSlug: string, opts?: { minScoreBps?: number; limit?: number }) =>
       cfg.repo.findDuplicateCandidates(ctx, objectSlug, opts),
-    listInboxThreads: (ctx: ActorContext, opts?: { limit?: number }) => workspace.listInboxThreads(ctx, opts),
+    listInboxThreads: async (ctx: ActorContext, opts?: { limit?: number }) => {
+      const [rawThreads, policy] = await Promise.all([
+        workspace.listInboxThreads(ctx, opts),
+        resolveActorPolicy(ctx),
+      ]);
+      return filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
+    },
     listEmailTemplates: async (ctx: ActorContext, category?: string) => {
       const all = await workspace.listEmailTemplates(ctx);
       return category ? all.filter((t) => String(t.category) === category) : all;
@@ -868,6 +910,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
       });
       return { org_id: ctx.orgId, providers };
     },
+    manageCadenceRun: async (
+      ctx: ActorContext,
+      input: { cadence_run_id: string; action: 'pause' | 'resume' | 'cancel'; reason?: string },
+    ) => {
+      const run =
+        input.action === 'pause'
+          ? await pauseRepCadenceRun(cfg.repo.pool, ctx, input.cadence_run_id, { reason: input.reason })
+          : input.action === 'resume'
+            ? await resumeRepCadenceRun(cfg.repo.pool, ctx, input.cadence_run_id)
+            : await cancelRepCadenceRun(cfg.repo.pool, ctx, input.cadence_run_id, { reason: input.reason });
+      await events.emit(ctx.orgId, 'crm_cadence_updated', {
+        cadence_run_id: input.cadence_run_id,
+        action: input.action,
+        status: String(run.status ?? ''),
+        occurred_at: new Date().toISOString(),
+      });
+      return { run };
+    },
+    getWorkerStatus: async (ctx: ActorContext) => {
+      const hb = await v21Worker.getHeartbeat(ctx).catch(() => null);
+      return {
+        heartbeat: hb ? { ...hb, status: hb.status === 'ok' ? 'healthy' : hb.status } : null,
+        workflows: CRM_WORKFLOW_SPECS,
+      };
+    },
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -932,7 +999,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.0.0',
+      version: '2.1.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2193,6 +2260,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
         contextLabel: `${parsed.object_slug} activity`,
       })
       .catch(() => []);
+    for (const row of mentions) {
+      await events
+        .emit(actor.orgId, 'crm_notification_created', {
+          notification_id: row.id,
+          recipient_actor_id: row.recipient_actor_id,
+          kind: row.kind,
+          title: row.title,
+          href: row.href,
+          occurred_at: new Date().toISOString(),
+        })
+        .catch(() => {});
+    }
     return c.json({ ok: true, activity, mentions_notified: mentions.length }, 201);
   });
 
@@ -2647,6 +2726,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
       occurred_at: parsed.occurred_at ?? new Date().toISOString(),
     });
 
+    const targetRec =
+      targetObjectSlug !== 'quote' && targetObjectSlug !== 'proposal'
+        ? await cfg.repo.getRecord(actor, targetObjectSlug, targetRecordId).catch(() => null)
+        : null;
+    await notifyAndBroadcast(actor, {
+      recipient_actor_id: targetRec?.record?.owner_id ? String(targetRec.record.owner_id) : 'operator',
+      kind: 'buyer_reply',
+      title: `Reply from ${parsed.from_email}: ${parsed.subject || '(No subject)'}`,
+      body: parsed.body_text ?? parsed.subject ?? null,
+      object_slug: targetObjectSlug,
+      record_id: targetRecordId,
+      href: targetObjectSlug === 'quote' || targetObjectSlug === 'proposal' ? '/inbox' : `/records/${targetObjectSlug}/${targetRecordId}`,
+    });
+
     let replyIntent: Record<string, unknown> | null = null;
     if (parsed.body_text || parsed.subject) {
       const classified = await processInboundReplyIntent(workerDeps, actor, {
@@ -2760,17 +2853,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
       sourceKind: 'sync',
       role: 'admin',
     };
-    await v20
-      .createNotification(notifyActor, {
-        recipient_actor_id: room.deal.owner_id ? String(room.deal.owner_id) : 'operator',
-        kind: 'deal_room_question',
-        title: `${comment.author_name} asked a question on ${String(room.deal.title ?? 'a deal')}`,
-        body: comment.body_text,
-        object_slug: 'deal',
-        record_id: String(room.deal.id),
-        href: `/records/deal/${String(room.deal.id)}`,
-      })
-      .catch(() => null);
+    await notifyAndBroadcast(notifyActor, {
+      recipient_actor_id: room.deal.owner_id ? String(room.deal.owner_id) : 'operator',
+      kind: 'deal_room_question',
+      title: `${comment.author_name} asked a question on ${String(room.deal.title ?? 'a deal')}`,
+      body: comment.body_text,
+      object_slug: 'deal',
+      record_id: String(room.deal.id),
+      href: `/records/deal/${String(room.deal.id)}`,
+    });
     const { org_id: _org, author_email: _em, ...safeComment } = comment;
     return c.json({ ok: true, comment: safeComment }, 201);
   });
@@ -2870,28 +2961,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
       });
       finalSigners = signerResult.signers;
       if (!signerResult.allSigned) {
-        await v20
-          .createNotification(
-            {
-              orgId: verified.orgId,
-              actorId: parsed.signer_name,
-              actorKind: 'sync',
-              sourceKind: 'sync',
-              role: 'admin',
-            },
-            {
-              recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
-              kind: 'quote_signed',
-              title: `${parsed.signer_name} (${signerResult.signer.signer_role}) signed ${String(room.quote.title)}`,
-              body: signerResult.nextPendingSigner
-                ? `Waiting on ${signerResult.nextPendingSigner.signer_name} (${signerResult.nextPendingSigner.signer_role}).`
-                : 'Signer approval recorded.',
-              object_slug: room.deal?.id ? 'deal' : 'quote',
-              record_id: room.deal?.id ? String(room.deal.id) : quoteId,
-              href: room.deal?.id ? `/records/deal/${String(room.deal.id)}` : '/today',
-            },
-          )
-          .catch(() => null);
+        await notifyAndBroadcast(
+          {
+            orgId: verified.orgId,
+            actorId: parsed.signer_name,
+            actorKind: 'sync',
+            sourceKind: 'sync',
+            role: 'admin',
+          },
+          {
+            recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
+            kind: 'quote_signed',
+            title: `${parsed.signer_name} (${signerResult.signer.signer_role}) signed ${String(room.quote.title)}`,
+            body: signerResult.nextPendingSigner
+              ? `Waiting on ${signerResult.nextPendingSigner.signer_name} (${signerResult.nextPendingSigner.signer_role}).`
+              : 'Signer approval recorded.',
+            object_slug: room.deal?.id ? 'deal' : 'quote',
+            record_id: room.deal?.id ? String(room.deal.id) : quoteId,
+            href: room.deal?.id ? `/records/deal/${String(room.deal.id)}` : '/today',
+          },
+        );
         return c.json({
           ok: true,
           allSigned: false,
@@ -2996,26 +3085,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ],
       occurred_at: new Date().toISOString(),
     });
-    await v20
-      .createNotification(
-        {
-          orgId: verified.orgId,
-          actorId: parsed.signer_name,
-          actorKind: 'sync',
-          sourceKind: 'sync',
-          role: 'admin',
-        },
-        {
-          recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
-          kind: 'quote_signed',
-          title: `${parsed.signer_name} signed ${String(out.quote.title)}`,
-          body: `Quote v${out.quote.version_num} accepted (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}).`,
-          object_slug: 'deal',
-          record_id: out.dealId,
-          href: `/records/deal/${out.dealId}`,
-        },
-      )
-      .catch(() => null);
+    await notifyAndBroadcast(
+      {
+        orgId: verified.orgId,
+        actorId: parsed.signer_name,
+        actorKind: 'sync',
+        sourceKind: 'sync',
+        role: 'admin',
+      },
+      {
+        recipient_actor_id: room.deal?.owner_id ? String(room.deal.owner_id) : 'operator',
+        kind: 'quote_signed',
+        title: `${parsed.signer_name} signed ${String(out.quote.title)}`,
+        body: `Quote v${out.quote.version_num} accepted (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}).`,
+        object_slug: 'deal',
+        record_id: out.dealId,
+        href: `/records/deal/${out.dealId}`,
+      },
+    );
     return c.json({ ok: true, allSigned: true, ...out, estate_handoff: estateHandoff });
   });
 
@@ -3230,6 +3317,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
       calendar_event_id: calendarEvent?.externalEventId ?? null,
       occurred_at: new Date().toISOString(),
     });
+    await notifyAndBroadcast(
+      {
+        orgId: verified.orgId,
+        actorId: parsed.guest_name,
+        actorKind: 'sync',
+        sourceKind: 'sync',
+        role: 'admin',
+      },
+      {
+        recipient_actor_id: hostOwnerId ?? 'operator',
+        kind: 'booking_created',
+        title: `${parsed.guest_name} booked a ${parsed.duration_minutes}m meeting`,
+        body: `${parsed.company_name ? `${parsed.company_name} · ` : ''}${parsed.slot_start_at} (${parsed.timezone})`,
+        href: '/today',
+      },
+    );
 
     return c.json({ ok: true, ...out, calendar_event: calendarEvent }, 201);
   });
@@ -3282,6 +3385,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/workers/specs', (c) => {
     return c.json({ ok: true, workflows: CRM_WORKFLOW_SPECS });
+  });
+
+  app.get('/v1/workers/status', async (c) => {
+    const actor = c.get('actor');
+    const out = await mcpRuntime.getWorkerStatus(actor);
+    return c.json({ ok: true, ...out });
   });
 
   app.post('/v1/workers/rotting-sweep', async (c) => {
@@ -3341,6 +3450,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...out });
   });
 
+  app.post('/v1/cadences/:id/pause', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    const out = await mcpRuntime.manageCadenceRun(actor, {
+      cadence_run_id: c.req.param('id'),
+      action: 'pause',
+      reason: body.reason,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/cadences/:id/resume', async (c) => {
+    const actor = c.get('actor');
+    const out = await mcpRuntime.manageCadenceRun(actor, {
+      cadence_run_id: c.req.param('id'),
+      action: 'resume',
+    });
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/cadences/:id/cancel', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+    const out = await mcpRuntime.manageCadenceRun(actor, {
+      cadence_run_id: c.req.param('id'),
+      action: 'cancel',
+      reason: body.reason,
+    });
+    return c.json({ ok: true, ...out });
+  });
+
   app.post('/v1/bulk/csv/chunked', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import CSV');
@@ -3395,6 +3535,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.post('/v1/analytics/pipeline-waterfall', async (c) => {
     const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide pipeline waterfall');
+    }
     const parsed = pipelineWaterfallRequestSchema.parse(await c.req.json());
     const startRows = await phase4.getPipelineSnapshotRows(actor.orgId, parsed.start_date);
     const endRows = await phase4.getPipelineSnapshotRows(actor.orgId, parsed.end_date);
@@ -3405,7 +3549,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       endRows,
       parsed.pipeline_slug ?? null,
     );
-    return c.json({ ok: true, waterfall });
+    const filtered = filterAndMaskRevenueReport(waterfall as unknown as Record<string, unknown>, policy);
+    return c.json({ ok: true, waterfall: filtered });
   });
 
   app.get('/v1/analytics/snapshots/export.ndjson', async (c) => {
@@ -3905,11 +4050,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/forecast', async (c) => {
     const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide quarterly forecast');
+    }
     const forecast = await revenue.getQuarterlyForecast(actor, {
       quarter: c.req.query('quarter') ?? undefined,
       currency: c.req.query('currency') ?? undefined,
     });
-    return c.json({ ok: true, forecast });
+    const filtered = filterAndMaskRevenueReport(forecast as unknown as Record<string, unknown>, policy);
+    return c.json({ ok: true, forecast: filtered });
   });
 
   app.put('/v1/forecast/quotas', async (c) => {
@@ -3935,10 +4085,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/analytics/attribution', async (c) => {
     const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide attribution analytics');
+    }
     const attribution = await revenue.getMultiTouchAttribution(actor, {
       currency: c.req.query('currency') ?? undefined,
     });
-    return c.json({ ok: true, attribution });
+    const filtered = filterAndMaskRevenueReport({ attribution }, policy) as { attribution: unknown; redacted_fields?: string[] };
+    return c.json({ ok: true, attribution: filtered.attribution, ...(filtered.redacted_fields ? { redacted_fields: filtered.redacted_fields } : {}) });
   });
 
   app.get('/v1/products', async (c) => {
@@ -4242,7 +4397,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/inbox/threads', async (c) => {
     const actor = c.get('actor');
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
-    const threads = await workspace.listInboxThreads(actor, { limit });
+    const threads = await mcpRuntime.listInboxThreads(actor, { limit });
     return c.json({ ok: true, threads });
   });
 
@@ -4419,23 +4574,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/deals/:id/milestones', async (c) => {
     const actor = c.get('actor');
-    const milestones = await dealRoom.listMilestones(actor.orgId, c.req.param('id'));
+    const dealId = c.req.param('id');
+    await assertDealRoomReadable(actor, dealId);
+    const milestones = await dealRoom.listMilestones(actor.orgId, dealId);
     return c.json({ ok: true, milestones });
   });
 
   app.post('/v1/deals/:id/milestones', async (c) => {
     const actor = c.get('actor');
-    const milestone = await dealRoom.upsertMilestone(actor, c.req.param('id'), await c.req.json());
+    const dealId = c.req.param('id');
+    await assertDealRoomReadable(actor, dealId);
+    const milestone = await dealRoom.upsertMilestone(actor, dealId, await c.req.json());
     return c.json({ ok: true, milestone }, 201);
   });
 
   app.patch('/v1/deals/:id/milestones/:milestoneId', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update milestones');
+    const dealId = c.req.param('id');
+    await assertDealRoomReadable(actor, dealId);
     const body = (await c.req.json()) as { status?: MilestoneStatus };
     const milestone = await dealRoom.updateMilestoneStatus(
       actor.orgId,
-      c.req.param('id'),
+      dealId,
       c.req.param('milestoneId'),
       body.status as MilestoneStatus,
       { actingSide: 'seller' },
@@ -4445,22 +4606,47 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/deals/:id/comments', async (c) => {
     const actor = c.get('actor');
-    const comments = await dealRoom.listComments(actor.orgId, c.req.param('id'));
+    const dealId = c.req.param('id');
+    await assertDealRoomReadable(actor, dealId);
+    const comments = await dealRoom.listComments(actor.orgId, dealId);
     return c.json({ ok: true, comments });
   });
 
   app.post('/v1/deals/:id/comments', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot post deal room comments');
+    const dealId = c.req.param('id');
+    await assertDealRoomReadable(actor, dealId);
     const body = (await c.req.json()) as { author_name?: string; author_email?: string; body_text?: string; quote_id?: string };
-    const comment = await dealRoom.addComment(actor.orgId, c.req.param('id'), {
+    const comment = await dealRoom.addComment(actor.orgId, dealId, {
       author_side: 'seller',
       author_name: body.author_name ?? actor.actorId,
       author_email: body.author_email ?? null,
       body_text: String(body.body_text ?? ''),
       quote_id: body.quote_id ?? null,
     });
-    return c.json({ ok: true, comment }, 201);
+    const mentions = await v20
+      .notifyMentionsInText(actor, {
+        text: comment.body_text,
+        objectSlug: 'deal',
+        recordId: dealId,
+        href: `/records/deal/${dealId}`,
+        contextLabel: 'Deal Room comment',
+      })
+      .catch(() => []);
+    for (const row of mentions) {
+      await events
+        .emit(actor.orgId, 'crm_notification_created', {
+          notification_id: row.id,
+          recipient_actor_id: row.recipient_actor_id,
+          kind: row.kind,
+          title: row.title,
+          href: row.href,
+          occurred_at: new Date().toISOString(),
+        })
+        .catch(() => {});
+    }
+    return c.json({ ok: true, comment, mentions_notified: mentions.length }, 201);
   });
 
   app.get('/v1/quotes/:id/signers', async (c) => {
@@ -4542,6 +4728,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run autopilot recipes');
     const body = (await c.req.json()) as Record<string, unknown>;
     const result = await mcpRuntime.runDealDeskAutopilot(actor, { ...body, recipe: 'pricing_objection' });
+    const queued = (result as { queued_proposal?: { id?: string; headline?: string } | null }).queued_proposal;
+    if (queued?.id && typeof body.deal_id === 'string') {
+      const dealRec = await cfg.repo.getRecord(actor, 'deal', body.deal_id).catch(() => null);
+      await notifyAndBroadcast(actor, {
+        recipient_actor_id: dealRec?.record?.owner_id ? String(dealRec.record.owner_id) : actor.actorId,
+        kind: 'autopilot_queued',
+        title: queued.headline ?? 'Deal Desk counter-offer ready for review',
+        body: typeof body.objection_summary === 'string' ? body.objection_summary : 'Review the counter-offer proposal on Today.',
+        object_slug: 'deal',
+        record_id: body.deal_id,
+        href: '/today',
+      });
+    }
     return c.json({ ok: true, result }, 201);
   });
 
@@ -4550,6 +4749,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run autopilot recipes');
     const body = (await c.req.json()) as Record<string, unknown>;
     const result = await mcpRuntime.runDealDeskAutopilot(actor, { ...body, recipe: 'stale_deal_rescue' });
+    const queued = (result as { queued_proposal?: { id?: string; headline?: string } | null }).queued_proposal;
+    if (queued?.id && typeof body.deal_id === 'string') {
+      const dealRec = await cfg.repo.getRecord(actor, 'deal', body.deal_id).catch(() => null);
+      await notifyAndBroadcast(actor, {
+        recipient_actor_id: dealRec?.record?.owner_id ? String(dealRec.record.owner_id) : actor.actorId,
+        kind: 'autopilot_queued',
+        title: queued.headline ?? 'Stale deal rescue follow-up queued',
+        body: 'Review and approve the rescue follow-up card on Today.',
+        object_slug: 'deal',
+        record_id: body.deal_id,
+        href: '/today',
+      });
+    }
     return c.json({ ok: true, result }, 201);
   });
 
@@ -4692,17 +4904,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
           occurred_at: out.normalized.occurredAt ?? undefined,
         })
         .catch(() => null);
-      await v20
-        .createNotification(webhookActor, {
-          recipient_actor_id: matchedCandidate?.owner_id ?? 'operator',
-          kind: 'transcript_review',
-          title: `Call transcript attached to ${resolution.deal_title}`,
-          body: `${provider} matched by ${resolution.matched_by} (${resolution.matched_value}).`,
-          object_slug: 'deal',
-          record_id: resolution.deal_id,
-          href: `/records/deal/${resolution.deal_id}`,
-        })
-        .catch(() => null);
+      await notifyAndBroadcast(webhookActor, {
+        recipient_actor_id: matchedCandidate?.owner_id ?? 'operator',
+        kind: 'transcript_review',
+        title: `Call transcript attached to ${resolution.deal_title}`,
+        body: `${provider} matched by ${resolution.matched_by} (${resolution.matched_value}).`,
+        object_slug: 'deal',
+        record_id: resolution.deal_id,
+        href: `/records/deal/${resolution.deal_id}`,
+      });
       return c.json(
         {
           ok: true,
@@ -4734,17 +4944,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
         },
       })
       .catch(() => null);
-    await v20
-      .createNotification(webhookActor, {
-        recipient_actor_id: 'operator',
-        kind: 'transcript_review',
-        title: resolution.review_card.headline,
-        body: resolution.review_card.rationale,
-        object_slug: primaryCandidateId ? 'deal' : null,
-        record_id: primaryCandidateId ?? null,
-        href: '/today',
-      })
-      .catch(() => null);
+    await notifyAndBroadcast(webhookActor, {
+      recipient_actor_id: 'operator',
+      kind: 'transcript_review',
+      title: resolution.review_card.headline,
+      body: resolution.review_card.rationale,
+      object_slug: primaryCandidateId ? 'deal' : null,
+      record_id: primaryCandidateId ?? null,
+      href: '/today',
+    });
     return c.json(
       {
         ok: true,

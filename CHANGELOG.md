@@ -2,6 +2,16 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.1.0] - 2026-12-23
+
+### Real-Time Operations & Sequence Control Release: Cadence Pause/Resume/Cancel, Template-Backed Enrollment, Live SSE Notifications, Complete RBAC Enforcement, Buyer Deal Room Live Sync, and Multi-Org Worker Heartbeats
+
+- **Cadence Lifecycle Controls & Template-Backed Enrollment (`packages/workers/src/cadence-controls.ts`, `InboxWorkspace.tsx`, `DirectoryView.tsx`).** Added `POST /v1/cadences/:id/pause`, `POST /v1/cadences/:id/resume`, and `POST /v1/cadences/:id/cancel` with row-locked state-machine validation and an atomic status guard in `advanceRepCadenceStep` preventing in-flight step sends from overwriting concurrent pauses or cancels. Added saved Sequence Template pickers in `/inbox` and `/directory` bulk contact enrollment plus inline Pause, Resume, and Cancel controls in `/inbox`.
+- **Real-Time SSE Notifications & Complete Event Triggers (`NotificationBell.tsx`, `apps/api/src/app.ts`).** Wired live `EventSource('/api/crm/events/stream')` updates with debounced refresh in `NotificationBell` and emitted `crm_notification_created` alongside new rep alerts for inbound buyer replies (`buyer_reply`), public bookings (`booking_created`), Deal Desk Autopilot proposals (`autopilot_queued`), and `@mentions` in Deal Room seller comments.
+- **Complete Custom Human RBAC Enforcement (`rbac-surfaces.ts`, `workspace.ts`, `apps/api/src/app.ts`).** Added `filterAndMaskInboxThreads` with parent-record `owner_id` scoping on `GET /v1/inbox/threads` and `crm_list_inbox_threads`, plus row-scope and hidden-field enforcement on `GET /v1/forecast`, `GET /v1/analytics/attribution`, `POST /v1/analytics/pipeline-waterfall`, and Deal Room milestone/comment routes.
+- **Buyer Deal Room 2.0 Live Refresh (`apps/portals`).** Added read-only `GET /api/quote-state/:token` and XSS-safe progressive-enhancement polling on `portals.crm.archwayai.com/q/:token` updating Buyer Q&A threads, Mutual Action Plan progress, and multi-signer badges live without page reload.
+- **SQL Migration `0015_worker_heartbeats_and_org_discovery.sql` (62 `FORCE RLS` tables) & 57-Tool MCP.** Added `crm_worker_heartbeats` under `FORCE ROW LEVEL SECURITY`, `crm_discover_active_orgs()` for automatic multi-tenant worker org discovery, `GET /v1/workers/status`, `WorkerHealthCard` in `/governance`, `crm_manage_cadence_run` and `crm_get_worker_status` MCP tools (57 total), matching `@archwayai/crm-sdk` v2.1.0 methods, and the Wave 12 live Postgres 18 E2E suite.
+
 ## [2.0.0] - 2026-12-23
 
 ### Runtime Completion & Collaboration Release: Live IMAP/SMTP/CalDAV Vault Runtime, Full-Surface Custom RBAC, Direct Public HMAC Transcript Webhooks, Live Web & DNS Domain Enrichment, Rep Notifications, and Reusable Multi-Step Sequence Templates

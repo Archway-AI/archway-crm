@@ -21,7 +21,7 @@ const STALE_AFTER_MS = 15 * 60_000;
 
 export function formatWorkerHealthSummary(heartbeat: WorkerHeartbeat | null, now: number = Date.now()) {
   const stale = Boolean(heartbeat?.last_tick_at) && now - Date.parse(heartbeat!.last_tick_at!) > STALE_AFTER_MS;
-  const healthy = heartbeat?.status === 'healthy' && !stale;
+  const healthy = (heartbeat?.status === 'healthy' || heartbeat?.status === 'ok') && !stale;
   return {
     label: !heartbeat ? 'Not yet reported' : healthy ? 'Healthy' : 'Degraded',
     tone: !heartbeat ? '' : healthy ? 'crm-pill-ok' : 'crm-pill-warn',

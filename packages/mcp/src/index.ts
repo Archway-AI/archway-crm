@@ -828,6 +828,29 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       properties: {},
     },
   },
+  {
+    name: 'crm_manage_cadence_run',
+    description: 'Pause, resume, or cancel an enrolled rep cadence run with strict state-machine enforcement.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cadence_run_id: { type: 'string' },
+        action: { type: 'string', enum: ['pause', 'resume', 'cancel'] },
+        reason: { type: 'string' },
+      },
+      required: ['cadence_run_id', 'action'],
+    },
+  },
+  {
+    name: 'crm_get_worker_status',
+    description: 'Inspect the latest durable worker heartbeat (last tick timestamp, shadow mode, cadences sent, mailboxes polled, webhooks delivered, rotting deals escalated) and registered workflow specs.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
 
   // =========================================================================
   // HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS (3)
@@ -1126,6 +1149,11 @@ export interface CrmMcpRuntime {
   listNotifications?: (ctx: ActorContext, opts?: { unreadOnly?: boolean; limit?: number }) => Promise<unknown>;
   manageSequenceTemplates?: (ctx: ActorContext, input: Record<string, unknown>) => Promise<unknown>;
   getTranscriptWebhookConfig?: (ctx: ActorContext) => Promise<unknown>;
+  manageCadenceRun?: (
+    ctx: ActorContext,
+    input: { cadence_run_id: string; action: 'pause' | 'resume' | 'cancel'; reason?: string },
+  ) => Promise<unknown>;
+  getWorkerStatus?: (ctx: ActorContext) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -1188,7 +1216,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '2.0.0' },
+        serverInfo: { name: 'archway-crm', version: '2.1.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -2039,6 +2067,28 @@ async function dispatchTool(
       throw new CrmDomainError(501, 'TRANSCRIPTS_NOT_CONFIGURED', 'Transcript webhook configuration is not enabled on this server');
     }
     return runtime.getTranscriptWebhookConfig(ctx);
+  }
+
+  if (name === 'crm_manage_cadence_run') {
+    if (!runtime.manageCadenceRun) {
+      throw new CrmDomainError(501, 'CADENCE_NOT_CONFIGURED', 'Cadence lifecycle controls are not enabled on this server');
+    }
+    const action = String(args.action ?? '');
+    if (action !== 'pause' && action !== 'resume' && action !== 'cancel') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'pause', 'resume', or 'cancel'");
+    }
+    return runtime.manageCadenceRun(ctx, {
+      cadence_run_id: String(args.cadence_run_id ?? ''),
+      action,
+      reason: typeof args.reason === 'string' ? args.reason : undefined,
+    });
+  }
+
+  if (name === 'crm_get_worker_status') {
+    if (!runtime.getWorkerStatus) {
+      throw new CrmDomainError(501, 'WORKERS_NOT_CONFIGURED', 'Durable worker status is not enabled on this server');
+    }
+    return runtime.getWorkerStatus(ctx);
   }
 
   if (name === 'crm_issue_quote') {

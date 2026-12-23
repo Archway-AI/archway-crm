@@ -14,3 +14,4 @@ export * from './v17-engine.js';
 export * from './v18-deal-room.js';
 export * from './v18-estate-evals.js';
 export * from './v20-collab-sequences.js';
+export * from './v21-worker-heartbeats.js';

@@ -387,7 +387,7 @@ describe('Wave 10 Live Postgres 18 FORCE RLS E2E: Deal Room 2.0, Estate Signals,
         }),
       )
       .then((r) => r.json());
-    assert.equal(mcpList.result.tools.length, 55);
+    assert.equal(mcpList.result.tools.length, 57);
 
     // 6. v1.9.0: Dry-run transcript extraction without deal_id + Sealed IMAP/SMTP/CalDAV Vault
     const dryTr = await app

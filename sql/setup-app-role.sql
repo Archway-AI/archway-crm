@@ -69,6 +69,7 @@ DECLARE
     'crm_agent_eval_runs',
     'crm_notifications',
     'crm_sequence_templates',
+    'crm_worker_heartbeats',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -133,6 +134,10 @@ BEGIN
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);
     END IF;
   END LOOP;
+
+  IF to_regprocedure('public.crm_discover_active_orgs(integer)') IS NOT NULL THEN
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_discover_active_orgs(integer) TO %I', app_role);
+  END IF;
 
   -- Revoke PUBLIC access on crm_* sequences and grant USAGE, SELECT across all public sequences.
   FOR seq_name IN

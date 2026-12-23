@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '2.0.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (61 tables), 55-tool MCP server, live IMAP/SMTP/CalDAV vault runtime, full-surface custom RBAC, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, rep notifications, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
+      version: '2.1.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -789,11 +789,46 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Deleted sequence template'),
         },
       },
+      '/v1/cadences/{id}/pause': {
+        post: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Pause an active enrolled sequence run',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Paused cadence run'),
+        },
+      },
+      '/v1/cadences/{id}/resume': {
+        post: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Resume a paused sequence run immediately when overdue',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Resumed cadence run'),
+        },
+      },
+      '/v1/cadences/{id}/cancel': {
+        post: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Cancel an active or paused sequence run permanently',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Cancelled cadence run'),
+        },
+      },
+      '/v1/workers/status': {
+        get: {
+          tags: ['System'],
+          security: bearerSecurity,
+          summary: 'Inspect the latest per-org durable worker heartbeat and registered workflow specs',
+          responses: okResponse('Worker status'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (55 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (57 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

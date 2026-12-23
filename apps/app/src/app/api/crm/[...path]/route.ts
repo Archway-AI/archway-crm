@@ -1749,6 +1749,41 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (joined === 'workers/status' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      heartbeat: {
+        status: 'healthy',
+        worker_version: '2.1.0',
+        shadow_mode: false,
+        last_tick_at: new Date(Date.now() - 90_000).toISOString(),
+        webhooks_retried: 2,
+        webhooks_delivered: 2,
+        rotting_escalated: 1,
+        mailboxes_polled: 3,
+        cadences_advanced: 4,
+        last_error: null,
+      },
+    });
+  }
+
+  const cadenceControlMatch = joined.match(/^cadences\/([^/]+)\/(pause|resume|cancel)$/);
+  if (cadenceControlMatch && req.method === 'POST') {
+    const [, runId, action] = cadenceControlMatch;
+    const status = action === 'pause' ? 'paused' : action === 'resume' ? 'active' : 'cancelled';
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      run: {
+        id: runId,
+        status,
+        stopped_reason: action === 'resume' ? null : `${action === 'pause' ? 'Paused' : 'Cancelled'} by operator`,
+        updated_at: new Date().toISOString(),
+      },
+    });
+  }
+
   if (joined === 'notifications' && req.method === 'GET') {
     const now = Date.now();
     return NextResponse.json({

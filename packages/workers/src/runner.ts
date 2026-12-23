@@ -4,6 +4,7 @@ import {
   CrmEnterpriseRepository,
   CrmPhase2Repository,
   CrmRepository,
+  CrmV21WorkerRepository,
   withOrgRead,
   type ActorContext,
 } from '@archwayai/crm-db';
@@ -145,6 +146,8 @@ async function main() {
   const repo = new CrmRepository(pool);
   const phase2 = new CrmPhase2Repository(pool, repo);
   const enterprise = new CrmEnterpriseRepository(pool, { shadow });
+  const workerHeartbeats = new CrmV21WorkerRepository(pool);
+  const WORKER_VERSION = '2.1.0';
   const ai = resolveCrmAiClientFromEnv();
   const publicBaseUrl =
     process.env.CRM_PUBLIC_BASE_URL ??
@@ -192,7 +195,7 @@ async function main() {
   console.log(
     JSON.stringify({
       service: 'archway-crm-worker',
-      version: '2.0.0',
+      version: WORKER_VERSION,
       pg_role: role,
       orgs,
       ai_provider: ai?.provider ?? 'deterministic',
@@ -212,10 +215,41 @@ async function main() {
   process.on('SIGTERM', shutdown);
 
   do {
-    for (const orgId of orgs) {
+    const activeOrgs = await workerHeartbeats.discoverActiveOrgs(orgs);
+    for (const orgId of activeOrgs) {
       if (stopping) break;
-      const summary = await runWorkerTickForOrg(deps, enterprise, orgId, webhookMasterSecret);
-      console.log(JSON.stringify({ tick: summary, at: new Date().toISOString() }));
+      try {
+        const summary = await runWorkerTickForOrg(deps, enterprise, orgId, webhookMasterSecret);
+        await workerHeartbeats
+          .recordHeartbeat(orgId, {
+            status: 'ok',
+            workerVersion: WORKER_VERSION,
+            shadowMode: shadow.enabled,
+            webhooksRetried: summary.webhooksRetried,
+            webhooksDelivered: summary.webhooksDelivered,
+            rottingEscalated: summary.rottingEscalated,
+            mailboxesPolled: summary.mailboxesPolled,
+            cadencesAdvanced: summary.cadencesAdvanced,
+          })
+          .catch(() => null);
+        console.log(JSON.stringify({ tick: summary, at: new Date().toISOString() }));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await workerHeartbeats
+          .recordHeartbeat(orgId, {
+            status: 'error',
+            workerVersion: WORKER_VERSION,
+            shadowMode: shadow.enabled,
+            webhooksRetried: 0,
+            webhooksDelivered: 0,
+            rottingEscalated: 0,
+            mailboxesPolled: 0,
+            cadencesAdvanced: 0,
+            lastError: message,
+          })
+          .catch(() => null);
+        console.error(JSON.stringify({ tick_error: message, orgId, at: new Date().toISOString() }));
+      }
     }
     if (runOnce || stopping) break;
     await new Promise((resolve) => setTimeout(resolve, intervalMs));

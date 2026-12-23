@@ -370,6 +370,13 @@ export function createCrmClient(cfg: CrmClientConfig) {
     }) => request('POST', '/v1/sequence-templates', { body: input }),
     deleteSequenceTemplate: (slug: string) =>
       request('DELETE', `/v1/sequence-templates/${encodeURIComponent(slug)}`),
+    pauseCadence: (cadenceRunId: string, reason?: string) =>
+      request('POST', `/v1/cadences/${encodeURIComponent(cadenceRunId)}/pause`, { body: reason ? { reason } : {} }),
+    resumeCadence: (cadenceRunId: string) =>
+      request('POST', `/v1/cadences/${encodeURIComponent(cadenceRunId)}/resume`, { body: {} }),
+    cancelCadence: (cadenceRunId: string, reason?: string) =>
+      request('POST', `/v1/cadences/${encodeURIComponent(cadenceRunId)}/cancel`, { body: reason ? { reason } : {} }),
+    getWorkerStatus: () => request('GET', '/v1/workers/status'),
 
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {

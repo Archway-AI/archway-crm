@@ -36,6 +36,8 @@
     "crm_list_notifications",
     "crm_manage_sequence_templates",
     "crm_get_transcript_webhook_config",
+    "crm_manage_cadence_run",
+    "crm_get_worker_status",
     "crm_claim_record",
     "crm_release_record",
     "crm_log_handoff",
