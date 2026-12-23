@@ -1,18 +1,81 @@
 ---
 import PortalLayout from '../../layouts/PortalLayout.astro';
-import { fetchPublicQuote, formatMoney, getCrmApiUrl } from '../../lib/portal-client';
+import {
+  fetchPublicQuote,
+  formatMoney,
+  getCrmApiUrl,
+  postToDealRoom,
+  type PublicComment,
+  type PublicMilestone,
+} from '../../lib/portal-client';
 
 const token = Astro.params.token ?? '';
 let acceptedReceipt: { signerName: string; signerEmail: string; poNumber?: string } | null = null;
 let paymentReceipt: { paymentStatus: string; paymentReference: string; payerEmail: string } | null = null;
 let submitError: string | null = null;
+let submitErrorTitle = 'Unable to complete signature';
+/** Set when this signature was recorded but others on the approval chain still have to sign. */
+let partialSignature: { signerName: string } | null = null;
+// These forms return the buyer to their own section, so their errors render there and not at the top.
+let commentError: string | null = null;
+let milestoneError: string | null = null;
+let postedComment: PublicComment | null = null;
+let toggledMilestone: { id: string; status: PublicMilestone['status'] } | null = null;
+let commentDraft = { name: '', email: '', body: '' };
 
 if (Astro.request.method === 'POST') {
   const form = await Astro.request.formData();
   const intent = String(form.get('intent') ?? 'accept');
   const apiUrl = getCrmApiUrl();
 
-  if (intent === 'checkout') {
+  if (intent === 'comment') {
+    commentDraft = {
+      name: String(form.get('author_name') ?? '').trim(),
+      email: String(form.get('author_email') ?? '').trim(),
+      body: String(form.get('body_text') ?? '').trim(),
+    };
+    if (!commentDraft.name || !commentDraft.email || !commentDraft.body) {
+      commentError = 'Your name, work email, and a question are required.';
+    } else {
+      if (apiUrl && token !== 'demo') {
+        const posted = await postToDealRoom(
+          token,
+          'comments',
+          { author_name: commentDraft.name, author_email: commentDraft.email, body_text: commentDraft.body },
+          'Could not send your question. Please try again.',
+        );
+        if (!posted.ok) commentError = posted.error;
+      }
+      if (!commentError) {
+        postedComment = {
+          id: 'just-posted',
+          author_side: 'buyer',
+          author_name: commentDraft.name,
+          body_text: commentDraft.body,
+          created_at: new Date().toISOString(),
+        };
+        commentDraft = { name: commentDraft.name, email: commentDraft.email, body: '' };
+      }
+    }
+  } else if (intent === 'milestone_toggle') {
+    const milestoneId = String(form.get('milestone_id') ?? '');
+    const status = form.get('status') === 'completed' ? 'completed' : 'pending';
+    if (!/^[0-9a-f-]{36}$/i.test(milestoneId)) {
+      milestoneError = 'That milestone could not be found.';
+    } else {
+      if (apiUrl && token !== 'demo') {
+        const updated = await postToDealRoom(
+          token,
+          `milestones/${encodeURIComponent(milestoneId)}`,
+          { status },
+          'Could not update this milestone. Please try again.',
+        );
+        if (!updated.ok) milestoneError = updated.error;
+      }
+      if (!milestoneError) toggledMilestone = { id: milestoneId, status };
+    }
+  } else if (intent === 'checkout') {
+    submitErrorTitle = 'Unable to record payment';
     const payerEmail = String(form.get('payer_email') ?? '').trim();
     const paymentMethod = String(form.get('payment_method') ?? 'ach').trim();
     const poNumber = String(form.get('po_number') ?? '').trim();
@@ -67,9 +130,11 @@ if (Astro.request.method === 'POST') {
           po_number: poNumber || undefined,
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      const json = (await res.json()) as { ok?: boolean; allSigned?: boolean; error?: { message?: string } };
       if (!res.ok || !json.ok) {
         submitError = json.error?.message ?? 'Could not record quote acceptance.';
+      } else if (json.allSigned === false) {
+        partialSignature = { signerName };
       } else {
         acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
       }
@@ -94,6 +159,41 @@ const statusLabel =
       : rawStatus === 'pending_approval'
         ? 'Pending Approval'
         : 'Ready for Review';
+
+// The demo quote has no backend, so this request's change is layered over a copy of the sample data.
+// Live quotes are fetched after the POST and already include it.
+const isPreview = result.ok && result.data.source === 'preview';
+const milestones = (result.ok ? result.data.milestones ?? [] : []).map((m) =>
+  isPreview && m.id === toggledMilestone?.id && m.owner_side !== 'seller' ? { ...m, status: toggledMilestone.status } : m,
+);
+const comments = [
+  ...(result.ok ? result.data.comments ?? [] : []),
+  ...(isPreview && postedComment ? [postedComment] : []),
+].sort((a, b) => a.created_at.localeCompare(b.created_at));
+const signers = (result.ok ? result.data.signers ?? [] : [])
+  .map((s) =>
+    isPreview && acceptedReceipt && s.status === 'pending'
+      ? { ...s, status: 'signed' as const, signer_name: acceptedReceipt.signerName, signed_at: new Date().toISOString() }
+      : s,
+  )
+  .sort((a, b) => a.signing_order - b.signing_order);
+
+const completedCount = milestones.filter((m) => m.status === 'completed').length;
+const progressPct = milestones.length > 0 ? Math.round((completedCount / milestones.length) * 100) : 0;
+const signedCount = signers.filter((s) => s.status === 'signed').length;
+const chainDeclined = signers.some((s) => s.status === 'declined');
+const nextOrder = chainDeclined ? undefined : signers.find((s) => s.status === 'pending')?.signing_order;
+
+const OWNER_LABELS = { buyer: 'Your team', seller: 'Deal team', joint: 'Joint' };
+const MILESTONE_LABELS = { pending: 'Not started', in_progress: 'In progress', completed: 'Done', blocked: 'Blocked' };
+const ROLE_LABELS = { business: 'Business', legal: 'Legal', finance: 'Finance', executive: 'Executive' };
+
+function formatDay(value: string): string {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime())
+    ? value
+    : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+}
 
 const subtotalCents = result.ok
   ? result.data.line_items.reduce((sum, li) => sum + li.unit_price_cents * li.quantity, 0)
@@ -129,8 +229,14 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
       )}
       {submitError && (
         <section class="banner-err">
-          <strong>Unable to complete signature</strong>
+          <strong>{submitErrorTitle}</strong>
           <p>{submitError}</p>
+        </section>
+      )}
+      {partialSignature && (
+        <section class="banner-ok">
+          <strong>Signature Recorded</strong>
+          <p>Thank you, {partialSignature.signerName}. The quote is accepted once every signer below has signed.</p>
         </section>
       )}
 
@@ -251,6 +357,65 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
         </div>
       </section>
 
+      {milestones.length > 0 && (
+        <section class="card" id="action-plan">
+          <div class="room-head">
+            <div>
+              <h2>Mutual Action Plan</h2>
+              <p class="room-note">The steps both teams agreed to. Mark yours done as you finish them.</p>
+            </div>
+            <span class="pill mono">{completedCount} of {milestones.length} done</span>
+          </div>
+          <div
+            class="map-progress"
+            role="progressbar"
+            aria-label="Action plan completion"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow={progressPct}
+          >
+            <span style={`width: ${progressPct}%`}></span>
+          </div>
+          {milestoneError && (
+            <div class="banner-err" role="alert">
+              <strong>Unable to update the action plan</strong>
+              <p>{milestoneError}</p>
+            </div>
+          )}
+          <ul class="room-list">
+            {milestones.map((m) => (
+              <li class="room-row">
+                <div class="room-row-main">
+                  <strong>{m.title}</strong>
+                  <span class="room-meta">
+                    {[OWNER_LABELS[m.owner_side], m.owner_name, m.due_date && `Due ${formatDay(m.due_date)}`]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </span>
+                </div>
+                <span class={`pill ${m.status === 'completed' ? 'pill-ok' : m.status === 'blocked' ? 'pill-warn' : ''}`}>
+                  {MILESTONE_LABELS[m.status]}
+                </span>
+                {m.owner_side !== 'seller' && (
+                  <form method="post" action="#action-plan">
+                    <input type="hidden" name="intent" value="milestone_toggle" />
+                    <input type="hidden" name="milestone_id" value={m.id} />
+                    <input type="hidden" name="status" value={m.status === 'completed' ? 'pending' : 'completed'} />
+                    <button
+                      type="submit"
+                      class="btn btn-secondary btn-sm"
+                      aria-label={`${m.status === 'completed' ? 'Reopen' : 'Mark done'}: ${m.title}`}
+                    >
+                      {m.status === 'completed' ? 'Reopen' : 'Mark done'}
+                    </button>
+                  </form>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
       {sharedDocs.length > 0 && (
         <section class="card">
           <div>
@@ -294,6 +459,39 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
               );
             })}
           </div>
+        </section>
+      )}
+
+      {signers.length > 0 && (
+        <section class="card">
+          <div class="room-head">
+            <div>
+              <h2>Approval &amp; Multi-Signer Chain</h2>
+              <p class="room-note">
+                {chainDeclined
+                  ? 'A signer declined, so signing is paused. Contact the deal team below.'
+                  : 'Signatures are collected in this order. Each signer unlocks the next.'}
+              </p>
+            </div>
+            <span class="pill mono">{signedCount} of {signers.length} signed</span>
+          </div>
+          <ol class="signer-chain">
+            {signers.map((s) => (
+              <li class="signer-step" aria-current={s.signing_order === nextOrder && s.status === 'pending' ? 'step' : undefined}>
+                <span class="eyebrow">{ROLE_LABELS[s.signer_role]}</span>
+                <strong>{s.signer_name}</strong>
+                {s.status === 'signed' ? (
+                  <span class="pill pill-ok">Signed{s.signed_at ? ` ${formatDay(s.signed_at)}` : ''}</span>
+                ) : s.status === 'declined' ? (
+                  <span class="pill pill-warn">Declined</span>
+                ) : s.signing_order === nextOrder ? (
+                  <span class="pill pill-warn">Ready to sign</span>
+                ) : (
+                  <span class="pill">Waiting</span>
+                )}
+              </li>
+            ))}
+          </ol>
         </section>
       )}
 
@@ -348,12 +546,13 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
         </section>
       )}
 
-      {!acceptedReceipt && result.data.quote.status !== 'accepted' && (
+      {!acceptedReceipt && result.data.quote.status !== 'accepted' && !chainDeclined && (
         <section class="card">
           <div>
             <h2>Accept &amp; E-Sign Quote</h2>
             <p style="margin-top: 0.25rem;">
               Signing confirms your order commitment and delivers a timestamped PDF copy to your inbox.
+              {signers.length > 0 && ' Use the work email your deal team has on file for you.'}
             </p>
           </div>
 
@@ -386,6 +585,177 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
           </form>
         </section>
       )}
+
+      <section class="card" id="deal-room-qa">
+        <div>
+          <h2>Deal Room Q&amp;A Thread</h2>
+          <p class="room-note">Ask about terms, delivery, or onboarding. Your message goes straight to the deal team.</p>
+        </div>
+        {comments.length > 0 && (
+          <ol class="qa-thread">
+            {comments.map((comment) => (
+              <li class={`qa-comment ${comment.author_side === 'seller' ? 'qa-seller' : ''}`}>
+                <div class="qa-byline">
+                  <strong>{comment.author_name}</strong>
+                  <span class="room-meta">
+                    {comment.author_side === 'seller' ? 'Deal team' : 'Buyer'} · {formatDay(comment.created_at)}
+                  </span>
+                </div>
+                <p>{comment.body_text}</p>
+              </li>
+            ))}
+          </ol>
+        )}
+        {postedComment && (
+          <div class="banner-ok" role="status">
+            <strong>Question Sent to the Deal Team</strong>
+            <p>Replies will appear in this thread.</p>
+          </div>
+        )}
+        {commentError && (
+          <div class="banner-err" role="alert">
+            <strong>Unable to post your question</strong>
+            <p>{commentError}</p>
+          </div>
+        )}
+        <form method="post" action="#deal-room-qa" class="portal-form">
+          <input type="hidden" name="intent" value="comment" />
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">Your Name</span>
+              <input type="text" name="author_name" required maxlength="160" value={commentDraft.name} autocomplete="name" />
+            </label>
+            <label class="field">
+              <span class="field-label">Work Email</span>
+              <input type="email" name="author_email" required maxlength="320" value={commentDraft.email} autocomplete="email" />
+            </label>
+          </div>
+          <label class="field">
+            <span class="field-label">Question or Note</span>
+            <textarea name="body_text" required maxlength="5000" set:text={commentDraft.body} />
+          </label>
+          <div class="form-actions">
+            <span class="trust-note">Everyone with this link can read the thread.</span>
+            <button type="submit" class="btn">Post to Deal Team</button>
+          </div>
+        </form>
+      </section>
     </>
   )}
 </PortalLayout>
+
+<style>
+  .room-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .room-note {
+    margin-top: 0.25rem;
+  }
+
+  .room-meta {
+    font-size: 0.75rem;
+    color: var(--muted);
+  }
+
+  /* The sticky top bar would otherwise cover the heading after a form returns to its section. */
+  #action-plan,
+  #deal-room-qa {
+    scroll-margin-top: 5rem;
+  }
+
+  .map-progress {
+    height: 0.5rem;
+    border-radius: 999px;
+    background: var(--subtle);
+    border: 1px solid var(--line);
+    overflow: hidden;
+  }
+
+  .map-progress span {
+    display: block;
+    height: 100%;
+    background: var(--ok);
+  }
+
+  .room-list,
+  .signer-chain,
+  .qa-thread {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: grid;
+    gap: 0.5rem;
+  }
+
+  .room-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    padding: 0.625rem 0.75rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+  }
+
+  .room-row-main {
+    flex: 1 1 14rem;
+    min-width: 0;
+    display: grid;
+    font-size: 0.875rem;
+    overflow-wrap: anywhere;
+  }
+
+  .signer-chain {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  }
+
+  .signer-step {
+    min-width: 0;
+    display: grid;
+    gap: 0.375rem;
+    align-content: start;
+    justify-items: start;
+    padding: 0.875rem 1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    font-size: 0.875rem;
+    overflow-wrap: anywhere;
+  }
+
+  .signer-step[aria-current='step'] {
+    border-color: var(--ink);
+    background: var(--tint);
+  }
+
+  .qa-comment {
+    min-width: 0;
+    display: grid;
+    gap: 0.25rem;
+    padding: 0.75rem 0.875rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-sm);
+    font-size: 0.875rem;
+    overflow-wrap: anywhere;
+  }
+
+  .qa-seller {
+    background: var(--tint);
+  }
+
+  .qa-byline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.25rem 0.5rem;
+  }
+
+  .qa-comment p {
+    color: var(--ink-soft);
+    white-space: pre-wrap;
+  }
+</style>

@@ -1,3 +1,29 @@
+export interface PublicMilestone {
+  id: string;
+  title: string;
+  owner_side: 'buyer' | 'seller' | 'joint';
+  owner_name?: string | null;
+  due_date?: string | null;
+  status: 'pending' | 'in_progress' | 'completed' | 'blocked';
+}
+
+export interface PublicComment {
+  id: string;
+  author_side: 'buyer' | 'seller';
+  author_name: string;
+  body_text: string;
+  created_at: string;
+}
+
+export interface PublicSigner {
+  id: string;
+  signer_role: 'business' | 'legal' | 'finance' | 'executive';
+  signer_name: string;
+  signing_order: number;
+  status: 'pending' | 'signed' | 'declined';
+  signed_at?: string | null;
+}
+
 export interface PublicQuoteData {
   source: 'live' | 'preview';
   quote: {
@@ -40,6 +66,9 @@ export interface PublicQuoteData {
     domain_norm?: string | null;
     industry?: string | null;
   } | null;
+  milestones?: PublicMilestone[];
+  comments?: PublicComment[];
+  signers?: PublicSigner[];
 }
 
 export function formatMoney(cents: number, currency = 'USD'): string {
@@ -106,6 +135,88 @@ const PREVIEW_QUOTE: PublicQuoteData = {
       content_type: 'application/pdf',
     },
   ],
+  milestones: [
+    {
+      id: '01944444-a000-7000-8000-000000000001',
+      title: 'Approve cold chain delivery schedule',
+      owner_side: 'joint',
+      owner_name: 'Maya Chen and Archway Ops',
+      due_date: '2026-12-18',
+      status: 'completed',
+    },
+    {
+      id: '01944444-a000-7000-8000-000000000002',
+      title: 'Complete MSA and Net-30 terms review',
+      owner_side: 'buyer',
+      owner_name: 'Northstar Legal',
+      due_date: '2026-12-22',
+      status: 'completed',
+    },
+    {
+      id: '01944444-a000-7000-8000-000000000003',
+      title: 'Issue purchase order',
+      owner_side: 'buyer',
+      owner_name: 'Northstar Finance',
+      due_date: '2027-01-08',
+      status: 'in_progress',
+    },
+    {
+      id: '01944444-a000-7000-8000-000000000004',
+      title: 'Reserve first 20 pallets',
+      owner_side: 'seller',
+      owner_name: 'Archway Fulfillment',
+      due_date: '2027-01-12',
+      status: 'pending',
+    },
+    {
+      id: '01944444-a000-7000-8000-000000000005',
+      title: 'Onboarding kickoff call',
+      owner_side: 'joint',
+      due_date: '2027-01-19',
+      status: 'pending',
+    },
+  ],
+  comments: [
+    {
+      id: '01944444-b000-7000-8000-000000000001',
+      author_side: 'buyer',
+      author_name: 'Maya Chen',
+      body_text: 'Can we split the first 20 pallets across our Portland and Boise warehouses?',
+      created_at: '2026-12-21T16:20:00Z',
+    },
+    {
+      id: '01944444-b000-7000-8000-000000000002',
+      author_side: 'seller',
+      author_name: 'Archway Deal Team',
+      body_text: 'Yes. Regional delivery in this quote covers both sites, 12 pallets to Portland and 8 to Boise.',
+      created_at: '2026-12-21T18:05:00Z',
+    },
+  ],
+  signers: [
+    {
+      id: '01944444-c000-7000-8000-000000000001',
+      signer_role: 'legal',
+      signer_name: 'Priya Raman, General Counsel',
+      signing_order: 1,
+      status: 'signed',
+      signed_at: '2026-12-21T19:30:00Z',
+    },
+    {
+      id: '01944444-c000-7000-8000-000000000002',
+      signer_role: 'finance',
+      signer_name: 'Daniel Ortiz, CFO',
+      signing_order: 2,
+      status: 'signed',
+      signed_at: '2026-12-22T15:10:00Z',
+    },
+    {
+      id: '01944444-c000-7000-8000-000000000003',
+      signer_role: 'business',
+      signer_name: 'Maya Chen, VP of Wholesale Buying',
+      signing_order: 3,
+      status: 'pending',
+    },
+  ],
 };
 
 export async function fetchPublicQuote(token: string): Promise<{ ok: true; data: PublicQuoteData } | { ok: false; error: string }> {
@@ -126,6 +237,9 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
           deal: json.deal!,
           company: json.company ?? null,
           documents: json.documents ?? [],
+          milestones: json.milestones ?? [],
+          comments: json.comments ?? [],
+          signers: json.signers ?? [],
         },
       };
     } catch {
@@ -134,4 +248,24 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
   }
   if (token === 'demo') return { ok: true, data: PREVIEW_QUOTE };
   return { ok: false, error: 'Invalid or unrecognized quote link.' };
+}
+
+/** Posts a buyer action to the CRM API. `path` is appended to the quote URL and must already be encoded. */
+export async function postToDealRoom(
+  token: string,
+  path: string,
+  body: Record<string, unknown>,
+  fallbackError: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    const res = await fetch(`${getCrmApiUrl()}/v1/public/quotes/${encodeURIComponent(token)}/${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+    return res.ok && json.ok ? { ok: true } : { ok: false, error: json.error?.message ?? fallbackError };
+  } catch {
+    return { ok: false, error: fallbackError };
+  }
 }
