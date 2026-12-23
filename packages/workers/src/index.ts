@@ -522,3 +522,4 @@ export async function runChunkedCsvIngest(
 export * from './ai-gateway.js';
 export * from './intelligence.js';
 export * from './reply-intent.js';
+export * from './enrichment.js';

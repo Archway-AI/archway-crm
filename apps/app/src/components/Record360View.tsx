@@ -1,21 +1,26 @@
 'use client';
 
 import Link from 'next/link';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ReceiptAuditSection } from '@archwayai/ui/decision';
 import {
   ArrowLeft,
+  Brain,
   CheckCircle2,
   Circle,
   Download,
   FileText,
+  FolderOpen,
   History,
   Layers,
   Lock,
+  Mail,
   MessageSquarePlus,
   Plus,
+  Send,
   Sparkles,
   Users,
+  Wand2,
 } from 'lucide-react';
 import {
   formatCurrencyCents,
@@ -52,10 +57,30 @@ export function Record360View({
   slug: string;
   initialContext: RecordContextData;
 }) {
-  const [tab, setTab] = useState<'timeline' | 'quotes' | 'tasks' | 'history'>('timeline');
+  const [tab, setTab] = useState<'timeline' | 'quotes' | 'documents' | 'tasks' | 'history'>('timeline');
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
   const [tasks, setTasks] = useState(initialContext.tasks ?? []);
+  const [documents, setDocuments] = useState<Array<Record<string, unknown>>>([]);
+  const [memories, setMemories] = useState<Array<Record<string, unknown>>>([]);
+  const [showComposer, setShowComposer] = useState(false);
+  const [emailTo, setEmailTo] = useState(
+    String(
+      initialContext.record.primary_email_norm ??
+        initialContext.related.people[0]?.primary_email_norm ??
+        '',
+    ),
+  );
+  const [emailSubject, setEmailSubject] = useState('');
+  const [emailBody, setEmailBody] = useState('');
+  const [emailNotice, setEmailNotice] = useState<string | null>(null);
+  const [docTitle, setDocTitle] = useState('');
+  const [docKind, setDocKind] = useState<'w9' | 'msa' | 'soc2' | 'proposal_pdf' | 'order_form' | 'other'>('msa');
+  const [docRef, setDocRef] = useState('');
+  const [docSharePortal, setDocSharePortal] = useState(true);
+  const [memCategory, setMemCategory] = useState<'objection' | 'concession' | 'competitor' | 'commitment' | 'stakeholder_preference'>('objection');
+  const [memSummary, setMemSummary] = useState('');
+  const [enrichNotice, setEnrichNotice] = useState<string | null>(null);
   const [noteKind, setNoteKind] = useState<'note' | 'call' | 'meeting'>('note');
   const [noteSummary, setNoteSummary] = useState('');
   const [noteBody, setNoteBody] = useState('');
@@ -76,6 +101,127 @@ export function Record360View({
   const isCustom = String(object.kind ?? '') === 'custom';
   const customValues = (record.values_json as Record<string, unknown> | undefined) ?? {};
   const customFields = (object.fields as Array<Record<string, unknown>> | undefined) ?? [];
+
+  useEffect(() => {
+    if (initialContext.source !== 'live') return;
+    let cancelled = false;
+    Promise.all([
+      fetch(`/api/crm/memory?object_slug=${encodeURIComponent(slug)}&record_id=${encodeURIComponent(recordId)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+      fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/documents`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
+    ]).then(([memJson, docJson]) => {
+      if (cancelled) return;
+      if (memJson?.ok && Array.isArray(memJson.memories)) setMemories(memJson.memories);
+      if (docJson?.ok && Array.isArray(docJson.documents)) setDocuments(docJson.documents);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialContext.source, slug, recordId]);
+
+  const handleSendInlineEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailTo.trim() || !emailSubject.trim() || !emailBody.trim()) return;
+    setBusy(true);
+    setEmailNotice(null);
+    try {
+      const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/compose-email`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ to_email: emailTo.trim(), subject: emailSubject.trim(), text: emailBody.trim() }),
+      });
+      const json = (await res.json()) as { ok?: boolean; activity?: Record<string, unknown>; provider?: string; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        setEmailNotice(json.error?.message ?? 'Unable to send email.');
+        return;
+      }
+      if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
+      setEmailNotice(`Sent to ${emailTo.trim()} via ${json.provider ?? 'mail transport'} and logged to timeline.`);
+      setEmailSubject('');
+      setEmailBody('');
+      setShowComposer(false);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAttachDocument = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!docTitle.trim() || !docRef.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/documents`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          title: docTitle.trim(),
+          doc_kind: docKind,
+          storage_ref: docRef.trim(),
+          share_with_buyer_portal: docSharePortal,
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; document?: Record<string, unknown> };
+      if (res.ok && json.document) {
+        setDocuments((prev) => [json.document!, ...prev]);
+        setDocTitle('');
+        setDocRef('');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddMemory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!memSummary.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch('/api/crm/memory', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: slug,
+          record_id: recordId,
+          category: memCategory,
+          summary: memSummary.trim(),
+        }),
+      });
+      const json = (await res.json()) as { ok?: boolean; memory?: Record<string, unknown> };
+      if (res.ok && json.memory) {
+        setMemories((prev) => [json.memory!, ...prev]);
+        setMemSummary('');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleWaterfallEnrich = async () => {
+    setBusy(true);
+    setEnrichNotice(null);
+    try {
+      const res = await fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}/enrich`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apply_fields: true }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        enrichment?: { used_llm: boolean; firmographics: { summary: string }; memory?: Record<string, unknown> };
+      };
+      if (res.ok && json.enrichment) {
+        if (json.enrichment.memory) setMemories((prev) => [json.enrichment!.memory!, ...prev]);
+        setEnrichNotice(
+          `${json.enrichment.used_llm ? 'AI Gateway + domain' : 'Domain'} enrichment saved: ${json.enrichment.firmographics.summary}`,
+        );
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleLogActivity = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -592,6 +738,10 @@ export function Record360View({
                   Quotes ({quotes.length})
                 </button>
               )}
+              <button type="button" className="crm-underline-tab" data-active={tab === 'documents'} onClick={() => setTab('documents')}>
+                <FolderOpen size={13} />
+                Documents ({documents.length})
+              </button>
               <button type="button" className="crm-underline-tab" data-active={tab === 'tasks'} onClick={() => setTab('tasks')}>
                 <CheckCircle2 size={13} />
                 Tasks ({tasks.length})
@@ -605,6 +755,61 @@ export function Record360View({
 
           {tab === 'timeline' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>
+              {emailNotice && (
+                <div className="crm-subtle-banner" role="status">
+                  <span>{emailNotice}</span>
+                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setEmailNotice(null)}>
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  onClick={() => setShowComposer((prev) => !prev)}
+                >
+                  <Mail size={13} />
+                  {showComposer ? 'Close 1:1 Email Composer' : 'Compose 1:1 Email'}
+                </button>
+              </div>
+              {showComposer && (
+                <form className="crm-card" onSubmit={handleSendInlineEmail}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>1:1 Email Composer</h3>
+                    <span className="crm-dim">Consent-guarded · Signed Reply-To</span>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.5rem' }}>
+                    <input
+                      className="crm-input"
+                      type="email"
+                      required
+                      placeholder="Recipient email (e.g. maya@northstar.io)"
+                      value={emailTo}
+                      onChange={(e) => setEmailTo(e.target.value)}
+                    />
+                    <input
+                      className="crm-input"
+                      required
+                      placeholder="Subject line"
+                      value={emailSubject}
+                      onChange={(e) => setEmailSubject(e.target.value)}
+                    />
+                  </div>
+                  <textarea
+                    className="crm-textarea"
+                    required
+                    placeholder="Write your 1:1 follow-up..."
+                    value={emailBody}
+                    onChange={(e) => setEmailBody(e.target.value)}
+                  />
+                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                    <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
+                      <Send size={13} /> Send &amp; Log
+                    </button>
+                  </div>
+                </form>
+              )}
               <form className="crm-card" onSubmit={handleLogActivity}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <select
@@ -820,6 +1025,88 @@ export function Record360View({
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {tab === 'documents' && (
+            <div style={{ display: 'grid', gap: '0.875rem' }}>
+              <form className="crm-card" onSubmit={handleAttachDocument}>
+                <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Attach Deal Document</h3>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
+                  <input
+                    className="crm-input"
+                    required
+                    placeholder="Document title (e.g. W-9 2026, Master MSA)"
+                    value={docTitle}
+                    onChange={(e) => setDocTitle(e.target.value)}
+                  />
+                  <select
+                    className="crm-select"
+                    value={docKind}
+                    onChange={(e) => setDocKind(e.target.value as typeof docKind)}
+                  >
+                    <option value="msa">MSA / Agreement</option>
+                    <option value="w9">W-9 Tax Form</option>
+                    <option value="soc2">SOC 2 Report</option>
+                    <option value="order_form">Order Form</option>
+                    <option value="proposal_pdf">Proposal PDF</option>
+                    <option value="other">Other</option>
+                  </select>
+                  <input
+                    className="crm-input"
+                    required
+                    placeholder="Vault URI / URL (e.g. r2://crm-docs/msa-2026.pdf)"
+                    value={docRef}
+                    onChange={(e) => setDocRef(e.target.value)}
+                  />
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.75rem' }}>
+                    <input
+                      type="checkbox"
+                      checked={docSharePortal}
+                      onChange={(e) => setDocSharePortal(e.target.checked)}
+                    />
+                    Share in Buyer Quote Room
+                  </label>
+                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
+                    <Plus size={13} /> Attach Document
+                  </button>
+                </div>
+              </form>
+              <div className="crm-card">
+                {documents.length === 0 ? (
+                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                    No documents attached yet. Attach W-9, MSA, or SOC 2 packets and toggle Buyer Quote Room sharing.
+                  </p>
+                ) : (
+                  <div style={{ display: 'grid', gap: '0.5rem' }}>
+                    {documents.map((doc) => (
+                      <div
+                        key={String(doc.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '0.75rem',
+                          paddingTop: '0.5rem',
+                          borderTop: '1px solid var(--ds-line)',
+                        }}
+                      >
+                        <div>
+                          <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(doc.title)}</div>
+                          <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                            {String(doc.doc_kind).toUpperCase()} · {String(doc.storage_ref)}
+                          </div>
+                        </div>
+                        {Boolean(doc.share_with_buyer_portal) && (
+                          <span className="crm-pill crm-pill-ok">Shared in Quote Room</span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -1047,6 +1334,72 @@ export function Record360View({
                   Synthesize stakeholders, open quotes, and Estate risks before your next call.
                 </p>
               )}
+            </section>
+
+            <section className="crm-card">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <Brain size={14} /> Institutional Memory
+                </h2>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  disabled={busy}
+                  onClick={handleWaterfallEnrich}
+                >
+                  <Wand2 size={12} /> Enrich
+                </button>
+              </div>
+              {enrichNotice && (
+                <div className="crm-dim" style={{ fontSize: '0.75rem', color: 'var(--ds-success)' }}>
+                  {enrichNotice}
+                </div>
+              )}
+              {memories.length === 0 ? (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  Track objections, pricing concessions, competitors, and AI enrichments so every rep and agent starts informed.
+                </p>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  {memories.slice(0, 6).map((m) => (
+                    <div
+                      key={String(m.id)}
+                      style={{ paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)', display: 'grid', gap: '0.25rem' }}
+                    >
+                      <span className="crm-pill crm-mono" style={{ width: 'fit-content', fontSize: '0.6875rem' }}>
+                        {formatHumanLabel(String(m.category))}
+                      </span>
+                      <span style={{ fontSize: '0.8125rem' }}>{String(m.summary)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <form onSubmit={handleAddMemory} style={{ display: 'grid', gap: '0.375rem', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
+                <div style={{ display: 'flex', gap: '0.375rem' }}>
+                  <select
+                    className="crm-select"
+                    style={{ fontSize: '0.75rem' }}
+                    value={memCategory}
+                    onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
+                  >
+                    <option value="objection">Objection</option>
+                    <option value="concession">Concession</option>
+                    <option value="competitor">Competitor</option>
+                    <option value="commitment">Commitment</option>
+                    <option value="stakeholder_preference">Preference</option>
+                  </select>
+                  <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !memSummary.trim()}>
+                    <Plus size={12} /> Save
+                  </button>
+                </div>
+                <input
+                  className="crm-input"
+                  style={{ fontSize: '0.75rem' }}
+                  placeholder="Add institutional memory (e.g. 'Requires Net-30 + SOC 2')..."
+                  value={memSummary}
+                  onChange={(e) => setMemSummary(e.target.value)}
+                />
+              </form>
             </section>
 
             <form className="crm-card" onSubmit={handleIngestTranscript}>

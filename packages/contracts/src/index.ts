@@ -507,9 +507,9 @@ export const decideAgentProposalRequestSchema = z.object({
 export const hybridSearchRequestSchema = z.object({
   query: z.string().min(1).max(500),
   object_slugs: z
-    .array(z.enum(['deal', 'company', 'person', 'activity', 'quote']))
+    .array(z.enum(['deal', 'company', 'person', 'activity', 'quote', 'memory']))
     .min(1)
-    .max(5)
+    .max(6)
     .optional(),
   limit: z.number().int().min(1).max(50).default(15),
 }).strict();

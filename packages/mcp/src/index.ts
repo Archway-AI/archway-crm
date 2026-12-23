@@ -168,7 +168,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
         query: { type: 'string' },
         object_slugs: {
           type: 'array',
-          items: { type: 'string', enum: ['deal', 'company', 'person', 'activity', 'quote'] },
+          items: { type: 'string', enum: ['deal', 'company', 'person', 'activity', 'quote', 'memory'] },
         },
         limit: { type: 'integer', minimum: 1, maximum: 50 },
       },

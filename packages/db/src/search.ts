@@ -2,7 +2,7 @@ import type { Pool } from 'pg';
 import { withOrgRead, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
-export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote';
+export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote' | 'memory';
 
 export interface HybridSearchHit {
   object_slug: HybridSearchObjectSlug;
@@ -261,7 +261,7 @@ export class CrmWave6Repository {
     const scopes = new Set<HybridSearchObjectSlug>(
       input.objectSlugs && input.objectSlugs.length > 0
         ? input.objectSlugs
-        : ['deal', 'company', 'person', 'activity', 'quote'],
+        : ['deal', 'company', 'person', 'activity', 'quote', 'memory'],
     );
     const limit = Math.min(Math.max(input.limit ?? 15, 1), 50);
 
@@ -434,12 +434,36 @@ export class CrmWave6Repository {
            WHERE $6::boolean
            ORDER BY fts_score DESC, trgm_score DESC, qt.updated_at DESC
            LIMIT 30
+         ),
+         memory_rows AS (
+           SELECT
+             'memory'::text AS object_slug,
+             m.id::text AS record_id,
+             ('/records/' || m.object_slug || '/' || m.record_id::text) AS href,
+             m.summary AS title,
+             ('Memory · ' || m.category || ' · ' || m.object_slug) AS subtitle,
+             LEFT(m.summary, 200) AS snippet,
+             (m.summary || ' ' || m.category || ' ' || COALESCE(m.details_json::text, '')) AS searchable_text,
+             ts_rank_cd(to_tsvector('english', m.summary), q.tsq)::double precision AS fts_score,
+             word_similarity(q.raw_q, m.summary)::double precision AS trgm_score,
+             jsonb_build_object(
+               'parent_object_slug', m.object_slug,
+               'parent_record_id', m.record_id,
+               'category', m.category,
+               'confidence_bps', m.confidence_bps
+             ) AS metadata_json
+           FROM public.crm_account_memories m
+           CROSS JOIN q
+           WHERE $7::boolean
+           ORDER BY fts_score DESC, trgm_score DESC, m.created_at DESC
+           LIMIT 30
          )
          SELECT * FROM deal_rows
          UNION ALL SELECT * FROM company_rows
          UNION ALL SELECT * FROM person_rows
          UNION ALL SELECT * FROM activity_rows
-         UNION ALL SELECT * FROM quote_rows`,
+         UNION ALL SELECT * FROM quote_rows
+         UNION ALL SELECT * FROM memory_rows`,
         [
           query,
           scopes.has('deal'),
@@ -447,6 +471,7 @@ export class CrmWave6Repository {
           scopes.has('person'),
           scopes.has('activity'),
           scopes.has('quote'),
+          scopes.has('memory'),
         ],
       );
 

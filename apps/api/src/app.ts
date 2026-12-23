@@ -5,11 +5,14 @@ import {
   cdpCohortSyncRequestSchema,
   chunkedCsvIngestRequestSchema,
   classifyReplyRequestSchema,
+  composeRecordEmailSchema,
   compositeRequestSchema,
+  createAccountMemorySchema,
   createActivityRequestSchema,
   createAgentPrincipalSchema,
   createAttributionTouchSchema,
   createBulkJobRequestSchema,
+  createDealDocumentSchema,
   createLinkRequestSchema,
   createMailboxRequestSchema,
   createPortalTokenRequestSchema,
@@ -21,6 +24,7 @@ import {
   csvBulkRequestSchema,
   decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
+  enrichRecordRequestSchema,
   estateCommerceOrderSyncSchema,
   estateHelpdeskTicketSchema,
   estateSubscriptionRenewalSchema,
@@ -46,6 +50,7 @@ import {
   updateQuotasRequestSchema,
   updateTaskRequestSchema,
   updateWebhookSubscriptionSchema,
+  upsertCalendarConnectionSchema,
   upsertFxRateSchema,
   upsertRepQuotaSchema,
 } from '@archwayai/crm-contracts';
@@ -63,6 +68,7 @@ import {
   CrmPhase4Repository,
   CrmRevenueRepository,
   CrmWave6Repository,
+  CrmWorkspaceRepository,
   simulateCrmAction,
   type ActorContext,
   type CrmRepository,
@@ -100,6 +106,7 @@ import {
   advanceRepCadenceStep,
   assembleMeetingBrief,
   CRM_WORKFLOW_SPECS,
+  enrichRecordWaterfall,
   enrollRepCadence,
   evaluateAiMagicFields,
   listCadenceRuns,
@@ -150,6 +157,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const wave6 = new CrmWave6Repository(cfg.repo.pool);
   const enterprise = new CrmEnterpriseRepository(cfg.repo.pool);
   const revenue = new CrmRevenueRepository(cfg.repo.pool);
+  const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const MAX_RATE_BUCKET_ORGS = 10_000;
@@ -198,6 +206,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       processInboundReplyIntent(workerDeps, ctx, input),
     getForecast: (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) =>
       revenue.getQuarterlyForecast(ctx, opts),
+    listMemories: (ctx: ActorContext, opts?: { objectSlug?: string; recordId?: string; category?: string }) =>
+      workspace.listAccountMemories(ctx, opts),
+    addMemory: (ctx: ActorContext, input: Parameters<CrmWorkspaceRepository['createAccountMemory']>[1]) =>
+      workspace.createAccountMemory(ctx, input),
+    enrichRecord: (
+      ctx: ActorContext,
+      objectSlug: string,
+      recordId: string,
+      input: { domain?: string; email?: string; apply_fields: boolean },
+    ) => enrichRecordWaterfall(workerDeps, ctx, objectSlug, recordId, input),
     listAgentPrincipals: (ctx: ActorContext) => enterprise.listAgentPrincipals(ctx),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
@@ -1385,7 +1403,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
-    return c.json({ ok: true, ...room });
+    const documents = room.deal?.id
+      ? await workspace.listSharedQuoteDocuments(verified.orgId, String(room.deal.id))
+      : [];
+    return c.json({ ok: true, ...room, documents });
   });
 
   app.get('/v1/public/quotes/:token/pdf', async (c) => {
@@ -1532,6 +1553,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
 
     return c.json({ ok: true, assigned_owner_id: routed.assignedOwnerId, routing_reason: routed.routingReason, deal_id: routed.deal?.id ?? null }, 201);
+  });
+
+  app.get('/v1/public/bookings/:token/slots', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'booking_link');
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const hostOwnerId =
+      typeof portalCfg.host_owner_id === 'string'
+        ? portalCfg.host_owner_id
+        : portal.created_by
+          ? String(portal.created_by)
+          : null;
+    const days = c.req.query('days') ? Number(c.req.query('days')) : 7;
+    const availability = await workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, { daysAhead: days });
+    return c.json({ ok: true, ...availability });
   });
 
   app.get('/v1/public/bookings/:token', async (c) => {
@@ -2155,6 +2192,152 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = upsertFxRateSchema.parse(await c.req.json());
     const fx_rate = await revenue.upsertFxRate(actor, parsed);
     return c.json({ ok: true, fx_rate });
+  });
+
+  // =========================================================================
+  // WAVE 7 UNIT 3: CALENDARS, RECORD 360 EMAIL COMPOSER, VAULT, MEMORY & ENRICH
+  // =========================================================================
+
+  app.get('/v1/calendars', async (c) => {
+    const actor = c.get('actor');
+    const calendars = await workspace.listCalendarConnections(actor);
+    return c.json({ ok: true, calendars });
+  });
+
+  app.put('/v1/calendars', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot configure calendars');
+    }
+    const parsed = upsertCalendarConnectionSchema.parse(await c.req.json());
+    const calendar = await workspace.upsertCalendarConnection(actor, parsed);
+    return c.json({ ok: true, calendar });
+  });
+
+  app.get('/v1/objects/:slug/records/:id/documents', async (c) => {
+    const actor = c.get('actor');
+    const documents = await workspace.listDealDocuments(actor, c.req.param('slug'), c.req.param('id'));
+    return c.json({ ok: true, documents });
+  });
+
+  app.post('/v1/objects/:slug/records/:id/documents', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot attach documents');
+    }
+    const parsed = createDealDocumentSchema.parse(await c.req.json());
+    const document = await workspace.createDealDocument(actor, c.req.param('slug'), c.req.param('id'), parsed);
+    return c.json({ ok: true, document }, 201);
+  });
+
+  app.post('/v1/objects/:slug/records/:id/compose-email', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot send email');
+    }
+    const slug = c.req.param('slug');
+    const recordId = c.req.param('id');
+    const parsed = composeRecordEmailSchema.parse(await c.req.json());
+
+    // Fail closed if recipient has withdrawn consent in this org
+    const resolved = await wave6.resolveContactAndOpenDealByEmail(actor, parsed.to_email);
+    if (resolved.person && String(resolved.person.consent_state) === 'withdrawn') {
+      throw new MailPolicyError(
+        'CONSENT_WITHDRAWN',
+        `Cannot send email to ${parsed.to_email}: recipient withdrew consent`,
+      );
+    }
+
+    const replyTo = buildSignedReplyTo(
+      `rec_${recordId.replace(/-/g, '').slice(0, 16)}`,
+      cfg.replyToDomain,
+      cfg.replySigningSecret,
+    );
+    const sent = await cfg.mail.send({
+      to: [parsed.to_email],
+      from: cfg.mailFrom,
+      replyTo,
+      subject: parsed.subject,
+      text: parsed.text,
+      category: 'quote_proposal',
+      idempotencyKey: `compose_${recordId}_${Date.now()}`,
+      tags: { object_slug: slug, record_id: recordId },
+    });
+
+    const activity = await cfg.repo.createActivity(actor, {
+      object_slug: slug,
+      record_id: recordId,
+      kind: 'email',
+      summary: `Email to ${parsed.to_email}: ${parsed.subject}`,
+      body_text: parsed.text,
+      visibility_level: 'workspace',
+    });
+
+    await events.emit(actor.orgId, 'crm_email_sent', {
+      object_slug: slug,
+      record_id: recordId,
+      to_email: parsed.to_email,
+      subject: parsed.subject,
+      provider: sent.provider,
+      provider_message_id: sent.messageId,
+      occurred_at: new Date().toISOString(),
+    });
+
+    return c.json(
+      {
+        ok: true,
+        provider: sent.provider,
+        providerMessageId: sent.messageId,
+        replyTo,
+        activity,
+      },
+      201,
+    );
+  });
+
+  app.get('/v1/memory', async (c) => {
+    const actor = c.get('actor');
+    const memories = await workspace.listAccountMemories(actor, {
+      objectSlug: c.req.query('object_slug') ?? undefined,
+      recordId: c.req.query('record_id') ?? undefined,
+      category: c.req.query('category') ?? undefined,
+      limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
+    });
+    return c.json({ ok: true, memories });
+  });
+
+  app.post('/v1/memory', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot record institutional memories');
+    }
+    const parsed = createAccountMemorySchema.parse(await c.req.json());
+    const memory = await workspace.createAccountMemory(actor, parsed);
+    await events.emit(actor.orgId, 'crm_memory_recorded', {
+      object_slug: parsed.object_slug,
+      record_id: parsed.record_id,
+      category: parsed.category,
+      summary: parsed.summary,
+      occurred_at: new Date().toISOString(),
+    });
+    return c.json({ ok: true, memory }, 201);
+  });
+
+  app.post('/v1/objects/:slug/records/:id/enrich', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enrich records');
+    }
+    const raw = await c.req.json().catch(() => ({}));
+    const parsed = enrichRecordRequestSchema.parse(raw);
+    const enrichment = await enrichRecordWaterfall(
+      workerDeps,
+      actor,
+      c.req.param('slug'),
+      c.req.param('id'),
+      parsed,
+    );
+    return c.json({ ok: true, enrichment });
   });
 
   // =========================================================================

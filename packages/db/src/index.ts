@@ -7,3 +7,4 @@ export * from './search.js';
 export * from './simulator.js';
 export * from './enterprise.js';
 export * from './revenue.js';
+export * from './workspace.js';

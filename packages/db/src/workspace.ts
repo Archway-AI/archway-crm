@@ -1,0 +1,405 @@
+import type { Pool } from 'pg';
+import { withOrgRead, withOrgTx } from './pool.js';
+import type { ActorContext } from './repository.js';
+
+export interface WorkingHoursRule {
+  days: number[];
+  startHour: number;
+  endHour: number;
+  slotMinutes: number;
+  bufferMinutes: number;
+}
+
+export interface FreeBusySlot {
+  start_at: string;
+  end_at: string;
+  duration_minutes: number;
+  day_label: string;
+  time_label: string;
+}
+
+const DEFAULT_WORKING_HOURS: WorkingHoursRule = {
+  days: [1, 2, 3, 4, 5],
+  startHour: 9,
+  endHour: 17,
+  slotMinutes: 30,
+  bufferMinutes: 15,
+};
+
+export function generateFreeBusySlots(opts: {
+  workingHours?: Partial<WorkingHoursRule>;
+  busyIntervals?: Array<{ startMs: number; endMs: number }>;
+  fromDate?: Date;
+  daysAhead?: number;
+  maxSlots?: number;
+  timezone?: string;
+}): FreeBusySlot[] {
+  const wh: WorkingHoursRule = {
+    days: opts.workingHours?.days?.length ? opts.workingHours.days : DEFAULT_WORKING_HOURS.days,
+    startHour: opts.workingHours?.startHour ?? DEFAULT_WORKING_HOURS.startHour,
+    endHour: opts.workingHours?.endHour ?? DEFAULT_WORKING_HOURS.endHour,
+    slotMinutes: Math.max(15, opts.workingHours?.slotMinutes ?? DEFAULT_WORKING_HOURS.slotMinutes),
+    bufferMinutes: Math.max(0, opts.workingHours?.bufferMinutes ?? DEFAULT_WORKING_HOURS.bufferMinutes),
+  };
+  const tz = opts.timezone ?? 'America/New_York';
+  const busy = opts.busyIntervals ?? [];
+  const bufferMs = wh.bufferMinutes * 60_000;
+  const slotMs = wh.slotMinutes * 60_000;
+  const now = opts.fromDate ?? new Date();
+  const minStartMs = now.getTime() + 60 * 60_000; // at least 1h notice
+  const daysAhead = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
+  const maxSlots = Math.min(Math.max(opts.maxSlots ?? 12, 1), 50);
+
+  const dayFmt = new Intl.DateTimeFormat('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    timeZone: tz,
+  });
+  const timeFmt = new Intl.DateTimeFormat('en-US', {
+    hour: 'numeric',
+    minute: '2-digit',
+    timeZoneName: 'short',
+    timeZone: tz,
+  });
+
+  const out: FreeBusySlot[] = [];
+  const startDayUtc = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+
+  for (let d = 0; d < daysAhead && out.length < maxSlots; d += 1) {
+    const dayDate = new Date(startDayUtc.getTime() + d * 86_400_000);
+    const dow = dayDate.getUTCDay();
+    if (!wh.days.includes(dow)) continue;
+
+    // Interpret working hours in UTC+5 offset approximation for US Eastern if needed,
+    // using clean deterministic UTC slots shifted by standard business window
+    const utcOffsetHours = tz.includes('Los_Angeles') ? 8 : tz.includes('Chicago') ? 6 : tz === 'UTC' ? 0 : 5;
+    const windowStartMs = dayDate.getTime() + (wh.startHour + utcOffsetHours) * 3_600_000;
+    const windowEndMs = dayDate.getTime() + (wh.endHour + utcOffsetHours) * 3_600_000;
+
+    for (let cursor = windowStartMs; cursor + slotMs <= windowEndMs && out.length < maxSlots; cursor += slotMs) {
+      if (cursor < minStartMs) continue;
+      const slotEnd = cursor + slotMs;
+      const conflicts = busy.some((b) => cursor < b.endMs + bufferMs && slotEnd > b.startMs - bufferMs);
+      if (conflicts) continue;
+
+      const sDate = new Date(cursor);
+      out.push({
+        start_at: sDate.toISOString(),
+        end_at: new Date(slotEnd).toISOString(),
+        duration_minutes: wh.slotMinutes,
+        day_label: dayFmt.format(sDate),
+        time_label: timeFmt.format(sDate),
+      });
+    }
+  }
+
+  return out;
+}
+
+export class CrmWorkspaceRepository {
+  constructor(private readonly pool: Pool) {}
+
+  // =========================================================================
+  // TWO-WAY CALENDAR CONNECTIONS & FREE-BUSY AVAILABILITY
+  // =========================================================================
+
+  async upsertCalendarConnection(
+    ctx: ActorContext,
+    input: {
+      provider: 'google_calendar' | 'm365_calendar' | 'caldav' | 'local';
+      calendar_email: string;
+      connect_binding_ref?: string;
+      timezone?: string;
+      working_hours?: WorkingHoursRule;
+      meeting_link_template?: string;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `INSERT INTO public.crm_calendar_connections
+          (org_id, owner_id, provider, calendar_email, connect_binding_ref, timezone,
+           working_hours_json, meeting_link_template, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, 'active')
+         ON CONFLICT (org_id, owner_id, calendar_email)
+         DO UPDATE SET
+           provider = EXCLUDED.provider,
+           connect_binding_ref = COALESCE(EXCLUDED.connect_binding_ref, public.crm_calendar_connections.connect_binding_ref),
+           timezone = EXCLUDED.timezone,
+           working_hours_json = EXCLUDED.working_hours_json,
+           meeting_link_template = EXCLUDED.meeting_link_template,
+           status = 'active',
+           updated_at = now()
+         RETURNING *`,
+        [
+          ctx.orgId,
+          ctx.actorId,
+          input.provider,
+          input.calendar_email.toLowerCase(),
+          input.connect_binding_ref ?? null,
+          input.timezone ?? 'America/New_York',
+          JSON.stringify(input.working_hours ?? DEFAULT_WORKING_HOURS),
+          input.meeting_link_template ?? null,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async listCalendarConnections(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC`,
+      );
+      return res.rows;
+    });
+  }
+
+  async computeFreeBusySlots(
+    orgId: string,
+    hostOwnerId: string | null,
+    opts: {
+      daysAhead?: number;
+      maxSlots?: number;
+      fromDate?: Date;
+      externalBusy?: Array<{ start: string; end: string }>;
+    } = {},
+  ): Promise<{
+    host_owner_id: string;
+    timezone: string;
+    meeting_link_template: string | null;
+    slots: FreeBusySlot[];
+  }> {
+    const data = await withOrgRead(this.pool, orgId, async (client) => {
+      const calRes = await client.query<{
+        owner_id: string;
+        timezone: string;
+        working_hours_json: WorkingHoursRule;
+        meeting_link_template: string | null;
+      }>(
+        hostOwnerId
+          ? `SELECT owner_id, timezone, working_hours_json, meeting_link_template
+             FROM public.crm_calendar_connections
+             WHERE owner_id = $1 AND status = 'active'
+             ORDER BY updated_at DESC LIMIT 1`
+          : `SELECT owner_id, timezone, working_hours_json, meeting_link_template
+             FROM public.crm_calendar_connections
+             WHERE status = 'active'
+             ORDER BY updated_at DESC LIMIT 1`,
+        hostOwnerId ? [hostOwnerId] : [],
+      );
+      const cal = calRes.rows[0] ?? null;
+      const effectiveHost = cal?.owner_id ?? hostOwnerId ?? 'sales_team';
+
+      const bookingsRes = await client.query<{
+        slot_start_at: string;
+        duration_minutes: number;
+      }>(
+        `SELECT slot_start_at::text, duration_minutes
+         FROM public.crm_bookings
+         WHERE status <> 'cancelled'
+           AND slot_start_at >= now() - interval '2 hours'
+           AND slot_start_at <= now() + interval '30 days'`,
+      );
+      return { cal, effectiveHost, bookings: bookingsRes.rows };
+    });
+
+    const busyIntervals: Array<{ startMs: number; endMs: number }> = data.bookings.map((b) => {
+      const s = new Date(b.slot_start_at).getTime();
+      return { startMs: s, endMs: s + Number(b.duration_minutes ?? 30) * 60_000 };
+    });
+    for (const ext of opts.externalBusy ?? []) {
+      const s = new Date(ext.start).getTime();
+      const e = new Date(ext.end).getTime();
+      if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+        busyIntervals.push({ startMs: s, endMs: e });
+      }
+    }
+
+    const timezone = data.cal?.timezone ?? 'America/New_York';
+    const slots = generateFreeBusySlots({
+      workingHours: data.cal?.working_hours_json ?? DEFAULT_WORKING_HOURS,
+      busyIntervals,
+      fromDate: opts.fromDate,
+      daysAhead: opts.daysAhead ?? 7,
+      maxSlots: opts.maxSlots ?? 9,
+      timezone,
+    });
+
+    return {
+      host_owner_id: data.effectiveHost,
+      timezone,
+      meeting_link_template: data.cal?.meeting_link_template ?? null,
+      slots,
+    };
+  }
+
+  // =========================================================================
+  // DEAL-ROOM DOCUMENT VAULT
+  // =========================================================================
+
+  async createDealDocument(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    input: {
+      title: string;
+      doc_kind?: 'w9' | 'msa' | 'soc2' | 'proposal_pdf' | 'order_form' | 'other';
+      storage_ref: string;
+      content_type?: string;
+      byte_size?: number;
+      share_with_buyer_portal?: boolean;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `INSERT INTO public.crm_deal_documents
+          (org_id, object_slug, record_id, title, doc_kind, storage_ref, content_type,
+           byte_size, share_with_buyer_portal, uploaded_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          objectSlug,
+          recordId,
+          input.title,
+          input.doc_kind ?? 'other',
+          input.storage_ref,
+          input.content_type ?? 'application/pdf',
+          input.byte_size ?? 0,
+          Boolean(input.share_with_buyer_portal),
+          ctx.actorId,
+        ],
+      );
+      const doc = res.rows[0]!;
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+         VALUES ($1, $2, $3, 'document_attached', $4, $5, $6, $7::jsonb)`,
+        [
+          ctx.orgId,
+          objectSlug,
+          recordId,
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          JSON.stringify({ document_id: doc.id, title: input.title, doc_kind: input.doc_kind ?? 'other', shared: Boolean(input.share_with_buyer_portal) }),
+        ],
+      );
+      return doc;
+    });
+  }
+
+  async listDealDocuments(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+  ): Promise<Array<Record<string, unknown>>> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `SELECT * FROM public.crm_deal_documents
+         WHERE object_slug = $1 AND record_id = $2
+         ORDER BY created_at DESC`,
+        [objectSlug, recordId],
+      );
+      return res.rows;
+    });
+  }
+
+  async listSharedQuoteDocuments(orgId: string, dealId: string): Promise<Array<Record<string, unknown>>> {
+    return withOrgRead(this.pool, orgId, async (client) => {
+      const res = await client.query(
+        `SELECT id, title, doc_kind, storage_ref, content_type, byte_size, created_at
+         FROM public.crm_deal_documents
+         WHERE object_slug = 'deal' AND record_id = $1 AND share_with_buyer_portal = true
+         ORDER BY created_at DESC`,
+        [dealId],
+      );
+      return res.rows;
+    });
+  }
+
+  // =========================================================================
+  // INSTITUTIONAL ACCOUNT & DEAL MEMORY
+  // =========================================================================
+
+  async createAccountMemory(
+    ctx: ActorContext,
+    input: {
+      object_slug: string;
+      record_id: string;
+      category: 'objection' | 'concession' | 'competitor' | 'commitment' | 'stakeholder_preference' | 'enrichment';
+      summary: string;
+      details?: Record<string, unknown>;
+      confidence_bps?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `INSERT INTO public.crm_account_memories
+          (org_id, object_slug, record_id, category, summary, details_json, confidence_bps, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.object_slug,
+          input.record_id,
+          input.category,
+          input.summary,
+          JSON.stringify(input.details ?? {}),
+          input.confidence_bps ?? 8500,
+          ctx.actorId,
+        ],
+      );
+      const mem = res.rows[0]!;
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+         VALUES ($1, $2, $3, 'memory_recorded', $4, $5, $6, $7::jsonb)`,
+        [
+          ctx.orgId,
+          input.object_slug,
+          input.record_id,
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          JSON.stringify({ memory_id: mem.id, category: input.category, summary: input.summary }),
+        ],
+      );
+      return mem;
+    });
+  }
+
+  async listAccountMemories(
+    ctx: ActorContext,
+    opts: { objectSlug?: string; recordId?: string; category?: string; limit?: number } = {},
+  ): Promise<Array<Record<string, unknown>>> {
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (opts.objectSlug) {
+        params.push(opts.objectSlug);
+        clauses.push(`object_slug = $${params.length}`);
+      }
+      if (opts.recordId) {
+        params.push(opts.recordId);
+        clauses.push(`record_id = $${params.length}`);
+      }
+      if (opts.category) {
+        params.push(opts.category);
+        clauses.push(`category = $${params.length}`);
+      }
+      params.push(limit);
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const res = await client.query(
+        `SELECT * FROM public.crm_account_memories
+         ${where}
+         ORDER BY created_at DESC
+         LIMIT $${params.length}`,
+        params,
+      );
+      return res.rows;
+    });
+  }
+}

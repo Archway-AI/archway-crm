@@ -38,11 +38,35 @@ if (Astro.request.method === 'POST') {
   }
 }
 
-const slots = [
+const fallbackSlots = [
   { iso: '2026-12-23T15:00:00.000Z', day: 'Wed · Dec 23', time: '10:00 AM EST', duration: '30 min · Video call' },
   { iso: '2026-12-23T18:30:00.000Z', day: 'Wed · Dec 23', time: '1:30 PM EST', duration: '30 min · Video call' },
   { iso: '2026-12-24T16:00:00.000Z', day: 'Thu · Dec 24', time: '11:00 AM EST', duration: '30 min · Video call' },
 ];
+
+let slots = fallbackSlots;
+let liveSlotSource = false;
+const apiUrlForSlots = getCrmApiUrl();
+if (apiUrlForSlots && token !== 'demo') {
+  try {
+    const slotRes = await fetch(`${apiUrlForSlots}/v1/public/bookings/${encodeURIComponent(token)}/slots`);
+    const slotJson = (await slotRes.json()) as {
+      ok?: boolean;
+      slots?: Array<{ start_at: string; day_label: string; time_label: string; duration_minutes: number }>;
+    };
+    if (slotRes.ok && slotJson.ok && Array.isArray(slotJson.slots) && slotJson.slots.length > 0) {
+      slots = slotJson.slots.slice(0, 6).map((s) => ({
+        iso: s.start_at,
+        day: s.day_label,
+        time: s.time_label,
+        duration: `${s.duration_minutes} min · Video call`,
+      }));
+      liveSlotSource = true;
+    }
+  } catch {
+    // Graceful fallback if API is unreachable during preview
+  }
+}
 ---
 <PortalLayout title="Schedule a Discovery Call" eyebrow="Meeting Scheduler">
   {booked && (
@@ -63,7 +87,9 @@ const slots = [
 
   <section class="card">
     <div>
-      <div class="eyebrow">30-Minute Intro · Wholesale &amp; Partnerships</div>
+      <div class="eyebrow">
+        30-Minute Intro · Wholesale &amp; Partnerships {liveSlotSource ? '· Live Free-Busy Sync' : ''}
+      </div>
       <h1 style="margin-top: 0.375rem;">Book a B2B Discovery Call</h1>
       <p style="margin-top: 0.5rem;">
         Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.
