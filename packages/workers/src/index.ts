@@ -72,7 +72,7 @@ export interface CrmWorkerDeps {
   phase2: CrmPhase2Repository;
   ai?: CrmAiClient;
   adapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
-  resolveConnectToken?: (bindingRef: string) => Promise<string | undefined>;
+  resolveConnectToken?: (bindingRef: string, orgId?: string) => Promise<string | undefined>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
 }
 
@@ -203,7 +203,7 @@ export async function runOrgMailboxSyncSweep(
     mailboxesPolled += 1;
     const accessToken =
       mb.connect_binding_ref && deps.resolveConnectToken
-        ? await deps.resolveConnectToken(String(mb.connect_binding_ref))
+        ? await deps.resolveConnectToken(String(mb.connect_binding_ref), orgId)
         : undefined;
     const syncOut = await adapter.sync((mb.cursor_json as Record<string, unknown>) ?? {}, { accessToken });
     const tier = String(mb.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
@@ -525,4 +525,5 @@ export * from './reply-intent.js';
 export * from './enrichment.js';
 export * from './playbooks.js';
 export * from './eval-harness.js';
+export * from './oauth-broker.js';
 export * from './runner.js';

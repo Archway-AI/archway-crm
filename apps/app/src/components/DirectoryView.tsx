@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { Code2, Plus, Search, Sparkles, Upload, X } from 'lucide-react';
+import { Check, Code2, Copy, ExternalLink, Plus, Search, Share2, Sparkles, Upload, X } from 'lucide-react';
 import {
   buildFilterFromChips,
   type FilterChip,
@@ -35,6 +35,7 @@ export function DirectoryView({
   initialChips,
   initialFilterAst,
   dataSource,
+  portalsBaseUrl = 'https://portals.crm.archwayai.com',
 }: {
   activeSlug: string;
   objects: Array<Record<string, unknown>>;
@@ -44,6 +45,7 @@ export function DirectoryView({
   initialChips: FilterChip[];
   initialFilterAst: FilterNode | null;
   dataSource: 'live' | 'preview';
+  portalsBaseUrl?: string;
 }) {
   const [queryText, setQueryText] = useState(initialQuery);
   const [chips, setChips] = useState<FilterChip[]>(initialChips);
@@ -54,6 +56,8 @@ export function DirectoryView({
   const [csvOpen, setCsvOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [createdBanner, setCreatedBanner] = useState<{ slug: string; id: string; label: string } | null>(null);
+  const [intakeLink, setIntakeLink] = useState<{ url: string; copied: boolean } | null>(null);
+  const [mintingIntake, setMintingIntake] = useState(false);
   const [selectedListSlug, setSelectedListSlug] = useState<string>(
     lists[0] ? String(lists[0].slug) : '',
   );
@@ -120,6 +124,30 @@ export function DirectoryView({
     await runQuery(null);
   };
 
+  const handleShareIntakeLink = async () => {
+    setMintingIntake(true);
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ kind: 'lead_form', slug: 'wholesale-intake', expires_in_hours: 720 }),
+      });
+      const json = (await res.json()) as { ok?: boolean; portal_url?: string; portal_path?: string };
+      if (!res.ok || !json.ok || (!json.portal_url && !json.portal_path)) return;
+      const url = json.portal_url ?? `${portalsBaseUrl.replace(/\/+$/, '')}${json.portal_path}`;
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      setIntakeLink({ url, copied });
+    } finally {
+      setMintingIntake(false);
+    }
+  };
+
   const navTabs = [
     { slug: 'deal', label: 'Deals' },
     { slug: 'company', label: 'Companies' },
@@ -178,6 +206,14 @@ export function DirectoryView({
               <button type="button" className="crm-btn crm-btn-sm" onClick={() => setCsvOpen(true)}>
                 <Upload size={13} /> Import CSV
               </button>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={mintingIntake}
+                onClick={handleShareIntakeLink}
+              >
+                <Share2 size={13} /> Share Intake Link
+              </button>
             </>
           )}
           <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
@@ -186,6 +222,58 @@ export function DirectoryView({
           </span>
         </div>
       </div>
+
+      {intakeLink && (
+        <div
+          className="crm-subtle-banner"
+          role="status"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+            backgroundColor: 'var(--ds-success-soft)',
+            color: 'var(--ds-success)',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+            <strong>Wholesale Intake Portal {intakeLink.copied ? '(copied to clipboard)' : '(ready to share)'}</strong>
+            <span className="crm-mono" style={{ fontSize: '0.75rem', wordBreak: 'break-all' }}>
+              {intakeLink.url}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(intakeLink.url);
+                  setIntakeLink({ ...intakeLink, copied: true });
+                } catch {}
+              }}
+            >
+              {intakeLink.copied ? <Check size={12} /> : <Copy size={12} />}
+              {intakeLink.copied ? 'Copied' : 'Copy'}
+            </button>
+            <a
+              href={intakeLink.url}
+              target="_blank"
+              rel="noreferrer"
+              className="crm-btn crm-btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              <ExternalLink size={12} /> Open
+            </a>
+            <button
+              type="button"
+              className="crm-btn crm-btn-ghost crm-btn-sm"
+              onClick={() => setIntakeLink(null)}
+              aria-label="Dismiss intake link"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {createdBanner && (
         <div

@@ -9,3 +9,4 @@ export * from './enterprise.js';
 export * from './revenue.js';
 export * from './workspace.js';
 export * from './coordination.js';
+export * from './oauth-vault.js';

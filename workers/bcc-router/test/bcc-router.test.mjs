@@ -5,6 +5,7 @@ import {
   extractEmailAddresses,
   extractPlainTextFromRawMime,
   handleEmailEvent,
+  handleFetchRequest,
 } from '../src/index.ts';
 
 test('extractEmailAddresses parses RFC-5322 headers cleanly', () => {
@@ -77,4 +78,19 @@ test('handleEmailEvent rejects non-bcc addresses and forwards valid signed BCC m
   assert.equal(okRes.forwarded, true);
   assert.equal(postedUrl, 'https://api.crm.archwayai.com/v1/mail/inbound/bcc');
   assert.equal(postedBody.body_text, 'Send over the PO link.');
+});
+
+test('handleFetchRequest serves /healthz and 404 for unknown paths', async () => {
+  const health = handleFetchRequest(new Request('https://bcc.example/healthz'), {
+    CRM_API_URL: 'https://api.crm.archwayai.com',
+  });
+  assert.equal(health.status, 200);
+  const json = await health.json();
+  assert.equal(json.ok, true);
+  assert.equal(json.service, 'archway-crm-bcc-router');
+
+  const miss = handleFetchRequest(new Request('https://bcc.example/nope'), {
+    CRM_API_URL: 'https://api.crm.archwayai.com',
+  });
+  assert.equal(miss.status, 404);
 });

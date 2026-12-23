@@ -74,6 +74,13 @@ services:
       - key: CRM_PORTAL_SIGNING_SECRET
         scope: RUN_TIME
         type: SECRET
+      - key: CRM_VAULT_MASTER_KEY
+        scope: RUN_TIME
+        type: SECRET
+      - key: PORTALS_URL
+        value: https://portals.crm.archwayai.com
+      - key: CRM_APP_URL
+        value: https://crm.archwayai.com
       - key: CRM_MAIL_PROVIDER
         value: resend
       - key: CRM_MAIL_FROM
@@ -146,6 +153,9 @@ workers:
       - key: ARCHWAY_CRM_WORKER_INTERVAL_MS
         value: "120000"
       - key: ARCHWAY_CRM_REPLY_SECRET
+        scope: RUN_TIME
+        type: SECRET
+      - key: CRM_VAULT_MASTER_KEY
         scope: RUN_TIME
         type: SECRET
       - key: CRM_AI_PROVIDER

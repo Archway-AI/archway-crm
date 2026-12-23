@@ -5,11 +5,14 @@ import {
   Activity,
   ArrowRightLeft,
   Bot,
+  Calendar,
   Check,
   Copy,
   FlaskConical,
   KeyRound,
+  Link2,
   Lock,
+  Mail,
   OctagonAlert,
   Play,
   RefreshCw,
@@ -100,6 +103,50 @@ interface EvalReport {
   disagreements: Array<{ id: string; expected: string; deterministic: string; live_ai: string }>;
 }
 
+interface IntegrationsSnapshot {
+  oauth: {
+    vault_configured: boolean;
+    archway_connect_configured: boolean;
+    providers: {
+      google: { configured: boolean; redirect_uri: string | null };
+      microsoft: { configured: boolean; redirect_uri: string | null; tenant_id: string };
+    };
+  };
+  mail_transport: {
+    provider: string;
+    from: string;
+    reply_to_domain: string;
+    cloudflare_bcc_ready: boolean;
+  };
+  bindings: Array<{
+    id: string;
+    binding_ref: string;
+    provider: 'google' | 'microsoft';
+    account_email: string;
+    status: 'active' | 'revoked' | 'error';
+    token_expires_at: string | null;
+    last_error: string | null;
+  }>;
+  mailboxes: Array<{
+    id: string;
+    email_address: string;
+    provider: string;
+    privacy_tier: string;
+    status: string;
+    sent_today?: number;
+    daily_send_cap?: number;
+    bcc_address?: string;
+  }>;
+  calendars: Array<{
+    id: string;
+    provider: string;
+    calendar_email: string;
+    timezone: string;
+    status: string;
+    connect_binding_ref?: string | null;
+  }>;
+}
+
 export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }: { apiBaseUrl?: string }) {
   const [principals, setPrincipals] = useState<AgentPrincipalRow[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookSubRow[]>([]);
@@ -107,6 +154,9 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const [playbookRuns, setPlaybookRuns] = useState<PlaybookRunRow[]>([]);
   const [leases, setLeases] = useState<AgentLeaseRow[]>([]);
   const [agentRuns, setAgentRuns] = useState<AgentRunRow[]>([]);
+  const [integrations, setIntegrations] = useState<IntegrationsSnapshot | null>(null);
+  const [bccEmail, setBccEmail] = useState('');
+  const [copiedBccId, setCopiedBccId] = useState<string | null>(null);
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -127,13 +177,14 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [pRes, wRes, dRes, pbRes, lRes, rRes] = await Promise.all([
+      const [pRes, wRes, dRes, pbRes, lRes, rRes, iRes] = await Promise.all([
         fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/webhooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/webhooks/deliveries?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/playbooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/agents/leases').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/agents/runs?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/integrations/status').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
       if (pRes?.ok && Array.isArray(pRes.principals)) setPrincipals(pRes.principals);
       if (wRes?.ok && Array.isArray(wRes.subscriptions)) setWebhooks(wRes.subscriptions);
@@ -141,6 +192,7 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
       if (pbRes?.ok && Array.isArray(pbRes.runs)) setPlaybookRuns(pbRes.runs);
       if (lRes?.ok && Array.isArray(lRes.leases)) setLeases(lRes.leases);
       if (rRes?.ok && Array.isArray(rRes.runs)) setAgentRuns(rRes.runs);
+      if (iRes?.ok && iRes.oauth) setIntegrations(iRes as IntegrationsSnapshot);
     } finally {
       setLoading(false);
     }
@@ -148,7 +200,132 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
 
   useEffect(() => {
     void loadAll();
+    if (typeof window !== 'undefined') {
+      const qs = new URLSearchParams(window.location.search);
+      const connected = qs.get('connected');
+      const account = qs.get('account');
+      const oauthErr = qs.get('oauth_error');
+      if (connected) {
+        setBanner({
+          tone: 'ok',
+          text: `Connected ${connected === 'google' ? 'Google Workspace' : 'Microsoft 365'}${account ? ` (${account})` : ''} into the sealed OAuth vault.`,
+        });
+      } else if (oauthErr) {
+        setBanner({ tone: 'err', text: `OAuth connection canceled or failed: ${oauthErr}` });
+      }
+    }
   }, []);
+
+  const handleStartOAuth = async (provider: 'google' | 'microsoft') => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/crm/oauth/${provider}/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ scope_preset: 'mail_and_calendar', return_to: '/governance' }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        authorize_url?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok || !json.authorize_url) {
+        setBanner({
+          tone: 'warn',
+          text: json.error?.message ?? `Configure ${provider === 'google' ? 'Google' : 'Microsoft'} OAuth client credentials on crm-api to connect.`,
+        });
+        return;
+      }
+      window.location.href = json.authorize_url;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevokeBinding = async (bindingRef: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await fetch('/api/crm/oauth/bindings/revoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ binding_ref: bindingRef }),
+      });
+      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Could not revoke OAuth binding.' });
+        return;
+      }
+      setBanner({ tone: 'ok', text: `Revoked ${bindingRef} and paused linked mailbox and calendar.` });
+      await loadAll();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAddBccMailbox = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!bccEmail.trim()) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await fetch('/api/crm/mailboxes', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email_address: bccEmail.trim(),
+          provider: 'bcc',
+          privacy_tier: 'metadata_only',
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        mailbox?: IntegrationsSnapshot['mailboxes'][number];
+        bcc_address?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok) {
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Could not create BCC mailbox.' });
+        return;
+      }
+      setBccEmail('');
+      setBanner({ tone: 'ok', text: `Signed BCC mailbox ready for ${bccEmail.trim()}.` });
+      if (json.mailbox && integrations) {
+        setIntegrations({
+          ...integrations,
+          mailboxes: [
+            { ...json.mailbox, bcc_address: json.bcc_address ?? json.mailbox.bcc_address },
+            ...integrations.mailboxes.filter((m) => m.id !== json.mailbox!.id),
+          ],
+        });
+      } else {
+        await loadAll();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSyncMailbox = async (mailboxId: string) => {
+    setBusy(true);
+    setBanner(null);
+    try {
+      const res = await fetch(`/api/crm/mailboxes/${encodeURIComponent(mailboxId)}/sync`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = (await res.json()) as { ok?: boolean; syncedCount?: number; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        setBanner({ tone: 'warn', text: json.error?.message ?? 'Mailbox sync failed.' });
+        return;
+      }
+      setBanner({ tone: 'ok', text: `Synced ${json.syncedCount ?? 0} new message(s) under privacy tier policy.` });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleMintAgent = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -511,7 +688,7 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-              <Terminal size={14} /> Connect Any Agent (38-tool MCP · A2A Agent Card · SDK &amp; stdio)
+              <Terminal size={14} /> Connect Any Agent (40-tool MCP · A2A Agent Card · SDK &amp; stdio)
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
               <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">
@@ -849,6 +1026,230 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
           )}
         </section>
       </div>
+
+      <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Mail size={16} /> Rep Mailboxes, Calendars &amp; OAuth Connectors
+            </h2>
+            <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.8125rem' }}>
+              Connect Google Workspace or Microsoft 365 via AES-256-GCM sealed OAuth PKCE bindings, or use zero-OAuth signed Cloudflare BCC capture.
+            </p>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+            <span className={`crm-pill ${integrations?.oauth.vault_configured ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+              Vault {integrations?.oauth.vault_configured ? 'Sealed' : 'Key needed'}
+            </span>
+            <span className="crm-pill crm-mono">
+              BCC {integrations?.mail_transport.reply_to_domain ?? 'inbound.crm.archwayai.com'}
+            </span>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(17rem, 1fr))', gap: '0.75rem' }}>
+          <div style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <strong style={{ fontSize: '0.875rem' }}>Google Workspace</strong>
+              <span className={`crm-pill ${integrations?.oauth.providers.google.configured ? 'crm-pill-ok' : ''}`}>
+                {integrations?.oauth.providers.google.configured ? 'OAuth Ready' : 'Env Required'}
+              </span>
+            </div>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+              Gmail 1:1 send/sync + live Google Calendar Free-Busy and automatic Meet invites.
+            </p>
+            <div>
+              <button
+                type="button"
+                className="crm-btn crm-btn-primary crm-btn-sm"
+                disabled={busy}
+                onClick={() => handleStartOAuth('google')}
+              >
+                <Link2 size={12} /> Connect Google Workspace
+              </button>
+            </div>
+          </div>
+
+          <div style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <strong style={{ fontSize: '0.875rem' }}>Microsoft 365</strong>
+              <span className={`crm-pill ${integrations?.oauth.providers.microsoft.configured ? 'crm-pill-ok' : ''}`}>
+                {integrations?.oauth.providers.microsoft.configured ? 'OAuth Ready' : 'Env Required'}
+              </span>
+            </div>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+              Microsoft Graph Outlook delta sync + live getSchedule availability and Teams booking invites.
+            </p>
+            <div>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={busy}
+                onClick={() => handleStartOAuth('microsoft')}
+              >
+                <Link2 size={12} /> Connect Microsoft 365
+              </button>
+            </div>
+          </div>
+
+          <form
+            onSubmit={handleAddBccMailbox}
+            style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <strong style={{ fontSize: '0.875rem' }}>Zero-OAuth Signed BCC</strong>
+              <span className="crm-pill crm-pill-ok">Active</span>
+            </div>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+              Generate a signed per-rep BCC capture address routed through the Cloudflare Email Worker.
+            </p>
+            <div style={{ display: 'flex', gap: '0.375rem' }}>
+              <input
+                className="crm-input"
+                type="email"
+                required
+                placeholder="rep@company.com"
+                value={bccEmail}
+                onChange={(e) => setBccEmail(e.target.value)}
+                style={{ fontSize: '0.75rem' }}
+              />
+              <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !bccEmail.trim()}>
+                Add
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {(integrations?.bindings.length ?? 0) > 0 && (
+          <div style={{ display: 'grid', gap: '0.5rem', paddingTop: '0.25rem' }}>
+            <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Sealed OAuth Bindings</div>
+            {integrations!.bindings.map((b) => (
+              <div
+                key={b.id}
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  paddingTop: '0.5rem',
+                  borderTop: '1px solid var(--ds-line)',
+                  fontSize: '0.8125rem',
+                }}
+              >
+                <div>
+                  <strong>{b.account_email}</strong> · <span className="crm-mono">{b.binding_ref}</span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <span className={`crm-pill ${b.status === 'active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>{b.status}</span>
+                  {b.status === 'active' && (
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={busy}
+                      onClick={() => handleRevokeBinding(b.binding_ref)}
+                    >
+                      Revoke
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(20rem, 1fr))', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Connected Mailboxes ({integrations?.mailboxes.length ?? 0})</div>
+            {(integrations?.mailboxes.length ?? 0) === 0 ? (
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>No rep mailboxes connected yet.</p>
+            ) : (
+              integrations!.mailboxes.map((m) => (
+                <div
+                  key={m.id}
+                  style={{
+                    display: 'grid',
+                    gap: '0.375rem',
+                    paddingTop: '0.5rem',
+                    borderTop: '1px solid var(--ds-line)',
+                    fontSize: '0.8125rem',
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                    <div>
+                      <strong>{m.email_address}</strong>{' '}
+                      <span className="crm-pill crm-mono">{m.provider}</span>{' '}
+                      <span className="crm-pill">{m.privacy_tier}</span>
+                    </div>
+                    <div style={{ display: 'flex', gap: '0.375rem' }}>
+                      {m.provider !== 'bcc' && m.status === 'active' && (
+                        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleSyncMailbox(m.id)}>
+                          <RefreshCw size={11} /> Sync
+                        </button>
+                      )}
+                      {m.bcc_address && (
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-sm"
+                          onClick={async () => {
+                            try {
+                              await navigator.clipboard.writeText(m.bcc_address!);
+                              setCopiedBccId(m.id);
+                              setTimeout(() => setCopiedBccId(null), 1500);
+                            } catch {}
+                          }}
+                        >
+                          {copiedBccId === m.id ? <Check size={11} /> : <Copy size={11} />}
+                          {copiedBccId === m.id ? 'Copied BCC' : 'Copy BCC'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {m.bcc_address && (
+                    <div className="crm-dim crm-mono" style={{ fontSize: '0.6875rem', wordBreak: 'break-all' }}>
+                      {m.bcc_address}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Calendar size={12} /> Connected Calendars ({integrations?.calendars.length ?? 0})
+            </div>
+            {(integrations?.calendars.length ?? 0) === 0 ? (
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                No external calendars linked. Public booking links fall back to workspace working hours until Google or Microsoft Calendar is connected.
+              </p>
+            ) : (
+              integrations!.calendars.map((cal) => (
+                <div
+                  key={cal.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                    paddingTop: '0.5rem',
+                    borderTop: '1px solid var(--ds-line)',
+                    fontSize: '0.8125rem',
+                  }}
+                >
+                  <div>
+                    <strong>{cal.calendar_email}</strong>
+                    <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      {cal.provider} · {cal.timezone}
+                    </div>
+                  </div>
+                  <span className={`crm-pill ${cal.status === 'active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>{cal.status}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      </section>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
         <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>

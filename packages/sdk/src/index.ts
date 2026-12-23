@@ -211,6 +211,22 @@ export function createCrmClient(cfg: CrmClientConfig) {
     queueProposal: (input: Record<string, unknown>, idempotencyKey?: string) =>
       request('POST', '/v1/agent-proposals', { body: input, idempotencyKey }),
 
+    getIntegrationsStatus: () => request('GET', '/v1/integrations/status'),
+    startOAuthConnect: (
+      provider: 'google' | 'microsoft',
+      opts: { scope_preset?: 'mail_and_calendar' | 'mail_only' | 'calendar_only'; return_to?: string; login_hint?: string } = {},
+    ) => request('POST', `/v1/oauth/${provider}/start`, { body: opts }),
+    revokeOAuthBinding: (bindingRef: string) =>
+      request('POST', '/v1/oauth/bindings/revoke', { body: { binding_ref: bindingRef } }),
+    mintPortalLink: (input: {
+      kind: 'quote_room' | 'lead_form' | 'booking_link';
+      target_object_slug?: string;
+      target_record_id?: string;
+      slug?: string;
+      expires_in_hours?: number;
+      config?: Record<string, unknown>;
+    }) => request('POST', '/v1/portals/tokens', { body: input }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

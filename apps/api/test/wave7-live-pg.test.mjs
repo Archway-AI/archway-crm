@@ -56,6 +56,60 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
       mailFrom: 'quotes@archwayai.com',
       replyToDomain: 'replies.archwayai.com',
       replySigningSecret: 'wave7_secret_minimum_32_bytes_value',
+      portalsBaseUrl: 'https://portals.crm.archwayai.com',
+      vaultMasterKey: 'wave7_vault_master_key_32_bytes_minimum',
+      oauthProviders: {
+        google: {
+          provider: 'google',
+          clientId: 'test-google-client-id',
+          clientSecret: 'test-google-client-secret',
+          redirectUri: 'https://api.crm.archwayai.com/v1/oauth/google/callback',
+        },
+      },
+      oauthFetch: async (url) => {
+        const u = String(url);
+        if (u.includes('oauth2.googleapis.com/token')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'ya29.wave7_live_token',
+              refresh_token: '1//wave7_refresh_token',
+              expires_in: 3600,
+              scope: 'openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.events',
+              token_type: 'Bearer',
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('userinfo')) {
+          return new Response(JSON.stringify({ email: 'elena@archwayai.com' }), { status: 200 });
+        }
+        if (u.includes('oauth2.googleapis.com/revoke')) {
+          return new Response('', { status: 200 });
+        }
+        if (u.includes('calendar/v3/freeBusy')) {
+          return new Response(
+            JSON.stringify({
+              calendars: {
+                'elena@archwayai.com': {
+                  busy: [{ start: '2026-12-25T15:00:00Z', end: '2026-12-25T16:00:00Z' }],
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('calendar/v3/calendars/') && u.includes('/events')) {
+          return new Response(
+            JSON.stringify({
+              id: 'gevt_wave7_1',
+              htmlLink: 'https://calendar.google.com/event?eid=wave7',
+              hangoutLink: 'https://meet.google.com/w7a-bcde-fgh',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('not mocked', { status: 404 });
+      },
       webhookFetch: async (url, init) => {
         if (failNextWebhook) {
           failNextWebhook = false;
@@ -653,5 +707,110 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(releaseRes.status, 200);
     const releasedJson = await releaseRes.json();
     assert.equal(releasedJson.released, true);
+
+    // 9. v1.1.0 Sealed OAuth 2.0 PKCE Connect -> Auto Mailbox + Calendar -> Live Free-Busy -> Revoke + RLS Isolation
+    assert.ok(bookPortal.portal_url.startsWith('https://portals.crm.archwayai.com/book/'));
+
+    const oauthStartRes = await app.fetch(
+      new Request('http://local/v1/oauth/google/start', {
+        method: 'POST',
+        headers: authHeaders(ORG_A),
+        body: JSON.stringify({ scope_preset: 'mail_and_calendar', return_to: '/governance' }),
+      }),
+    );
+    assert.equal(oauthStartRes.status, 200);
+    const oauthStart = await oauthStartRes.json();
+    assert.equal(oauthStart.ok, true);
+    assert.ok(oauthStart.authorize_url.includes('accounts.google.com'));
+    assert.ok(oauthStart.state.startsWith('st1.'));
+
+    // Complete OAuth callback (no Bearer header — verified solely via HMAC state + single-use PKCE row under FORCE RLS)
+    const cbRes = await app.fetch(
+      new Request(
+        `http://local/v1/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(oauthStart.state)}&format=json`,
+      ),
+    );
+    assert.equal(cbRes.status, 200);
+    const cbJson = await cbRes.json();
+    assert.equal(cbJson.ok, true);
+    assert.equal(cbJson.accountEmail, 'elena@archwayai.com');
+    assert.equal(cbJson.bindingRef, 'vault:google/elena_archwayai.com');
+    assert.ok(cbJson.mailboxId);
+    assert.ok(cbJson.calendarId);
+
+    // Replay of consumed OAuth state fails closed
+    const cbReplay = await app.fetch(
+      new Request(
+        `http://local/v1/oauth/google/callback?code=auth_code_123&state=${encodeURIComponent(oauthStart.state)}&format=json`,
+      ),
+    );
+    assert.equal(cbReplay.status, 400);
+
+    // Integrations status reflects active sealed binding for ORG_A and ZERO for ORG_B
+    const intA = await app
+      .fetch(new Request('http://local/v1/integrations/status', { headers: authHeaders(ORG_A) }))
+      .then((r) => r.json());
+    assert.equal(intA.oauth.vault_configured, true);
+    assert.equal(intA.bindings.length, 1);
+    assert.equal(intA.bindings[0].sealed_ciphertext, undefined);
+
+    const intB = await app
+      .fetch(new Request('http://local/v1/integrations/status', { headers: authHeaders(ORG_B) }))
+      .then((r) => r.json());
+    assert.equal(intB.bindings.length, 0);
+
+    // Public booking slots now merge live Google Calendar Free-Busy via sealed OAuth token
+    const liveSlots = await app
+      .fetch(new Request(`http://local/v1/public/bookings/${bookPortal.token}/slots`))
+      .then((r) => r.json());
+    assert.equal(liveSlots.ok, true);
+    assert.equal(liveSlots.external_calendar_synced, true);
+    assert.equal(liveSlots.external_calendar_provider, 'google_calendar');
+
+    // Public booking creation automatically creates a Google Calendar event + Meet link
+    const bookCreate = await app
+      .fetch(
+        new Request(`http://local/v1/public/bookings/${bookPortal.token}`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            guest_name: 'Maya Chen',
+            guest_email: 'maya@northstar.io',
+            company_name: 'Northstar Roasters',
+            slot_start_at: liveSlots.slots[0].start_at,
+            duration_minutes: 30,
+            timezone: 'America/New_York',
+          }),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(bookCreate.ok, true);
+    assert.equal(bookCreate.calendar_event.meetingLink, 'https://meet.google.com/w7a-bcde-fgh');
+
+    // MCP reports all 40 tools including crm_list_integrations & crm_sync_mailbox
+    const mcpList = await app
+      .fetch(
+        new Request('http://local/v1/mcp', {
+          method: 'POST',
+          headers: authHeaders(ORG_A),
+          body: JSON.stringify({ jsonrpc: '2.0', id: 40, method: 'tools/list' }),
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(mcpList.result.tools.length, 40);
+
+    // Revoking sealed OAuth binding wipes ciphertext and pauses linked mailbox & calendar
+    const revokeRes = await app.fetch(
+      new Request('http://local/v1/oauth/bindings/revoke', {
+        method: 'POST',
+        headers: authHeaders(ORG_A),
+        body: JSON.stringify({ binding_ref: cbJson.bindingRef }),
+      }),
+    );
+    assert.equal(revokeRes.status, 200);
+    const revokeJson = await revokeRes.json();
+    assert.equal(revokeJson.revoked, true);
+    assert.ok(revokeJson.pausedMailboxes >= 1);
+    assert.ok(revokeJson.pausedCalendars >= 1);
   });
 });

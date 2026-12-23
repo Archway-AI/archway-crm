@@ -442,6 +442,100 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, id: deleteLinkMatch[1]!, deleted: true });
   }
 
+  if (joined === 'portals/tokens' && req.method === 'POST') {
+    const kind = String(parsedBody.kind ?? 'quote_room');
+    const prefix = kind === 'quote_room' ? '/q/' : kind === 'lead_form' ? '/apply/' : '/book/';
+    const portalBase = (
+      process.env.PORTALS_URL ??
+      process.env.CRM_PORTALS_URL ??
+      'https://portals.crm.archwayai.com'
+    ).replace(/\/+$/, '');
+    const portalPath = `${prefix}demo`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        token: 'demo',
+        portal_path: portalPath,
+        portal_url: `${portalBase}${portalPath}`,
+        portal: {
+          id: `preview-portal-${Date.now()}`,
+          kind,
+          target_object_slug: parsedBody.target_object_slug ?? null,
+          target_record_id: parsedBody.target_record_id ?? null,
+          expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined === 'integrations/status' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      oauth: {
+        vault_configured: true,
+        archway_connect_configured: false,
+        providers: {
+          google: { configured: false, redirect_uri: 'https://api.crm.archwayai.com/v1/oauth/google/callback' },
+          microsoft: { configured: false, redirect_uri: 'https://api.crm.archwayai.com/v1/oauth/microsoft/callback', tenant_id: 'common' },
+        },
+      },
+      mail_transport: {
+        provider: 'sandbox',
+        from: 'quotes@crm.archwayai.com',
+        reply_to_domain: 'inbound.crm.archwayai.com',
+        cloudflare_bcc_ready: true,
+      },
+      portals_base_url: 'https://portals.crm.archwayai.com',
+      bindings: [],
+      mailboxes: [
+        {
+          id: '01944444-9000-7000-8000-000000000001',
+          email_address: 'alice@archwayai.com',
+          provider: 'bcc',
+          privacy_tier: 'metadata_only',
+          status: 'active',
+          sent_today: 0,
+          daily_send_cap: 100,
+          bcc_address: 'bcc+org_demo.01944444-9000-7000-8000-000000000001.preview00000000@inbound.crm.archwayai.com',
+        },
+      ],
+      calendars: [
+        {
+          id: '01944444-9100-7000-8000-000000000001',
+          provider: 'local',
+          calendar_email: 'alice@archwayai.com',
+          timezone: 'America/New_York',
+          status: 'active',
+        },
+      ],
+    });
+  }
+
+  if (joined === 'mailboxes' && req.method === 'POST') {
+    const id = `01944444-9000-7000-8000-${String(Date.now()).slice(-12)}`;
+    const bccAddress = `bcc+org_demo.${id}.preview00000000@inbound.crm.archwayai.com`;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        mailbox: {
+          id,
+          email_address: String(parsedBody.email_address ?? 'rep@archwayai.com'),
+          provider: String(parsedBody.provider ?? 'bcc'),
+          privacy_tier: String(parsedBody.privacy_tier ?? 'metadata_only'),
+          status: 'active',
+          daily_send_cap: Number(parsedBody.daily_send_cap ?? 100),
+          sent_today: 0,
+        },
+        bcc_address: bccAddress,
+      },
+      { status: 201 },
+    );
+  }
+
   if (joined === 'agents/transcript' && req.method === 'POST') {
     const text = String(parsedBody.transcript_text ?? '');
     const title = String(parsedBody.title ?? 'Call Notes');

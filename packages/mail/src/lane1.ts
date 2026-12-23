@@ -176,6 +176,9 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
     if (!res.ok) throw new Error(`Gmail API sync failed (${res.status}): ${await res.text()}`);
     const body = (await res.json()) as {
       historyId?: string;
+      history?: Array<{
+        messagesAdded?: Array<{ message?: { id: string; threadId?: string; labelIds?: string[] } }>;
+      }>;
       messages?: Array<{
         id: string;
         threadId?: string;
@@ -188,18 +191,69 @@ export class GmailWorkspaceAdapter implements RepMailboxAdapter {
       }>;
     };
 
-    const messages: SyncedEmailMessage[] = (body.messages ?? []).map((m) => ({
-      externalMessageId: m.id,
-      threadId: m.threadId ?? null,
-      direction: m.direction ?? 'inbound',
-      fromEmail: m.from ?? 'unknown@example.com',
-      toEmails: m.to ?? [],
-      subject: m.subject ?? '(no subject)',
-      bodyText: m.snippet ?? null,
-      occurredAt: m.internalDate
-        ? new Date(Number(m.internalDate)).toISOString()
-        : new Date().toISOString(),
-    }));
+    const rawList =
+      body.messages ??
+      (body.history ?? [])
+        .flatMap((h) => (h.messagesAdded ?? []).map((a) => a.message).filter((m): m is NonNullable<typeof m> => Boolean(m?.id)))
+        .slice(0, max);
+
+    const seenIds = new Set<string>();
+    const messages: SyncedEmailMessage[] = [];
+    for (const m of rawList) {
+      if (!m.id || seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      if ('from' in m && m.from) {
+        messages.push({
+          externalMessageId: m.id,
+          threadId: m.threadId ?? null,
+          direction: m.direction ?? 'inbound',
+          fromEmail: m.from,
+          toEmails: m.to ?? [],
+          subject: m.subject ?? '(no subject)',
+          bodyText: m.snippet ?? null,
+          occurredAt: m.internalDate
+            ? new Date(Number(m.internalDate)).toISOString()
+            : new Date().toISOString(),
+        });
+        continue;
+      }
+
+      const detailUrl = `${this.baseUrl}/users/me/messages/${encodeURIComponent(m.id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
+      const detailRes = await this.fetchImpl(detailUrl, {
+        headers: { authorization: `Bearer ${opts.accessToken}`, accept: 'application/json' },
+      }).catch(() => null);
+      if (!detailRes || !detailRes.ok) continue;
+      const detail = (await detailRes.json()) as {
+        id: string;
+        threadId?: string;
+        labelIds?: string[];
+        snippet?: string;
+        internalDate?: string;
+        payload?: { headers?: Array<{ name?: string; value?: string }> };
+      };
+      const hdr = (name: string) =>
+        detail.payload?.headers?.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
+      const fromVal = hdr('From');
+      const toVal = hdr('To');
+      const subjectVal = hdr('Subject');
+      const toEmails = toVal
+        .split(',')
+        .map((s) => normalizeAddr(s))
+        .filter((s) => s.includes('@'));
+      const isSent = Array.isArray(detail.labelIds) && detail.labelIds.includes('SENT');
+      messages.push({
+        externalMessageId: detail.id,
+        threadId: detail.threadId ?? m.threadId ?? null,
+        direction: isSent ? 'outbound' : 'inbound',
+        fromEmail: fromVal ? normalizeAddr(fromVal) : 'unknown@example.com',
+        toEmails,
+        subject: subjectVal || '(no subject)',
+        bodyText: detail.snippet ?? null,
+        occurredAt: detail.internalDate
+          ? new Date(Number(detail.internalDate)).toISOString()
+          : new Date().toISOString(),
+      });
+    }
 
     return {
       messages,

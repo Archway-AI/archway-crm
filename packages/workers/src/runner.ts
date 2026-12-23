@@ -7,6 +7,12 @@ import {
   withOrgRead,
   type ActorContext,
 } from '@archwayai/crm-db';
+import {
+  CloudflareBccAdapter,
+  GmailWorkspaceAdapter,
+  Microsoft365GraphAdapter,
+  resolveOAuthProvidersFromEnv,
+} from '@archwayai/crm-mail';
 import { resolveCrmAiClientFromEnv } from './ai-gateway.js';
 import {
   advanceRepCadenceStep,
@@ -14,6 +20,7 @@ import {
   runRottingDealSweep,
   type CrmWorkerDeps,
 } from './index.js';
+import { OAuthTokenBroker } from './oauth-broker.js';
 import { evaluateAndRunPlaybooks } from './playbooks.js';
 
 export interface WorkerTickSummary {
@@ -105,12 +112,31 @@ async function main() {
   const phase2 = new CrmPhase2Repository(pool, repo);
   const enterprise = new CrmEnterpriseRepository(pool);
   const ai = resolveCrmAiClientFromEnv();
+  const publicBaseUrl =
+    process.env.CRM_PUBLIC_BASE_URL ??
+    process.env.ARCHWAY_CONSOLE_RESOURCE_URI ??
+    'https://api.crm.archwayai.com';
+  const oauthBroker = new OAuthTokenBroker({
+    pool,
+    vaultMasterKey: process.env.CRM_VAULT_MASTER_KEY,
+    stateSigningSecret: webhookMasterSecret,
+    providers: resolveOAuthProvidersFromEnv(process.env, publicBaseUrl),
+    connectBrokerUrl: process.env.ARCHWAY_CONNECT_URL,
+    connectBrokerToken: process.env.ARCHWAY_CONNECT_TOKEN,
+  });
 
   const deps: CrmWorkerDeps = {
     pool,
     repo,
     phase2,
     ai,
+    adapters: {
+      gmail: new GmailWorkspaceAdapter(),
+      m365: new Microsoft365GraphAdapter(),
+      bcc: new CloudflareBccAdapter(),
+    },
+    resolveConnectToken: (bindingRef, targetOrgId) =>
+      oauthBroker.resolveAccessToken(targetOrgId ?? orgs[0]!, bindingRef),
     onEvent: async (orgId, eventName, properties) => {
       const event = {
         event_id: `evt_wrk_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
@@ -129,10 +155,11 @@ async function main() {
   console.log(
     JSON.stringify({
       service: 'archway-crm-worker',
-      version: '1.0.0',
+      version: '1.1.0',
       pg_role: role,
       orgs,
       ai_provider: ai?.provider ?? 'deterministic',
+      oauth_vault: oauthBroker.getStatus().vault_configured,
       mode: runOnce ? 'once' : `interval_${intervalMs}ms`,
     }),
   );

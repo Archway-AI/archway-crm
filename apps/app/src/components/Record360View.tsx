@@ -8,9 +8,13 @@ import {
   Archive,
   ArrowLeft,
   Brain,
+  CalendarPlus,
+  Check,
   CheckCircle2,
   Circle,
+  Copy,
   Download,
+  ExternalLink,
   FileText,
   FolderOpen,
   History,
@@ -22,6 +26,7 @@ import {
   Pencil,
   Plus,
   Send,
+  Share2,
   Sparkles,
   Users,
   Wand2,
@@ -60,9 +65,11 @@ const WARMTH_BANDS = ['cold', 'fading', 'warm', 'strong'] as const;
 export function Record360View({
   slug,
   initialContext,
+  portalsBaseUrl = 'https://portals.crm.archwayai.com',
 }: {
   slug: string;
   initialContext: RecordContextData;
+  portalsBaseUrl?: string;
 }) {
   const router = useRouter();
   const [record, setRecord] = useState(initialContext.record);
@@ -110,6 +117,8 @@ export function Record360View({
   const [proposals, setProposals] = useState<Array<{ headline: string; rationale: string; risk: string }>>([]);
   const [brief, setBrief] = useState<{ headline: string; talkingPoints: string[] } | null>(null);
   const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
+  const [sharedPortal, setSharedPortal] = useState<{ label: string; url: string; copied: boolean } | null>(null);
+  const [mintingPortal, setMintingPortal] = useState(false);
 
   const { object, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
@@ -395,6 +404,61 @@ export function Record360View({
     );
   };
 
+  const handleMintPortalLink = async (opts: {
+    kind: 'quote_room' | 'booking_link' | 'lead_form';
+    label: string;
+    targetObjectSlug?: string;
+    targetRecordId?: string;
+  }) => {
+    setMintingPortal(true);
+    setCrudNotice(null);
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: opts.kind,
+          target_object_slug: opts.targetObjectSlug,
+          target_record_id: opts.targetRecordId,
+          expires_in_hours: 168,
+        }),
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        portal_path?: string;
+        portal_url?: string;
+        error?: { message?: string };
+      };
+      if (!res.ok || !json.ok || (!json.portal_url && !json.portal_path)) {
+        setCrudNotice(json.error?.message ?? 'Could not mint signed buyer portal link.');
+        return;
+      }
+      const url = json.portal_url ?? `${portalsBaseUrl.replace(/\/+$/, '')}${json.portal_path}`;
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      setSharedPortal({ label: opts.label, url, copied });
+    } catch (err) {
+      setCrudNotice(err instanceof Error ? err.message : 'Network error minting portal link.');
+    } finally {
+      setMintingPortal(false);
+    }
+  };
+
+  const handleCopySharedPortal = async () => {
+    if (!sharedPortal) return;
+    try {
+      await navigator.clipboard.writeText(sharedPortal.url);
+      setSharedPortal({ ...sharedPortal, copied: true });
+    } catch {
+      // Clipboard blocked in headless/non-secure context; link remains visible for copy
+    }
+  };
+
   const latestReceipt =
     activities.find((a) => Boolean(a.ledger_receipt_id)) ??
     history.find((h) => Boolean(h.ledger_receipt_id)) ??
@@ -563,7 +627,22 @@ export function Record360View({
               {relationshipBreakdown.score}/100 · {formatHumanLabel(relationshipBreakdown.band)} warmth
             </span>
           )}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={mintingPortal}
+              onClick={() =>
+                handleMintPortalLink({
+                  kind: 'booking_link',
+                  label: `Booking link for ${title}`,
+                  targetObjectSlug: slug,
+                  targetRecordId: recordId,
+                })
+              }
+            >
+              <CalendarPlus size={13} /> Share Booking
+            </button>
             <button type="button" className="crm-btn crm-btn-sm" onClick={() => setEditOpen(true)}>
               <Pencil size={13} /> Edit
             </button>
@@ -581,6 +660,51 @@ export function Record360View({
           </div>
         </div>
       </div>
+
+      {sharedPortal && (
+        <div
+          className="crm-subtle-banner"
+          role="status"
+          style={{
+            backgroundColor: 'var(--ds-success-soft)',
+            borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+            color: 'var(--ds-success)',
+            flexWrap: 'wrap',
+          }}
+        >
+          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+            <strong>
+              {sharedPortal.label} {sharedPortal.copied ? '(copied to clipboard)' : '(ready to share)'}
+            </strong>
+            <span className="crm-mono" style={{ fontSize: '0.75rem', wordBreak: 'break-all' }}>
+              {sharedPortal.url}
+            </span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={handleCopySharedPortal}>
+              {sharedPortal.copied ? <Check size={12} /> : <Copy size={12} />}
+              {sharedPortal.copied ? 'Copied' : 'Copy'}
+            </button>
+            <a
+              href={sharedPortal.url}
+              target="_blank"
+              rel="noreferrer"
+              className="crm-btn crm-btn-sm"
+              style={{ textDecoration: 'none' }}
+            >
+              <ExternalLink size={12} /> Open
+            </a>
+            <button
+              type="button"
+              className="crm-btn crm-btn-ghost crm-btn-sm"
+              onClick={() => setSharedPortal(null)}
+              aria-label="Dismiss shared portal link"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {crudNotice && (
         <div className="crm-subtle-banner" role="status">
@@ -1134,10 +1258,25 @@ export function Record360View({
                           {formatHumanLabel(status)}
                         </span>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
                         <span className="crm-num" style={{ fontWeight: 600, fontSize: '0.9375rem' }}>
                           {formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'))}
                         </span>
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-sm"
+                          disabled={mintingPortal}
+                          onClick={() =>
+                            handleMintPortalLink({
+                              kind: 'quote_room',
+                              label: `Buyer Quote Room · v${String(q.version_num)}`,
+                              targetObjectSlug: 'quote',
+                              targetRecordId: String(q.id),
+                            })
+                          }
+                        >
+                          <Share2 size={12} /> Share Quote Room
+                        </button>
                         <a
                           href={`/api/crm/quotes/${encodeURIComponent(String(q.id))}/pdf`}
                           className="crm-btn crm-btn-sm"

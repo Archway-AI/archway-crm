@@ -1,0 +1,477 @@
+import type { Pool } from 'pg';
+import {
+  CrmDomainError,
+  CrmOAuthVaultRepository,
+  CrmPhase2Repository,
+  CrmRepository,
+  CrmWorkspaceRepository,
+  type ActorContext,
+  type OAuthBindingMetadata,
+} from '@archwayai/crm-db';
+import {
+  buildOAuthAuthorizeUrl,
+  buildVaultBindingRef,
+  exchangeOAuthCode,
+  fetchOAuthAccountEmail,
+  generatePkcePair,
+  GoogleCalendarAdapter,
+  Microsoft365CalendarAdapter,
+  mintSignedOAuthState,
+  refreshOAuthToken,
+  resolveProviderScopes,
+  revokeProviderOAuthToken,
+  sealJsonEnvelope,
+  unsealJsonEnvelope,
+  verifySignedOAuthState,
+  type CalendarBusyInterval,
+  type CalendarEventInput,
+  type CalendarEventResult,
+  type ExternalCalendarAdapter,
+  type ExternalCalendarProvider,
+  type OAuthProviderConfig,
+  type OAuthProviderSlug,
+  type OAuthScopePreset,
+  type SealedOAuthTokenBundle,
+} from '@archwayai/crm-mail';
+
+export interface OAuthTokenBrokerConfig {
+  pool: Pool;
+  vaultMasterKey?: string;
+  stateSigningSecret: string;
+  providers?: Partial<Record<OAuthProviderSlug, OAuthProviderConfig>>;
+  connectBrokerUrl?: string;
+  connectBrokerToken?: string;
+  calendarAdapters?: Partial<Record<ExternalCalendarProvider, ExternalCalendarAdapter>>;
+  fetchImpl?: typeof fetch;
+  env?: Record<string, string | undefined>;
+}
+
+const REFRESH_SKEW_MS = 5 * 60_000;
+const SAFE_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,80}$/;
+
+function bindingAad(orgId: string, bindingRef: string, provider: string, accountEmail: string): string {
+  return `${orgId}:${bindingRef}:${provider}:${accountEmail.toLowerCase()}`;
+}
+
+function stateAad(orgId: string, stateSha256: string, provider: string): string {
+  return `oauth-state:${orgId}:${stateSha256}:${provider}`;
+}
+
+function sanitizeReturnTo(raw?: string): string {
+  const value = (raw ?? '/governance').trim();
+  if (!value.startsWith('/') || value.startsWith('//') || value.includes('\\')) {
+    return '/governance';
+  }
+  return value.slice(0, 256);
+}
+
+export class OAuthTokenBroker {
+  readonly vault: CrmOAuthVaultRepository;
+  private readonly repo: CrmRepository;
+  private readonly phase2: CrmPhase2Repository;
+  private readonly workspace: CrmWorkspaceRepository;
+  private readonly vaultMasterKey: string;
+  private readonly stateSigningSecret: string;
+  private readonly providers: Partial<Record<OAuthProviderSlug, OAuthProviderConfig>>;
+  private readonly connectBrokerUrl: string | null;
+  private readonly connectBrokerToken: string | null;
+  private readonly calendarAdapters: Record<ExternalCalendarProvider, ExternalCalendarAdapter>;
+  private readonly fetchImpl: typeof fetch;
+  private readonly envMap: Record<string, string | undefined>;
+
+  constructor(cfg: OAuthTokenBrokerConfig) {
+    this.vault = new CrmOAuthVaultRepository(cfg.pool);
+    this.repo = new CrmRepository(cfg.pool);
+    this.phase2 = new CrmPhase2Repository(cfg.pool, this.repo);
+    this.workspace = new CrmWorkspaceRepository(cfg.pool);
+    this.vaultMasterKey = (cfg.vaultMasterKey ?? '').trim();
+    this.stateSigningSecret = cfg.stateSigningSecret;
+    this.providers = cfg.providers ?? {};
+    this.connectBrokerUrl = cfg.connectBrokerUrl?.trim().replace(/\/+$/, '') || null;
+    this.connectBrokerToken = cfg.connectBrokerToken?.trim() || null;
+    this.fetchImpl = cfg.fetchImpl ?? fetch;
+    this.envMap = cfg.env ?? process.env;
+    this.calendarAdapters = {
+      google_calendar: cfg.calendarAdapters?.google_calendar ?? new GoogleCalendarAdapter({ fetch: this.fetchImpl }),
+      m365_calendar: cfg.calendarAdapters?.m365_calendar ?? new Microsoft365CalendarAdapter({ fetch: this.fetchImpl }),
+    };
+  }
+
+  getStatus() {
+    return {
+      vault_configured: this.vaultMasterKey.length >= 16,
+      archway_connect_configured: Boolean(this.connectBrokerUrl),
+      providers: {
+        google: {
+          configured: Boolean(this.providers.google?.clientId && this.providers.google?.clientSecret),
+          redirect_uri: this.providers.google?.redirectUri ?? null,
+        },
+        microsoft: {
+          configured: Boolean(this.providers.microsoft?.clientId && this.providers.microsoft?.clientSecret),
+          redirect_uri: this.providers.microsoft?.redirectUri ?? null,
+          tenant_id: this.providers.microsoft?.tenantId ?? 'common',
+        },
+      },
+    };
+  }
+
+  async listBindings(ctx: ActorContext): Promise<OAuthBindingMetadata[]> {
+    return this.vault.listSealedBindings(ctx);
+  }
+
+  async startAuthorization(
+    ctx: ActorContext,
+    input: {
+      provider: OAuthProviderSlug;
+      scopePreset?: OAuthScopePreset;
+      returnTo?: string;
+      loginHint?: string;
+    },
+  ): Promise<{ authorize_url: string; state: string; expires_at: string; scopes: string[] }> {
+    const providerCfg = this.providers[input.provider];
+    if (!providerCfg) {
+      throw new CrmDomainError(
+        422,
+        'OAUTH_PROVIDER_NOT_CONFIGURED',
+        `${input.provider === 'google' ? 'Google Workspace' : 'Microsoft 365'} OAuth credentials are not configured on this server. Set ${
+          input.provider === 'google'
+            ? 'GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET'
+            : 'MICROSOFT_OAUTH_CLIENT_ID and MICROSOFT_OAUTH_CLIENT_SECRET'
+        } or connect via Archway Connect binding refs.`,
+      );
+    }
+    if (this.vaultMasterKey.length < 16) {
+      throw new CrmDomainError(
+        503,
+        'VAULT_MASTER_KEY_MISSING',
+        'CRM_VAULT_MASTER_KEY must be configured (at least 16 chars) before storing sealed OAuth bindings.',
+      );
+    }
+
+    const preset = input.scopePreset ?? 'mail_and_calendar';
+    const scopes = resolveProviderScopes(input.provider, preset);
+    const pkce = generatePkcePair();
+    const { rawState, stateSha256 } = mintSignedOAuthState(ctx.orgId, this.stateSigningSecret);
+    const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+    const sealedPkce = sealJsonEnvelope(
+      { verifier: pkce.verifier },
+      stateAad(ctx.orgId, stateSha256, input.provider),
+      this.vaultMasterKey,
+    );
+
+    await this.vault.saveOAuthState(ctx, {
+      stateSha256,
+      provider: input.provider,
+      scopePreset: preset,
+      returnTo: sanitizeReturnTo(input.returnTo),
+      keyVersion: sealedPkce.keyVersion,
+      pkceIv: sealedPkce.iv,
+      pkceTag: sealedPkce.tag,
+      pkceCiphertext: sealedPkce.ciphertext,
+      expiresAt,
+    });
+
+    const authorizeUrl = buildOAuthAuthorizeUrl(providerCfg, {
+      state: rawState,
+      codeChallenge: pkce.challenge,
+      scopes,
+      loginHint: input.loginHint,
+    });
+
+    return {
+      authorize_url: authorizeUrl,
+      state: rawState,
+      expires_at: expiresAt,
+      scopes,
+    };
+  }
+
+  async completeCallback(input: {
+    provider: OAuthProviderSlug;
+    code: string;
+    state: string;
+    timezone?: string;
+  }): Promise<{
+    orgId: string;
+    ownerId: string;
+    provider: OAuthProviderSlug;
+    accountEmail: string;
+    bindingRef: string;
+    scopes: string[];
+    mailboxId: string | null;
+    calendarId: string | null;
+    returnTo: string;
+  }> {
+    const providerCfg = this.providers[input.provider];
+    if (!providerCfg) {
+      throw new CrmDomainError(422, 'OAUTH_PROVIDER_NOT_CONFIGURED', `OAuth provider '${input.provider}' is not configured`);
+    }
+    if (this.vaultMasterKey.length < 16) {
+      throw new CrmDomainError(503, 'VAULT_MASTER_KEY_MISSING', 'CRM_VAULT_MASTER_KEY is not configured');
+    }
+
+    const verified = verifySignedOAuthState(input.state, this.stateSigningSecret);
+    if (!verified.ok) {
+      throw new CrmDomainError(400, 'INVALID_OAUTH_STATE', 'Invalid or tampered OAuth state signature');
+    }
+
+    const stateRow = await this.vault.consumeOAuthState(verified.orgId, verified.stateSha256);
+    if (!stateRow || stateRow.provider !== input.provider) {
+      throw new CrmDomainError(400, 'OAUTH_STATE_EXPIRED', 'OAuth state is expired, unknown, or already consumed');
+    }
+
+    const { verifier } = unsealJsonEnvelope<{ verifier: string }>(
+      {
+        keyVersion: stateRow.key_version,
+        iv: stateRow.pkce_iv,
+        tag: stateRow.pkce_tag,
+        ciphertext: stateRow.pkce_ciphertext,
+      },
+      stateAad(verified.orgId, verified.stateSha256, input.provider),
+      this.vaultMasterKey,
+    );
+
+    const exchanged = await exchangeOAuthCode(providerCfg, { code: input.code, codeVerifier: verifier }, this.fetchImpl);
+    const accountEmail = await fetchOAuthAccountEmail(providerCfg, exchanged.accessToken, this.fetchImpl);
+    const bindingRef = buildVaultBindingRef(input.provider, accountEmail);
+    const scopes = exchanged.scope
+      ? exchanged.scope.split(/\s+/).filter(Boolean)
+      : resolveProviderScopes(input.provider, stateRow.scope_preset);
+
+    const bundle: SealedOAuthTokenBundle = {
+      accessToken: exchanged.accessToken,
+      refreshToken: exchanged.refreshToken,
+      expiresAt: exchanged.expiresAt,
+      scope: scopes.join(' '),
+      tokenType: exchanged.tokenType,
+    };
+    const sealed = sealJsonEnvelope(
+      bundle,
+      bindingAad(verified.orgId, bindingRef, input.provider, accountEmail),
+      this.vaultMasterKey,
+    );
+
+    const ownerCtx: ActorContext = {
+      orgId: verified.orgId,
+      actorId: stateRow.owner_id,
+      actorKind: 'person',
+      sourceKind: 'api',
+      role: 'rep',
+    };
+
+    await this.vault.upsertSealedBinding(ownerCtx, {
+      bindingRef,
+      provider: input.provider,
+      accountEmail,
+      scopes,
+      keyVersion: sealed.keyVersion,
+      sealedIv: sealed.iv,
+      sealedTag: sealed.tag,
+      sealedCiphertext: sealed.ciphertext,
+      tokenExpiresAt: exchanged.expiresAt,
+    });
+
+    let mailboxId: string | null = null;
+    if (stateRow.scope_preset === 'mail_and_calendar' || stateRow.scope_preset === 'mail_only') {
+      const mb = await this.phase2.createMailbox(ownerCtx, {
+        email_address: accountEmail,
+        provider: input.provider === 'google' ? 'gmail' : 'm365',
+        connect_binding_ref: bindingRef,
+        privacy_tier: 'metadata_only',
+        daily_send_cap: 100,
+      });
+      mailboxId = String(mb.id);
+    }
+
+    let calendarId: string | null = null;
+    if (stateRow.scope_preset === 'mail_and_calendar' || stateRow.scope_preset === 'calendar_only') {
+      const cal = await this.workspace.upsertCalendarConnection(ownerCtx, {
+        provider: input.provider === 'google' ? 'google_calendar' : 'm365_calendar',
+        calendar_email: accountEmail,
+        connect_binding_ref: bindingRef,
+        timezone: input.timezone ?? 'America/New_York',
+      });
+      calendarId = String(cal.id);
+    }
+
+    return {
+      orgId: verified.orgId,
+      ownerId: stateRow.owner_id,
+      provider: input.provider,
+      accountEmail,
+      bindingRef,
+      scopes,
+      mailboxId,
+      calendarId,
+      returnTo: stateRow.return_to,
+    };
+  }
+
+  async resolveAccessToken(orgId: string, bindingRef: string): Promise<string | undefined> {
+    if (!bindingRef) return undefined;
+
+    if (bindingRef.startsWith('connect:')) {
+      if (!this.connectBrokerUrl) return undefined;
+      const res = await this.fetchImpl(
+        `${this.connectBrokerUrl}/v1/bindings/${encodeURIComponent(bindingRef)}/token`,
+        {
+          method: 'POST',
+          headers: {
+            ...(this.connectBrokerToken ? { authorization: `Bearer ${this.connectBrokerToken}` } : {}),
+            'x-archway-org-id': orgId,
+            accept: 'application/json',
+          },
+        },
+      ).catch(() => null);
+      if (!res || !res.ok) return undefined;
+      const json = (await res.json().catch(() => ({}))) as { access_token?: string; token?: string };
+      return json.access_token ?? json.token ?? undefined;
+    }
+
+    if (bindingRef.startsWith('env:')) {
+      const varName = bindingRef.slice(4).trim();
+      if (!SAFE_ENV_NAME_RE.test(varName)) return undefined;
+      return this.envMap[varName]?.trim() || undefined;
+    }
+
+    if (!bindingRef.startsWith('vault:')) return undefined;
+    if (this.vaultMasterKey.length < 16) return undefined;
+
+    const row = await this.vault.getSealedBindingByRef(orgId, bindingRef);
+    if (!row || row.status !== 'active' || !row.sealed_ciphertext) return undefined;
+
+    const aad = bindingAad(orgId, row.binding_ref, row.provider, row.account_email);
+    const bundle = unsealJsonEnvelope<SealedOAuthTokenBundle>(
+      {
+        keyVersion: row.key_version,
+        iv: row.sealed_iv,
+        tag: row.sealed_tag,
+        ciphertext: row.sealed_ciphertext,
+      },
+      aad,
+      this.vaultMasterKey,
+    );
+
+    const expMs = new Date(bundle.expiresAt).getTime();
+    const needsRefresh = !Number.isFinite(expMs) || expMs - Date.now() <= REFRESH_SKEW_MS;
+    if (!needsRefresh) {
+      return bundle.accessToken;
+    }
+
+    const providerCfg = this.providers[row.provider];
+    if (!bundle.refreshToken || !providerCfg) {
+      return Number.isFinite(expMs) && expMs > Date.now() ? bundle.accessToken : undefined;
+    }
+
+    try {
+      const refreshed = await refreshOAuthToken(providerCfg, bundle.refreshToken, this.fetchImpl);
+      const nextBundle: SealedOAuthTokenBundle = {
+        accessToken: refreshed.accessToken,
+        refreshToken: refreshed.refreshToken ?? bundle.refreshToken,
+        expiresAt: refreshed.expiresAt,
+        scope: refreshed.scope || bundle.scope,
+        tokenType: refreshed.tokenType || bundle.tokenType,
+      };
+      const resealed = sealJsonEnvelope(nextBundle, aad, this.vaultMasterKey);
+      await this.vault.updateSealedCiphertext(orgId, bindingRef, {
+        keyVersion: resealed.keyVersion,
+        sealedIv: resealed.iv,
+        sealedTag: resealed.tag,
+        sealedCiphertext: resealed.ciphertext,
+        tokenExpiresAt: refreshed.expiresAt,
+      });
+      return refreshed.accessToken;
+    } catch (err) {
+      await this.vault
+        .markBindingError(orgId, bindingRef, err instanceof Error ? err.message : 'OAuth token refresh failed')
+        .catch(() => {});
+      return undefined;
+    }
+  }
+
+  async revokeBinding(ctx: ActorContext, bindingRef: string) {
+    const row = await this.vault.getSealedBindingByRef(ctx.orgId, bindingRef);
+    if (row && row.status === 'active' && row.sealed_ciphertext && this.vaultMasterKey.length >= 16) {
+      const providerCfg = this.providers[row.provider];
+      if (providerCfg) {
+        try {
+          const aad = bindingAad(ctx.orgId, row.binding_ref, row.provider, row.account_email);
+          const bundle = unsealJsonEnvelope<SealedOAuthTokenBundle>(
+            {
+              keyVersion: row.key_version,
+              iv: row.sealed_iv,
+              tag: row.sealed_tag,
+              ciphertext: row.sealed_ciphertext,
+            },
+            aad,
+            this.vaultMasterKey,
+          );
+          await revokeProviderOAuthToken(providerCfg, bundle.refreshToken ?? bundle.accessToken, this.fetchImpl);
+        } catch {
+          // Best-effort provider revoke; local vault wipe proceeds fail-closed
+        }
+      }
+    }
+    return this.vault.revokeSealedBinding(ctx, bindingRef);
+  }
+
+  async fetchExternalCalendarBusy(
+    orgId: string,
+    hostOwnerId: string | null,
+    opts: { daysAhead?: number; fromDate?: Date } = {},
+  ): Promise<{ synced: boolean; provider: string | null; busy: CalendarBusyInterval[] }> {
+    const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
+    if (!cal || !cal.connect_binding_ref) {
+      return { synced: false, provider: cal?.provider ?? null, busy: [] };
+    }
+    if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') {
+      return { synced: false, provider: cal.provider, busy: [] };
+    }
+    const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
+    if (!accessToken) {
+      return { synced: false, provider: cal.provider, busy: [] };
+    }
+    const start = opts.fromDate ?? new Date();
+    const days = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
+    const end = new Date(start.getTime() + days * 86_400_000);
+    try {
+      const adapter = this.calendarAdapters[cal.provider];
+      const busy = await adapter.fetchFreeBusy({
+        calendarEmail: cal.calendar_email,
+        timeMin: start.toISOString(),
+        timeMax: end.toISOString(),
+        timezone: cal.timezone,
+        accessToken,
+      });
+      return { synced: true, provider: cal.provider, busy };
+    } catch {
+      return { synced: false, provider: cal.provider, busy: [] };
+    }
+  }
+
+  async createExternalCalendarEvent(
+    orgId: string,
+    hostOwnerId: string | null,
+    input: Omit<CalendarEventInput, 'calendarEmail'>,
+  ): Promise<CalendarEventResult | null> {
+    const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
+    if (!cal || !cal.connect_binding_ref) return null;
+    if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') return null;
+    const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
+    if (!accessToken) return null;
+    try {
+      const adapter = this.calendarAdapters[cal.provider];
+      return await adapter.createEvent(
+        {
+          ...input,
+          calendarEmail: cal.calendar_email,
+          timezone: input.timezone ?? cal.timezone,
+          createConferenceLink: input.createConferenceLink ?? true,
+        },
+        { accessToken },
+      );
+    } catch {
+      return null;
+    }
+  }
+}

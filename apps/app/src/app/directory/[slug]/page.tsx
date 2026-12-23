@@ -22,6 +22,12 @@ export default async function DirectorySlugPage({
   const { q = '' } = await searchParams;
   const trimmedQ = q.trim();
 
+  const portalsBaseUrl = (
+    process.env.PORTALS_URL?.trim() ||
+    process.env.CRM_PORTALS_URL?.trim() ||
+    'https://portals.crm.archwayai.com'
+  ).replace(/\/+$/, '');
+
   if (slug === 'lists') {
     const meta = await fetchMetadata();
     return (
@@ -34,6 +40,7 @@ export default async function DirectorySlugPage({
         initialChips={[]}
         initialFilterAst={null}
         dataSource={meta.source}
+        portalsBaseUrl={portalsBaseUrl}
       />
     );
   }
@@ -67,6 +74,7 @@ export default async function DirectorySlugPage({
       initialChips={parsed.chips}
       initialFilterAst={parsed.filter}
       dataSource={source}
+      portalsBaseUrl={portalsBaseUrl}
     />
   );
 }

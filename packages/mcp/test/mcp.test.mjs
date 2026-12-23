@@ -13,7 +13,7 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 38 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 40 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
@@ -42,18 +42,36 @@ describe('@archwayai/crm-mcp', () => {
       listDealDocuments: async () => [{ id: 'doc_1', title: 'W-9' }],
       createDealDocument: async (_ctx, _s, _id, input) => ({ id: 'doc_2', ...input }),
       getCatalogAndCalendars: async () => ({ products: [], price_books: [], fx_rates: [], calendars: [] }),
+      getIntegrationsStatus: async () => ({ ok: true, oauth: { vault_configured: true }, bindings: [], mailboxes: [], calendars: [] }),
+      syncMailbox: async (_ctx, id) => ({ ok: true, mailbox_id: id, syncedCount: 2 }),
       getOpenApiSpec: () => ({ openapi: '3.1.0', info: { title: 'Archway CRM API' } }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '1.0.0');
+    assert.equal(initRes.result.serverInfo.version, '1.1.0');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 38);
+    assert.equal(listRes.result.tools.length, 40);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
+
+    const intCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2001,
+      method: 'tools/call',
+      params: { name: 'crm_list_integrations', arguments: {} },
+    });
+    assert.equal(intCall.result.structuredContent.oauth.vault_configured, true);
+
+    const syncCall = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 2002,
+      method: 'tools/call',
+      params: { name: 'crm_sync_mailbox', arguments: { mailbox_id: 'mb_1' } },
+    });
+    assert.equal(syncCall.result.structuredContent.syncedCount, 2);
 
     const resList = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 201, method: 'resources/list' });
     assert.equal(resList.result.resources.length, CRM_MCP_RESOURCES.length);

@@ -10,5 +10,10 @@ export default async function RecordPage({
 }) {
   const { slug, id } = await params;
   const ctx = await fetchRecordContext(slug, id);
-  return <Record360View slug={slug} initialContext={ctx} />;
+  const portalsBaseUrl = (
+    process.env.PORTALS_URL?.trim() ||
+    process.env.CRM_PORTALS_URL?.trim() ||
+    'https://portals.crm.archwayai.com'
+  ).replace(/\/+$/, '');
+  return <Record360View slug={slug} initialContext={ctx} portalsBaseUrl={portalsBaseUrl} />;
 }

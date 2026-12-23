@@ -119,7 +119,7 @@ export async function handleEmailEvent(
     method: 'POST',
     headers: {
       'content-type': 'application/json',
-      'user-agent': 'Archway-CRM-CF-BCC-Router/0.8',
+      'user-agent': 'Archway-CRM-CF-BCC-Router/1.1',
     },
     body: JSON.stringify(payload),
   });
@@ -130,7 +130,29 @@ export async function handleEmailEvent(
   return { forwarded: resp.ok, status: resp.status };
 }
 
+export function handleFetchRequest(request: Request, env: Env): Response {
+  const url = new URL(request.url);
+  if (url.pathname === '/healthz' || url.pathname === '/') {
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        service: 'archway-crm-bcc-router',
+        version: '1.1.0',
+        target: env.CRM_API_URL,
+      }),
+      { status: 200, headers: { 'content-type': 'application/json; charset=utf-8' } },
+    );
+  }
+  return new Response(JSON.stringify({ ok: false, error: 'not_found' }), {
+    status: 404,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+}
+
 export default {
+  fetch(request: Request, env: Env): Response {
+    return handleFetchRequest(request, env);
+  },
   async email(message: EmailMessageLike, env: Env): Promise<void> {
     await handleEmailEvent(message, env);
   },

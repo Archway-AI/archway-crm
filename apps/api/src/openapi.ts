@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.0.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (46 tables), 38-tool MCP server, multi-agent record leases, cross-bot handoffs, A2A Agent Card, llms.txt, signed webhooks, CPQ, and Action Ledger governance.',
+      version: '1.1.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (48 tables), 40-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -418,8 +418,56 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: { tags: ['Scheduling'], security: bearerSecurity, summary: 'List two-way calendar connections and working-hours availability rules', responses: okResponse('Calendar connections') },
         put: { tags: ['Scheduling'], security: bearerSecurity, summary: 'Upsert calendar connection & working-hours rule', responses: okResponse('Saved calendar connection') },
       },
+      '/v1/integrations/status': {
+        get: {
+          tags: ['Integrations & OAuth'],
+          security: bearerSecurity,
+          summary: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, sealed token bindings, mailboxes (with signed BCC addresses), and calendars',
+          responses: okResponse('Integrations status'),
+        },
+      },
+      '/v1/oauth/{provider}/start': {
+        post: {
+          tags: ['Integrations & OAuth'],
+          security: bearerSecurity,
+          summary: 'Start OAuth 2.0 PKCE authorization flow for Google Workspace or Microsoft 365 mail and calendar',
+          parameters: [{ name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } }],
+          requestBody: jsonBody('OAuth start options', { type: 'object' }),
+          responses: okResponse('Authorize URL and PKCE state'),
+        },
+      },
+      '/v1/oauth/{provider}/callback': {
+        get: {
+          tags: ['Integrations & OAuth'],
+          summary: 'OAuth 2.0 PKCE callback verifying HMAC state, sealing encrypted credentials into the vault, and auto-provisioning mailbox and calendar',
+          parameters: [
+            { name: 'provider', in: 'path', required: true, schema: { type: 'string', enum: ['google', 'microsoft'] } },
+            { name: 'code', in: 'query', required: true, schema: { type: 'string' } },
+            { name: 'state', in: 'query', required: true, schema: { type: 'string' } },
+          ],
+          responses: okResponse('Connected binding'),
+        },
+      },
+      '/v1/oauth/bindings/revoke': {
+        post: {
+          tags: ['Integrations & OAuth'],
+          security: bearerSecurity,
+          summary: 'Revoke a sealed OAuth binding, wipe ciphertext, and pause associated mailboxes and calendars',
+          requestBody: jsonBody('Binding reference', { type: 'object', required: ['binding_ref'] }),
+          responses: okResponse('Revoked binding'),
+        },
+      },
+      '/v1/portals/tokens': {
+        post: {
+          tags: ['Public Portals'],
+          security: bearerSecurity,
+          summary: 'Mint a signed, expiring buyer portal URL (quote_room, lead_form, or booking_link)',
+          requestBody: jsonBody('Portal link request', { type: 'object', required: ['kind'] }),
+          responses: okResponse('Minted portal link'),
+        },
+      },
       '/v1/public/bookings/{token}/slots': {
-        get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots for a signed booking link', responses: okResponse('Available slots') },
+        get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings', responses: okResponse('Available slots') },
       },
       '/v1/public/quotes/{token}/checkout': {
         post: { tags: ['Public Portals'], summary: 'Initiate pending ACH/card/PO settlement intent after buyer quote e-signature', responses: okResponse('Checkout intent initiated') },
@@ -435,7 +483,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (38 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (40 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

@@ -7,7 +7,11 @@ import {
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import {
   AmazonSesMailTransport,
+  CloudflareBccAdapter,
+  GmailWorkspaceAdapter,
+  Microsoft365GraphAdapter,
   ResendMailTransport,
+  resolveOAuthProvidersFromEnv,
   SandboxMailTransport,
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
@@ -46,16 +50,31 @@ async function main() {
       : undefined;
 
   const ai = resolveCrmAiClientFromEnv(process.env);
+  const publicBaseUrl =
+    process.env.CRM_PUBLIC_BASE_URL ??
+    process.env.ARCHWAY_CONSOLE_RESOURCE_URI ??
+    'https://api.crm.archwayai.com';
 
   const { app } = createCrmApp({
     repo: new CrmRepository(pool),
     mail,
     mailFrom: process.env.CRM_MAIL_FROM ?? 'quotes@crm.archway.local',
-    replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.archway.local',
+    replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.crm.archwayai.com',
     replySigningSecret: process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only',
     portalSigningSecret: process.env.CRM_PORTAL_SIGNING_SECRET,
     commerceWebhookSecret: process.env.CRM_COMMERCE_WEBHOOK_SECRET ?? process.env.CRM_REPLY_SIGNING_SECRET,
-    publicBaseUrl: process.env.CRM_PUBLIC_BASE_URL ?? process.env.ARCHWAY_CONSOLE_RESOURCE_URI,
+    publicBaseUrl,
+    portalsBaseUrl: process.env.PORTALS_URL ?? process.env.CRM_PORTALS_URL ?? 'https://portals.crm.archwayai.com',
+    appBaseUrl: process.env.CRM_APP_URL ?? 'https://crm.archwayai.com',
+    vaultMasterKey: process.env.CRM_VAULT_MASTER_KEY,
+    oauthProviders: resolveOAuthProvidersFromEnv(process.env, publicBaseUrl),
+    connectBrokerUrl: process.env.ARCHWAY_CONNECT_URL,
+    connectBrokerToken: process.env.ARCHWAY_CONNECT_TOKEN,
+    mailboxAdapters: {
+      gmail: new GmailWorkspaceAdapter(),
+      m365: new Microsoft365GraphAdapter(),
+      bcc: new CloudflareBccAdapter(),
+    },
     turnstileSecretKey: process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
     ledger,
     ai,

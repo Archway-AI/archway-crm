@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.1.0] - 2026-12-23
+
+### Sealed OAuth 2.0 rep connectors, live external calendar Free-Busy, 40-tool MCP, and 1-click buyer portal share links
+
+- **Postgres 18 migration `0008_oauth_sealed_vault.sql` (48 `FORCE RLS` tables).** Added `crm_oauth_sealed_bindings` and `crm_oauth_states` under `FORCE ROW LEVEL SECURITY` with least-privilege `crm_app` grants. Zero plaintext third-party tokens exist in Postgres; OAuth bundles are sealed in AES-256-GCM authenticated ciphertext bound via AAD to `(org_id, binding_ref, provider, account_email)` under `CRM_VAULT_MASTER_KEY`.
+- **Live Google Workspace and Microsoft 365 OAuth 2.0 PKCE + token broker.** Added `packages/mail/src/oauth.ts`, `packages/mail/src/calendar.ts`, `packages/db/src/oauth-vault.ts`, and `packages/workers/src/oauth-broker.ts` supporting `vault:` sealed bindings (with automatic refresh rotation and revocation), `connect:` Archway Connect token brokerage, and `env:` references. Upgraded `GmailWorkspaceAdapter.sync` for real Gmail API v1 history and metadata hydration, and wired real `GoogleCalendarAdapter` and `Microsoft365CalendarAdapter` Free-Busy + conference event creation into public booking portals and `crm-worker`.
+- **Integrations API, 40-tool MCP, and SDK parity.** Added `GET /v1/integrations/status`, `POST /v1/oauth/:provider/start`, `GET /v1/oauth/:provider/callback`, and `POST /v1/oauth/bindings/revoke`; returned full `portal_url` on `POST /v1/portals/tokens`; expanded MCP to 40 tools with `crm_list_integrations` and `crm_sync_mailbox`; updated `@archwayai/crm-sdk`, OpenAPI 3.1, Agent Card, `llms.txt`, and `agent-pack` digests.
+- **One-click Buyer Portal Share Links and Governance Connectors UI.** Added 1-click **Share Quote Room** on every Record 360 quote card, **Share Booking** in the Record 360 header, and **Share Intake Link** in Directory, plus the **Rep Mailboxes, Calendars & OAuth Connectors** panel on `/governance` (1-click Google/Microsoft OAuth connect, signed Cloudflare BCC generation/copy, manual mailbox sync, and binding revocation). Polished `apps/portals` copy and live Google/Microsoft calendar confirmation links, and added `/healthz` to `workers/bcc-router`.
+
 ## [1.0.0] - 2026-12-23
 
 ### Multi-agent company operations, 38-tool MCP parity, TypeScript SDK, and local stdio bridge

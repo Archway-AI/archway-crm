@@ -289,6 +289,24 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
+  {
+    name: 'crm_list_integrations',
+    description: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, Archway Connect broker status, sealed vault bindings, rep mailboxes (with signed BCC addresses), and connected calendars without exposing any credentials.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'crm_sync_mailbox',
+    description: 'Trigger an on-demand Lane 1 privacy-tier sync for a connected Gmail or Microsoft 365 rep mailbox via the sealed OAuth token broker and classify inbound buyer replies.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mailbox_id: { type: 'string', description: 'UUID of the connected rep mailbox to sync' },
+      },
+      required: ['mailbox_id'],
+    },
+  },
 
   // =========================================================================
   // LOW/STANDARD-RISK AUDITED WRITE, COORDINATION & INBOX TOOLS (18)
@@ -752,6 +770,7 @@ export interface CrmMcpRuntime {
   replyToDomain: string;
   replySigningSecret: string;
   portalSigningSecret?: string;
+  portalsBaseUrl?: string;
   ledger?: ActionLedgerPort;
   assembleBrief?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
   hybridSearch?: (
@@ -858,6 +877,8 @@ export interface CrmMcpRuntime {
     },
   ) => Promise<unknown>;
   getCatalogAndCalendars?: (ctx: ActorContext) => Promise<unknown>;
+  getIntegrationsStatus?: (ctx: ActorContext) => Promise<unknown>;
+  syncMailbox?: (ctx: ActorContext, mailboxId: string) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -920,7 +941,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '1.0.0' },
+        serverInfo: { name: 'archway-crm', version: '1.1.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -1188,6 +1209,24 @@ async function dispatchTool(
     return runtime.getCatalogAndCalendars(ctx);
   }
 
+  if (name === 'crm_list_integrations') {
+    if (!runtime.getIntegrationsStatus) {
+      throw new CrmDomainError(501, 'INTEGRATIONS_NOT_CONFIGURED', 'Integrations inspection is not enabled on this server');
+    }
+    return runtime.getIntegrationsStatus(ctx);
+  }
+
+  if (name === 'crm_sync_mailbox') {
+    if (!runtime.syncMailbox) {
+      throw new CrmDomainError(501, 'MAILBOX_SYNC_NOT_CONFIGURED', 'Mailbox sync runtime is not enabled on this server');
+    }
+    const mailboxId = String(args.mailbox_id ?? '');
+    if (!mailboxId) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'mailbox_id is required');
+    }
+    return runtime.syncMailbox(ctx, mailboxId);
+  }
+
   if (name === 'crm_get_record') {
     return runtime.repo.getRecord(ctx, String(args.object), String(args.id));
   }
@@ -1425,7 +1464,14 @@ async function dispatchTool(
       config: parsed.config,
     });
     const prefix = parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
-    return { token: minted.rawToken, portal_path: `${prefix}${minted.rawToken}`, portal };
+    const portalPath = `${prefix}${minted.rawToken}`;
+    const portalBase = runtime.portalsBaseUrl?.replace(/\/+$/, '');
+    return {
+      token: minted.rawToken,
+      portal_path: portalPath,
+      ...(portalBase ? { portal_url: `${portalBase}${portalPath}` } : {}),
+      portal,
+    };
   }
 
   // === HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS ===

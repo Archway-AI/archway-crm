@@ -170,6 +170,43 @@ export class CrmWorkspaceRepository {
     });
   }
 
+  async getActiveCalendarConnection(
+    orgId: string,
+    hostOwnerId: string | null,
+  ): Promise<{
+    id: string;
+    owner_id: string;
+    provider: 'google_calendar' | 'm365_calendar' | 'caldav' | 'local';
+    calendar_email: string;
+    connect_binding_ref: string | null;
+    timezone: string;
+    meeting_link_template: string | null;
+  } | null> {
+    return withOrgRead(this.pool, orgId, async (client) => {
+      const res = await client.query<{
+        id: string;
+        owner_id: string;
+        provider: 'google_calendar' | 'm365_calendar' | 'caldav' | 'local';
+        calendar_email: string;
+        connect_binding_ref: string | null;
+        timezone: string;
+        meeting_link_template: string | null;
+      }>(
+        hostOwnerId
+          ? `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
+             FROM public.crm_calendar_connections
+             WHERE owner_id = $1 AND status = 'active'
+             ORDER BY updated_at DESC LIMIT 1`
+          : `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
+             FROM public.crm_calendar_connections
+             WHERE status = 'active'
+             ORDER BY updated_at DESC LIMIT 1`,
+        hostOwnerId ? [hostOwnerId] : [],
+      );
+      return res.rows[0] ?? null;
+    });
+  }
+
   async computeFreeBusySlots(
     orgId: string,
     hostOwnerId: string | null,

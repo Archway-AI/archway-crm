@@ -19,6 +19,8 @@
     "crm_list_playbooks",
     "crm_list_agent_runs",
     "crm_list_catalog_and_calendars",
+    "crm_list_integrations",
+    "crm_sync_mailbox",
     "crm_claim_record",
     "crm_release_record",
     "crm_log_handoff",

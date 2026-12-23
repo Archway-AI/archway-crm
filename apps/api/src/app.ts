@@ -97,10 +97,18 @@ import {
   applyPrivacyTier,
   buildSignedBccAddress,
   buildSignedReplyTo,
+  CloudflareBccAdapter,
   enforceRepSendPolicy,
+  GmailWorkspaceAdapter,
   MailPolicyError,
+  Microsoft365GraphAdapter,
   verifySignedBccAddress,
+  type ExternalCalendarAdapter,
+  type ExternalCalendarProvider,
   type MailboxPrivacyTier,
+  type OAuthProviderConfig,
+  type OAuthProviderSlug,
+  type OAuthScopePreset,
   type RepMailboxAdapter,
   type RepMailboxProvider,
   type TransactionalMailTransport,
@@ -122,6 +130,7 @@ import {
   evaluateAndRunPlaybooks,
   listCadenceRuns,
   listPlaybookRuns,
+  OAuthTokenBroker,
   processInboundReplyIntent,
   processTranscriptToCrm,
   runChunkedCsvIngest,
@@ -154,6 +163,14 @@ export interface CrmApiConfig {
   webhookFetch?: typeof fetch;
   allowPrivateWebhookUrls?: boolean;
   publicBaseUrl?: string;
+  portalsBaseUrl?: string;
+  appBaseUrl?: string;
+  vaultMasterKey?: string;
+  oauthProviders?: Partial<Record<OAuthProviderSlug, OAuthProviderConfig>>;
+  connectBrokerUrl?: string;
+  connectBrokerToken?: string;
+  calendarAdapters?: Partial<Record<ExternalCalendarProvider, ExternalCalendarAdapter>>;
+  oauthFetch?: typeof fetch;
   turnstileSecretKey?: string;
   verifyTurnstile?: (token: string) => Promise<boolean>;
   mailboxAdapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
@@ -184,6 +201,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
+  const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
+  const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  const mailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = {
+    gmail: new GmailWorkspaceAdapter({ fetch: cfg.oauthFetch }),
+    m365: new Microsoft365GraphAdapter({ fetch: cfg.oauthFetch }),
+    bcc: new CloudflareBccAdapter(),
+    ...(cfg.mailboxAdapters ?? {}),
+  };
+  const oauthBroker = new OAuthTokenBroker({
+    pool: cfg.repo.pool,
+    vaultMasterKey: cfg.vaultMasterKey,
+    stateSigningSecret: cfg.replySigningSecret,
+    providers: cfg.oauthProviders,
+    connectBrokerUrl: cfg.connectBrokerUrl,
+    connectBrokerToken: cfg.connectBrokerToken,
+    calendarAdapters: cfg.calendarAdapters,
+    fetchImpl: cfg.oauthFetch,
+  });
   const MAX_RATE_BUCKET_ORGS = 10_000;
   const RATE_WINDOW_MS = 60_000;
   const AGENT_HOUR_MS = 3_600_000;
@@ -212,10 +247,116 @@ export function createCrmApp(cfg: CrmApiConfig) {
     repo: cfg.repo,
     phase2,
     ai: cfg.ai,
-    adapters: cfg.mailboxAdapters,
+    adapters: mailboxAdapters,
+    resolveConnectToken: (bindingRef, targetOrgId) =>
+      oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
     onEvent: async (orgId, eventName, props) => {
       await events.emit(orgId, eventName, props);
     },
+  };
+  const buildIntegrationsSnapshot = async (actor: ActorContext) => {
+    const [bindings, mailboxes, calendars] = await Promise.all([
+      oauthBroker.listBindings(actor),
+      phase2.listMailboxes(actor),
+      workspace.listCalendarConnections(actor),
+    ]);
+    return {
+      ok: true,
+      oauth: oauthBroker.getStatus(),
+      mail_transport: {
+        provider: cfg.mail.provider,
+        from: cfg.mailFrom,
+        reply_to_domain: cfg.replyToDomain,
+        cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
+      },
+      portals_base_url: portalsBaseUrl,
+      bindings,
+      mailboxes: mailboxes.map((m) => ({
+        ...m,
+        bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
+      })),
+      calendars,
+    };
+  };
+  const runMailboxSyncForActor = async (
+    actor: ActorContext,
+    mailboxId: string,
+    opts: {
+      messages?: Array<{
+        external_message_id: string;
+        thread_id?: string | null;
+        direction: 'inbound' | 'outbound';
+        from_email: string;
+        to_emails: string[];
+        subject: string;
+        body_text?: string | null;
+        occurred_at?: string;
+      }>;
+      nextCursor?: Record<string, unknown>;
+      explicitAccessToken?: string;
+    } = {},
+  ) => {
+    const mailbox = await phase2.getMailbox(actor, mailboxId);
+    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
+    const provider = String(mailbox.provider) as RepMailboxProvider;
+
+    let rawMessages = (opts.messages ?? []).map((m) => ({
+      externalMessageId: m.external_message_id,
+      threadId: m.thread_id ?? null,
+      direction: m.direction,
+      fromEmail: m.from_email,
+      toEmails: m.to_emails,
+      subject: m.subject,
+      bodyText: m.body_text ?? null,
+      occurredAt: m.occurred_at ?? new Date().toISOString(),
+    }));
+    let nextCursor = opts.nextCursor;
+
+    if (rawMessages.length === 0 && mailboxAdapters[provider]) {
+      const resolvedToken =
+        opts.explicitAccessToken ??
+        (mailbox.connect_binding_ref
+          ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+          : undefined);
+      const adapterRes = await mailboxAdapters[provider]!.sync(
+        (mailbox.cursor_json as Record<string, unknown>) ?? {},
+        { accessToken: resolvedToken },
+      );
+      rawMessages = adapterRes.messages.map((m) => ({
+        externalMessageId: m.externalMessageId,
+        threadId: m.threadId ?? null,
+        direction: m.direction,
+        fromEmail: m.fromEmail,
+        toEmails: m.toEmails,
+        subject: m.subject,
+        bodyText: m.bodyText ?? null,
+        occurredAt: m.occurredAt,
+      }));
+      nextCursor = adapterRes.nextCursor;
+    }
+
+    const redacted = rawMessages.map((m) => applyPrivacyTier(m, tier));
+    const result = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
+
+    const inboundClassifications: Array<Record<string, unknown>> = [];
+    for (const msg of rawMessages.filter((m) => m.direction === 'inbound' && (m.bodyText || m.subject)).slice(0, 10)) {
+      const classified = await processInboundReplyIntent(workerDeps, actor, {
+        fromEmail: msg.fromEmail,
+        subject: msg.subject,
+        bodyText: msg.bodyText || msg.subject,
+        threadId: msg.threadId ?? undefined,
+        externalMessageId: msg.externalMessageId,
+      }).catch(() => null);
+      if (classified) {
+        inboundClassifications.push({
+          from_email: msg.fromEmail,
+          intent: classified.classification.intent,
+          proposal_id: classified.proposal ? String(classified.proposal.id) : null,
+        });
+      }
+    }
+
+    return { ok: true, privacy_tier: tier, ...result, inbound_classifications: inboundClassifications };
   };
   const ledgerDryRun: LedgerDryRunFn | undefined = cfg.ledger?.dryRun
     ? (input) => cfg.ledger!.dryRun!(input)
@@ -228,6 +369,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     replyToDomain: cfg.replyToDomain,
     replySigningSecret: cfg.replySigningSecret,
     portalSigningSecret: portalSecret,
+    portalsBaseUrl,
     ledger: cfg.ledger,
     assembleBrief: (ctx: ActorContext, objectSlug: string, recordId: string) =>
       assembleMeetingBrief(workerDeps, ctx, objectSlug, recordId),
@@ -299,6 +441,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ]);
       return { products, price_books, fx_rates, calendars };
     },
+    getIntegrationsStatus: (ctx: ActorContext) => buildIntegrationsSnapshot(ctx),
+    syncMailbox: (ctx: ActorContext, mailboxId: string) => runMailboxSyncForActor(ctx, mailboxId),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -354,12 +498,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.0.0',
+      version: '1.1.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
         model: cfg.ai?.model ?? 'rule-engine-v1',
       },
+      oauth: oauthBroker.getStatus(),
     }),
   );
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
@@ -411,6 +556,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
       c.req.path === '/v1/commerce/payments/webhook' ||
+      c.req.path === '/v1/oauth/google/callback' ||
+      c.req.path === '/v1/oauth/microsoft/callback' ||
       c.req.path.startsWith('/v1/public/')
     ) {
       return next();
@@ -1517,64 +1664,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot sync mailboxes');
     const mailboxId = c.req.param('id');
-    const mailbox = await phase2.getMailbox(actor, mailboxId);
     const parsed = syncMailboxRequestSchema.parse(await c.req.json().catch(() => ({})));
-    const tier = String(mailbox.privacy_tier ?? 'metadata_only') as MailboxPrivacyTier;
-    const provider = String(mailbox.provider) as RepMailboxProvider;
-
-    let rawMessages = (parsed.messages ?? []).map((m) => ({
-      externalMessageId: m.external_message_id,
-      threadId: m.thread_id ?? null,
-      direction: m.direction,
-      fromEmail: m.from_email,
-      toEmails: m.to_emails,
-      subject: m.subject,
-      bodyText: m.body_text ?? null,
-      occurredAt: m.occurred_at ?? new Date().toISOString(),
-    }));
-    let nextCursor = parsed.next_cursor;
-
-    if (rawMessages.length === 0 && cfg.mailboxAdapters?.[provider]) {
-      const adapterRes = await cfg.mailboxAdapters[provider]!.sync(
-        (mailbox.cursor_json as Record<string, unknown>) ?? {},
-        { accessToken: c.req.header('x-connect-access-token') ?? undefined },
-      );
-      rawMessages = adapterRes.messages.map((m) => ({
-        externalMessageId: m.externalMessageId,
-        threadId: m.threadId ?? null,
-        direction: m.direction,
-        fromEmail: m.fromEmail,
-        toEmails: m.toEmails,
-        subject: m.subject,
-        bodyText: m.bodyText ?? null,
-        occurredAt: m.occurredAt,
-      }));
-      nextCursor = adapterRes.nextCursor;
-    }
-
-    const redacted = rawMessages.map((m) => applyPrivacyTier(m, tier));
-    const result = await phase2.ingestMailboxMessages(actor, mailboxId, redacted, nextCursor);
-
-    // Auto-run Reply-Intent Classification Agent on newly synced inbound messages
-    const inboundClassifications: Array<Record<string, unknown>> = [];
-    for (const msg of rawMessages.filter((m) => m.direction === 'inbound' && (m.bodyText || m.subject)).slice(0, 10)) {
-      const classified = await processInboundReplyIntent(workerDeps, actor, {
-        fromEmail: msg.fromEmail,
-        subject: msg.subject,
-        bodyText: msg.bodyText || msg.subject,
-        threadId: msg.threadId ?? undefined,
-        externalMessageId: msg.externalMessageId,
-      }).catch(() => null);
-      if (classified) {
-        inboundClassifications.push({
-          from_email: msg.fromEmail,
-          intent: classified.classification.intent,
-          proposal_id: classified.proposal ? String(classified.proposal.id) : null,
-        });
-      }
-    }
-
-    return c.json({ ok: true, privacy_tier: tier, ...result, inbound_classifications: inboundClassifications });
+    const out = await runMailboxSyncForActor(actor, mailboxId, {
+      messages: parsed.messages,
+      nextCursor: parsed.next_cursor,
+      explicitAccessToken: c.req.header('x-connect-access-token') ?? undefined,
+    });
+    return c.json(out);
   });
 
   app.post('/v1/mailboxes/:id/send', async (c) => {
@@ -1599,8 +1695,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (provider === 'bcc') {
       throw new MailPolicyError('BCC_CAPTURE_ONLY', 'BCC mailboxes are capture-only and cannot send outbound email');
     }
-    if (cfg.mailboxAdapters?.[provider]) {
-      const sent = await cfg.mailboxAdapters[provider]!.send(
+    const resolvedAccessToken =
+      c.req.header('x-connect-access-token') ??
+      (mailbox.connect_binding_ref
+        ? await oauthBroker.resolveAccessToken(actor.orgId, String(mailbox.connect_binding_ref))
+        : undefined);
+    if (mailboxAdapters[provider] && (cfg.mailboxAdapters?.[provider] || resolvedAccessToken)) {
+      const sent = await mailboxAdapters[provider]!.send(
         {
           fromEmail: String(mailbox.email_address),
           toEmail: parsed.to_email,
@@ -1608,7 +1709,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           text: parsed.text,
           idempotencyKey,
         },
-        { accessToken: c.req.header('x-connect-access-token') ?? undefined },
+        { accessToken: resolvedAccessToken },
       );
       externalMessageId = sent.externalMessageId;
     }
@@ -1714,7 +1815,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
     const pathPrefix =
       parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
-    return c.json({ ok: true, token: minted.rawToken, portal_path: `${pathPrefix}${minted.rawToken}`, portal: record }, 201);
+    const portalPath = `${pathPrefix}${minted.rawToken}`;
+    return c.json(
+      {
+        ok: true,
+        token: minted.rawToken,
+        portal_path: portalPath,
+        portal_url: `${portalsBaseUrl}${portalPath}`,
+        portal: record,
+      },
+      201,
+    );
   });
 
   app.get('/v1/public/quotes/:token', async (c) => {
@@ -1928,8 +2039,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
           ? String(portal.created_by)
           : null;
     const days = c.req.query('days') ? Number(c.req.query('days')) : 7;
-    const availability = await workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, { daysAhead: days });
-    return c.json({ ok: true, ...availability });
+    const externalBusy = await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, { daysAhead: days });
+    const availability = await workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
+      daysAhead: days,
+      externalBusy: externalBusy.busy,
+    });
+    return c.json({
+      ok: true,
+      ...availability,
+      external_calendar_synced: externalBusy.synced,
+      external_calendar_provider: externalBusy.provider,
+    });
   });
 
   app.get('/v1/public/bookings/:token', async (c) => {
@@ -1952,12 +2072,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const parsed = publicBookingSubmitSchema.parse(await c.req.json());
     const out = await phase2.createPublicBooking(verified.orgId, verified.tokenSha256, parsed);
+    const hostOwnerId = out.booking?.host_owner_id ? String(out.booking.host_owner_id) : null;
+    const endAtIso = new Date(new Date(parsed.slot_start_at).getTime() + parsed.duration_minutes * 60_000).toISOString();
+    const calendarEvent = await oauthBroker.createExternalCalendarEvent(verified.orgId, hostOwnerId, {
+      summary: `B2B Discovery Call · ${parsed.company_name || parsed.guest_name}`,
+      description: parsed.notes || 'Scheduled via Archway CRM Booking Portal.',
+      startAt: parsed.slot_start_at,
+      endAt: endAtIso,
+      attendeeEmail: parsed.guest_email,
+      attendeeName: parsed.guest_name,
+      timezone: parsed.timezone,
+      createConferenceLink: true,
+    });
 
     await cfg.mail.send({
       to: [parsed.guest_email],
       from: cfg.mailFrom,
       subject: `Meeting Confirmed (${parsed.duration_minutes} min)`,
-      text: `Hi ${parsed.guest_name}, your meeting is confirmed for ${parsed.slot_start_at} (${parsed.timezone}).`,
+      text: `Hi ${parsed.guest_name}, your meeting is confirmed for ${parsed.slot_start_at} (${parsed.timezone}).${
+        calendarEvent?.meetingLink ? `\n\nJoin link: ${calendarEvent.meetingLink}` : ''
+      }`,
       category: 'booking_confirmation',
       idempotencyKey: `booking_${String(out.booking.id)}`,
     });
@@ -1967,10 +2101,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       guest_name: parsed.guest_name,
       guest_email: parsed.guest_email,
       slot_start_at: parsed.slot_start_at,
+      calendar_event_id: calendarEvent?.externalEventId ?? null,
       occurred_at: new Date().toISOString(),
     });
 
-    return c.json({ ok: true, ...out }, 201);
+    return c.json({ ok: true, ...out, calendar_event: calendarEvent }, 201);
   });
 
   // =========================================================================
@@ -2868,6 +3003,89 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mode: parsed.mode,
     });
     return c.json({ ok: true, report });
+  });
+
+  // =========================================================================
+  // V1.1.0: LIVE OAUTH 2.0 REP CONNECTORS & SEALED TOKEN VAULT
+  // =========================================================================
+
+  app.get('/v1/integrations/status', async (c) => {
+    const actor = c.get('actor');
+    return c.json(await buildIntegrationsSnapshot(actor));
+  });
+
+  app.post('/v1/oauth/:provider/start', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only' || actor.actorKind === 'agent' || actor.agentPrincipal) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only human operators can initiate OAuth mailbox and calendar connections');
+    }
+    const provider = c.req.param('provider');
+    if (provider !== 'google' && provider !== 'microsoft') {
+      throw new CrmDomainError(422, 'INVALID_PROVIDER', "OAuth provider must be 'google' or 'microsoft'");
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      scope_preset?: string;
+      return_to?: string;
+      login_hint?: string;
+    };
+    const preset: OAuthScopePreset =
+      body.scope_preset === 'mail_only' || body.scope_preset === 'calendar_only'
+        ? body.scope_preset
+        : 'mail_and_calendar';
+    const started = await oauthBroker.startAuthorization(actor, {
+      provider,
+      scopePreset: preset,
+      returnTo: body.return_to,
+      loginHint: body.login_hint,
+    });
+    return c.json({ ok: true, provider, ...started });
+  });
+
+  app.get('/v1/oauth/:provider/callback', async (c) => {
+    const provider = c.req.param('provider');
+    if (provider !== 'google' && provider !== 'microsoft') {
+      throw new CrmDomainError(422, 'INVALID_PROVIDER', "OAuth provider must be 'google' or 'microsoft'");
+    }
+    const errParam = c.req.query('error');
+    if (errParam) {
+      const desc = c.req.query('error_description') ?? errParam;
+      if (c.req.query('format') === 'json' || c.req.header('accept')?.includes('application/json')) {
+        return c.json({ ok: false, error: { code: 'OAUTH_DENIED', message: desc } }, 400);
+      }
+      return c.redirect(`${appBaseUrl}/governance?oauth_error=${encodeURIComponent(desc)}`, 302);
+    }
+    const code = c.req.query('code') ?? '';
+    const state = c.req.query('state') ?? '';
+    if (!code || !state) {
+      throw new CrmDomainError(400, 'INVALID_OAUTH_CALLBACK', 'Missing code or state query parameters');
+    }
+    const completed = await oauthBroker.completeCallback({
+      provider,
+      code,
+      state,
+      timezone: c.req.query('timezone') ?? undefined,
+    });
+    if (c.req.query('format') === 'json' || c.req.header('accept')?.includes('application/json')) {
+      return c.json({ ok: true, ...completed });
+    }
+    const target = new URL(completed.returnTo, appBaseUrl);
+    target.searchParams.set('connected', provider);
+    target.searchParams.set('account', completed.accountEmail);
+    return c.redirect(target.toString(), 302);
+  });
+
+  app.post('/v1/oauth/bindings/revoke', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only' || actor.actorKind === 'agent' || actor.agentPrincipal) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only human operators can revoke OAuth bindings');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { binding_ref?: string };
+    const bindingRef = (body.binding_ref ?? '').trim();
+    if (!bindingRef) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'binding_ref is required');
+    }
+    const result = await oauthBroker.revokeBinding(actor, bindingRef);
+    return c.json({ ok: true, ...result });
   });
 
   // =========================================================================

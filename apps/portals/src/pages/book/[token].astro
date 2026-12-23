@@ -3,7 +3,7 @@ import PortalLayout from '../../layouts/PortalLayout.astro';
 import { getCrmApiUrl } from '../../lib/portal-client';
 
 const token = Astro.params.token ?? '';
-let booked: { slot: string; guestEmail: string } | null = null;
+let booked: { slot: string; guestEmail: string; meetingLink?: string | null } | null = null;
 let errorMsg: string | null = null;
 
 if (Astro.request.method === 'POST') {
@@ -25,11 +25,19 @@ if (Astro.request.method === 'POST') {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+    const json = (await res.json()) as {
+      ok?: boolean;
+      calendar_event?: { meetingLink?: string | null; htmlLink?: string | null } | null;
+      error?: { message?: string };
+    };
     if (!res.ok || !json.ok) {
       errorMsg = json.error?.message ?? 'Booking failed.';
     } else {
-      booked = { slot: payload.slot_start_at, guestEmail: payload.guest_email };
+      booked = {
+        slot: payload.slot_start_at,
+        guestEmail: payload.guest_email,
+        meetingLink: json.calendar_event?.meetingLink ?? json.calendar_event?.htmlLink ?? null,
+      };
     }
   } else if (payload.guest_name && payload.guest_email && payload.slot_start_at) {
     booked = { slot: payload.slot_start_at, guestEmail: payload.guest_email };
@@ -46,12 +54,16 @@ const fallbackSlots = [
 
 let slots = fallbackSlots;
 let liveSlotSource = false;
+let externalCalendarSynced = false;
+let externalCalendarProvider: string | null = null;
 const apiUrlForSlots = getCrmApiUrl();
 if (apiUrlForSlots && token !== 'demo') {
   try {
     const slotRes = await fetch(`${apiUrlForSlots}/v1/public/bookings/${encodeURIComponent(token)}/slots`);
     const slotJson = (await slotRes.json()) as {
       ok?: boolean;
+      external_calendar_synced?: boolean;
+      external_calendar_provider?: string | null;
       slots?: Array<{ start_at: string; day_label: string; time_label: string; duration_minutes: number }>;
     };
     if (slotRes.ok && slotJson.ok && Array.isArray(slotJson.slots) && slotJson.slots.length > 0) {
@@ -62,6 +74,8 @@ if (apiUrlForSlots && token !== 'demo') {
         duration: `${s.duration_minutes} min · Video call`,
       }));
       liveSlotSource = true;
+      externalCalendarSynced = Boolean(slotJson.external_calendar_synced);
+      externalCalendarProvider = slotJson.external_calendar_provider ?? null;
     }
   } catch {
     // Graceful fallback if API is unreachable during preview
@@ -75,6 +89,14 @@ if (apiUrlForSlots && token !== 'demo') {
       <p>
         Reserved <span class="mono">{booked.slot}</span>. A calendar invite and confirmation email have been sent to{' '}
         <strong>{booked.guestEmail}</strong>.
+        {booked.meetingLink && (
+          <>
+            {' '}
+            <a href={booked.meetingLink} target="_blank" rel="noreferrer" style="text-decoration: underline; font-weight: 600;">
+              Open Calendar Link
+            </a>
+          </>
+        )}
       </p>
     </section>
   )}
@@ -88,7 +110,14 @@ if (apiUrlForSlots && token !== 'demo') {
   <section class="card">
     <div>
       <div class="eyebrow">
-        30-Minute Intro · Wholesale &amp; Partnerships {liveSlotSource ? '· Live Free-Busy Sync' : ''}
+        30-Minute Intro · Wholesale &amp; Partnerships{' '}
+        {externalCalendarSynced
+          ? externalCalendarProvider === 'm365_calendar'
+            ? '· Microsoft 365 Live Sync'
+            : '· Google Calendar Live Sync'
+          : liveSlotSource
+            ? '· Live Availability'
+            : ''}
       </div>
       <h1 style="margin-top: 0.375rem;">Book a B2B Discovery Call</h1>
       <p style="margin-top: 0.5rem;">
