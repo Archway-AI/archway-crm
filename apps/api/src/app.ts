@@ -321,15 +321,20 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }),
   );
   app.get('/readyz', (c) => c.json({ ok: true, ready: true }));
-  const resolveOrigin = (rawUrl: string) => {
+  const resolveOrigin = (rawUrl: string, headers: Headers) => {
+    if (cfg.publicBaseUrl) return cfg.publicBaseUrl.replace(/\/+$/, '');
     const reqUrl = new URL(rawUrl);
-    return cfg.publicBaseUrl ?? `${reqUrl.protocol}//${reqUrl.host}`;
+    const fwdProto = headers.get('x-forwarded-proto')?.split(',')[0]?.trim().toLowerCase();
+    const proto = fwdProto === 'https' || fwdProto === 'http' ? `${fwdProto}:` : reqUrl.protocol;
+    const fwdHost = headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+    const host = fwdHost && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(fwdHost) ? fwdHost : reqUrl.host;
+    return `${proto}//${host}`;
   };
-  app.get('/v1/openapi.json', (c) => c.json(buildCrmOpenApiSpec(resolveOrigin(c.req.url))));
-  app.get('/v1/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url))));
-  app.get('/.well-known/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url))));
+  app.get('/v1/openapi.json', (c) => c.json(buildCrmOpenApiSpec(resolveOrigin(c.req.url, c.req.raw.headers))));
+  app.get('/v1/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url, c.req.raw.headers))));
+  app.get('/.well-known/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url, c.req.raw.headers))));
   app.get('/v1/llms.txt', (c) =>
-    new Response(buildLlmsTxt(resolveOrigin(c.req.url)), {
+    new Response(buildLlmsTxt(resolveOrigin(c.req.url, c.req.raw.headers)), {
       status: 200,
       headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' },
     }),

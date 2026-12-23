@@ -370,12 +370,17 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(healthBody.version, '0.9.0');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
-    // Public A2A Agent Card and llms.txt discovery endpoints
-    const cardRes = await app.fetch(new Request('http://local/v1/agent-card.json'));
+    // Public A2A Agent Card and llms.txt discovery endpoints honor x-forwarded-proto
+    const cardRes = await app.fetch(
+      new Request('http://api.crm.archwayai.com/v1/agent-card.json', {
+        headers: { 'x-forwarded-proto': 'https' },
+      }),
+    );
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
     assert.equal(cardJson.version, '0.9.0');
     assert.equal(cardJson.capabilities.mcp_tools, 30);
+    assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
 
     const wellKnownCard = await app.fetch(new Request('http://local/.well-known/agent-card.json'));
     assert.equal(wellKnownCard.status, 200);
