@@ -117,7 +117,6 @@ export async function enrichRecordWaterfall(
     title: record.title ? String(record.title) : null,
   });
 
-  // Step 2: Optional external enrichment provider (behind $secretRef connector)
   if (deps.enrichmentProvider) {
     const ext = await deps.enrichmentProvider
       .lookup({ domain: businessDomain, email: rawEmail, name: displayName })
@@ -130,7 +129,6 @@ export async function enrichRecordWaterfall(
     }
   }
 
-  // Step 3: Live AI Gateway firmographic synthesis (never fabricates exact financials)
   let usedLlm = false;
   if (deps.ai?.configured) {
     try {
@@ -165,11 +163,9 @@ export async function enrichRecordWaterfall(
         }
       }
     } catch {
-      // Graceful fallback to deterministic domain + connector enrichment
     }
   }
 
-  // Step 4: Optionally backfill missing fields on company record safely
   const appliedFields: Record<string, unknown> = {};
   if (input.apply_fields !== false && objectSlug === 'company') {
     if (!record.industry && firmographics.industry) {

@@ -63,7 +63,6 @@ export async function evaluateAndRunPlaybooks(
   const outcomes: PlaybookExecutionOutcome[] = [];
 
   for (const pb of matching) {
-    // Idempotency lock: claim (org_id, playbook_slug, trigger_event_id) once, reclaiming failed or stale (>5m) runs
     const runId = await withOrgTx(deps.pool, event.org_id, async (client) => {
       const ins = await client.query<{ id: string }>(
         `INSERT INTO public.crm_playbook_runs

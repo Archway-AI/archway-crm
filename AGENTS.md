@@ -1,10 +1,9 @@
-# Archway CRM agent instructions
+# Archway CRM agent rules
 
-These architectural boundaries are enforced alongside CI invariants:
+Only rules not enforced by `scripts/check-invariants.mjs`, `deny.toml`, or runtime startup checks live here.
 
-1. **Apache-2.0 clean-room discipline.** Never copy, fork, or vendor AGPL/GPL/EE code (including from Twenty CRM). Keep all dependencies strictly permissive (`scripts/check-invariants.mjs` and `deny.toml`).
-2. **Fail-closed Postgres 18 `FORCE ROW LEVEL SECURITY`.** Every `crm_*` table enforces `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, `org_id` regex `CHECK`, and `tenant_isolation` bound to `current_setting('app.org_id', true)`. Runtime connects exclusively as least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`).
-3. **Zero raw SQL from users or LLMs.** All dynamic view queries, searches, and MCP queries compile strictly through `crates/crm-kernel` (`@archwayai/crm-kernel-wasm`).
-4. **Zero plaintext third-party credentials.** Store Gmail/M365/IMAP/Resend/SES secrets behind `$secretRef` (`connect:<profile>/<binding>` or `env:...`) and never define raw credential columns in SQL.
-5. **Governed AI side effects.** External email sends, quote issuance, `closed_won` transitions, bulk mutations, and record merges invoked by agents require a pre-verified Archway Action Ledger `war_v1` warrant keyed by `warrant.actionId`.
-6. **Hard Estate boundaries.** Never build a DAG workflow engine (use `archway-flows`), high-volume B2C CDP (use `archway-connections`), bulk marketing blaster (use `archway-campaigns`), or support ticket SLA desk (use `archway-helpdesk`) inside `archway-crm`.
+1. Keep the repository clean-room Apache-2.0. Never copy, fork, or adapt AGPL, GPL, or EE code from Twenty CRM or other restricted projects.
+2. Compile every user or agent query through `crates/crm-kernel` (`@archwayai/crm-kernel-wasm`). Never interpolate user or model text into SQL.
+3. Gate agent-triggered external emails, quote sends, `closed_won` moves, bulk mutations, and merges behind a pre-verified Action Ledger `war_v1` warrant keyed by `warrant.actionId`.
+4. Store third-party credentials only behind `$secretRef` (`connect:<profile>/<binding>` or `env:...`).
+5. Keep estate scope strict. Build DAG workflows in `archway-flows`, B2C CDP in `archway-connections`, bulk campaigns in `archway-campaigns`, and ticket SLA desks in `archway-helpdesk`.

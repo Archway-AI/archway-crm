@@ -39,7 +39,6 @@ function getTzOffsetMinutesAt(dateUtc: Date, timeZone: string): number {
     const sign = m[1] === '+' ? 1 : -1;
     const hrs = Number(m[2]);
     const mins = Number(m[3] ?? 0);
-    // Offset from UTC in minutes (e.g. America/New_York EST -> -300, EDT -> -240)
     return sign * (hrs * 60 + mins);
   } catch {
     return 0;
@@ -66,7 +65,7 @@ export function generateFreeBusySlots(opts: {
   const bufferMs = wh.bufferMinutes * 60_000;
   const slotMs = wh.slotMinutes * 60_000;
   const now = opts.fromDate ?? new Date();
-  const minStartMs = now.getTime() + 60 * 60_000; // at least 1h notice
+  const minStartMs = now.getTime() + 60 * 60_000;
   const daysAhead = Math.min(Math.max(opts.daysAhead ?? 7, 1), 30);
   const maxSlots = Math.min(Math.max(opts.maxSlots ?? 12, 1), 50);
 
@@ -91,7 +90,6 @@ export function generateFreeBusySlots(opts: {
     const dow = dayDate.getUTCDay();
     if (!wh.days.includes(dow)) continue;
 
-    // Exact DST-aware local-to-UTC conversion using Intl shortOffset for the target day
     const middayUtc = new Date(dayDate.getTime() + 12 * 3_600_000);
     const tzOffsetMin = getTzOffsetMinutesAt(middayUtc, tz);
     const localMidnightUtcMs = dayDate.getTime() - tzOffsetMin * 60_000;
@@ -120,10 +118,6 @@ export function generateFreeBusySlots(opts: {
 
 export class CrmWorkspaceRepository {
   constructor(private readonly pool: Pool) {}
-
-  // =========================================================================
-  // TWO-WAY CALENDAR CONNECTIONS & FREE-BUSY AVAILABILITY
-  // =========================================================================
 
   async upsertCalendarConnection(
     ctx: ActorContext,
@@ -257,10 +251,6 @@ export class CrmWorkspaceRepository {
     };
   }
 
-  // =========================================================================
-  // DEAL-ROOM DOCUMENT VAULT
-  // =========================================================================
-
   async createDealDocument(
     ctx: ActorContext,
     objectSlug: string,
@@ -341,10 +331,6 @@ export class CrmWorkspaceRepository {
       return res.rows;
     });
   }
-
-  // =========================================================================
-  // INSTITUTIONAL ACCOUNT & DEAL MEMORY
-  // =========================================================================
 
   async createAccountMemory(
     ctx: ActorContext,

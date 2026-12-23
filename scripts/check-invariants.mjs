@@ -86,10 +86,34 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     const text = readFileSync(path.join(sqlDir, file), 'utf8');
     for (const match of text.matchAll(/(?:CREATE\s+TABLE[\s\S]*?\([\s\S]*?\);|ALTER\s+TABLE[^;]*ADD\s+COLUMN[^;]*;)/gi)) {
       const ddl = match[0];
+      if (/^CREATE\s+TABLE/i.test(ddl) && !/org_id\s+text\s+(?:NOT\s+NULL|PRIMARY\s+KEY)\s+CHECK\s*\(\s*org_id\s*~/i.test(ddl)) {
+        errors.push(`[sql-org-check] sql/${file} defines a table without org_id regex CHECK constraint.`);
+      }
       const bad = ddl.match(forbiddenColumn);
       if (bad && !new RegExp(`\\b${bad[1]}_(?:ref|hash|sha256)\\b`, 'i').test(ddl)) {
         errors.push(`[no-provider-creds] sql/${file} defines potential raw credential column "${bad[1]}". Store third-party credentials behind *_ref or *_hash columns only.`);
       }
+    }
+  }
+  return errors;
+}
+
+export function checkAgentPackIntegrity(root = ROOT) {
+  const errors = [];
+  const packDir = path.join(root, 'agent-pack');
+  const manifestPath = path.join(packDir, 'archway.manifest.json');
+  if (!existsSync(manifestPath)) return errors;
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  for (const [name, meta] of Object.entries(manifest.files ?? {})) {
+    const filePath = path.join(packDir, name);
+    if (!existsSync(filePath)) {
+      errors.push(`[agent-pack] Missing manifest file agent-pack/${name}.`);
+      continue;
+    }
+    const buf = readFileSync(filePath);
+    const actualSha = `sha256:${createHash('sha256').update(buf).digest('hex')}`;
+    if (actualSha !== meta.sha256 || buf.length !== meta.bytes) {
+      errors.push(`[agent-pack] Hash or byte mismatch for agent-pack/${name}. Update agent-pack/archway.manifest.json.`);
     }
   }
   return errors;
@@ -176,6 +200,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const allErrors = [
     ...checkNoEnterpriseDirs(),
     ...checkSqlMultiTenancyAndCredentials(),
+    ...checkAgentPackIntegrity(),
     ...npm.errors,
     ...rust.errors,
   ];

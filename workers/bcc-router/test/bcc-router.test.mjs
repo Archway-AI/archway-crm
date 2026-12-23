@@ -32,7 +32,10 @@ test('buildInboundBccPayload strips BCC address from to_emails and extracts body
   assert.equal(payload.from_email, 'maya@northstar.io');
   assert.deepEqual(payload.to_emails, ['rep@archwayai.com']);
   assert.equal(payload.body_text, 'We are ready to sign!');
-  assert.equal(extractPlainTextFromRawMime('H: 1\n\n<p>Hello world</p>'), 'Hello world');
+  assert.equal(
+    extractPlainTextFromRawMime('H: 1\n\n--bound123\nContent-Type: text/html\n\n<p>Hello world</p>\n--bound123--'),
+    'Hello world',
+  );
 });
 
 test('handleEmailEvent rejects non-bcc addresses and forwards valid signed BCC messages', async () => {

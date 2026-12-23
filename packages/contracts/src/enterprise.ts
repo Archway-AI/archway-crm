@@ -4,10 +4,6 @@ const slugRe = /^[a-z][a-z0-9_]{1,62}$/;
 const agentSlugRe = /^[a-z][a-z0-9_-]{1,62}$/;
 const currencyRe = /^[A-Z]{3}$/;
 
-// =========================================================================
-// OUTBOUND SIGNED WEBHOOKS (archway.webhook.v1)
-// =========================================================================
-
 export const createWebhookSubscriptionSchema = z.object({
   name: z.string().min(1).max(160),
   target_url: z.string().url().refine((u) => /^https?:\/\//i.test(u), 'Must be http or https URL'),
@@ -20,10 +16,6 @@ export const updateWebhookSubscriptionSchema = z.object({
   event_types: z.array(z.string().min(1).max(128)).min(1).max(50).optional(),
   status: z.enum(['active', 'paused', 'disabled']).optional(),
 }).strict();
-
-// =========================================================================
-// FIRST-CLASS AGENT PRINCIPALS, AUTONOMY LADDERS & KILL SWITCH
-// =========================================================================
 
 export const createAgentPrincipalSchema = z.object({
   slug: z.string().regex(agentSlugRe),
@@ -46,10 +38,6 @@ export const updateAgentPrincipalSchema = z.object({
   killed_reason: z.string().max(300).optional(),
 }).strict();
 
-// =========================================================================
-// QUARTERLY FORECASTING, QUOTAS & MULTI-TOUCH ATTRIBUTION
-// =========================================================================
-
 export const upsertRepQuotaSchema = z.object({
   fiscal_quarter: z.string().regex(/^\d{4}-Q[1-4]$/),
   owner_id: z.string().min(1).max(128),
@@ -71,10 +59,6 @@ export const createAttributionTouchSchema = z.object({
   weight_bps: z.number().int().min(0).max(10000).optional(),
   touched_at: z.string().datetime().optional(),
 }).strict();
-
-// =========================================================================
-// CPQ PRODUCT CATALOG, PRICE BOOKS, FX RATES & QUOTE CHECKOUT
-// =========================================================================
 
 export const volumeTierSchema = z.object({
   min_qty: z.number().int().min(1),
@@ -152,10 +136,6 @@ export const commercePaymentWebhookSchema = z.object({
     .refine((u) => /^https:\/\//i.test(u), 'Receipt URL must use https://')
     .optional(),
 }).strict();
-
-// =========================================================================
-// INSTITUTIONAL DEAL MEMORY, ENRICHMENT, CALENDAR, DOCUMENTS & COMPOSER
-// =========================================================================
 
 export const createAccountMemorySchema = z.object({
   object_slug: z.string().regex(slugRe),

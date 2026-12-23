@@ -112,23 +112,27 @@ export function fiscalQuarterRange(quarter: string): { start: string; end: strin
   };
 }
 
+export type CurrencyConversionResult =
+  | { ok: true; convertedCents: number }
+  | { ok: false; missingPair: string };
+
 export function convertCurrencyCents(
   amountCents: number,
   fromCurrency: string,
   toCurrency: string,
   fxRatesMicros: Map<string, number>,
-): { convertedCents: number; missingPair: string | null } {
+): CurrencyConversionResult {
   const from = fromCurrency.toUpperCase();
   const to = toCurrency.toUpperCase();
   if (from === to || amountCents === 0) {
-    return { convertedCents: Math.trunc(amountCents), missingPair: null };
+    return { ok: true, convertedCents: Math.trunc(amountCents) };
   }
   const direct = fxRatesMicros.get(`${from}->${to}`);
   if (direct && direct > 0) {
     const sign = amountCents < 0 ? -1n : 1n;
     const abs = BigInt(Math.abs(Math.trunc(amountCents)));
     const converted = (abs * BigInt(direct) + 500_000n) / 1_000_000n;
-    return { convertedCents: Number(sign * converted), missingPair: null };
+    return { ok: true, convertedCents: Number(sign * converted) };
   }
   const inverse = fxRatesMicros.get(`${to}->${from}`);
   if (inverse && inverse > 0) {
@@ -136,9 +140,9 @@ export function convertCurrencyCents(
     const abs = BigInt(Math.abs(Math.trunc(amountCents)));
     const invBig = BigInt(inverse);
     const converted = (abs * 1_000_000n + invBig / 2n) / invBig;
-    return { convertedCents: Number(sign * converted), missingPair: null };
+    return { ok: true, convertedCents: Number(sign * converted) };
   }
-  return { convertedCents: Math.trunc(amountCents), missingPair: `${from}->${to}` };
+  return { ok: false, missingPair: `${from}->${to}` };
 }
 
 export function computeCpqQuotePricing(
@@ -156,7 +160,6 @@ export function computeCpqQuotePricing(
   total_cents: number;
   missing_fx_pairs: string[];
 } {
-  const missingPairs = new Set<string>();
   const bookEntries = new Map<string, PriceBookEntry>();
   if (priceBook) {
     for (const entry of priceBook.entries_json ?? []) {
@@ -197,7 +200,6 @@ export function computeCpqQuotePricing(
       : Number(priceBook?.default_discount_bps ?? 0);
     const effectiveDiscountBps = Math.min(10000, Math.max(0, bookDiscountBps + volumeDiscountBps + extraRaw));
 
-    // Convert once at the line level so FX rounding is never multiplied by quantity; fail closed on missing FX pair
     const sourceLineSub = Number(BigInt(baseUnitPrice) * BigInt(req.quantity));
     const sourceLineTot = Number(
       (BigInt(baseUnitPrice) * BigInt(req.quantity) * BigInt(10000 - effectiveDiscountBps) + 5000n) / 10000n,
@@ -205,12 +207,18 @@ export function computeCpqQuotePricing(
     const unitFx = convertCurrencyCents(baseUnitPrice, sourceCurrency, targetCurrency, fxRatesMicros);
     const subFx = convertCurrencyCents(sourceLineSub, sourceCurrency, targetCurrency, fxRatesMicros);
     const totFx = convertCurrencyCents(sourceLineTot, sourceCurrency, targetCurrency, fxRatesMicros);
-    if (subFx.missingPair) {
-      missingPairs.add(subFx.missingPair);
+    if (!unitFx.ok || !subFx.ok || !totFx.ok) {
+      const missingPair = !subFx.ok
+        ? subFx.missingPair
+        : !unitFx.ok
+          ? unitFx.missingPair
+          : !totFx.ok
+            ? totFx.missingPair
+            : `${sourceCurrency}->${targetCurrency}`;
       throw new CrmDomainError(
         422,
         'MISSING_FX_RATE',
-        `No FX rate configured for '${subFx.missingPair}'. Upsert rate via PUT /v1/fx-rates first.`,
+        `No FX rate configured for '${missingPair}'. Upsert rate via PUT /v1/fx-rates first.`,
       );
     }
 
@@ -243,7 +251,7 @@ export function computeCpqQuotePricing(
     subtotal_cents: subtotalCents,
     discount_savings_cents: Math.max(0, subtotalCents - totalCents),
     total_cents: totalCents,
-    missing_fx_pairs: Array.from(missingPairs),
+    missing_fx_pairs: [],
   };
 }
 
@@ -262,10 +270,6 @@ export class CrmRevenueRepository {
       return map;
     });
   }
-
-  // =========================================================================
-  // FORECASTING & QUOTAS
-  // =========================================================================
 
   async upsertRepQuota(
     ctx: ActorContext,
@@ -418,12 +422,18 @@ export class CrmRevenueRepository {
     for (const q of quotas) {
       const rep = ensureRep(q.owner_id);
       const qFx = convertCurrencyCents(Number(q.quota_cents), q.currency, baseCurrency, fxMap);
-      if (qFx.missingPair) missingFxPairs.add(qFx.missingPair);
-      rep.quota_cents = qFx.convertedCents;
+      if (!qFx.ok) {
+        missingFxPairs.add(qFx.missingPair);
+      } else {
+        rep.quota_cents = qFx.convertedCents;
+      }
       if (q.manager_commit_override_cents !== null) {
         const ovFx = convertCurrencyCents(Number(q.manager_commit_override_cents), q.currency, baseCurrency, fxMap);
-        if (ovFx.missingPair) missingFxPairs.add(ovFx.missingPair);
-        rep.manager_commit_override_cents = ovFx.convertedCents;
+        if (!ovFx.ok) {
+          missingFxPairs.add(ovFx.missingPair);
+        } else {
+          rep.manager_commit_override_cents = ovFx.convertedCents;
+        }
       }
       rep.override_note = q.override_note;
     }
@@ -435,7 +445,10 @@ export class CrmRevenueRepository {
       if (!inQuarter) continue;
 
       const fx = convertCurrencyCents(Number(deal.amount_cents ?? 0), deal.currency ?? 'USD', baseCurrency, fxMap);
-      if (fx.missingPair) missingFxPairs.add(fx.missingPair);
+      if (!fx.ok) {
+        missingFxPairs.add(fx.missingPair);
+        continue;
+      }
       const amt = fx.convertedCents;
       const probBps = Number(deal.probability_bps ?? 0);
       const weighted = Math.round((amt * probBps) / 10000);
@@ -507,10 +520,6 @@ export class CrmRevenueRepository {
       missing_fx_pairs: Array.from(missingFxPairs),
     };
   }
-
-  // =========================================================================
-  // MULTI-TOUCH ATTRIBUTION
-  // =========================================================================
 
   async recordAttributionTouch(
     ctx: ActorContext,
@@ -597,10 +606,9 @@ export class CrmRevenueRepository {
       const weights = touches.map((t) => Math.max(1, Number(t.weight_bps ?? 10000)));
       const totalWeight = BigInt(weights.reduce((s, w) => s + w, 0));
       const fx = convertCurrencyCents(Number(first.amount_cents ?? 0), first.currency ?? 'USD', baseCurrency, fxMap);
-      if (fx.missingPair) continue; // Never mix unconverted currency into baseCurrency totals
+      if (!fx.ok) continue;
       const amtBig = BigInt(fx.convertedCents);
 
-      // Exact largest-remainder allocation so sum(shares) === amtBig to the cent
       const parts = weights.map((w, idx) => {
         const num = amtBig * BigInt(w);
         return { idx, floor: Number(num / totalWeight), rem: num % totalWeight };
@@ -660,10 +668,6 @@ export class CrmRevenueRepository {
       by_campaign: toArray(campaignMap),
     };
   }
-
-  // =========================================================================
-  // CPQ PRODUCT CATALOG, PRICE BOOKS & FX RATES
-  // =========================================================================
 
   async createProduct(
     ctx: ActorContext,
@@ -849,21 +853,26 @@ export class CrmRevenueRepository {
     return computeCpqQuotePricing(input.items, productsBySku, selectedBook, fxMap, targetCurrency);
   }
 
-  // =========================================================================
-  // QUOTE-TO-CASH BUYER CHECKOUT SETTLEMENT
-  // =========================================================================
-
   async recordPublicQuoteCheckout(
     orgId: string,
     tokenSha256: string,
     input: { payer_email: string; payment_method: 'ach' | 'card' | 'wire_po' | 'commerce_checkout'; po_number?: string },
-  ): Promise<{
-    quote: Record<string, unknown>;
-    dealId: string;
-    paymentReference: string;
-    paymentStatus: string;
-    alreadyProcessed: boolean;
-  }> {
+  ): Promise<
+    | {
+        quote: Record<string, unknown>;
+        dealId: string;
+        paymentReference: string;
+        paymentStatus: 'pending';
+        alreadyProcessed: false;
+      }
+    | {
+        quote: Record<string, unknown>;
+        dealId: string;
+        paymentReference: string;
+        paymentStatus: string;
+        alreadyProcessed: true;
+      }
+  > {
     return withOrgTx(this.pool, orgId, async (client) => {
       const tokRes = await client.query<{ id: string; target_record_id: string | null }>(
         `SELECT id, target_record_id
@@ -911,7 +920,6 @@ export class CrmRevenueRepository {
           alreadyProcessed: true,
         };
       }
-      // Buyer portal submissions always enter 'pending' until verified server-side payment/AP settlement confirms 'paid'
       const paymentStatus = 'pending';
       const paymentReference = input.po_number
         ? `PO:${input.po_number}`

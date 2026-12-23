@@ -15,22 +15,18 @@ test('convertCurrencyCents performs exact BigInt FX conversion with direct and i
   ]);
 
   assert.deepEqual(convertCurrencyCents(10_000, 'USD', 'USD', fx), {
+    ok: true,
     convertedCents: 10_000,
-    missingPair: null,
   });
   assert.deepEqual(convertCurrencyCents(100_00, 'EUR', 'USD', fx), {
+    ok: true,
     convertedCents: 108_50,
-    missingPair: null,
   });
-  // Inverse conversion USD -> EUR
   const inv = convertCurrencyCents(108_50, 'USD', 'EUR', fx);
-  assert.equal(inv.convertedCents, 100_00);
-  assert.equal(inv.missingPair, null);
+  assert.deepEqual(inv, { ok: true, convertedCents: 100_00 });
 
-  // Missing FX pair reports warning without crashing
   const missing = convertCurrencyCents(50_00, 'JPY', 'USD', fx);
-  assert.equal(missing.convertedCents, 50_00);
-  assert.equal(missing.missingPair, 'JPY->USD');
+  assert.deepEqual(missing, { ok: false, missingPair: 'JPY->USD' });
 });
 
 test('computeCpqQuotePricing combines price book overrides, volume tiers, extra discounts, and FX', () => {
@@ -104,6 +100,18 @@ test('computeCpqQuotePricing combines price book overrides, volume tiers, extra 
   assert.equal(priced.total_cents, 4_139_000);
   assert.equal(priced.discount_savings_cents, 411_000);
   assert.deepEqual(priced.missing_fx_pairs, []);
+
+  assert.throws(
+    () =>
+      computeCpqQuotePricing(
+        [{ sku: 'SKU-COLD', quantity: 1 }],
+        products,
+        null,
+        new Map(),
+        'USD',
+      ),
+    (err) => err?.code === 'MISSING_FX_RATE',
+  );
 });
 
 test('fiscalQuarterRange computes exact quarter boundaries', () => {

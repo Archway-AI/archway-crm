@@ -83,13 +83,11 @@ export function GovernanceView() {
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
-  // Mint Agent Principal form
   const [agentSlug, setAgentSlug] = useState('');
   const [agentName, setAgentName] = useState('');
   const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('human_approved');
   const [mintedKey, setMintedKey] = useState<string | null>(null);
 
-  // Create Webhook form
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
   const [whEvents, setWhEvents] = useState('*');
@@ -315,7 +313,6 @@ export function GovernanceView() {
         </div>
       )}
 
-      {/* 1. First-Class Agent Principals & Autonomy Ladders */}
       <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
           <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -427,7 +424,6 @@ export function GovernanceView() {
         </div>
       </section>
 
-      {/* 2. Outbound Signed Webhooks & DLQ */}
       <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
           <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -537,7 +533,6 @@ export function GovernanceView() {
         )}
       </section>
 
-      {/* 3. AI Shadow-Eval Harness & Playbook Execution Log */}
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
         <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>

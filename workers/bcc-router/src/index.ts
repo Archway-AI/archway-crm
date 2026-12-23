@@ -1,13 +1,3 @@
-/**
- * Archway CRM Cloudflare Email Routing Worker (Signed BCC Capture)
- *
- * Receives inbound emails addressed to signed BCC addresses:
- *   bcc+<orgId>.<mailboxId>.<hmacSig>@inbound.crm.archwayai.com
- * Extracts headers + plain-text body and forwards to Archway CRM's
- * `/v1/mail/inbound/bcc` endpoint where HMAC verification, privacy-tier
- * redaction, and Reply-Intent AI classification run under Postgres 18 FORCE RLS.
- */
-
 export interface Env {
   CRM_API_URL: string;
 }
@@ -41,8 +31,9 @@ export function extractPlainTextFromRawMime(rawEmail: string): string {
   if (splitIdx < 0) return rawEmail.trim().slice(0, 16_000);
   const body = rawEmail.slice(splitIdx).trim();
 
-  // Strip basic multipart boundaries / quoted-printable soft breaks cleanly
   const cleaned = body
+    .replace(/^--[^\r\n]+$/gm, '')
+    .replace(/^Content-(?:Type|Transfer-Encoding|Disposition):[^\r\n]*$/gim, '')
     .replace(/=\r?\n/g, '')
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s{2,}/g, ' ')

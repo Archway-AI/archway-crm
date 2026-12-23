@@ -9,7 +9,6 @@ const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 const PRIVATE_IP_BLOCKLIST = (() => {
   const bl = new BlockList();
-  // IPv4 loopback, private, link-local/metadata, CGNAT, unspecified, multicast
   bl.addSubnet('0.0.0.0', 8, 'ipv4');
   bl.addSubnet('10.0.0.0', 8, 'ipv4');
   bl.addSubnet('100.64.0.0', 10, 'ipv4');
@@ -21,7 +20,6 @@ const PRIVATE_IP_BLOCKLIST = (() => {
   bl.addSubnet('198.18.0.0', 15, 'ipv4');
   bl.addSubnet('224.0.0.0', 4, 'ipv4');
   bl.addSubnet('240.0.0.0', 4, 'ipv4');
-  // IPv6 unspecified, loopback, unique-local, link-local, multicast, IPv4-mapped private/loopback/metadata
   bl.addAddress('::', 'ipv6');
   bl.addAddress('::1', 'ipv6');
   bl.addSubnet('fc00::', 7, 'ipv6');
@@ -101,7 +99,6 @@ export function isPrivateOrBlockedHost(hostname: string): boolean {
     return true;
   }
 
-  // Exact IPv4/IPv6 CIDR check via Node net.BlockList (covers ::ffff:a9fe:a9fe, hex-mapped IPv4, ULA, CGNAT, link-local)
   const ipVer = isIP(h);
   if (ipVer === 4) {
     return PRIVATE_IP_BLOCKLIST.check(h, 'ipv4');
@@ -231,10 +228,6 @@ function hydratePrincipalRow(row: Record<string, unknown>): Record<string, unkno
 
 export class CrmEnterpriseRepository {
   constructor(private readonly pool: Pool) {}
-
-  // =========================================================================
-  // OUTBOUND SIGNED WEBHOOKS (SUBSCRIPTIONS, DELIVERY & DLQ REPLAY)
-  // =========================================================================
 
   async createWebhookSubscription(
     ctx: ActorContext,
@@ -665,10 +658,6 @@ export class CrmEnterpriseRepository {
     return { attempted: dueIds.length, delivered, failed };
   }
 
-  // =========================================================================
-  // FIRST-CLASS AGENT PRINCIPALS, AUTONOMY LADDERS & INSTANT KILL SWITCH
-  // =========================================================================
-
   async createAgentPrincipal(
     ctx: ActorContext,
     input: AgentPrincipalInput,
@@ -897,7 +886,6 @@ export class CrmEnterpriseRepository {
       };
     }
 
-    // Best-effort last_seen_at heartbeat without blocking authentication failure
     await withOrgTx(this.pool, orgId, async (client) => {
       await client.query(`UPDATE public.crm_agent_principals SET last_seen_at = now() WHERE id = $1`, [row.id]);
     }).catch(() => {});
