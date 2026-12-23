@@ -1,7 +1,7 @@
 # Archway CRM — Paper Design & Visual Polish Brief
 
 **Repository:** `/Users/archwayai/Projects/archwayai/archway-crm` (currently `v0.1.2`, Apache-2.0)  
-**Design System:** Archway New v3 (`@archwayai/ui@0.12.0`, `data-ds-surface="app"`, `data-ds-theme="archway"`, `data-ds-preset="ink"`)  
+**Design System:** Archway New v3 (`@archwayai/ui@0.12.0`, `data-ds-surface="app"`, `data-ds-theme="archway"`, `data-ds-preset="teal"`)  
 **Typography:** `Instrument Sans` (`--font-instrument-sans`) for display & UI; `Geist Mono` (`--font-geist-mono`) with `tabular-nums` strictly for money, counts, percentages, and technical IDs  
 **Tokens:** Semantic `--ds-*` tokens (`--ds-ground`, `--ds-card`, `--ds-subtle`, `--ds-line`, `--ds-line-strong`, `--ds-foreground`, `--ds-muted`, `--ds-brand`, `--ds-success`, `--ds-warning`, `--ds-danger`) across Light and Dark modes. Zero hardcoded hex colors in app components.  
 **Reference Files:**

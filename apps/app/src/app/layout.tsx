@@ -53,7 +53,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
       lang="en"
       data-ds-surface="app"
       data-ds-theme="archway"
-      data-ds-preset="ink"
+      data-ds-preset="teal"
       data-ds-mode="light"
       className={`${instrumentSans.variable} ${geistMono.variable}`}
     >
