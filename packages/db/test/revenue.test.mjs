@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createHmac } from 'node:crypto';
 import {
   computeCpqQuotePricing,
   convertCurrencyCents,
   fiscalQuarterRange,
+  verifySignedWebhookSignature,
 } from '../dist/revenue.js';
 
 test('convertCurrencyCents performs exact BigInt FX conversion with direct and inverse rates', () => {
@@ -108,4 +110,16 @@ test('fiscalQuarterRange computes exact quarter boundaries', () => {
   assert.deepEqual(fiscalQuarterRange('2026-Q1'), { start: '2026-01-01', end: '2026-03-31' });
   assert.deepEqual(fiscalQuarterRange('2026-Q4'), { start: '2026-10-01', end: '2026-12-31' });
   assert.throws(() => fiscalQuarterRange('2026-Q5'));
+});
+
+test('verifySignedWebhookSignature accepts valid HMAC-SHA256 and rejects tampered or expired payloads', () => {
+  const secret = 'commerce_webhook_secret_32_bytes_ok';
+  const raw = JSON.stringify({ org_id: 'org_a', amount_cents: 4800000 });
+  const now = 1_766_500_000;
+  const sig = createHmac('sha256', secret).update(`${now}.${raw}`).digest('hex');
+
+  assert.equal(verifySignedWebhookSignature(raw, `t=${now},v1=${sig}`, secret, { nowSec: now + 10 }).ok, true);
+  assert.equal(verifySignedWebhookSignature(raw + ' ', `t=${now},v1=${sig}`, secret, { nowSec: now + 10 }).ok, false);
+  assert.equal(verifySignedWebhookSignature(raw, `t=${now - 600},v1=${sig}`, secret, { nowSec: now }).ok, false);
+  assert.equal(verifySignedWebhookSignature(raw, undefined, secret, { nowSec: now }).ok, false);
 });

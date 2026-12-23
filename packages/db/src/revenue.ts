@@ -1,7 +1,46 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
 import { withOrgRead, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
+
+export function verifySignedWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | undefined,
+  secret: string,
+  opts: { maxAgeSec?: number; nowSec?: number } = {},
+): { ok: true; timestampSec: number } | { ok: false; reason: string } {
+  if (!secret || secret.length < 16) {
+    return { ok: false, reason: 'Webhook secret is not configured' };
+  }
+  if (!signatureHeader) {
+    return { ok: false, reason: 'Missing x-archway-signature header' };
+  }
+  const parts = new Map<string, string>();
+  for (const segment of signatureHeader.split(',')) {
+    const eq = segment.indexOf('=');
+    if (eq > 0) {
+      parts.set(segment.slice(0, eq).trim(), segment.slice(eq + 1).trim());
+    }
+  }
+  const tRaw = parts.get('t');
+  const v1 = parts.get('v1');
+  if (!tRaw || !v1 || !/^\d+$/.test(tRaw) || !/^[0-9a-f]{64}$/i.test(v1)) {
+    return { ok: false, reason: 'Malformed x-archway-signature header' };
+  }
+  const ts = Number(tRaw);
+  const nowSec = opts.nowSec ?? Math.floor(Date.now() / 1000);
+  const maxAgeSec = opts.maxAgeSec ?? 300;
+  if (Math.abs(nowSec - ts) > maxAgeSec) {
+    return { ok: false, reason: 'Webhook signature timestamp outside replay window' };
+  }
+  const expected = createHmac('sha256', secret).update(`${ts}.${rawBody}`).digest('hex');
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(v1.toLowerCase(), 'utf8');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { ok: false, reason: 'Invalid webhook HMAC signature' };
+  }
+  return { ok: true, timestampSec: ts };
+}
 
 export interface VolumeTier {
   min_qty: number;
@@ -928,6 +967,132 @@ export class CrmRevenueRepository {
         paymentReference,
         paymentStatus,
         alreadyProcessed: false,
+      };
+    });
+  }
+
+  /**
+   * Verified server-side Commerce / Stripe / ACH payment settlement webhook handler.
+   * Transitions an accepted quote strictly under FOR UPDATE + FORCE RLS and verifies
+   * exact integer-cents amount & currency parity before marking `payment_status = 'paid'`.
+   */
+  async confirmQuotePaymentSettlement(
+    orgId: string,
+    input: {
+      quote_id: string;
+      event_type: 'payment_succeeded' | 'payment_failed' | 'payment_refunded';
+      provider: 'archway_commerce' | 'stripe' | 'ach_bank' | 'wire_ap';
+      payment_reference: string;
+      amount_cents: number;
+      currency: string;
+      receipt_url?: string;
+    },
+  ): Promise<{
+    quote: Record<string, unknown>;
+    dealId: string;
+    paymentStatus: string;
+    paymentReference: string;
+    alreadySettled: boolean;
+  }> {
+    return withOrgTx(this.pool, orgId, async (client) => {
+      const qRes = await client.query<{
+        id: string;
+        deal_id: string;
+        title: string;
+        status: string;
+        total_cents: string | number;
+        currency: string;
+        payment_status: string;
+        payment_reference: string | null;
+        payment_checkout_url: string | null;
+      }>(
+        `SELECT id, deal_id, title, status, total_cents, currency, payment_status,
+                payment_reference, payment_checkout_url
+         FROM public.crm_quotes
+         WHERE id = $1
+         FOR UPDATE`,
+        [input.quote_id],
+      );
+      if (qRes.rowCount === 0) {
+        throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quote_id}' not found`);
+      }
+      const quote = qRes.rows[0]!;
+      if (quote.status !== 'accepted') {
+        throw new CrmDomainError(409, 'QUOTE_NOT_ACCEPTED', 'Cannot settle payment on a quote that has not been accepted');
+      }
+
+      if (input.event_type === 'payment_succeeded') {
+        if (quote.payment_status === 'paid') {
+          return {
+            quote: { ...quote, total_cents: Number(quote.total_cents) },
+            dealId: quote.deal_id,
+            paymentStatus: 'paid',
+            paymentReference: quote.payment_reference ?? input.payment_reference,
+            alreadySettled: true,
+          };
+        }
+        const expectedCents = Number(quote.total_cents);
+        if (input.amount_cents !== expectedCents || input.currency.toUpperCase() !== quote.currency.toUpperCase()) {
+          throw new CrmDomainError(
+            422,
+            'PAYMENT_AMOUNT_MISMATCH',
+            `Settled amount ${input.currency} ${input.amount_cents} does not match quote commitment ${quote.currency} ${expectedCents}`,
+          );
+        }
+      }
+
+      const nextStatus = input.event_type === 'payment_succeeded' ? 'paid' : 'unpaid';
+      const actorId = `payment_webhook:${input.provider}`;
+
+      const upd = await client.query(
+        `UPDATE public.crm_quotes
+         SET payment_status = $2,
+             payment_reference = $3,
+             payment_checkout_url = COALESCE($4, payment_checkout_url),
+             updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [quote.id, nextStatus, input.payment_reference, input.receipt_url ?? null],
+      );
+
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id, visibility_level)
+         VALUES ($1, 'deal', $2, 'commerce_order', $3, $4, 'sync', $5, 'workspace')`,
+        [
+          orgId,
+          quote.deal_id,
+          `Verified ${input.provider} ${input.event_type} · ${input.payment_reference}`,
+          `Amount: ${input.currency.toUpperCase()} ${(input.amount_cents / 100).toFixed(2)}${input.receipt_url ? ` · Receipt: ${input.receipt_url}` : ''}`,
+          actorId,
+        ],
+      );
+
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+         VALUES ($1, 'quote', $2, 'payment_settled', 'sync', 'sync', $3, $4::jsonb)`,
+        [
+          orgId,
+          quote.id,
+          actorId,
+          JSON.stringify({
+            event_type: input.event_type,
+            provider: input.provider,
+            payment_status: { before: quote.payment_status, after: nextStatus },
+            payment_reference: input.payment_reference,
+            amount_cents: input.amount_cents,
+            currency: input.currency.toUpperCase(),
+          }),
+        ],
+      );
+
+      return {
+        quote: { ...upd.rows[0]!, total_cents: Number(upd.rows[0]!.total_cents) },
+        dealId: quote.deal_id,
+        paymentStatus: nextStatus,
+        paymentReference: input.payment_reference,
+        alreadySettled: false,
       };
     });
   }

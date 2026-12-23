@@ -6,6 +6,7 @@ import {
   cdpCohortSyncRequestSchema,
   chunkedCsvIngestRequestSchema,
   classifyReplyRequestSchema,
+  commercePaymentWebhookSchema,
   composeRecordEmailSchema,
   compositeRequestSchema,
   createAccountMemorySchema,
@@ -72,6 +73,7 @@ import {
   CrmWave6Repository,
   CrmWorkspaceRepository,
   simulateCrmAction,
+  verifySignedWebhookSignature,
   type ActorContext,
   type CrmRepository,
   type LedgerDryRunFn,
@@ -135,6 +137,7 @@ export interface CrmApiConfig {
   replySigningSecret: string;
   portalSigningSecret?: string;
   webhookMasterSecret?: string;
+  commerceWebhookSecret?: string;
   webhookFetch?: typeof fetch;
   allowPrivateWebhookUrls?: boolean;
   publicBaseUrl?: string;
@@ -166,6 +169,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
+  const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
   const MAX_RATE_BUCKET_ORGS = 10_000;
   const RATE_WINDOW_MS = 60_000;
   const AGENT_HOUR_MS = 3_600_000;
@@ -258,7 +262,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '0.8.0',
+      version: '0.8.1',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -282,6 +286,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/extensions/manifest' ||
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
+      c.req.path === '/v1/commerce/payments/webhook' ||
       c.req.path.startsWith('/v1/public/')
     ) {
       return next();
@@ -1537,9 +1542,50 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = publicQuoteCheckoutSchema.parse(await c.req.json());
     const out = await revenue.recordPublicQuoteCheckout(verified.orgId, verified.tokenSha256, parsed);
     if (!out.alreadyProcessed) {
-      await events.emit(verified.orgId, 'crm_quote_paid', {
+      await events.emit(verified.orgId, 'crm_quote_checkout_initiated', {
         quote_id: String(out.quote.id),
         deal_id: out.dealId,
+        payment_status: out.paymentStatus,
+        payment_reference: out.paymentReference,
+        amount_cents: Number(out.quote.total_cents),
+        currency: String(out.quote.currency),
+        occurred_at: new Date().toISOString(),
+      });
+    }
+    return c.json({ ok: true, ...out });
+  });
+
+  /**
+   * Verified server-side Commerce / Stripe / ACH payment settlement webhook.
+   * Authenticates strictly via HMAC-SHA256 `x-archway-signature: t=<sec>,v1=<hex>`
+   * with a 5-minute replay window before executing under Postgres 18 FORCE RLS.
+   */
+  app.post('/v1/commerce/payments/webhook', async (c) => {
+    const rawBody = await c.req.text();
+    const sigCheck = verifySignedWebhookSignature(
+      rawBody,
+      c.req.header('x-archway-signature'),
+      commerceWebhookSecret,
+    );
+    if (!sigCheck.ok) {
+      return c.json(
+        { ok: false, error: { code: 'INVALID_WEBHOOK_SIGNATURE', message: sigCheck.reason } },
+        401,
+      );
+    }
+    let bodyJson: unknown;
+    try {
+      bodyJson = JSON.parse(rawBody);
+    } catch {
+      return c.json({ ok: false, error: { code: 'INVALID_JSON', message: 'Malformed JSON body' } }, 400);
+    }
+    const parsed = commercePaymentWebhookSchema.parse(bodyJson);
+    const out = await revenue.confirmQuotePaymentSettlement(parsed.org_id, parsed);
+    if (!out.alreadySettled && out.paymentStatus === 'paid') {
+      await events.emit(parsed.org_id, 'crm_quote_paid', {
+        quote_id: String(out.quote.id),
+        deal_id: out.dealId,
+        provider: parsed.provider,
         payment_status: out.paymentStatus,
         payment_reference: out.paymentReference,
         amount_cents: Number(out.quote.total_cents),

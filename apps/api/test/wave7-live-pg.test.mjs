@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, it } from 'node:test';
 import {
@@ -398,6 +399,58 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
       .then((r) => r.json());
     assert.equal(checkoutReplay.alreadyProcessed, true);
     assert.equal(checkoutReplay.paymentReference, checkout.paymentReference);
+
+    // Verified server-side Commerce/Stripe payment settlement webhook:
+    // 1. Tampered signature fails closed (401)
+    const settlePayload = JSON.stringify({
+      org_id: ORG_A,
+      quote_id: quote.quote.id,
+      event_type: 'payment_succeeded',
+      provider: 'archway_commerce',
+      payment_reference: 'ch_live_987654',
+      amount_cents: Number(quote.quote.total_cents),
+      currency: 'USD',
+      receipt_url: 'https://commerce.archwayai.com/receipts/ch_live_987654',
+    });
+    const badSigRes = await app.fetch(
+      new Request('http://local/v1/commerce/payments/webhook', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-archway-signature': 't=1700000000,v1=' + '0'.repeat(64) },
+        body: settlePayload,
+      }),
+    );
+    assert.equal(badSigRes.status, 401);
+
+    // 2. Valid HMAC-SHA256 settlement transitions quote pending -> paid and fires crm_quote_paid once
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validSig = createHmac('sha256', 'wave7_secret_minimum_32_bytes_value')
+      .update(`${nowSec}.${settlePayload}`)
+      .digest('hex');
+    const settleRes = await app
+      .fetch(
+        new Request('http://local/v1/commerce/payments/webhook', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-archway-signature': `t=${nowSec},v1=${validSig}` },
+          body: settlePayload,
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(settleRes.ok, true);
+    assert.equal(settleRes.paymentStatus, 'paid');
+    assert.equal(settleRes.alreadySettled, false);
+
+    // 3. Replaying the same signed settlement webhook is strictly idempotent
+    const settleReplay = await app
+      .fetch(
+        new Request('http://local/v1/commerce/payments/webhook', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-archway-signature': `t=${nowSec},v1=${validSig}` },
+          body: settlePayload,
+        }),
+      )
+      .then((r) => r.json());
+    assert.equal(settleReplay.ok, true);
+    assert.equal(settleReplay.alreadySettled, true);
 
     // 6. Calendar Free-Busy Slots + Record 360 Email Composer + Enrichment + Memory Hybrid Search
     await app.fetch(

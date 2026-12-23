@@ -54,6 +54,7 @@ async function main() {
     replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.archway.local',
     replySigningSecret: process.env.CRM_REPLY_SIGNING_SECRET ?? 'dev_reply_signing_secret_only',
     portalSigningSecret: process.env.CRM_PORTAL_SIGNING_SECRET,
+    commerceWebhookSecret: process.env.CRM_COMMERCE_WEBHOOK_SECRET ?? process.env.CRM_REPLY_SIGNING_SECRET,
     turnstileSecretKey: process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
     ledger,
     ai,

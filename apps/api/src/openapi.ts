@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '0.8.0',
+      version: '0.8.1',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, MCP 25-tool surface, signed webhooks, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -271,7 +271,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots for a signed booking link', responses: okResponse('Available slots') },
       },
       '/v1/public/quotes/{token}/checkout': {
-        post: { tags: ['Public Portals'], summary: 'Collect payment / ACH / PO settlement after buyer quote e-signature', responses: okResponse('Checkout recorded') },
+        post: { tags: ['Public Portals'], summary: 'Initiate pending ACH/card/PO settlement intent after buyer quote e-signature', responses: okResponse('Checkout intent initiated') },
+      },
+      '/v1/commerce/payments/webhook': {
+        post: {
+          tags: ['Revenue & CPQ'],
+          summary: 'HMAC-SHA256 verified server-side Commerce/Stripe/ACH settlement webhook transitioning accepted quotes to paid',
+          responses: okResponse('Payment settlement recorded'),
+        },
       },
       '/v1/mcp': {
         post: {

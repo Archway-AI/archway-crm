@@ -138,6 +138,21 @@ export const publicQuoteCheckoutSchema = z.object({
   po_number: z.string().max(128).optional(),
 }).strict();
 
+export const commercePaymentWebhookSchema = z.object({
+  org_id: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+  quote_id: z.string().uuid(),
+  event_type: z.enum(['payment_succeeded', 'payment_failed', 'payment_refunded']),
+  provider: z.enum(['archway_commerce', 'stripe', 'ach_bank', 'wire_ap']).default('archway_commerce'),
+  payment_reference: z.string().min(1).max(160),
+  amount_cents: z.number().int().min(0),
+  currency: z.string().regex(currencyRe).default('USD'),
+  receipt_url: z
+    .string()
+    .url()
+    .refine((u) => /^https:\/\//i.test(u), 'Receipt URL must use https://')
+    .optional(),
+}).strict();
+
 // =========================================================================
 // INSTITUTIONAL DEAL MEMORY, ENRICHMENT, CALENDAR, DOCUMENTS & COMPOSER
 // =========================================================================

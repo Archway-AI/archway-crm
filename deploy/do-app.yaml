@@ -88,10 +88,9 @@ services:
         type: SECRET
       - key: CRM_AI_PROVIDER
         value: auto
+      - key: CRM_AI_GEMINI_MODEL
+        value: gemini-3.5-flash-lite
       - key: GEMINI_API_KEY
-        scope: RUN_TIME
-        type: SECRET
-      - key: ANTHROPIC_API_KEY
         scope: RUN_TIME
         type: SECRET
 
@@ -119,6 +118,37 @@ services:
         value: "4321"
       - key: CRM_API_URL
         value: http://crm-api:4201
+
+workers:
+  - name: crm-worker
+    github:
+      repo: Archway-AI/archway-crm
+      branch: main
+      deploy_on_push: true
+    dockerfile_path: deploy/Dockerfile.worker
+    source_dir: /
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-0.5gb
+    envs:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        scope: RUN_TIME
+        type: SECRET
+      - key: ARCHWAY_CRM_WORKER_ORGS
+        value: org_archwayai
+      - key: ARCHWAY_CRM_WORKER_INTERVAL_MS
+        value: "120000"
+      - key: ARCHWAY_CRM_REPLY_SECRET
+        scope: RUN_TIME
+        type: SECRET
+      - key: CRM_AI_PROVIDER
+        value: auto
+      - key: CRM_AI_GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_API_KEY
+        scope: RUN_TIME
+        type: SECRET
 
 jobs:
   - name: crm-migrate

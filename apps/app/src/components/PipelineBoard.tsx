@@ -108,6 +108,11 @@ interface AttributionChannel {
 export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const router = useRouter();
   const [viewMode, setViewMode] = useState<'board' | 'list' | 'forecast'>('board');
+  const [forecastQuarter, setForecastQuarter] = useState<string>(() => {
+    const now = new Date();
+    const q = Math.floor(now.getUTCMonth() / 3) + 1;
+    return `${now.getUTCFullYear()}-Q${q}`;
+  });
   const [forecast, setForecast] = useState<ForecastPayload | null>(null);
   const [attribution, setAttribution] = useState<AttributionChannel[]>([]);
   const [loadingForecast, setLoadingForecast] = useState(false);
@@ -129,7 +134,9 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     let cancelled = false;
     setLoadingForecast(true);
     Promise.all([
-      fetch('/api/crm/forecast').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch(`/api/crm/forecast?quarter=${encodeURIComponent(forecastQuarter)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null),
       fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]).then(([fJson, aJson]) => {
       if (cancelled) return;
@@ -144,7 +151,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     return () => {
       cancelled = true;
     };
-  }, [viewMode]);
+  }, [viewMode, forecastQuarter]);
 
   useEffect(() => {
     return () => {
@@ -873,6 +880,23 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         </div>
       ) : viewMode === 'forecast' ? (
         <div style={{ display: 'grid', gap: '1rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
+              Quarterly Commit, Best Case, Rep Quota Attainment &amp; Multi-Touch Attribution
+            </span>
+            <select
+              aria-label="Select fiscal quarter"
+              className="crm-select"
+              value={forecastQuarter}
+              onChange={(e) => setForecastQuarter(e.target.value)}
+            >
+              <option value="2026-Q4">2026-Q4</option>
+              <option value="2027-Q1">2027-Q1</option>
+              <option value="2027-Q2">2027-Q2</option>
+              <option value="2027-Q3">2027-Q3</option>
+              <option value="2027-Q4">2027-Q4</option>
+            </select>
+          </div>
           {loadingForecast && !forecast ? (
             <div className="crm-card" style={{ padding: '1.5rem', textAlign: 'center' }}>
               <span className="crm-muted">Loading quarterly forecast, quotas, and attribution...</span>

@@ -367,7 +367,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     // /healthz surfaces version 0.4.0 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '0.8.0');
+    assert.equal(healthBody.version, '0.8.1');
     assert.equal(healthBody.ai.provider, 'deterministic');
   });
 });

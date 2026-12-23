@@ -2,6 +2,13 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.8.1] - 2026-12-23
+
+### Production Launch Polish: Verified Payment Settlement Webhook, Live Durable Worker & Console Sync
+- **Verified Server-Side Payment Settlement Webhook (`POST /v1/commerce/payments/webhook`)**: Added HMAC-SHA256 timestamped signature verification (`x-archway-signature`, 5-minute replay window, `timingSafeEqual`) and `CrmRevenueRepository.confirmQuotePaymentSettlement()` (`SELECT ... FOR UPDATE`, integer-cents amount & currency parity check, strictly idempotent `pending` -> `paid` transition, `crm_quote_paid` event emission only on initial settlement).
+- **DigitalOcean Live Durable Worker (`deploy/do-app.yaml`)**: Added `crm-worker` (`deploy/Dockerfile.worker`, least-privilege `crm_app` role) to run periodic webhook DLQ retries, rotting-deal sweeps, mailbox syncs, and cadence advancement alongside `crm-api` and `crm-portals`.
+- **Forecast Quarter Selector & Console Manifest Sync (`apps/app`, `console-app.manifest.json`)**: Added a Fiscal Quarter selector (`2026-Q4`..`2027-Q4`) to the `/pipeline` Forecast tab and synced `console-app.manifest.json` with `openapiPath: "/v1/openapi.json"` and `deepLinks.governance: "/governance"`.
+
 ## [0.8.0] - 2026-12-23
 
 ### State-of-the-Art Enterprise B2B & Agent-First CRM Suite (Migration `0006` — 44 `FORCE RLS` Tables)
