@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.3.0',
+      version: '1.4.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (48 tables), 40-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -536,6 +536,38 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           summary: 'Delete a saved Directory view',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Deleted view'),
+        },
+      },
+      '/v1/email-templates': {
+        get: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'List reusable email templates with extracted {{variable}} merge tokens',
+          responses: okResponse('Email templates'),
+        },
+        post: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Create or update a reusable email template',
+          requestBody: jsonBody('Email template', { type: 'object', required: ['slug', 'name', 'subject_template', 'body_template'] }),
+          responses: okResponse('Saved email template'),
+        },
+      },
+      '/v1/email-templates/{slug}': {
+        delete: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'Delete a reusable email template',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted email template'),
+        },
+      },
+      '/v1/inbox/threads': {
+        get: {
+          tags: ['Inbox & Sequences'],
+          security: bearerSecurity,
+          summary: 'List unified inbound and outbound email threads grouped by CRM record',
+          responses: okResponse('Inbox threads'),
         },
       },
       '/v1/mcp': {

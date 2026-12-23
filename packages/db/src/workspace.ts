@@ -448,4 +448,215 @@ export class CrmWorkspaceRepository {
       return res.rows;
     });
   }
+
+  async listEmailTemplates(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `SELECT id, slug, name, category, subject_template, body_template, variables_json, created_by, created_at, updated_at
+         FROM public.crm_email_templates
+         ORDER BY category ASC, name ASC`,
+      );
+      return res.rows;
+    });
+  }
+
+  async upsertEmailTemplate(
+    ctx: ActorContext,
+    input: {
+      slug: string;
+      name: string;
+      category: string;
+      subject_template: string;
+      body_template: string;
+      variables: string[];
+    },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `INSERT INTO public.crm_email_templates
+          (org_id, slug, name, category, subject_template, body_template, variables_json, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8)
+         ON CONFLICT (org_id, slug) DO UPDATE SET
+           name = EXCLUDED.name,
+           category = EXCLUDED.category,
+           subject_template = EXCLUDED.subject_template,
+           body_template = EXCLUDED.body_template,
+           variables_json = EXCLUDED.variables_json,
+           updated_at = now()
+         RETURNING id, slug, name, category, subject_template, body_template, variables_json, created_by, created_at, updated_at`,
+        [
+          ctx.orgId,
+          input.slug,
+          input.name,
+          input.category,
+          input.subject_template,
+          input.body_template,
+          JSON.stringify(input.variables),
+          ctx.actorId,
+        ],
+      );
+      return res.rows[0]!;
+    });
+  }
+
+  async deleteEmailTemplate(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query(
+        `DELETE FROM public.crm_email_templates WHERE slug = $1 RETURNING slug`,
+        [slug],
+      );
+      return { slug, deleted: (res.rowCount ?? 0) > 0 };
+    });
+  }
+
+  async listInboxThreads(
+    ctx: ActorContext,
+    opts: { limit?: number } = {},
+  ): Promise<
+    Array<{
+      thread_key: string;
+      object_slug: string;
+      record_id: string;
+      record_title: string;
+      contact_email: string | null;
+      latest_direction: 'inbound' | 'outbound';
+      latest_subject: string;
+      latest_occurred_at: string;
+      message_count: number;
+      messages: Array<{
+        id: string;
+        direction: 'inbound' | 'outbound';
+        summary: string;
+        body_text: string | null;
+        actor_id: string;
+        actor_kind: string;
+        occurred_at: string;
+      }>;
+    }>
+  > {
+    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 100);
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const actRes = await client.query<{
+        id: string;
+        object_slug: string;
+        record_id: string;
+        summary: string;
+        body_text: string | null;
+        actor_id: string;
+        actor_kind: string;
+        occurred_at: string;
+      }>(
+        `SELECT id, object_slug, record_id, summary, body_text, actor_id, actor_kind, occurred_at::text
+         FROM public.crm_activities
+         WHERE kind = 'email'
+         ORDER BY occurred_at DESC, id DESC
+         LIMIT 250`,
+      );
+
+      const grouped = new Map<
+        string,
+        {
+          object_slug: string;
+          record_id: string;
+          messages: Array<{
+            id: string;
+            direction: 'inbound' | 'outbound';
+            summary: string;
+            body_text: string | null;
+            actor_id: string;
+            actor_kind: string;
+            occurred_at: string;
+          }>;
+        }
+      >();
+
+      const dealIds = new Set<string>();
+      const personIds = new Set<string>();
+      const companyIds = new Set<string>();
+
+      for (const row of actRes.rows) {
+        const key = `${row.object_slug}:${row.record_id}`;
+        const lowerSummary = row.summary.toLowerCase();
+        const isInbound =
+          lowerSummary.startsWith('inbound') ||
+          lowerSummary.startsWith('received') ||
+          row.actor_kind === 'buyer' ||
+          row.actor_id === 'cloudflare-reply-worker';
+        let entry = grouped.get(key);
+        if (!entry) {
+          entry = { object_slug: row.object_slug, record_id: row.record_id, messages: [] };
+          grouped.set(key, entry);
+          if (row.object_slug === 'deal') dealIds.add(row.record_id);
+          else if (row.object_slug === 'person') personIds.add(row.record_id);
+          else if (row.object_slug === 'company') companyIds.add(row.record_id);
+        }
+        entry.messages.push({
+          id: row.id,
+          direction: isInbound ? 'inbound' : 'outbound',
+          summary: row.summary,
+          body_text: row.body_text,
+          actor_id: row.actor_id,
+          actor_kind: row.actor_kind,
+          occurred_at: row.occurred_at,
+        });
+      }
+
+      const titles = new Map<string, { title: string; email: string | null }>();
+
+      if (dealIds.size > 0) {
+        const dRes = await client.query<{ id: string; title: string; primary_email_norm: string | null }>(
+          `SELECT d.id, d.title, p.primary_email_norm
+           FROM public.crm_deals d
+           LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
+           WHERE d.id = ANY($1::uuid[])`,
+          [Array.from(dealIds)],
+        );
+        for (const r of dRes.rows) {
+          titles.set(`deal:${r.id}`, { title: r.title, email: r.primary_email_norm });
+        }
+      }
+      if (personIds.size > 0) {
+        const pRes = await client.query<{ id: string; first_name: string | null; last_name: string | null; primary_email_norm: string | null }>(
+          `SELECT id, first_name, last_name, primary_email_norm
+           FROM public.crm_people
+           WHERE id = ANY($1::uuid[])`,
+          [Array.from(personIds)],
+        );
+        for (const r of pRes.rows) {
+          const name = `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim() || r.primary_email_norm || r.id;
+          titles.set(`person:${r.id}`, { title: name, email: r.primary_email_norm });
+        }
+      }
+      if (companyIds.size > 0) {
+        const cRes = await client.query<{ id: string; name: string }>(
+          `SELECT id, name FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
+          [Array.from(companyIds)],
+        );
+        for (const r of cRes.rows) {
+          titles.set(`company:${r.id}`, { title: r.name, email: null });
+        }
+      }
+
+      const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+      const out = Array.from(grouped.entries()).map(([key, g]) => {
+        const latest = g.messages[0]!;
+        const meta = titles.get(key);
+        const extractedEmail = meta?.email ?? emailRegex.exec(latest.summary)?.[0] ?? null;
+        return {
+          thread_key: key,
+          object_slug: g.object_slug,
+          record_id: g.record_id,
+          record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
+          contact_email: extractedEmail,
+          latest_direction: latest.direction,
+          latest_subject: latest.summary,
+          latest_occurred_at: latest.occurred_at,
+          message_count: g.messages.length,
+          messages: [...g.messages].reverse(),
+        };
+      });
+
+      return out.slice(0, limit);
+    });
+  }
 }

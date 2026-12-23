@@ -598,6 +598,23 @@
   min-width: 0;
 }
 
+.crm-inbox-grid {
+  display: grid;
+  grid-template-columns: 20rem minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.crm-inbox-grid > * {
+  min-width: 0;
+}
+
+@media (max-width: 900px) {
+  .crm-inbox-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .crm-360-grid-2col {
   grid-template-columns: 18.5rem minmax(0, 1fr);
 }

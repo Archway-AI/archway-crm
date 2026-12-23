@@ -32,6 +32,7 @@ import {
   estateCommerceOrderSyncSchema,
   estateHelpdeskTicketSchema,
   estateSubscriptionRenewalSchema,
+  extractTemplateVariables,
   hybridSearchRequestSchema,
   inboundBccWebhookSchema,
   inboundReplyWebhookSchema,
@@ -60,6 +61,7 @@ import {
   updateTaskRequestSchema,
   updateWebhookSubscriptionSchema,
   upsertCalendarConnectionSchema,
+  upsertEmailTemplateSchema,
   upsertFxRateSchema,
   upsertRepQuotaSchema,
 } from '@archwayai/crm-contracts';
@@ -503,7 +505,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '1.3.0',
+      version: '1.4.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -3143,6 +3145,42 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 40;
     const runs = await listPlaybookRuns(cfg.repo.pool, actor.orgId, limit);
     return c.json({ ok: true, playbooks: CRM_BUILTIN_PLAYBOOKS, runs });
+  });
+
+  app.get('/v1/email-templates', async (c) => {
+    const actor = c.get('actor');
+    const templates = await workspace.listEmailTemplates(actor);
+    return c.json({ ok: true, templates });
+  });
+
+  app.post('/v1/email-templates', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot manage email templates');
+    }
+    const parsed = upsertEmailTemplateSchema.parse(await c.req.json());
+    const variables = extractTemplateVariables(`${parsed.subject_template}\n${parsed.body_template}`);
+    const template = await workspace.upsertEmailTemplate(actor, {
+      ...parsed,
+      variables,
+    });
+    return c.json({ ok: true, template }, 201);
+  });
+
+  app.delete('/v1/email-templates/:slug', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot delete email templates');
+    }
+    const out = await workspace.deleteEmailTemplate(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/inbox/threads', async (c) => {
+    const actor = c.get('actor');
+    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 50;
+    const threads = await workspace.listInboxThreads(actor, { limit });
+    return c.json({ ok: true, threads });
   });
 
   app.post('/v1/agents/eval', async (c) => {
