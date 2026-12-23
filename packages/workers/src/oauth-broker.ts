@@ -11,6 +11,7 @@ import {
 import {
   buildOAuthAuthorizeUrl,
   buildVaultBindingRef,
+  dispatchCrmShadowWebhook,
   exchangeOAuthCode,
   fetchOAuthAccountEmail,
   generatePkcePair,
@@ -26,6 +27,7 @@ import {
   type CalendarBusyInterval,
   type CalendarEventInput,
   type CalendarEventResult,
+  type CrmShadowConfig,
   type ExternalCalendarAdapter,
   type ExternalCalendarProvider,
   type OAuthProviderConfig,
@@ -43,6 +45,8 @@ export interface OAuthTokenBrokerConfig {
   connectBrokerToken?: string;
   calendarAdapters?: Partial<Record<ExternalCalendarProvider, ExternalCalendarAdapter>>;
   fetchImpl?: typeof fetch;
+  shadow?: CrmShadowConfig;
+  shadowFetch?: typeof fetch;
   env?: Record<string, string | undefined>;
 }
 
@@ -77,6 +81,8 @@ export class OAuthTokenBroker {
   private readonly connectBrokerToken: string | null;
   private readonly calendarAdapters: Record<ExternalCalendarProvider, ExternalCalendarAdapter>;
   private readonly fetchImpl: typeof fetch;
+  private readonly shadow: CrmShadowConfig | undefined;
+  private readonly shadowFetch: typeof fetch | undefined;
   private readonly envMap: Record<string, string | undefined>;
 
   constructor(cfg: OAuthTokenBrokerConfig) {
@@ -90,6 +96,8 @@ export class OAuthTokenBroker {
     this.connectBrokerUrl = cfg.connectBrokerUrl?.trim().replace(/\/+$/, '') || null;
     this.connectBrokerToken = cfg.connectBrokerToken?.trim() || null;
     this.fetchImpl = cfg.fetchImpl ?? fetch;
+    this.shadow = cfg.shadow;
+    this.shadowFetch = cfg.shadowFetch;
     this.envMap = cfg.env ?? process.env;
     this.calendarAdapters = {
       google_calendar: cfg.calendarAdapters?.google_calendar ?? new GoogleCalendarAdapter({ fetch: this.fetchImpl }),
@@ -472,6 +480,34 @@ export class OAuthTokenBroker {
     const cal = await this.workspace.getActiveCalendarConnection(orgId, hostOwnerId);
     if (!cal || !cal.connect_binding_ref) return null;
     if (cal.provider !== 'google_calendar' && cal.provider !== 'm365_calendar') return null;
+    if (this.shadow?.enabled) {
+      const sunk = await dispatchCrmShadowWebhook(
+        this.shadow,
+        'calendar_event',
+        {
+          orgId,
+          hostOwnerId,
+          provider: cal.provider,
+          calendarEmail: cal.calendar_email,
+          summary: input.summary,
+          description: input.description ?? null,
+          startAt: input.startAt,
+          endAt: input.endAt,
+          attendeeEmail: input.attendeeEmail,
+          attendeeName: input.attendeeName ?? null,
+          timezone: input.timezone ?? cal.timezone,
+          createConferenceLink: input.createConferenceLink ?? true,
+        },
+        { fetch: this.shadowFetch },
+      );
+      if (!sunk.ok) return null;
+      return {
+        provider: cal.provider,
+        externalEventId: sunk.receiptId,
+        htmlLink: null,
+        meetingLink: null,
+      };
+    }
     try {
       const accessToken = await this.resolveAccessToken(orgId, cal.connect_binding_ref);
       if (!accessToken) return null;

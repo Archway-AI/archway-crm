@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { dispatchCrmShadowWebhook, type CrmShadowConfig } from '@archwayai/crm-mail';
 
 export interface CrmDomainEvent {
   schema: 'archway.event.v1';
@@ -25,6 +26,8 @@ export function signConnectionsEvent(rawBody: string, secret: string, nowSec = M
 export class ConnectionsEventEmitter implements EventEmitterPort {
   private static readonly MAX_EMITTED_HISTORY = 500;
   private readonly fetchImpl: typeof fetch;
+  private shadow: CrmShadowConfig | undefined;
+  private shadowFetch: typeof fetch | undefined;
   private readonly subscribers = new Map<string, Set<CrmEventListener>>();
   private onEmitHooks: Array<(event: CrmDomainEvent) => Promise<void> | void> = [];
   readonly emitted: Array<{ event: CrmDomainEvent; signature: string | null }> = [];
@@ -34,13 +37,22 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
       url?: string;
       webhookSecret?: string;
       fetch?: typeof fetch;
+      shadow?: CrmShadowConfig;
+      shadowFetch?: typeof fetch;
       onEmit?: (event: CrmDomainEvent) => Promise<void> | void;
     } = {},
   ) {
     this.fetchImpl = opts.fetch ?? fetch;
+    this.shadow = opts.shadow;
+    this.shadowFetch = opts.shadowFetch;
     if (opts.onEmit) {
       this.onEmitHooks.push(opts.onEmit);
     }
+  }
+
+  applyShadowConfig(shadow: CrmShadowConfig, shadowFetch?: typeof fetch): void {
+    this.shadow = shadow;
+    if (shadowFetch) this.shadowFetch = shadowFetch;
   }
 
   addOnEmitHook(hook: (event: CrmDomainEvent) => Promise<void> | void): void {
@@ -112,14 +124,26 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
     }
 
     if (this.opts.url) {
-      await this.fetchImpl(this.opts.url, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(signature ? { 'x-archway-signature': signature } : {}),
-        },
-        body: raw,
-      });
+      if (this.shadow?.enabled) {
+        await dispatchCrmShadowWebhook(
+          this.shadow,
+          eventName,
+          event as unknown as Record<string, unknown>,
+          {
+            originalTarget: this.opts.url,
+            fetch: this.shadowFetch ?? fetch,
+          },
+        );
+      } else {
+        await this.fetchImpl(this.opts.url, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(signature ? { 'x-archway-signature': signature } : {}),
+          },
+          body: raw,
+        });
+      }
     }
 
     // Fan out asynchronously to attached webhook/playbook hooks without blocking API writes

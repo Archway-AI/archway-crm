@@ -22,13 +22,13 @@ export interface TransactionalMailMessage {
 }
 
 export interface MailSendResult {
-  provider: 'resend' | 'ses' | 'sandbox';
+  provider: 'resend' | 'ses' | 'sandbox' | 'shadow_sink';
   messageId: string;
   replyTo: string | null;
 }
 
 export interface TransactionalMailTransport {
-  readonly provider: 'resend' | 'ses' | 'sandbox';
+  readonly provider: 'resend' | 'ses' | 'sandbox' | 'shadow_sink';
   send(msg: TransactionalMailMessage): Promise<MailSendResult>;
 }
 
@@ -372,3 +372,4 @@ export * from './lane1.js';
 export * from './oauth.js';
 export * from './calendar.js';
 export * from './imap-caldav.js';
+export * from './shadow.js';

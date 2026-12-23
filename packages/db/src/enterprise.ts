@@ -1,9 +1,82 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import type { Pool } from 'pg';
 import { withOrgRead, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
+
+export interface CrmWebhookShadowConfig {
+  readonly enabled: boolean;
+  readonly sinkUrl?: string | undefined;
+}
+
+function hasUnsafeShadowPath(rawPath: string): boolean {
+  if (!rawPath) return false;
+  if (rawPath.includes('\\') || /\/\/+/.test(rawPath)) return true;
+  if (/%2f|%5c|%00/i.test(rawPath)) return true;
+  for (const seg of rawPath.split('/')) {
+    if (seg === '.' || seg === '..') return true;
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\')) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeWebhookShadowSinkUrl(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed || /[\s\p{Cc}\\]/u.test(trimmed)) {
+    throw new CrmDomainError(500, 'INVALID_SHADOW_SINK_URL', 'CRM_SHADOW_SINK_URL must be a valid http(s) URL');
+  }
+  const schemeSep = trimmed.indexOf('://');
+  const pathStart = schemeSep >= 0 ? trimmed.indexOf('/', schemeSep + 3) : -1;
+  if (schemeSep < 0 || (pathStart >= 0 && hasUnsafeShadowPath(trimmed.slice(pathStart)))) {
+    throw new CrmDomainError(500, 'INVALID_SHADOW_SINK_URL', 'CRM_SHADOW_SINK_URL has an invalid path');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new CrmDomainError(500, 'INVALID_SHADOW_SINK_URL', 'CRM_SHADOW_SINK_URL is not a valid URL');
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search ||
+    parsed.hash ||
+    hasUnsafeShadowPath(parsed.pathname) ||
+    !parsed.hostname ||
+    parsed.hostname.endsWith('.')
+  ) {
+    throw new CrmDomainError(
+      500,
+      'INVALID_SHADOW_SINK_URL',
+      'CRM_SHADOW_SINK_URL must be a valid http(s) URL without credentials, query, fragment, or unsafe path segments',
+    );
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
+
+function sanitizeShadowWebhookTopic(topic: string): string {
+  const cleaned = topic
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, '_')
+    .replace(/^\.+/, '');
+  return cleaned || 'event';
+}
+
+function stripUrlSecrets(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl;
+  }
+}
 
 const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -227,7 +300,16 @@ function hydratePrincipalRow(row: Record<string, unknown>): Record<string, unkno
 }
 
 export class CrmEnterpriseRepository {
-  constructor(private readonly pool: Pool) {}
+  private readonly defaultShadow: CrmWebhookShadowConfig | undefined;
+  private readonly defaultShadowFetch: typeof fetch | undefined;
+
+  constructor(
+    private readonly pool: Pool,
+    opts: { shadow?: CrmWebhookShadowConfig; shadowFetch?: typeof fetch } = {},
+  ) {
+    this.defaultShadow = opts.shadow;
+    this.defaultShadowFetch = opts.shadowFetch;
+  }
 
   async createWebhookSubscription(
     ctx: ActorContext,
@@ -339,7 +421,12 @@ export class CrmEnterpriseRepository {
     orgId: string,
     event: WebhookEventPayload,
     masterSecret: string,
-    opts: { fetchImpl?: typeof fetch; allowPrivateUrls?: boolean; timeoutMs?: number } = {},
+    opts: {
+      fetchImpl?: typeof fetch;
+      allowPrivateUrls?: boolean;
+      timeoutMs?: number;
+      shadow?: CrmWebhookShadowConfig;
+    } = {},
   ): Promise<{ dispatched: number; delivered: number; retrying: number; deadLettered: number }> {
     const subs = await withOrgRead(this.pool, orgId, async (client) => {
       const res = await client.query<{
@@ -362,9 +449,12 @@ export class CrmEnterpriseRepository {
       return { dispatched: 0, delivered: 0, retrying: 0, deadLettered: 0 };
     }
 
-    const fetchImpl = opts.fetchImpl ?? fetch;
+    const effectiveShadow = opts.shadow ?? this.defaultShadow;
+    const fetchImpl = effectiveShadow?.enabled
+      ? (opts.fetchImpl ?? this.defaultShadowFetch ?? fetch)
+      : (opts.fetchImpl ?? fetch);
     const timeoutMs = opts.timeoutMs ?? 8000;
-    const rawBody = JSON.stringify({
+    const payloadObj = {
       schema: 'archway.webhook.v1',
       event_id: event.event_id,
       org_id: orgId,
@@ -372,7 +462,8 @@ export class CrmEnterpriseRepository {
       occurred_at: event.occurred_at,
       source: 'archway-crm',
       properties: event.properties,
-    });
+    };
+    const rawBody = JSON.stringify(payloadObj);
 
     let delivered = 0;
     let retrying = 0;
@@ -396,48 +487,109 @@ export class CrmEnterpriseRepository {
         return ins.rows[0]!.id;
       });
 
-      try {
-        await assertSafeWebhookUrlResolved(sub.target_url, {
-          allowPrivateUrls: opts.allowPrivateUrls,
-          skipDnsCheck: Boolean(opts.fetchImpl),
-        });
-        const signingKey = deriveWebhookSigningKey(masterSecret, orgId, sub.id);
-        const signature = signOutboundWebhookPayload(rawBody, signingKey);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        try {
-          const resp = await fetchImpl(sub.target_url, {
-            method: 'POST',
-            redirect: 'manual',
-            headers: {
-              'content-type': 'application/json',
-              'user-agent': 'Archway-CRM-Webhooks/0.8',
-              'x-archway-signature': signature,
-              'x-archway-event': event.event_name,
-              'x-archway-delivery-id': deliveryId,
-            },
-            body: rawBody,
-            signal: controller.signal,
-          });
-          httpStatus = resp.status;
-          if (resp.status >= 300 && resp.status < 400) {
-            lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
-            status = 'dead_letter';
-          } else if (!resp.ok) {
-            lastError = `HTTP ${resp.status}`;
+      if (effectiveShadow?.enabled) {
+        const topic = sanitizeShadowWebhookTopic(event.event_name);
+        const safeTarget = stripUrlSecrets(sub.target_url);
+        if (!effectiveShadow.sinkUrl) {
+          httpStatus = 200;
+          console.info(
+            'crm_shadow_webhook_intercepted',
+            JSON.stringify({ orgId, deliveryId, topic, originalTarget: safeTarget }),
+          );
+        } else {
+          try {
+            const cleanSink = normalizeWebhookShadowSinkUrl(effectiveShadow.sinkUrl);
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            try {
+              const resp = await fetchImpl(`${cleanSink}/webhook/crm/${encodeURIComponent(topic)}`, {
+                method: 'POST',
+                redirect: 'error',
+                headers: {
+                  'content-type': 'application/json',
+                  'user-agent': 'Archway-CRM-Webhooks/0.8',
+                  'x-archway-shadow-sink': '1',
+                  'x-archway-shadow-service': 'archway-crm',
+                  'x-archway-shadow-topic': topic,
+                  'x-archway-shadow-target': safeTarget,
+                  'x-archway-event': event.event_name,
+                  'x-archway-delivery-id': deliveryId,
+                },
+                body: JSON.stringify({
+                  shadow: true,
+                  service: 'archway-crm',
+                  receiptId: `shdw_crm_wh_${randomUUID()}`,
+                  topic,
+                  originalTarget: safeTarget,
+                  deliveryId,
+                  payload: payloadObj,
+                }),
+                signal: controller.signal,
+              });
+              await resp.body?.cancel().catch(() => {});
+              httpStatus = resp.status;
+              if (!resp.ok) {
+                lastError = `SHADOW_SINK_HTTP_${resp.status}`;
+                status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
+                if (status === 'retrying') {
+                  nextRetryAt = new Date(Date.now() + 30_000).toISOString();
+                }
+              }
+            } finally {
+              clearTimeout(timer);
+            }
+          } catch (err) {
+            lastError = err instanceof Error ? err.message : String(err);
             status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
             if (status === 'retrying') {
               nextRetryAt = new Date(Date.now() + 30_000).toISOString();
             }
           }
-        } finally {
-          clearTimeout(timer);
         }
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
-        status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
-        if (status === 'retrying') {
-          nextRetryAt = new Date(Date.now() + 30_000).toISOString();
+      } else {
+        try {
+          await assertSafeWebhookUrlResolved(sub.target_url, {
+            allowPrivateUrls: opts.allowPrivateUrls,
+            skipDnsCheck: Boolean(opts.fetchImpl),
+          });
+          const signingKey = deriveWebhookSigningKey(masterSecret, orgId, sub.id);
+          const signature = signOutboundWebhookPayload(rawBody, signingKey);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const resp = await fetchImpl(sub.target_url, {
+              method: 'POST',
+              redirect: 'manual',
+              headers: {
+                'content-type': 'application/json',
+                'user-agent': 'Archway-CRM-Webhooks/0.8',
+                'x-archway-signature': signature,
+                'x-archway-event': event.event_name,
+                'x-archway-delivery-id': deliveryId,
+              },
+              body: rawBody,
+              signal: controller.signal,
+            });
+            httpStatus = resp.status;
+            if (resp.status >= 300 && resp.status < 400) {
+              lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
+              status = 'dead_letter';
+            } else if (!resp.ok) {
+              lastError = `HTTP ${resp.status}`;
+              status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
+              if (status === 'retrying') {
+                nextRetryAt = new Date(Date.now() + 30_000).toISOString();
+              }
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
+          status = maxAttempts > 1 ? 'retrying' : 'dead_letter';
+          if (status === 'retrying') {
+            nextRetryAt = new Date(Date.now() + 30_000).toISOString();
+          }
         }
       }
 
@@ -500,7 +652,12 @@ export class CrmEnterpriseRepository {
     ctx: ActorContext,
     deliveryId: string,
     masterSecret: string,
-    opts: { fetchImpl?: typeof fetch; allowPrivateUrls?: boolean; timeoutMs?: number } = {},
+    opts: {
+      fetchImpl?: typeof fetch;
+      allowPrivateUrls?: boolean;
+      timeoutMs?: number;
+      shadow?: CrmWebhookShadowConfig;
+    } = {},
   ): Promise<Record<string, unknown>> {
     const row = await withOrgRead(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<{
@@ -534,10 +691,11 @@ export class CrmEnterpriseRepository {
       );
     }
 
+    const effectiveShadow = opts.shadow ?? this.defaultShadow;
     const rawBody = JSON.stringify(row.payload_json);
-    const signingKey = deriveWebhookSigningKey(masterSecret, ctx.orgId, row.subscription_id);
-    const signature = signOutboundWebhookPayload(rawBody, signingKey);
-    const fetchImpl = opts.fetchImpl ?? fetch;
+    const fetchImpl = effectiveShadow?.enabled
+      ? (opts.fetchImpl ?? this.defaultShadowFetch ?? fetch)
+      : (opts.fetchImpl ?? fetch);
     const timeoutMs = opts.timeoutMs ?? 8000;
     const nextAttempts = Number(row.attempts) + 1;
 
@@ -546,50 +704,117 @@ export class CrmEnterpriseRepository {
     let lastError: string | null = null;
     let nextRetryAt: string | null = null;
 
-    try {
-      await assertSafeWebhookUrlResolved(row.target_url, {
-        allowPrivateUrls: opts.allowPrivateUrls,
-        skipDnsCheck: Boolean(opts.fetchImpl),
-      });
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const resp = await fetchImpl(row.target_url, {
-          method: 'POST',
-          redirect: 'manual',
-          headers: {
-            'content-type': 'application/json',
-            'user-agent': 'Archway-CRM-Webhooks/0.8',
-            'x-archway-signature': signature,
-            'x-archway-event': row.event_name,
-            'x-archway-delivery-id': row.id,
-            'x-archway-replay': 'true',
-          },
-          body: rawBody,
-          signal: controller.signal,
-        });
-        httpStatus = resp.status;
-        if (resp.status >= 300 && resp.status < 400) {
-          lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
-          status = 'dead_letter';
-        } else if (!resp.ok) {
-          lastError = `HTTP ${resp.status}`;
+    if (effectiveShadow?.enabled) {
+      const topic = sanitizeShadowWebhookTopic(row.event_name);
+      const safeTarget = stripUrlSecrets(row.target_url);
+      if (!effectiveShadow.sinkUrl) {
+        httpStatus = 200;
+        console.info(
+          'crm_shadow_webhook_intercepted',
+          JSON.stringify({ orgId: ctx.orgId, deliveryId: row.id, topic, replay: true, originalTarget: safeTarget }),
+        );
+      } else {
+        try {
+          const cleanSink = normalizeWebhookShadowSinkUrl(effectiveShadow.sinkUrl);
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), timeoutMs);
+          try {
+            const resp = await fetchImpl(`${cleanSink}/webhook/crm/${encodeURIComponent(topic)}`, {
+              method: 'POST',
+              redirect: 'error',
+              headers: {
+                'content-type': 'application/json',
+                'user-agent': 'Archway-CRM-Webhooks/0.8',
+                'x-archway-shadow-sink': '1',
+                'x-archway-shadow-service': 'archway-crm',
+                'x-archway-shadow-topic': topic,
+                'x-archway-shadow-target': safeTarget,
+                'x-archway-event': row.event_name,
+                'x-archway-delivery-id': row.id,
+                'x-archway-replay': 'true',
+              },
+              body: JSON.stringify({
+                shadow: true,
+                service: 'archway-crm',
+                receiptId: `shdw_crm_wh_${randomUUID()}`,
+                topic,
+                originalTarget: safeTarget,
+                deliveryId: row.id,
+                replay: true,
+                payload: row.payload_json,
+              }),
+              signal: controller.signal,
+            });
+            await resp.body?.cancel().catch(() => {});
+            httpStatus = resp.status;
+            if (!resp.ok) {
+              lastError = `SHADOW_SINK_HTTP_${resp.status}`;
+              status = nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
+              if (status === 'retrying') {
+                const backoffSec = Math.min(3600, 30 * 2 ** (nextAttempts - 1));
+                nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+              }
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : String(err);
           status = nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
           if (status === 'retrying') {
             const backoffSec = Math.min(3600, 30 * 2 ** (nextAttempts - 1));
             nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
           }
         }
-      } finally {
-        clearTimeout(timer);
       }
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
-      const isBlocked = err instanceof CrmDomainError && (err.code === 'SSRF_BLOCKED' || err.code === 'SSRF_DNS_BLOCKED');
-      status = !isBlocked && nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
-      if (status === 'retrying') {
-        const backoffSec = Math.min(3600, 30 * 2 ** (nextAttempts - 1));
-        nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+    } else {
+      const signingKey = deriveWebhookSigningKey(masterSecret, ctx.orgId, row.subscription_id);
+      const signature = signOutboundWebhookPayload(rawBody, signingKey);
+      try {
+        await assertSafeWebhookUrlResolved(row.target_url, {
+          allowPrivateUrls: opts.allowPrivateUrls,
+          skipDnsCheck: Boolean(opts.fetchImpl),
+        });
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const resp = await fetchImpl(row.target_url, {
+            method: 'POST',
+            redirect: 'manual',
+            headers: {
+              'content-type': 'application/json',
+              'user-agent': 'Archway-CRM-Webhooks/0.8',
+              'x-archway-signature': signature,
+              'x-archway-event': row.event_name,
+              'x-archway-delivery-id': row.id,
+              'x-archway-replay': 'true',
+            },
+            body: rawBody,
+            signal: controller.signal,
+          });
+          httpStatus = resp.status;
+          if (resp.status >= 300 && resp.status < 400) {
+            lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
+            status = 'dead_letter';
+          } else if (!resp.ok) {
+            lastError = `HTTP ${resp.status}`;
+            status = nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
+            if (status === 'retrying') {
+              const backoffSec = Math.min(3600, 30 * 2 ** (nextAttempts - 1));
+              nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+            }
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        const isBlocked = err instanceof CrmDomainError && (err.code === 'SSRF_BLOCKED' || err.code === 'SSRF_DNS_BLOCKED');
+        status = !isBlocked && nextAttempts < Number(row.max_attempts) ? 'retrying' : 'dead_letter';
+        if (status === 'retrying') {
+          const backoffSec = Math.min(3600, 30 * 2 ** (nextAttempts - 1));
+          nextRetryAt = new Date(Date.now() + backoffSec * 1000).toISOString();
+        }
       }
     }
 
@@ -614,7 +839,12 @@ export class CrmEnterpriseRepository {
   async sweepRetryableWebhookDeliveries(
     orgId: string,
     masterSecret: string,
-    opts: { fetchImpl?: typeof fetch; allowPrivateUrls?: boolean; limit?: number } = {},
+    opts: {
+      fetchImpl?: typeof fetch;
+      allowPrivateUrls?: boolean;
+      limit?: number;
+      shadow?: CrmWebhookShadowConfig;
+    } = {},
   ): Promise<{ attempted: number; delivered: number; failed: number }> {
     const dueIds = await withOrgTx(this.pool, orgId, async (client) => {
       const res = await client.query<{ id: string }>(

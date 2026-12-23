@@ -9,8 +9,10 @@ import {
 } from '@archwayai/crm-db';
 import {
   applyPrivacyTier,
+  dispatchCrmShadowWebhook,
   enforceRepSendPolicy,
   MailPolicyError,
+  type CrmShadowConfig,
   type MailboxPrivacyTier,
   type RepMailboxAdapter,
   type RepMailboxProvider,
@@ -72,6 +74,8 @@ export interface CrmWorkerDeps {
   phase2: CrmPhase2Repository;
   ai?: CrmAiClient;
   adapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
+  shadow?: CrmShadowConfig;
+  shadowFetch?: typeof fetch;
   resolveConnectToken?: (bindingRef: string, orgId?: string) => Promise<string | undefined>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<void>;
 }
@@ -404,7 +408,37 @@ export async function advanceRepCadenceStep(
   const provider = String(state.mailbox.provider) as RepMailboxProvider;
   const idempotencyKey = `cadence_${cadenceRunId}_step_${stepIdx}`;
   let externalMessageId = `cadence_sbx_${idempotencyKey}`;
-  if (deps.adapters?.[provider]) {
+  if (deps.shadow?.enabled) {
+    if (provider === 'bcc') {
+      throw new MailPolicyError(
+        'BCC_CAPTURE_ONLY',
+        'Cloudflare BCC mailbox is capture-only; connect Gmail, M365, or IMAP/SMTP for Lane 1 outbound sends',
+      );
+    }
+    const sunk = await dispatchCrmShadowWebhook(
+      deps.shadow,
+      'cadence_send',
+      {
+        cadenceRunId,
+        stepIndex: stepIdx,
+        mailboxId,
+        provider,
+        fromEmail: String(state.mailbox.email_address),
+        toEmail,
+        subject: step.subject,
+        text: step.body_text,
+        idempotencyKey,
+      },
+      {
+        idempotencyKey,
+        fetch: deps.shadowFetch,
+      },
+    );
+    if (!sunk.ok) {
+      throw new Error(sunk.error ?? 'CRM shadow cadence send failed');
+    }
+    externalMessageId = sunk.receiptId;
+  } else if (deps.adapters?.[provider]) {
     const accessToken =
       state.mailbox.connect_binding_ref && deps.resolveConnectToken
         ? await deps.resolveConnectToken(String(state.mailbox.connect_binding_ref), ctx.orgId)
