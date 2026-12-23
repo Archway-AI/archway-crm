@@ -385,6 +385,7 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
         body: JSON.stringify({
           provider: 'gmail',
           email_address: 'maya@archwayai.com',
+          connect_binding_ref: 'connect:google-workspace/rep-maya',
           privacy_tier: 'full_content',
           daily_send_cap: 50,
         }),
