@@ -1,0 +1,454 @@
+/**
+ * Role policy enforcement for composite read surfaces: Pipeline board, Record 360 context,
+ * hybrid search, Today and revenue reports.
+ *
+ * `rbac.ts` decides one record at a time. These payloads also carry totals, joined columns, quote
+ * money, audit diffs and search text derived from records, any of which can reveal a hidden value.
+ *
+ * Every function is pure and never mutates its input. Denials throw `RbacDeniedError`.
+ * `teamMemberIds` has the same meaning as in `matchesRowScope`; without it, `team` scope admits
+ * only the actor's own records.
+ */
+import {
+  applyReadFieldMask,
+  assertObjectAccess,
+  getObjectRule,
+  matchesRowScope,
+  RbacDeniedError,
+  type EffectiveRolePolicy,
+} from './rbac.js';
+
+type Row = Record<string, unknown>;
+
+const CENTS_KEY = /(_cents|Cents)$/;
+const ARR_KEY = /(^|_)(arr|mrr)(_|Cents$)/;
+const WEIGHTED_KEY = /weighted|forecast/i;
+
+/** Columns that a query copies from another object, and the field each one exposes. */
+const JOINED_FIELDS: Readonly<Record<string, readonly [objectSlug: string, field: string]>> = {
+  company_name: ['company', 'name'],
+  company_domain: ['company', 'domain_norm'],
+  deal_title: ['deal', 'title'],
+  deal_stage_slug: ['deal', 'stage_slug'],
+  deal_amount_cents: ['deal', 'amount_cents'],
+  deal_currency: ['deal', 'currency'],
+  person_email: ['person', 'primary_email_norm'],
+  person_name: ['person', 'last_name'],
+};
+
+/** Fields shown as a search hit's title. Any other object's title is free text. */
+const TITLE_FIELDS: Readonly<Record<string, readonly string[]>> = {
+  deal: ['title'],
+  company: ['name'],
+  person: ['first_name', 'last_name'],
+  quote: ['title'],
+};
+
+function isRow(value: unknown): value is Row {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function toRows(value: unknown): Row[] {
+  return Array.isArray(value) ? value.filter(isRow) : [];
+}
+
+function canRead(policy: EffectiveRolePolicy, objectSlug: string): boolean {
+  return getObjectRule(policy, objectSlug).object_access.read;
+}
+
+function isRowScoped(policy: EffectiveRolePolicy, objectSlug: string): boolean {
+  return getObjectRule(policy, objectSlug).row_scope !== 'all';
+}
+
+function isFieldConcealed(policy: EffectiveRolePolicy, objectSlug: string, field: string): boolean {
+  return !canRead(policy, objectSlug) || getObjectRule(policy, objectSlug).hidden_fields.includes(field);
+}
+
+function sumCents(rows: Row[], centsOf: (row: Row) => number): number {
+  return rows.reduce((total, row) => total + centsOf(row), 0);
+}
+
+/**
+ * Weighted value is amount x probability, so it reveals either factor to anyone who knows the
+ * other. Hiding `amount_cents` or `probability_bps` therefore hides it too.
+ */
+function concealedDealMoney(policy: EffectiveRolePolicy): { amount: boolean; weighted: boolean } {
+  const amount = isFieldConcealed(policy, 'deal', 'amount_cents');
+  return {
+    amount,
+    weighted:
+      amount ||
+      isFieldConcealed(policy, 'deal', 'weighted_cents') ||
+      isFieldConcealed(policy, 'deal', 'probability_bps'),
+  };
+}
+
+function amountCents(deal: Row): number {
+  return Number(deal.amount_cents ?? 0);
+}
+
+function weightedCents(deal: Row): number {
+  return deal.weighted_cents === undefined
+    ? Math.round((amountCents(deal) * Number(deal.probability_bps ?? 0)) / 10_000)
+    : Number(deal.weighted_cents ?? 0);
+}
+
+function maskJoinedFields(row: Row, policy: EffectiveRolePolicy): Row {
+  return Object.fromEntries(
+    Object.entries(row).filter(([key]) => {
+      const source = Object.hasOwn(JOINED_FIELDS, key) ? JOINED_FIELDS[key] : undefined;
+      return !source || !isFieldConcealed(policy, ...source);
+    }),
+  );
+}
+
+function maskRecord(record: Row, policy: EffectiveRolePolicy, objectSlug: string): Row {
+  const out = maskJoinedFields(applyReadFieldMask(record, policy, objectSlug), policy);
+  if (objectSlug === 'deal' && concealedDealMoney(policy).weighted) delete out.weighted_cents;
+  return out;
+}
+
+/** Nulls every matching `*_cents` key at any depth and records the names it nulled. */
+function redactCents(value: unknown, conceals: (key: string) => boolean, redacted: Set<string>): unknown {
+  if (Array.isArray(value)) return value.map((item) => redactCents(item, conceals, redacted));
+  if (!isRow(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, nested]) => {
+      if (!CENTS_KEY.test(key) || !conceals(key)) return [key, redactCents(nested, conceals, redacted)];
+      redacted.add(key);
+      return [key, null];
+    }),
+  );
+}
+
+function redactAllCents(row: Row): Row {
+  return redactCents(row, () => true, new Set()) as Row;
+}
+
+/** Audit diffs nest values as `{ field: { before, after } }`, with custom fields one level deeper. */
+function omitKeysDeep(value: unknown, keys: ReadonlySet<string>): unknown {
+  if (Array.isArray(value)) return value.map((item) => omitKeysDeep(item, keys));
+  if (!isRow(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !keys.has(key))
+      .map(([key, nested]) => [key, omitKeysDeep(nested, keys)]),
+  );
+}
+
+/** A quote prices its deal, so hiding the deal amount hides all money on the quote. */
+function maskQuote(quote: Row, policy: EffectiveRolePolicy): Row {
+  const out = maskRecord(quote, policy, 'quote');
+  if (Array.isArray(out.line_items)) {
+    out.line_items = toRows(out.line_items).map((item) => applyReadFieldMask(item, policy, 'quote'));
+  }
+  if (isFieldConcealed(policy, 'deal', 'stage_slug')) delete out.stage_slug;
+  return concealedDealMoney(policy).amount ? redactAllCents(out) : out;
+}
+
+function canReadQuotes(policy: EffectiveRolePolicy): boolean {
+  return canRead(policy, 'deal') && canRead(policy, 'quote');
+}
+
+/** Resolves deal scope for rows that point at a deal instead of having their own owner. */
+function isLinkedDealInScope(
+  row: Row,
+  dealId: unknown,
+  visibleDealIds: ReadonlySet<unknown>,
+  policy: EffectiveRolePolicy,
+  actorId: string,
+  teamMemberIds: readonly string[],
+): boolean {
+  if (visibleDealIds.has(dealId)) return true;
+  return matchesRowScope({ owner_id: row.deal_owner_id ?? row.owner_id }, policy, 'deal', actorId, teamMemberIds);
+}
+
+// =========================================================================
+// PIPELINE BOARD
+// =========================================================================
+
+/** Recomputes column and pipeline totals from visible deals only. Hidden money totals become 0. */
+export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
+  board: T,
+  policy: EffectiveRolePolicy,
+  actorId: string,
+  teamMemberIds: readonly string[] = [],
+): T {
+  assertObjectAccess(policy, 'deal', 'read');
+  const concealed = concealedDealMoney(policy);
+
+  const columns = toRows(board.columns).map((column) => {
+    const deals = toRows(column.deals).filter((deal) =>
+      matchesRowScope(deal, policy, 'deal', actorId, teamMemberIds),
+    );
+    return {
+      ...column,
+      dealCount: deals.length,
+      rawCents: concealed.amount ? 0 : sumCents(deals, amountCents),
+      weightedCents: concealed.weighted ? 0 : sumCents(deals, weightedCents),
+      deals: deals.map((deal) => maskRecord(deal, policy, 'deal')),
+    };
+  });
+
+  const totals = isRow(board.totals) ? board.totals : {};
+  const columnDealCount = columns.reduce((count, column) => count + column.dealCount, 0);
+  return {
+    ...board,
+    totals: {
+      ...totals,
+      // The unscoped count also covers deals whose stage no longer has a column.
+      dealCount: isRowScoped(policy, 'deal') ? columnDealCount : (totals.dealCount ?? columnDealCount),
+      rawCents: columns.reduce((total, column) => total + column.rawCents, 0),
+      weightedCents: columns.reduce((total, column) => total + column.weightedCents, 0),
+    },
+    columns,
+  };
+}
+
+// =========================================================================
+// RECORD 360 CONTEXT
+// =========================================================================
+
+/**
+ * Throws when the actor cannot read the primary record. Related rows without an `owner_id` count
+ * as unowned, so a restricted `row_scope` drops them.
+ */
+export function filterAndMaskRecordContext<T extends Record<string, unknown>>(
+  ctx: T,
+  objectSlug: string,
+  policy: EffectiveRolePolicy,
+  actorId: string,
+  teamMemberIds: readonly string[] = [],
+): T {
+  assertObjectAccess(policy, objectSlug, 'read');
+  const record = isRow(ctx.record) ? ctx.record : {};
+  if (!matchesRowScope(record, policy, objectSlug, actorId, teamMemberIds)) {
+    throw new RbacDeniedError(
+      'RBAC_OBJECT_FORBIDDEN',
+      `Role policy restricts access to '${objectSlug}' record '${String(record.id)}'`,
+    );
+  }
+
+  const out: Row = { ...ctx, record: maskRecord(record, policy, objectSlug) };
+
+  if (isRow(ctx.related)) {
+    const visible = (value: unknown, slug: string): Row[] =>
+      canRead(policy, slug)
+        ? toRows(value).filter((row) => matchesRowScope(row, policy, slug, actorId, teamMemberIds))
+        : [];
+    const masked = (value: unknown, slug: string): Row[] =>
+      visible(value, slug).map((row) => maskRecord(row, policy, slug));
+
+    const relatedDealIds = new Set(visible(ctx.related.deals, 'deal').map((deal) => deal.id));
+    const quotes = canReadQuotes(policy) ? toRows(ctx.related.quotes) : [];
+    out.related = {
+      ...ctx.related,
+      company: masked([ctx.related.company], 'company')[0] ?? null,
+      people: masked(ctx.related.people, 'person'),
+      deals: masked(ctx.related.deals, 'deal'),
+      // Quotes in a deal's own context belong to the record authorized above.
+      quotes: quotes
+        .filter(
+          (quote) =>
+            objectSlug === 'deal' ||
+            isLinkedDealInScope(quote, quote.deal_id, relatedDealIds, policy, actorId, teamMemberIds),
+        )
+        .map((quote) => maskQuote(quote, policy)),
+    };
+  }
+
+  if (Array.isArray(ctx.links)) {
+    out.links = toRows(ctx.links).filter((link) =>
+      [link.source_object_slug, link.target_object_slug].every(
+        (slug) => typeof slug !== 'string' || canRead(policy, slug),
+      ),
+    );
+  }
+  if (Array.isArray(ctx.activities) && !canRead(policy, 'activity')) out.activities = [];
+  if (Array.isArray(ctx.history)) {
+    const hidden = new Set(getObjectRule(policy, objectSlug).hidden_fields);
+    out.history = toRows(ctx.history).map((event) => ({
+      ...event,
+      field_changes_json: omitKeysDeep(event.field_changes_json, hidden),
+    }));
+  }
+  if (objectSlug === 'person' && isFieldConcealed(policy, 'person', 'relationship_score')) {
+    out.relationshipBreakdown = null;
+  }
+  return out as T;
+}
+
+// =========================================================================
+// HYBRID SEARCH
+// =========================================================================
+
+/** The hit's own object, plus the record it belongs to when it is not a record itself. */
+function governingSlugs(objectSlug: string, metadata: Row): string[] {
+  if (objectSlug === 'quote') return ['quote', 'deal'];
+  const parent = metadata.parent_object_slug;
+  return typeof parent === 'string' ? [objectSlug, parent] : [objectSlug];
+}
+
+/**
+ * Search text is prebuilt from record fields, so it cannot be masked per field. Any hidden field on
+ * a governing object replaces the whole snippet and subtitle.
+ *
+ * A hit with no `owner_id` property cannot be checked against a restricted row scope. It is kept,
+ * but only as an opaque reference with no title, text or metadata.
+ */
+export function filterAndMaskHybridSearchHits<
+  T extends {
+    object_slug: string;
+    record_id: string;
+    owner_id?: string | null;
+    snippet?: string;
+    subtitle?: string;
+  },
+>(hits: T[], policy: EffectiveRolePolicy, actorId: string, teamMemberIds: readonly string[] = []): T[] {
+  return hits.flatMap((hit) => {
+    const source: Row = { ...hit };
+    const slug = hit.object_slug;
+    const metadata = isRow(source.metadata) ? source.metadata : {};
+    const governing = governingSlugs(slug, metadata);
+    if (!governing.every((s) => canRead(policy, s))) return [];
+
+    const ownerKnown = hit.owner_id !== undefined;
+    if (
+      ownerKnown &&
+      !governing.every((s) => matchesRowScope({ owner_id: hit.owner_id }, policy, s, actorId, teamMemberIds))
+    ) {
+      return [];
+    }
+
+    const unverified = !ownerKnown && governing.some((s) => isRowScoped(policy, s));
+    const namesConcealedCompany =
+      (slug === 'deal' || slug === 'person') && isFieldConcealed(policy, 'company', 'name');
+    const redactText =
+      unverified || namesConcealedCompany || governing.some((s) => getObjectRule(policy, s).hidden_fields.length > 0);
+    const titleFields = Object.hasOwn(TITLE_FIELDS, slug) ? TITLE_FIELDS[slug] : undefined;
+    const redactTitle =
+      unverified ||
+      (titleFields ? titleFields.some((field) => isFieldConcealed(policy, slug, field)) : redactText);
+
+    const label = slug.charAt(0).toUpperCase() + slug.slice(1).replaceAll('_', ' ');
+    if (redactTitle && 'title' in source) source.title = `Restricted ${label.toLowerCase()}`;
+    if (redactText && 'subtitle' in source) source.subtitle = label;
+    if (redactText && 'snippet' in source) source.snippet = `${label} details are restricted by your role policy`;
+    if (isRow(source.metadata)) {
+      if (unverified) source.metadata = {};
+      else source.metadata = slug === 'quote' ? maskQuote(metadata, policy) : maskRecord(metadata, policy, slug);
+    }
+    return [source as T];
+  });
+}
+
+// =========================================================================
+// TODAY BRIEFING
+// =========================================================================
+
+/**
+ * `summary` counts every open deal, but the briefing lists only the rotting ones. Under a
+ * restricted `row_scope`, pass the full list as `briefing.openDeals` to get exact totals. Without
+ * it, totals cover only the visible rotting deals and `summary.openTotalsPartial` is true.
+ */
+export function filterAndMaskTodayBriefing<T extends Record<string, unknown>>(
+  briefing: T,
+  policy: EffectiveRolePolicy,
+  actorId: string,
+  teamMemberIds: readonly string[] = [],
+): T {
+  const dealsReadable = canRead(policy, 'deal');
+  const concealed = concealedDealMoney(policy);
+  const visibleDeals = (value: unknown): Row[] =>
+    dealsReadable
+      ? toRows(value).filter((deal) => matchesRowScope(deal, policy, 'deal', actorId, teamMemberIds))
+      : [];
+
+  const rottingDeals = visibleDeals(briefing.rottingDeals);
+  const openDeals = Array.isArray(briefing.openDeals) ? visibleDeals(briefing.openDeals) : null;
+  const visibleDealIds = new Set([...rottingDeals, ...(openDeals ?? [])].map((deal) => deal.id));
+  const isDealVisible = (row: Row, dealId: unknown): boolean =>
+    dealsReadable && isLinkedDealInScope(row, dealId, visibleDealIds, policy, actorId, teamMemberIds);
+
+  /** Tasks, activities, bookings and proposals follow the record they reference. */
+  const isReferenceVisible = (row: Row): boolean => {
+    const slug = row.object_slug;
+    if (typeof slug === 'string' && !canRead(policy, slug)) return false;
+    const dealId = row.deal_id ?? (slug === 'deal' ? row.record_id : null);
+    if (dealId !== null && !dealsReadable) return false;
+    if ([row.assignee_id, row.host_owner_id, row.actor_id].includes(actorId)) return true;
+    if (dealId !== null && !isDealVisible(row, dealId)) return false;
+    return typeof slug !== 'string' || slug === 'deal' || matchesRowScope(row, policy, slug, actorId, teamMemberIds);
+  };
+
+  const pendingQuotes = canReadQuotes(policy)
+    ? toRows(briefing.pendingQuotes)
+        .filter((quote) => isDealVisible(quote, quote.deal_id))
+        .map((quote) => maskQuote(quote, policy))
+    : [];
+
+  const out: Row = {
+    ...briefing,
+    rottingDeals: rottingDeals.map((deal) => maskRecord(deal, policy, 'deal')),
+    pendingQuotes,
+  };
+  if (openDeals) out.openDeals = openDeals.map((deal) => maskRecord(deal, policy, 'deal'));
+  for (const key of ['agentProposals', 'openTasks', 'recentActivities', 'upcomingBookings']) {
+    if (!Array.isArray(briefing[key])) continue;
+    out[key] = toRows(briefing[key])
+      .filter(isReferenceVisible)
+      .map((row) => {
+        const masked = maskJoinedFields(row, policy);
+        return concealed.amount ? redactAllCents(masked) : masked;
+      });
+  }
+  if (Array.isArray(briefing.recentActivities) && !canRead(policy, 'activity')) out.recentActivities = [];
+
+  if (isRow(briefing.summary)) {
+    const summary: Row = {
+      ...briefing.summary,
+      rottingDealsCount: rottingDeals.length,
+      pendingDecisionsCount: pendingQuotes.length + toRows(out.agentProposals).length + rottingDeals.length,
+    };
+    if (Array.isArray(out.openTasks)) summary.openTasksCount = out.openTasks.length;
+
+    // Org-wide totals stay valid only when the actor can see every deal.
+    if (openDeals || !dealsReadable || isRowScoped(policy, 'deal')) {
+      const counted = openDeals ?? rottingDeals;
+      summary.openDealsCount = counted.length;
+      summary.openPipelineCents = sumCents(counted, amountCents);
+      summary.weightedPipelineCents = sumCents(counted, weightedCents);
+      if (!openDeals && dealsReadable) summary.openTotalsPartial = true;
+    }
+    if (concealed.amount) summary.openPipelineCents = 0;
+    if (concealed.weighted) summary.weightedPipelineCents = 0;
+    out.summary = summary;
+  }
+  return out as T;
+}
+
+// =========================================================================
+// REVENUE REPORT
+// =========================================================================
+
+/**
+ * Nulls concealed `*_cents` metrics at any depth and lists their names in `redacted_fields`.
+ * A report is an org-wide aggregate, so `row_scope` is not applied here.
+ */
+export function filterAndMaskRevenueReport<T extends Record<string, unknown>>(
+  report: T,
+  policy: EffectiveRolePolicy,
+): T {
+  assertObjectAccess(policy, 'deal', 'read');
+  const { amount, weighted } = concealedDealMoney(policy);
+  const arr = isFieldConcealed(policy, 'company', 'arr_cents');
+  if (!weighted && !arr) return { ...report };
+
+  const redacted = new Set<string>();
+  const conceals = (key: string): boolean =>
+    ARR_KEY.test(key) ? arr : amount || (weighted && WEIGHTED_KEY.test(key));
+  const out = redactCents(report, conceals, redacted) as T;
+  return { ...out, redacted_fields: [...redacted].sort() };
+}

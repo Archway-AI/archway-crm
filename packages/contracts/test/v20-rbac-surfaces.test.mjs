@@ -1,0 +1,595 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { customRolePolicySchema, RbacDeniedError, resolveEffectiveRolePolicy } from '../dist/rbac.js';
+import {
+  filterAndMaskHybridSearchHits,
+  filterAndMaskPipelineBoard,
+  filterAndMaskRecordContext,
+  filterAndMaskRevenueReport,
+  filterAndMaskTodayBriefing,
+} from '../dist/rbac-surfaces.js';
+
+// Fixtures follow the payloads built in packages/db (repository.ts, phase2.ts, search.ts).
+
+const ME = 'rep_me';
+const PEER = 'rep_peer';
+
+const policyFor = (rules_json) =>
+  resolveEffectiveRolePolicy(
+    [customRolePolicySchema.parse({ slug: 'p_one', name: 'p', rules_json, assigned_actor_ids_json: [ME] })],
+    ME,
+    'rep',
+  );
+const OPEN = policyFor({});
+const hide = (object, ...fields) => policyFor({ [object]: { hidden_fields: fields } });
+const noRead = (object) => policyFor({ [object]: { object_access: { read: false } } });
+const scoped = (object, row_scope = 'owned') => policyFor({ [object]: { row_scope } });
+
+const denied = (message) => (err) => {
+  assert.ok(err instanceof RbacDeniedError);
+  assert.equal(err.code, 'RBAC_OBJECT_FORBIDDEN');
+  if (message) assert.match(err.message, message);
+  return true;
+};
+
+const assertNoLeak = (value, ...secrets) => {
+  const text = JSON.stringify(value);
+  for (const secret of secrets) assert.ok(!text.includes(String(secret)), `leaked ${secret} in ${text}`);
+};
+
+/** Runs `fn` on a copy and fails if it mutated that copy. */
+const pure = (input, fn) => {
+  const copy = structuredClone(input);
+  const out = fn(copy);
+  assert.deepEqual(copy, input, 'input was mutated');
+  return out;
+};
+
+const deal = (id, owner_id, amount_cents, extra = {}) => ({
+  id,
+  title: `Deal ${id}`,
+  owner_id,
+  stage_slug: 'proposal',
+  status: 'open',
+  amount_cents,
+  probability_bps: 5000,
+  weighted_cents: amount_cents / 2,
+  currency: 'USD',
+  company_id: 'c1',
+  company_name: 'Northstar',
+  company_domain: 'northstar.io',
+  custom_fields: { margin_note: 'thin-margin' },
+  ...extra,
+});
+
+// =========================================================================
+
+describe('filterAndMaskPipelineBoard', () => {
+  const column = (slug, deals) => ({
+    stage: { slug, probability_bps: 5000 },
+    dealCount: deals.length,
+    rawCents: deals.reduce((t, d) => t + d.amount_cents, 0),
+    weightedCents: deals.reduce((t, d) => t + d.weighted_cents, 0),
+    deals,
+  });
+  const BOARD = {
+    pipeline: { slug: 'sales' },
+    availablePipelines: [{ slug: 'sales', name: 'Sales', is_default: true }],
+    totals: { dealCount: 4, rawCents: 11_111_000, weightedCents: 5_555_500, currency: 'USD' },
+    columns: [
+      column('proposal', [deal('d1', ME, 10_000_000), deal('d2', PEER, 1_000_000)]),
+      column('won', [deal('d3', ME, 100_000), deal('d4', null, 11_000)]),
+    ],
+  };
+  const run = (policy, team) => pure(BOARD, (b) => filterAndMaskPipelineBoard(b, policy, ME, team));
+
+  it('returns an unrestricted board unchanged', () => {
+    assert.deepEqual(run(OPEN), BOARD);
+  });
+
+  it('keeps an unscoped deal count that includes deals without a column', () => {
+    const orphaned = { ...BOARD, totals: { ...BOARD.totals, dealCount: 5 } };
+    assert.equal(filterAndMaskPipelineBoard(orphaned, OPEN, ME).totals.dealCount, 5);
+    assert.equal(filterAndMaskPipelineBoard(orphaned, scoped('deal'), ME).totals.dealCount, 2);
+  });
+
+  it('throws when deals are unreadable, by name or by wildcard', () => {
+    assert.throws(() => run(noRead('deal')), denied(/read on 'deal'/));
+    assert.throws(() => run(noRead('*')), denied());
+  });
+
+  it('drops other owners and unowned deals, then recomputes every total', () => {
+    const out = run(scoped('deal'));
+    assert.deepEqual(out.columns.map((c) => c.deals.map((d) => d.id)), [['d1'], ['d3']]);
+    assert.deepEqual(
+      out.columns.map(({ dealCount, rawCents, weightedCents }) => ({ dealCount, rawCents, weightedCents })),
+      [
+        { dealCount: 1, rawCents: 10_000_000, weightedCents: 5_000_000 },
+        { dealCount: 1, rawCents: 100_000, weightedCents: 50_000 },
+      ],
+    );
+    assert.deepEqual(out.totals, { dealCount: 2, rawCents: 10_100_000, weightedCents: 5_050_000, currency: 'USD' });
+  });
+
+  it('admits teammates under team scope only when team ids are supplied', () => {
+    assert.equal(run(scoped('deal', 'team'), [PEER]).totals.dealCount, 3);
+    assert.equal(run(scoped('deal', 'team')).totals.dealCount, 2);
+  });
+
+  it('removes the amount, the weighted value derived from it, and both sums', () => {
+    const out = run(hide('deal', 'amount_cents'));
+    for (const c of out.columns) {
+      assert.equal(c.rawCents, 0);
+      assert.equal(c.weightedCents, 0);
+      for (const d of c.deals) assert.ok(!('amount_cents' in d) && !('weighted_cents' in d));
+    }
+    assert.deepEqual(out.totals, { dealCount: 4, rawCents: 0, weightedCents: 0, currency: 'USD' });
+    assertNoLeak(out, 10_000_000, 5_000_000, 11_000_000);
+  });
+
+  it('hides only weighted values when weighted_cents or probability_bps is hidden', () => {
+    for (const field of ['weighted_cents', 'probability_bps']) {
+      const out = run(hide('deal', field));
+      assert.equal(out.totals.weightedCents, 0, field);
+      assert.equal(out.totals.rawCents, 11_111_000, field);
+      assert.ok(out.columns.every((c) => c.deals.every((d) => !('weighted_cents' in d))), field);
+    }
+  });
+
+  it('still applies row scope when owner_id is itself hidden', () => {
+    const out = run(policyFor({ deal: { row_scope: 'owned', hidden_fields: ['owner_id'] } }));
+    assert.equal(out.totals.dealCount, 2);
+    assertNoLeak(out, ME);
+  });
+
+  it('masks custom fields and columns joined from an unreadable company', () => {
+    assertNoLeak(run(hide('deal', 'margin_note')), 'thin-margin');
+    assertNoLeak(run(noRead('company')), 'Northstar', 'northstar.io');
+    const nameOnly = run(hide('company', 'name')).columns[0].deals[0];
+    assert.ok(!('company_name' in nameOnly));
+    assert.equal(nameOnly.company_domain, 'northstar.io');
+  });
+
+  it('tolerates an empty board', () => {
+    assert.deepEqual(filterAndMaskPipelineBoard({}, OPEN, ME), {
+      totals: { dealCount: 0, rawCents: 0, weightedCents: 0 },
+      columns: [],
+    });
+  });
+});
+
+// =========================================================================
+
+describe('filterAndMaskRecordContext', () => {
+  const quote = (id, deal_id) => ({
+    id,
+    deal_id,
+    title: 'Order form',
+    status: 'sent',
+    total_cents: 987_654_321,
+    subtotal_cents: 987_654_399,
+    discount_cents: 78_111,
+    line_items: [{ name: 'Seats', quantity: 3, unit_price_cents: 329_218_107, line_total_cents: 987_654_322 }],
+  });
+  const CTX = {
+    object: { slug: 'deal', fields: [] },
+    record: deal('d1', ME, 987_654_321),
+    redirectedFrom: null,
+    links: [
+      { id: 'l1', source_object_slug: 'deal', target_object_slug: 'person', target_record_id: 'p1' },
+      { id: 'l2', source_object_slug: 'deal', target_object_slug: 'project', target_record_id: 'x1' },
+    ],
+    related: {
+      company: { id: 'c1', name: 'Northstar', arr_cents: 55_443_322, owner_id: ME },
+      people: [
+        { id: 'p1', first_name: 'Maya', primary_email_norm: 'maya@northstar.io', owner_id: ME },
+        { id: 'p2', first_name: 'Omar', primary_email_norm: 'omar@northstar.io', owner_id: PEER },
+      ],
+      deals: [deal('d8', ME, 700_001), deal('d9', PEER, 800_002)],
+      quotes: [quote('q1', 'd1')],
+    },
+    activities: [{ id: 'a1', kind: 'note', summary: 'Called' }],
+    tasks: [],
+    history: [
+      {
+        id: 'h1',
+        action: 'record.updated',
+        field_changes_json: {
+          amount_cents: { before: 111_222_333, after: 987_654_321 },
+          stage_slug: { before: 'qualification', after: 'proposal' },
+          custom_fields: { before: { margin_note: 'old-margin' }, after: { margin_note: 'thin-margin', tier: 'a' } },
+        },
+      },
+      { id: 'h2', action: 'record.merged', field_changes_json: { applied_fields: { amount_cents: 444_555_666 } } },
+    ],
+    relationshipBreakdown: null,
+  };
+  const run = (policy, slug = 'deal', ctx = CTX, team) =>
+    pure(ctx, (c) => filterAndMaskRecordContext(c, slug, policy, ME, team));
+
+  it('returns an unrestricted context unchanged', () => {
+    assert.deepEqual(run(OPEN), CTX);
+  });
+
+  it('throws when the object is unreadable or the record is out of scope', () => {
+    assert.throws(() => run(noRead('deal')), denied(/read on 'deal'/));
+    for (const owner of [PEER, null, undefined]) {
+      const ctx = { ...CTX, record: { ...CTX.record, owner_id: owner } };
+      assert.throws(() => run(scoped('deal'), 'deal', ctx), denied(/restricts access to 'deal' record 'd1'/));
+    }
+    assert.throws(() => run(scoped('deal'), 'deal', {}), denied());
+    const peers = { ...CTX, record: { ...CTX.record, owner_id: PEER } };
+    assert.equal(run(scoped('deal', 'team'), 'deal', peers, [PEER]).record.id, 'd1');
+  });
+
+  it('removes a hidden amount from the record, related deals, quotes, line items and history', () => {
+    const out = run(hide('deal', 'amount_cents'));
+    assert.ok(!('amount_cents' in out.record) && !('weighted_cents' in out.record));
+    const [q] = out.related.quotes;
+    assert.deepEqual([q.total_cents, q.subtotal_cents, q.discount_cents], [null, null, null]);
+    assert.deepEqual(q.line_items, [{ name: 'Seats', quantity: 3, unit_price_cents: null, line_total_cents: null }]);
+    assert.equal(q.status, 'sent');
+    assert.deepEqual(Object.keys(out.history[0].field_changes_json), ['stage_slug', 'custom_fields']);
+    assertNoLeak(out, 987_654_321, 987_654_399, 78_111, 329_218_107, 987_654_322, 700_001, 111_222_333, 444_555_666);
+  });
+
+  it('removes hidden custom fields from both sides of an audit diff', () => {
+    const out = run(hide('deal', 'margin_note'));
+    assertNoLeak(out, 'old-margin', 'thin-margin');
+    assert.deepEqual(out.history[0].field_changes_json.custom_fields, { before: {}, after: { tier: 'a' } });
+  });
+
+  it('empties each related collection the actor cannot read', () => {
+    assert.equal(run(noRead('company')).related.company, null);
+    assert.deepEqual(run(noRead('person')).related.people, []);
+    assert.deepEqual(run(noRead('quote')).related.quotes, []);
+    const person = { ...CTX, record: { id: 'p1', owner_id: ME }, history: [] };
+    const out = run(noRead('deal'), 'person', person);
+    assert.deepEqual([out.related.deals, out.related.quotes], [[], []]);
+    assertNoLeak(out, 987_654_321, 700_001);
+  });
+
+  it('applies row scope and field masks to related rows', () => {
+    const out = run(policyFor({ person: { row_scope: 'owned', hidden_fields: ['primary_email_norm'] } }));
+    assert.deepEqual(out.related.people, [{ id: 'p1', first_name: 'Maya', owner_id: ME }]);
+    assertNoLeak(run(hide('company', 'arr_cents')), 55_443_322);
+  });
+
+  it('drops related rows whose owner is unknown under a restricted scope', () => {
+    const { owner_id: _owner, ...unowned } = CTX.related.company;
+    const ctx = { ...CTX, related: { ...CTX.related, company: unowned } };
+    assert.equal(run(scoped('company'), 'deal', ctx).related.company, null);
+    assert.deepEqual(run(OPEN, 'deal', ctx).related.company, unowned);
+  });
+
+  it('keeps quotes of the authorized deal, and scopes quotes shown on other objects', () => {
+    assert.equal(run(scoped('deal')).related.quotes.length, 1);
+    const ctx = {
+      ...CTX,
+      record: { id: 'c1', owner_id: ME },
+      related: { ...CTX.related, quotes: [quote('q8', 'd8'), quote('q9', 'd9')] },
+    };
+    assert.deepEqual(run(scoped('deal'), 'company', ctx).related.quotes.map((q) => q.id), ['q8']);
+  });
+
+  it('drops links to unreadable objects and activities when that object is unreadable', () => {
+    assert.deepEqual(run(noRead('project')).links.map((l) => l.id), ['l1']);
+    assert.deepEqual(run(noRead('activity')).activities, []);
+  });
+
+  it('withholds the relationship breakdown when the score is hidden', () => {
+    const ctx = { ...CTX, record: { id: 'p1', relationship_score: 83 }, relationshipBreakdown: { score: 83, band: 'strong' } };
+    assert.equal(run(hide('person', 'relationship_score'), 'person', ctx).relationshipBreakdown, null);
+    assert.equal(run(OPEN, 'person', ctx).relationshipBreakdown.score, 83);
+  });
+});
+
+// =========================================================================
+
+describe('filterAndMaskHybridSearchHits', () => {
+  const HITS = {
+    deal: {
+      object_slug: 'deal',
+      record_id: 'd1',
+      owner_id: ME,
+      href: '/records/deal/d1',
+      title: 'Expansion',
+      subtitle: 'Northstar · proposal · $9876543',
+      snippet: 'Expansion (sales / proposal)',
+      rrf_score: 0.5,
+      metadata: { stage_slug: 'proposal', amount_cents: 987_654_321, currency: 'USD', company_name: 'Northstar' },
+    },
+    company: {
+      object_slug: 'company',
+      record_id: 'c1',
+      owner_id: PEER,
+      title: 'Acme',
+      subtitle: 'acme.io',
+      snippet: 'Acme (Retail)',
+      metadata: { arr_cents: 55_443_322, industry: 'Retail' },
+    },
+    quote: {
+      object_slug: 'quote',
+      record_id: 'q1',
+      owner_id: ME,
+      title: 'Order form',
+      subtitle: 'Quote v1 · sent · $9876543',
+      snippet: 'Order form (sent)',
+      metadata: { deal_id: 'd1', status: 'sent', total_cents: 987_654_321 },
+    },
+    memory: {
+      object_slug: 'memory',
+      record_id: 'm1',
+      owner_id: ME,
+      title: 'Budget capped at $9876543',
+      subtitle: 'Memory · objection · deal',
+      snippet: 'Budget capped at $9876543',
+      metadata: { parent_object_slug: 'deal', parent_record_id: 'd1', category: 'objection' },
+    },
+  };
+  const ALL = Object.values(HITS);
+  const run = (policy, hits = ALL, team) => pure(hits, (h) => filterAndMaskHybridSearchHits(h, policy, ME, team));
+  const ids = (hits) => hits.map((h) => h.record_id);
+
+  it('returns unrestricted hits unchanged and in order', () => {
+    assert.deepEqual(run(OPEN), ALL);
+    assert.deepEqual(run(OPEN, []), []);
+  });
+
+  it('drops hits on unreadable objects, and hits that belong to them', () => {
+    assert.deepEqual(ids(run(noRead('company'))), ['d1', 'q1', 'm1']);
+    assert.deepEqual(ids(run(noRead('deal'))), ['c1']);
+    assert.deepEqual(ids(run(noRead('memory'))), ['d1', 'c1', 'q1']);
+  });
+
+  it('drops hits whose known owner is out of scope', () => {
+    assert.deepEqual(ids(run(scoped('company'))), ['d1', 'q1', 'm1']);
+    assert.deepEqual(ids(run(scoped('company', 'team'), ALL, [PEER])), ids(ALL));
+    const unowned = { ...HITS.deal, owner_id: null };
+    assert.deepEqual(run(scoped('deal'), [unowned]), []);
+    const peersQuote = { ...HITS.quote, owner_id: PEER };
+    assert.deepEqual(run(scoped('deal'), [peersQuote]), []);
+  });
+
+  it('keeps a hit with no owner_id only as an opaque reference under a restricted scope', () => {
+    const { owner_id: _owner, ...hit } = HITS.deal;
+    assert.deepEqual(run(scoped('deal'), [hit]), [
+      {
+        object_slug: 'deal',
+        record_id: 'd1',
+        href: '/records/deal/d1',
+        title: 'Restricted deal',
+        subtitle: 'Deal',
+        snippet: 'Deal details are restricted by your role policy',
+        rrf_score: 0.5,
+        metadata: {},
+      },
+    ]);
+    assert.deepEqual(run(scoped('company'), [hit]), [hit]);
+  });
+
+  it('removes a hidden amount from deal, quote and memory hits', () => {
+    const out = run(hide('deal', 'amount_cents'));
+    assertNoLeak(out, 9_876_543, 987_654_321);
+    const [dealHit, companyHit, quoteHit, memoryHit] = out;
+    assert.equal(dealHit.title, 'Expansion');
+    assert.equal(dealHit.metadata.stage_slug, 'proposal');
+    assert.deepEqual(companyHit, HITS.company);
+    assert.equal(quoteHit.metadata.total_cents, null);
+    assert.equal(memoryHit.title, 'Restricted memory');
+  });
+
+  it('redacts a title built from a hidden field', () => {
+    assertNoLeak(run(hide('company', 'name'), [HITS.company]), 'Acme');
+  });
+
+  it('removes a company name joined into deal hits when companies are unreadable', () => {
+    assertNoLeak(run(noRead('company'), [HITS.deal]), 'Northstar');
+    assert.deepEqual(run(hide('company', 'arr_cents'), [HITS.deal]), [HITS.deal]);
+  });
+
+  it('does not add optional text fields to a minimal hit', () => {
+    const hit = { object_slug: 'deal', record_id: 'd1' };
+    assert.deepEqual(run(hide('deal', 'amount_cents'), [hit]), [hit]);
+  });
+});
+
+// =========================================================================
+
+describe('filterAndMaskTodayBriefing', () => {
+  const quote = (id, deal_id) => ({
+    id,
+    deal_id,
+    title: 'Order form',
+    total_cents: 987_654_321,
+    deal_title: `Deal ${deal_id}`,
+    stage_slug: 'proposal',
+    company_name: 'Northstar',
+  });
+  const TODAY = {
+    generatedAt: '2026-12-23T15:00:00.000Z',
+    summary: {
+      openDealsCount: 9,
+      openPipelineCents: 555_000_111,
+      weightedPipelineCents: 222_000_333,
+      rottingDealsCount: 2,
+      openTasksCount: 3,
+      pendingDecisionsCount: 6,
+      currency: 'USD',
+    },
+    pendingQuotes: [quote('q1', 'd1'), quote('q2', 'd2')],
+    agentProposals: [
+      { id: 'ap1', object_slug: 'deal', record_id: 'd1', deal_id: 'd1', deal_amount_cents: 987_654_321, person_email: 'maya@northstar.io' },
+      { id: 'ap2', object_slug: 'deal', record_id: 'd2', deal_id: 'd2', deal_amount_cents: 123_123_123, person_email: 'omar@acme.io', payload_json: { revision: { total_cents: 321_321_321 } } },
+    ],
+    rottingDeals: [deal('d1', ME, 4_000_000), deal('d2', PEER, 2_000_000)],
+    openTasks: [
+      { id: 't1', object_slug: 'deal', record_id: 'd1', assignee_id: PEER, title: 'Unblock d1' },
+      { id: 't2', object_slug: 'deal', record_id: 'd2', assignee_id: ME, title: 'Help with d2' },
+      { id: 't3', object_slug: 'deal', record_id: 'd2', assignee_id: PEER, title: 'Unblock d2' },
+    ],
+    recentActivities: [
+      { id: 'a1', object_slug: 'deal', record_id: 'd2', actor_id: PEER, summary: 'Peer call' },
+      { id: 'a2', object_slug: 'company', record_id: 'c1', actor_id: PEER, summary: 'Company note' },
+    ],
+    upcomingBookings: [
+      { id: 'b1', host_owner_id: PEER, deal_id: 'd2' },
+      { id: 'b2', host_owner_id: PEER, deal_id: null },
+    ],
+  };
+  const OPEN_DEALS = [...TODAY.rottingDeals, deal('d5', ME, 6_000_000), deal('d6', PEER, 9_000_000)];
+  const run = (policy, briefing = TODAY, team) => pure(briefing, (b) => filterAndMaskTodayBriefing(b, policy, ME, team));
+  const ids = (list) => list.map((row) => row.id);
+
+  it('returns an unrestricted briefing unchanged', () => {
+    assert.deepEqual(run(OPEN), TODAY);
+  });
+
+  it('limits every list to the actor under owned scope and marks partial totals', () => {
+    const out = run(scoped('deal'));
+    assert.deepEqual(ids(out.rottingDeals), ['d1']);
+    assert.deepEqual(ids(out.pendingQuotes), ['q1']);
+    assert.deepEqual(ids(out.agentProposals), ['ap1']);
+    assert.deepEqual(ids(out.openTasks), ['t1', 't2']);
+    assert.deepEqual(ids(out.recentActivities), ['a2']);
+    assert.deepEqual(ids(out.upcomingBookings), ['b2']);
+    assert.deepEqual(out.summary, {
+      openDealsCount: 1,
+      openPipelineCents: 4_000_000,
+      weightedPipelineCents: 2_000_000,
+      rottingDealsCount: 1,
+      openTasksCount: 2,
+      pendingDecisionsCount: 3,
+      currency: 'USD',
+      openTotalsPartial: true,
+    });
+  });
+
+  it('computes exact scoped totals when the full open-deal list is supplied', () => {
+    const { summary, openDeals } = run(scoped('deal'), { ...TODAY, openDeals: OPEN_DEALS });
+    assert.deepEqual(ids(openDeals), ['d1', 'd5']);
+    assert.equal(summary.openDealsCount, 2);
+    assert.equal(summary.openPipelineCents, 10_000_000);
+    assert.equal(summary.weightedPipelineCents, 5_000_000);
+    assert.ok(!('openTotalsPartial' in summary));
+  });
+
+  it('derives weighted value from probability when a deal carries no weighted_cents', () => {
+    const { weighted_cents: _weighted, ...bare } = deal('d1', ME, 3_000_000, { probability_bps: 2500 });
+    const out = run(scoped('deal'), { ...TODAY, openDeals: [bare] });
+    assert.equal(out.summary.weightedPipelineCents, 750_000);
+  });
+
+  it('drops quotes of unknown ownership unless the quote carries its deal owner', () => {
+    const briefing = { ...TODAY, pendingQuotes: [quote('q7', 'd7'), { ...quote('q8', 'd8'), deal_owner_id: ME }] };
+    assert.deepEqual(ids(run(scoped('deal'), briefing).pendingQuotes), ['q8']);
+  });
+
+  it('admits teammates under team scope', () => {
+    assert.deepEqual(ids(run(scoped('deal', 'team'), TODAY, [PEER]).rottingDeals), ['d1', 'd2']);
+  });
+
+  it('removes a hidden amount from deals, quotes, proposals and totals', () => {
+    const out = run(hide('deal', 'amount_cents'));
+    assert.equal(out.summary.openPipelineCents, 0);
+    assert.equal(out.summary.weightedPipelineCents, 0);
+    assert.equal(out.summary.openDealsCount, 9);
+    assert.equal(out.pendingQuotes[0].total_cents, null);
+    assertNoLeak(out, 4_000_000, 2_000_000, 987_654_321, 123_123_123, 321_321_321, 555_000_111, 222_000_333);
+  });
+
+  it('zeroes only the weighted total when weighted_cents is hidden', () => {
+    const { summary } = run(hide('deal', 'weighted_cents'));
+    assert.equal(summary.openPipelineCents, 555_000_111);
+    assert.equal(summary.weightedPipelineCents, 0);
+  });
+
+  it('empties deal content without throwing when deals are unreadable', () => {
+    const out = run(noRead('deal'));
+    assert.deepEqual(
+      [out.rottingDeals, out.pendingQuotes, out.agentProposals, out.openTasks].map((l) => l.length),
+      [0, 0, 0, 0],
+    );
+    assert.deepEqual(ids(out.recentActivities), ['a2']);
+    assert.deepEqual(ids(out.upcomingBookings), ['b2']);
+    assert.deepEqual(out.summary, {
+      openDealsCount: 0,
+      openPipelineCents: 0,
+      weightedPipelineCents: 0,
+      rottingDealsCount: 0,
+      openTasksCount: 0,
+      pendingDecisionsCount: 0,
+      currency: 'USD',
+    });
+  });
+
+  it('removes joined person and company columns the actor cannot read', () => {
+    assertNoLeak(run(noRead('person')).agentProposals, 'maya@northstar.io');
+    assertNoLeak(run(hide('company', 'name')).pendingQuotes, 'Northstar');
+    assert.deepEqual(run(noRead('activity')).recentActivities, []);
+  });
+});
+
+// =========================================================================
+
+describe('filterAndMaskRevenueReport', () => {
+  const REPORT = {
+    group: 'crm_revenue',
+    grain: { temporal: 'daily', entity: 'merchant' },
+    generatedAt: '2026-12-23T15:00:00.000Z',
+    measures: {
+      open_pipeline_cents: 111_000_111,
+      weighted_pipeline_cents: 222_000_222,
+      closed_won_revenue_cents: 333_000_333,
+      deals_won: 4,
+      win_rate_bps: 5000,
+    },
+    accounts: [{ name: 'Northstar', arr_cents: 444_000_444 }],
+    totals: { forecastCents: 555_000_555, commit_cents: 666_000_666 },
+  };
+  const run = (policy) => pure(REPORT, (r) => filterAndMaskRevenueReport(r, policy));
+
+  it('returns an unrestricted report unchanged, without redacted_fields', () => {
+    assert.deepEqual(run(OPEN), REPORT);
+    assert.deepEqual(run(hide('deal', 'title')), REPORT);
+  });
+
+  it('throws when deals are unreadable', () => {
+    assert.throws(() => run(noRead('deal')), denied());
+  });
+
+  it('nulls all deal money when amount_cents is hidden and keeps counts and ARR', () => {
+    const out = run(hide('deal', 'amount_cents'));
+    assert.deepEqual(out.measures, {
+      open_pipeline_cents: null,
+      weighted_pipeline_cents: null,
+      closed_won_revenue_cents: null,
+      deals_won: 4,
+      win_rate_bps: 5000,
+    });
+    assert.deepEqual(out.totals, { forecastCents: null, commit_cents: null });
+    assert.equal(out.accounts[0].arr_cents, 444_000_444);
+    assert.deepEqual(out.redacted_fields, [
+      'closed_won_revenue_cents',
+      'commit_cents',
+      'forecastCents',
+      'open_pipeline_cents',
+      'weighted_pipeline_cents',
+    ]);
+  });
+
+  it('nulls only weighted and forecast metrics when weighted_cents is hidden', () => {
+    const out = run(hide('deal', 'weighted_cents'));
+    assert.deepEqual(out.redacted_fields, ['forecastCents', 'weighted_pipeline_cents']);
+    assert.equal(out.measures.open_pipeline_cents, 111_000_111);
+  });
+
+  it('nulls only ARR when arr_cents is hidden or companies are unreadable', () => {
+    for (const policy of [hide('company', 'arr_cents'), noRead('company')]) {
+      const out = run(policy);
+      assert.deepEqual(out.redacted_fields, ['arr_cents']);
+      assert.equal(out.accounts[0].arr_cents, null);
+      assert.deepEqual(out.measures, REPORT.measures);
+    }
+  });
+});
