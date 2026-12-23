@@ -365,10 +365,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 1.2.1 and AI provider readiness
+    // /healthz returns version 1.3.0 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '1.2.1');
+    assert.equal(healthBody.version, '1.3.0');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
     // Public A2A Agent Card and llms.txt discovery endpoints honor x-forwarded-proto
@@ -379,7 +379,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
-    assert.equal(cardJson.version, '1.2.1');
+    assert.equal(cardJson.version, '1.3.0');
     assert.equal(cardJson.capabilities.mcp_tools, 40);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
 
@@ -408,8 +408,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '1.2.1');
+    assert.equal(openapiJson.info.version, '1.3.0');
     assert.ok(openapiJson.paths['/v1/mail/inbound/reply']);
+    assert.ok(openapiJson.paths['/v1/views']);
+    assert.ok(openapiJson.paths['/v1/objects/{slug}/duplicates']);
     assert.ok(openapiJson.paths['/v1/docs']);
     assert.ok(openapiJson.paths['/v1/agent-card.json']);
     assert.ok(openapiJson.paths['/v1/llms.txt']);
@@ -597,5 +599,71 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.ok(
       repo.activities.some((a) => String(a.summary ?? '').includes('Inbound reply from maya@northstarroasters.com')),
     );
+
+    // Saved Views CRUD & Duplicate Scanner endpoints enforce roles and return structured payloads
+    const savedViews = new Map();
+    repo.listViews = async (_ctx, objSlug) =>
+      [...savedViews.values()].filter((v) => !objSlug || v.object_slug === objSlug);
+    repo.upsertView = async (_ctx, input) => {
+      const row = { id: 'vw_1', ...input };
+      savedViews.set(input.slug, row);
+      return row;
+    };
+    repo.deleteView = async (_ctx, slug) => {
+      savedViews.delete(slug);
+      return { slug, deleted: true };
+    };
+    repo.findDuplicateCandidates = async (_ctx, slug) => [
+      {
+        object_slug: slug,
+        score_bps: 9100,
+        match_band: 'high',
+        reason: 'Matched normalized domain',
+        winner: { id: '01944444-1000-7000-8000-000000000001', name: 'Northstar' },
+        loser: { id: '01944444-1000-7000-8000-000000000002', name: 'Northstar LLC' },
+        differing_fields: ['name'],
+      },
+    ];
+
+    const saveViewRes = await app.fetch(
+      new Request('http://local/v1/views', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_test', 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug: 'enterprise_accounts',
+          name: 'Enterprise Accounts',
+          object_slug: 'company',
+          view_type: 'table',
+          sort: { field: 'arr_cents', direction: 'desc', columns: ['name', 'arr_cents', 'owner_id'] },
+        }),
+      }),
+    );
+    assert.equal(saveViewRes.status, 201);
+    const listViewRes = await app.fetch(
+      new Request('http://local/v1/views?object_slug=company', {
+        headers: { authorization: 'Bearer tok_test' },
+      }),
+    );
+    assert.equal(listViewRes.status, 200);
+    const listViewJson = await listViewRes.json();
+    assert.equal(listViewJson.views.length, 1);
+
+    const dupScanRes = await app.fetch(
+      new Request('http://local/v1/objects/company/duplicates', {
+        headers: { authorization: 'Bearer tok_test' },
+      }),
+    );
+    assert.equal(dupScanRes.status, 200);
+    const dupScanJson = await dupScanRes.json();
+    assert.equal(dupScanJson.count, 1);
+    assert.equal(dupScanJson.candidates[0].score_bps, 9100);
+
+    const delViewRes = await app.fetch(
+      new Request('http://local/v1/views/enterprise_accounts', {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer tok_test' },
+      }),
+    );
+    assert.equal(delViewRes.status, 200);
   });
 });

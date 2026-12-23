@@ -675,6 +675,122 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (joined === 'views' && req.method === 'GET') {
+    const objSlug = req.nextUrl.searchParams.get('object_slug');
+    const views = (DEMO_METADATA.views ?? []).filter((v) => !objSlug || v.object_slug === objSlug);
+    return NextResponse.json({ ok: true, previewMode: true, views });
+  }
+
+  if (joined === 'views' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        view: {
+          id: `preview-view-${Date.now()}`,
+          slug: String(parsedBody.slug ?? 'saved_view'),
+          name: String(parsedBody.name ?? 'Saved View'),
+          object_slug: String(parsedBody.object_slug ?? 'deal'),
+          view_type: String(parsedBody.view_type ?? 'table'),
+          filter_ast_json: parsedBody.filter_ast ?? null,
+          sort_json: parsedBody.sort ?? null,
+          visibility: String(parsedBody.visibility ?? 'workspace'),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const deleteViewMatch = joined.match(/^views\/([^/]+)$/);
+  if (deleteViewMatch && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, slug: deleteViewMatch[1], deleted: true });
+  }
+
+  const duplicatesMatch = joined.match(/^objects\/([a-z0-9_]+)\/duplicates$/);
+  if (duplicatesMatch && req.method === 'GET') {
+    const slug = duplicatesMatch[1]!;
+    if (slug === 'company') {
+      const northstar = DEMO_COMPANIES[0]!;
+      return NextResponse.json({
+        ok: true,
+        previewMode: true,
+        object_slug: 'company',
+        count: 1,
+        candidates: [
+          {
+            object_slug: 'company',
+            score_bps: 9100,
+            match_band: 'high',
+            reason: 'Matched normalized domain and fuzzy company name (91%)',
+            winner: northstar,
+            loser: {
+              ...northstar,
+              id: '01944444-1000-7000-8000-000000000099',
+              name: 'Northstar Roasters LLC',
+              industry: 'Craft Coffee Roasters',
+              arr_cents: 45000000,
+              owner_id: 'marcus',
+            },
+            differing_fields: ['name', 'industry', 'arr_cents', 'owner_id'],
+          },
+        ],
+      });
+    }
+    if (slug === 'person') {
+      const maya = DEMO_PEOPLE[0]!;
+      return NextResponse.json({
+        ok: true,
+        previewMode: true,
+        object_slug: 'person',
+        count: 1,
+        candidates: [
+          {
+            object_slug: 'person',
+            score_bps: 9400,
+            match_band: 'high',
+            reason: 'Matched full name and corporate email domain (94%)',
+            winner: maya,
+            loser: {
+              ...maya,
+              id: '01944444-2000-7000-8000-000000000099',
+              title: 'SVP Wholesale & Supply Chain',
+              primary_email_norm: 'm.chen@northstarroasters.com',
+              owner_id: 'marcus',
+            },
+            differing_fields: ['title', 'primary_email_norm', 'owner_id'],
+          },
+        ],
+      });
+    }
+    return NextResponse.json({ ok: true, previewMode: true, object_slug: slug, count: 0, candidates: [] });
+  }
+
+  const mergeMatch = joined.match(/^objects\/([a-z0-9_]+)\/merge$/);
+  if (mergeMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      winnerId: parsedBody.winner_id,
+      loserId: parsedBody.loser_id,
+      redirectRecorded: true,
+      appliedFields: Object.keys((parsedBody.winning_fields as Record<string, unknown> | undefined) ?? {}),
+    });
+  }
+
+  const enrichMatch = joined.match(/^objects\/([a-z0-9_]+)\/records\/([^/]+)\/enrich$/);
+  if (enrichMatch && req.method === 'POST') {
+    const slug = enrichMatch[1]!;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      enrichment: {
+        industry: slug === 'company' ? 'Specialty Food & Beverage' : undefined,
+        title: slug === 'person' ? 'VP of Commercial Operations' : undefined,
+      },
+      applied: true,
+    });
+  }
+
   if (joined === 'portals/tokens' && req.method === 'POST') {
     const kind = String(parsedBody.kind ?? 'quote_room');
     const prefix = kind === 'quote_room' ? '/q/' : kind === 'lead_form' ? '/apply/' : '/book/';

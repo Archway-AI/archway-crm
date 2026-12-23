@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '1.2.1',
+      version: '1.3.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (48 tables), 40-tool MCP server, multi-agent leases, sealed OAuth 2.0 mailbox and calendar connectors, signed buyer portals, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -493,6 +493,49 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           tags: ['Revenue & CPQ'],
           summary: 'HMAC-SHA256 verified server-side Commerce/Stripe/ACH settlement webhook transitioning accepted quotes to paid',
           responses: okResponse('Payment settlement recorded'),
+        },
+      },
+      '/v1/objects/{slug}/merge': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Lossless record merge with optional side-by-side winning_fields overrides, link/activity transfer, and tombstone redirect',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          requestBody: jsonBody('Merge request', { type: 'object', required: ['winner_id', 'loser_id'] }),
+          responses: okResponse('Merged record'),
+        },
+      },
+      '/v1/objects/{slug}/duplicates': {
+        get: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Scan active companies or people for fuzzy and exact duplicate pairs using Rust crm-kernel dedupe scoring',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string', enum: ['company', 'person'] } }],
+          responses: okResponse('Duplicate candidates'),
+        },
+      },
+      '/v1/views': {
+        get: {
+          tags: ['Directory & Views'],
+          security: bearerSecurity,
+          summary: 'List saved Directory views (filters, column layouts, sort specs)',
+          responses: okResponse('Saved views'),
+        },
+        post: {
+          tags: ['Directory & Views'],
+          security: bearerSecurity,
+          summary: 'Create or update a workspace saved view',
+          requestBody: jsonBody('Saved view', { type: 'object', required: ['slug', 'name', 'object_slug'] }),
+          responses: okResponse('Saved view'),
+        },
+      },
+      '/v1/views/{slug}': {
+        delete: {
+          tags: ['Directory & Views'],
+          security: bearerSecurity,
+          summary: 'Delete a saved Directory view',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted view'),
         },
       },
       '/v1/mcp': {
