@@ -163,10 +163,10 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
           slug: 'scoped_rep_v20',
           name: 'Scoped Rep Policy',
           base_role: 'rep',
-          assigned_actor_ids: ['rep_maya'],
+          assigned_actor_ids_json: ['rep_maya'],
           rules_json: {
             deal: {
-              object_access: { read: true, create: true, update: true, archive: false },
+              object_access: { read: true, create: true, update: true, delete: false },
               row_scope: 'owned',
               hidden_fields: ['amount_cents'],
               readonly_fields: [],
@@ -269,7 +269,7 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
     const matchedPayload = JSON.stringify({
       id: 'gran_v20_001',
       title: 'Cascade Wholesale Discovery',
-      participants: [{ name: 'Elena Park', email: 'elena@cascaderoasters.com' }],
+      attendees: [{ name: 'Elena Park', email: 'elena@cascaderoasters.com' }],
       transcript:
         'Elena Park: We need 24 pallets in Q1. Our CFO Marcus Chen signs Net-30 deals above $40k. Cold-chain SLA and SOC 2 are required. Next step is Quote v1 on Thursday.',
     });
@@ -293,7 +293,7 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
     const unmatchedPayload = JSON.stringify({
       id: 'gran_v20_002',
       title: 'Unmatched Inbound Discovery',
-      participants: [{ name: 'Pat Lee', email: 'pat@unknownprospect.example' }],
+      attendees: [{ name: 'Pat Lee', email: 'pat@unknownprospect.example' }],
       transcript: 'Pat Lee: Exploring a pilot next quarter.',
     });
     const unmatchedSig = `sha256=${createHmac('sha256', granolaCfg.signing_secret).update(unmatchedPayload).digest('hex')}`;
@@ -385,7 +385,7 @@ describe('Wave 11 Live Postgres 18 FORCE RLS E2E: Full-Surface RBAC, Direct Publ
         body: JSON.stringify({
           provider: 'gmail',
           email_address: 'maya@archwayai.com',
-          privacy_tier: 'full_team',
+          privacy_tier: 'full_content',
           daily_send_cap: 50,
         }),
       }),
