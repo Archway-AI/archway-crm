@@ -275,7 +275,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '0.8.2',
+      version: '0.8.3',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -702,6 +702,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, record });
   });
 
+  app.delete('/v1/objects/:slug/records/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot archive records');
+    }
+    if (actor.actorKind === 'agent' || actor.agentPrincipal) {
+      throw new CrmDomainError(
+        403,
+        'WARRANT_REQUIRED',
+        'Agents cannot archive CRM records directly; request human review.',
+      );
+    }
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    const archived = await cfg.repo.archiveRecord(actor, slug, id);
+    await events.emit(actor.orgId, 'crm_record_archived', {
+      object_slug: slug,
+      record_id: archived.id,
+      archived_at: archived.archived_at,
+    });
+    return c.json({ ok: true, archived });
+  });
+
   // Closed-loop Stage-Gate approval request via Archway Action Ledger
   app.post('/v1/deals/:dealId/request-stage-approval', async (c) => {
     const actor = c.get('actor');
@@ -865,6 +888,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = createLinkRequestSchema.parse(await c.req.json());
     const link = await cfg.repo.createLink(actor, parsed);
     return c.json({ ok: true, link }, 201);
+  });
+
+  app.delete('/v1/records/links/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot unlink');
+    const result = await cfg.repo.deleteLink(actor, c.req.param('id'));
+    return c.json({ ok: true, ...result });
   });
 
   // =========================================================================

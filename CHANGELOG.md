@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.8.3] - 2026-12-23
+
+### Full Record 360 CRUD, linking, and soft-archive
+
+- **Edit Record 360 modal.** Added `EditRecordDialog.tsx` supporting Contacts (including `consent_state` and company reassignment), Companies (including `currency`, `arr_cents`, and lifecycle stage), Deals (amount, currency, close date, status, company, primary contact), and Custom Objects. Extended `CrmRepository.updateRecord` to persist `company.currency` and `person.consent_state` with immutable field diffs.
+- **Link and unlink records UI.** Added `LinkRecordDialog.tsx` and 1-click unlink controls (`DELETE /v1/records/links/:id` via `CrmRepository.deleteLink`) for Deal Buying Committee stakeholders, Contact-to-Company and Contact-to-Deal associations, Company contacts and deals, and Custom Object links.
+- **Fail-closed soft-archive API and UI.** Added `CrmRepository.archiveRecord`, `DELETE /v1/objects/:slug/records/:id` (blocking `read_only` roles and autonomous agent principals with `403`, recording `record.archived` audit events, and emitting `crm_record_archived`), and the Archive confirmation dialog on Record 360.
+- **OpenAPI 3.1 and version sync.** Documented `GET/PATCH/DELETE /v1/objects/{slug}/records/{id}` and `POST/DELETE /v1/records/links` in `/v1/openapi.json` and `/v1/docs`; aligned all runtime and package versions to `0.8.3`.
+
 ## [0.8.2] - 2026-12-23
 
 ### Interactive OpenAPI explorer, record creation UI, and OSS self-host polish

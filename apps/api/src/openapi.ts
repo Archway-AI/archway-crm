@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '0.8.2',
+      version: '0.8.3',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, 25-tool MCP server, signed webhooks, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -75,6 +75,60 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           requestBody: jsonBody('Record payload', { type: 'object' }),
           responses: okResponse('Created record'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}': {
+        get: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Fetch a single record by ID (follows X-Merged-Into redirects)',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResponse('Record'),
+        },
+        patch: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Update record fields with crm-kernel validation, Stage-Gate Blueprints, and immutable audit diff',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: jsonBody('Field patch payload', { type: 'object' }),
+          responses: okResponse('Updated record'),
+        },
+        delete: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Soft-archive a record under FORCE RLS while preserving immutable audit history',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: okResponse('Archived record'),
+        },
+      },
+      '/v1/records/links': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Link two CRM records with an optional Buying Committee role',
+          requestBody: jsonBody('Record link spec', {
+            type: 'object',
+            required: ['relation_slug', 'source_object_slug', 'source_record_id', 'target_object_slug', 'target_record_id'],
+          }),
+          responses: okResponse('Created link'),
+        },
+      },
+      '/v1/records/links/{id}': {
+        delete: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Remove a record link under FORCE RLS',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Deleted link'),
         },
       },
       '/v1/objects/{slug}/query': {

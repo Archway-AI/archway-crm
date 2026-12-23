@@ -1030,7 +1030,7 @@ export class CrmRepository {
         `UPDATE public.crm_companies SET
            name = $2, domain_norm = $3, industry = $4, arr_cents = $5,
            owner_id = $6, team_id = $7, visibility_scope = $8, lifecycle_stage = $9,
-           custom_fields = $10::jsonb, updated_at = now()
+           custom_fields = $10::jsonb, currency = $11, updated_at = now()
          WHERE id = $1 RETURNING *`,
         [
           id,
@@ -1043,6 +1043,7 @@ export class CrmRepository {
           String(merged.visibility_scope ?? 'org'),
           String(merged.lifecycle_stage ?? 'prospect'),
           JSON.stringify(merged.custom_fields ?? {}),
+          String(merged.currency ?? 'USD'),
         ],
       );
       const updated = res.rows[0]!;
@@ -1061,7 +1062,7 @@ export class CrmRepository {
         `UPDATE public.crm_people SET
            first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
            company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
-           relationship_score = $10, custom_fields = $11::jsonb, updated_at = now()
+           relationship_score = $10, custom_fields = $11::jsonb, consent_state = $12, updated_at = now()
          WHERE id = $1 RETURNING *`,
         [
           id,
@@ -1075,6 +1076,7 @@ export class CrmRepository {
           String(merged.visibility_scope ?? 'org'),
           Number(merged.relationship_score ?? 0),
           JSON.stringify(merged.custom_fields ?? {}),
+          String(merged.consent_state ?? 'unknown'),
         ],
       );
       const updated = res.rows[0]!;
@@ -1115,6 +1117,38 @@ export class CrmRepository {
     }
 
     throw new CrmDomainError(400, 'UNSUPPORTED_OBJECT', `Cannot update '${objectSlug}'`);
+  }
+
+  async archiveRecord(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+  ): Promise<{ id: string; object_slug: string; archived_at: string }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
+      if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
+      const { record: existing } = await this.getRecordTx(client, ctx, objectSlug, recordId, meta);
+      const id = String(existing.id);
+      const sql =
+        meta.kind === 'custom'
+          ? `UPDATE public.crm_custom_records
+             SET archived_at = now(), updated_at = now()
+             WHERE id = $1 AND archived_at IS NULL
+             RETURNING archived_at`
+          : `UPDATE public.${meta.storageTable}
+             SET archived_at = now(), updated_at = now()
+             WHERE id = $1 AND archived_at IS NULL
+             RETURNING archived_at`;
+      const res = await client.query<{ archived_at: string }>(sql, [id]);
+      const archivedAt = res.rows[0]?.archived_at;
+      if (!archivedAt) {
+        throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `${objectSlug} '${recordId}' not found`);
+      }
+      await appendAuditEvent(client, ctx, objectSlug, id, 'record.archived', {
+        archived_at: { before: null, after: archivedAt },
+      });
+      return { id, object_slug: objectSlug, archived_at: String(archivedAt) };
+    });
   }
 
   async upsertByUniqueField(
@@ -1545,6 +1579,19 @@ export class CrmRepository {
       ],
     );
     return res.rows[0]!;
+  }
+
+  async deleteLink(ctx: ActorContext, linkId: string): Promise<{ id: string; deleted: boolean }> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_record_links WHERE id = $1 RETURNING id`,
+        [linkId],
+      );
+      if (res.rowCount === 0) {
+        throw new CrmDomainError(404, 'LINK_NOT_FOUND', `Record link '${linkId}' not found`);
+      }
+      return { id: String(res.rows[0]!.id), deleted: true };
+    });
   }
 
   /**
@@ -2618,7 +2665,7 @@ export class CrmRepository {
                  ),
                  'people', COALESCE((
                    SELECT jsonb_agg(row_to_json(t)) FROM (
-                     SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.relationship_score, l.role AS committee_role
+                     SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.title, p.relationship_score, l.role AS committee_role, l.id AS link_id
                      FROM public.crm_record_links l
                      JOIN public.crm_people p ON p.org_id = l.org_id AND p.id = l.target_record_id
                      WHERE l.source_object_slug = 'deal' AND l.source_record_id = $2::uuid

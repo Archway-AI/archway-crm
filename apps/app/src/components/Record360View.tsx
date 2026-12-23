@@ -1,9 +1,11 @@
 'use client';
 
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { useEffect, useState } from 'react';
 import { ReceiptAuditSection } from '@archwayai/ui/decision';
 import {
+  Archive,
   ArrowLeft,
   Brain,
   CheckCircle2,
@@ -13,14 +15,17 @@ import {
   FolderOpen,
   History,
   Layers,
+  Link2,
   Lock,
   Mail,
   MessageSquarePlus,
+  Pencil,
   Plus,
   Send,
   Sparkles,
   Users,
   Wand2,
+  X,
 } from 'lucide-react';
 import {
   formatCurrencyCents,
@@ -29,6 +34,8 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { EditRecordDialog } from './EditRecordDialog';
+import { LinkRecordDialog } from './LinkRecordDialog';
 
 interface RecordContextData {
   source: 'live' | 'preview';
@@ -57,6 +64,15 @@ export function Record360View({
   slug: string;
   initialContext: RecordContextData;
 }) {
+  const router = useRouter();
+  const [record, setRecord] = useState(initialContext.record);
+  const [related, setRelated] = useState(initialContext.related);
+  const [links, setLinks] = useState(initialContext.links);
+  const [editOpen, setEditOpen] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+  const [crudNotice, setCrudNotice] = useState<string | null>(null);
   const [tab, setTab] = useState<'timeline' | 'quotes' | 'documents' | 'tasks' | 'history'>('timeline');
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
@@ -95,12 +111,60 @@ export function Record360View({
   const [brief, setBrief] = useState<{ headline: string; talkingPoints: string[] } | null>(null);
   const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
 
-  const { record, object, related, history, relationshipBreakdown } = initialContext;
+  const { object, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
   const recordId = String(record.id);
   const isCustom = String(object.kind ?? '') === 'custom';
   const customValues = (record.values_json as Record<string, unknown> | undefined) ?? {};
   const customFields = (object.fields as Array<Record<string, unknown>> | undefined) ?? [];
+
+  useEffect(() => {
+    setRecord(initialContext.record);
+    setRelated(initialContext.related);
+    setLinks(initialContext.links);
+    setActivities(initialContext.activities);
+    setQuotes(initialContext.related.quotes);
+    setTasks(initialContext.tasks ?? []);
+  }, [initialContext]);
+
+  const handleArchiveRecord = async () => {
+    setArchiving(true);
+    setCrudNotice(null);
+    try {
+      const res = await fetch(
+        `/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(recordId)}`,
+        { method: 'DELETE' },
+      );
+      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      if (!res.ok || !json.ok) {
+        setCrudNotice(json.error?.message ?? `Archive failed (${res.status}).`);
+        setArchiveOpen(false);
+        return;
+      }
+      setArchiveOpen(false);
+      router.push(slug === 'deal' ? '/pipeline' : `/directory/${encodeURIComponent(slug)}`);
+      router.refresh();
+    } catch (err) {
+      setCrudNotice(err instanceof Error ? err.message : 'Network error');
+      setArchiveOpen(false);
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const handleUnlinkStakeholder = async (linkId: string, personId: string) => {
+    const res = await fetch(`/api/crm/records/links/${encodeURIComponent(linkId)}`, {
+      method: 'DELETE',
+    }).catch(() => null);
+    if (res && res.ok) {
+      setRelated((prev) => ({
+        ...prev,
+        people: prev.people.filter((p) => String(p.id) !== personId),
+      }));
+      setLinks((prev) => prev.filter((l) => String(l.id) !== linkId));
+      router.refresh();
+    }
+  };
 
   useEffect(() => {
     if (initialContext.source !== 'live') return;
@@ -499,8 +563,33 @@ export function Record360View({
               {relationshipBreakdown.score}/100 · {formatHumanLabel(relationshipBreakdown.band)} warmth
             </span>
           )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setEditOpen(true)}>
+              <Pencil size={13} /> Edit
+            </button>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setLinkOpen(true)}>
+              <Link2 size={13} /> Link
+            </button>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              style={{ color: 'var(--ds-danger)' }}
+              onClick={() => setArchiveOpen(true)}
+            >
+              <Archive size={13} /> Archive
+            </button>
+          </div>
         </div>
       </div>
+
+      {crudNotice && (
+        <div className="crm-subtle-banner" role="status">
+          <span>{crudNotice}</span>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setCrudNotice(null)} aria-label="Dismiss">
+            <X size={13} />
+          </button>
+        </div>
+      )}
 
       <div className={`crm-360-grid ${isCustom ? 'crm-360-grid-2col' : ''}`}>
         {/* Left column: Properties + Warmest Intro + Buying Committee / Linked Records */}
@@ -544,7 +633,12 @@ export function Record360View({
               <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
                 {isCustom ? 'Schema fields' : 'Properties'}
               </h2>
-              {isCustom && <span className="crm-dim crm-mono">{slug}</span>}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                {isCustom && <span className="crm-dim crm-mono">{slug}</span>}
+                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setEditOpen(true)}>
+                  Edit
+                </button>
+              </div>
             </div>
             <dl className="crm-dl">
               <dt>Owner</dt>
@@ -655,11 +749,17 @@ export function Record360View({
                   <Users size={14} />
                   {slug === 'deal' ? 'Buying Committee' : 'People'}
                 </h2>
-                <span className="crm-dim crm-mono">{related.people.length}</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <span className="crm-dim crm-mono">{related.people.length}</span>
+                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                    + Add
+                  </button>
+                </div>
               </div>
               <div style={{ display: 'grid', gap: '0.5rem' }}>
                 {related.people.map((p) => {
                   const role = p.committee_role ? String(p.committee_role) : '';
+                  const linkId = p.link_id ? String(p.link_id) : '';
                   const rolePillClass =
                     role === 'champion'
                       ? 'crm-pill-ok'
@@ -687,9 +787,23 @@ export function Record360View({
                         </Link>
                         <div className="crm-dim">{String(p.title ?? p.primary_email_norm ?? '')}</div>
                       </div>
-                      {Boolean(role) && (
-                        <span className={`crm-pill ${rolePillClass}`}>{formatHumanLabel(role)}</span>
-                      )}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', flexShrink: 0 }}>
+                        {Boolean(role) && (
+                          <span className={`crm-pill ${rolePillClass}`}>{formatHumanLabel(role)}</span>
+                        )}
+                        {Boolean(linkId) && (
+                          <button
+                            type="button"
+                            className="crm-btn crm-btn-ghost crm-btn-sm"
+                            style={{ padding: '0.125rem 0.25rem' }}
+                            title="Unlink stakeholder"
+                            aria-label={`Unlink ${recordDisplayTitle('person', p)}`}
+                            onClick={() => handleUnlinkStakeholder(linkId, String(p.id))}
+                          >
+                            <X size={12} />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -699,7 +813,12 @@ export function Record360View({
 
           {related.deals.length > 0 && (
             <section className="crm-card">
-              <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
+                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                  + Link
+                </button>
+              </div>
               {related.deals.map((d) => (
                 <div
                   key={String(d.id)}
@@ -720,6 +839,50 @@ export function Record360View({
                   </span>
                 </div>
               ))}
+            </section>
+          )}
+
+          {isCustom && links.length > 0 && (
+            <section className="crm-card">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Linked Records</h2>
+                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                  + Link
+                </button>
+              </div>
+              <div style={{ display: 'grid', gap: '0.5rem' }}>
+                {links.map((l) => {
+                  const isSource = String(l.source_record_id) === recordId;
+                  const peerSlug = String(isSource ? l.target_object_slug : l.source_object_slug);
+                  const peerId = String(isSource ? l.target_record_id : l.source_record_id);
+                  return (
+                    <div
+                      key={String(l.id)}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.5rem',
+                        paddingTop: '0.5rem',
+                        borderTop: '1px solid var(--ds-line)',
+                      }}
+                    >
+                      <Link href={`/records/${peerSlug}/${peerId}`} style={{ fontSize: '0.8125rem', fontWeight: 500, textDecoration: 'none' }}>
+                        {formatHumanLabel(peerSlug)} · <span className="crm-mono">{peerId.slice(0, 8)}</span>
+                      </Link>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-ghost crm-btn-sm"
+                        style={{ padding: '0.125rem 0.25rem' }}
+                        aria-label="Remove link"
+                        onClick={() => handleUnlinkStakeholder(String(l.id), peerId)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
             </section>
           )}
         </aside>
@@ -1431,6 +1594,119 @@ export function Record360View({
           </aside>
         )}
       </div>
+
+      <EditRecordDialog
+        open={editOpen}
+        slug={slug}
+        objectMeta={object}
+        record={record}
+        onClose={() => setEditOpen(false)}
+        onSaved={(updated) => {
+          setRecord(updated);
+          setCrudNotice('Saved changes.');
+        }}
+      />
+
+      <LinkRecordDialog
+        open={linkOpen}
+        slug={slug}
+        recordId={recordId}
+        recordTitle={title}
+        onClose={() => setLinkOpen(false)}
+        onLinked={({ kind, target, role, linkId }) => {
+          if (kind === 'deal_stakeholder') {
+            setRelated((prev) => ({
+              ...prev,
+              people: [
+                { ...target, committee_role: role, link_id: linkId },
+                ...prev.people.filter((p) => String(p.id) !== String(target.id)),
+              ],
+            }));
+          } else if (kind === 'person_company') {
+            setRelated((prev) => ({ ...prev, company: target }));
+          } else if (kind === 'company_person') {
+            setRelated((prev) => ({
+              ...prev,
+              people: [target, ...prev.people.filter((p) => String(p.id) !== String(target.id))],
+            }));
+          } else if (kind === 'company_deal' || kind === 'person_deal') {
+            setRelated((prev) => ({
+              ...prev,
+              deals: [target, ...prev.deals.filter((d) => String(d.id) !== String(target.id))],
+            }));
+          } else if (kind === 'custom_link' && linkId) {
+            setLinks((prev) => [
+              {
+                id: linkId,
+                relation_slug: 'related_record',
+                source_object_slug: slug,
+                source_record_id: recordId,
+                target_object_slug: String(target.title ? 'deal' : target.primary_email_norm ? 'person' : 'company'),
+                target_record_id: String(target.id),
+              },
+              ...prev,
+            ]);
+          }
+          setCrudNotice('Record linked.');
+        }}
+      />
+
+      {archiveOpen && (
+        <div
+          className="crm-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Archive ${title}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !archiving) setArchiveOpen(false);
+          }}
+        >
+          <div className="crm-modal">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '1.125rem 1.375rem',
+                borderBottom: '1px solid var(--ds-line)',
+              }}
+            >
+              <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>Archive {title}?</h2>
+              <button
+                type="button"
+                className="crm-btn crm-btn-ghost"
+                onClick={() => setArchiveOpen(false)}
+                disabled={archiving}
+                aria-label="Close"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div style={{ padding: '1rem 1.375rem', fontSize: '0.875rem', color: 'var(--ds-muted)' }}>
+              Archiving removes this record from active Directory, Pipeline, and Search views while preserving its
+              immutable audit trail and receipts.
+            </div>
+            <div className="crm-cmd-footer" style={{ padding: '0.875rem 1.375rem' }}>
+              <span>Soft delete under Postgres 18 FORCE RLS</span>
+              <div style={{ display: 'flex', gap: '0.5rem' }}>
+                <button type="button" className="crm-btn" onClick={() => setArchiveOpen(false)} disabled={archiving}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="crm-btn"
+                  style={{ backgroundColor: 'var(--ds-danger)', borderColor: 'var(--ds-danger)', color: '#ffffff' }}
+                  disabled={archiving}
+                  onClick={handleArchiveRecord}
+                >
+                  <Archive size={14} />
+                  {archiving ? 'Archiving...' : 'Archive record'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

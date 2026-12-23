@@ -381,10 +381,11 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
-  const patchDealMatch = joined.match(/^objects\/deal\/records\/([^/]+)$/);
-  if (patchDealMatch && req.method === 'PATCH') {
-    const stageSlug = String(parsedBody.stage_slug ?? '');
-    if (stageSlug === 'negotiation') {
+  const patchRecordMatch = joined.match(/^objects\/([a-z0-9_]+)\/records\/([^/]+)$/);
+  if (patchRecordMatch && req.method === 'PATCH') {
+    const slug = patchRecordMatch[1]!;
+    const recId = patchRecordMatch[2]!;
+    if (slug === 'deal' && String(parsedBody.stage_slug ?? '') === 'negotiation') {
       return NextResponse.json(
         {
           ok: false,
@@ -397,8 +398,48 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         { status: 403 },
       );
     }
-    const deal = DEMO_DEALS.find((d) => d.id === patchDealMatch[1]) ?? DEMO_DEALS[0]!;
-    return NextResponse.json({ ok: true, previewMode: true, record: { ...deal, ...parsedBody } });
+    const pool =
+      slug === 'deal'
+        ? DEMO_DEALS
+        : slug === 'company'
+          ? DEMO_COMPANIES
+          : slug === 'person'
+            ? DEMO_PEOPLE
+            : DEMO_CUSTOM_CONTRACTS;
+    const existing = pool.find((r) => String(r.id) === recId) ?? pool[0] ?? { id: recId };
+    return NextResponse.json({ ok: true, previewMode: true, record: { ...existing, ...parsedBody } });
+  }
+
+  if (patchRecordMatch && req.method === 'DELETE') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      archived: {
+        id: patchRecordMatch[2]!,
+        object_slug: patchRecordMatch[1]!,
+        archived_at: new Date().toISOString(),
+      },
+    });
+  }
+
+  if (joined === 'records/links' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        link: {
+          id: `preview-link-${Date.now()}`,
+          ...parsedBody,
+          created_at: new Date().toISOString(),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  const deleteLinkMatch = joined.match(/^records\/links\/([^/]+)$/);
+  if (deleteLinkMatch && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, id: deleteLinkMatch[1]!, deleted: true });
   }
 
   if (joined === 'agents/transcript' && req.method === 'POST') {

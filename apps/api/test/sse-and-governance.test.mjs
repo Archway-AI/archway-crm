@@ -364,10 +364,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 0.8.2 and AI provider readiness
+    // /healthz returns version 0.8.3 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '0.8.2');
+    assert.equal(healthBody.version, '0.8.3');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
     // Interactive OpenAPI explorer renders without Bearer auth and /docs redirects to /v1/docs
@@ -386,8 +386,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '0.8.2');
+    assert.equal(openapiJson.info.version, '0.8.3');
     assert.ok(openapiJson.paths['/v1/docs']);
+    assert.ok(openapiJson.paths['/v1/objects/{slug}/records/{id}']?.delete);
+    assert.ok(openapiJson.paths['/v1/records/links/{id}']?.delete);
 
     // Postgres 23505 unique constraint maps to clean 409 DUPLICATE_RECORD
     repo.createRecord = async () => {
@@ -405,5 +407,42 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(dupRes.status, 409);
     const dupJson = await dupRes.json();
     assert.equal(dupJson.error.code, 'DUPLICATE_RECORD');
+
+    // Soft-archive and link-delete enforce read_only fail-closed and succeed for operators
+    repo.archiveRecord = async (_ctx, slug, id) => ({
+      id,
+      object_slug: slug,
+      archived_at: '2026-12-23T15:00:00.000Z',
+    });
+    repo.deleteLink = async (_ctx, id) => ({ id, deleted: true });
+
+    const roArchiveRes = await app.fetch(
+      new Request('http://local/v1/objects/deal/records/deal_1', {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer tok_test', 'x-archway-role': 'read_only' },
+      }),
+    );
+    assert.equal(roArchiveRes.status, 403);
+
+    const archiveRes = await app.fetch(
+      new Request('http://local/v1/objects/deal/records/deal_1', {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer tok_test' },
+      }),
+    );
+    assert.equal(archiveRes.status, 200);
+    const archiveJson = await archiveRes.json();
+    assert.equal(archiveJson.archived.id, 'deal_1');
+    assert.equal(archiveJson.archived.object_slug, 'deal');
+
+    const unlinkRes = await app.fetch(
+      new Request('http://local/v1/records/links/lnk_1', {
+        method: 'DELETE',
+        headers: { authorization: 'Bearer tok_test' },
+      }),
+    );
+    assert.equal(unlinkRes.status, 200);
+    const unlinkJson = await unlinkRes.json();
+    assert.equal(unlinkJson.deleted, true);
   });
 });

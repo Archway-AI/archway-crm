@@ -8,9 +8,9 @@ Archway CRM is an Apache-2.0 B2B CRM for the Archway Estate and standalone self-
 - Control plane API, interactive OpenAPI explorer (`/v1/docs`), OpenAPI 3.1 JSON (`/v1/openapi.json`), SSE, and 25-tool MCP at `https://api.crm.archwayai.com`
 - Public buyer portals at `https://portals.crm.archwayai.com`
 
-## Capabilities in v0.8.2
+## Capabilities in v0.8.3
 
-- **Create records from any view.** Add Contacts, Companies, Deals, and Custom Objects from the global `+ New` header action, Directory tabs, `/pipeline`, or `Cmd+K` with live account/pipeline selectors, integer-cents money inputs, and `409 DUPLICATE_RECORD` conflict checks.
+- **Full record CRUD and associations in the UI.** Create Contacts, Companies, Deals, and Custom Objects from the global `+ New` action, Directory, `/pipeline`, or `Cmd+K`; edit any record inline from Record 360 with immutable audit diffs; link and unlink Buying Committee stakeholders, accounts, and deals; and soft-archive records (`DELETE /v1/objects/:slug/records/:id`) under Postgres 18 `FORCE RLS`.
 - **Interactive OpenAPI explorer and one-command self-hosting.** Browse, filter, copy `curl`, and test live endpoints at `GET /v1/docs` with zero external CDNs. Run `./deploy/single-host/up.sh --seed` to boot Postgres 18, `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal` locally.
 - **Outbound signed webhooks and OpenAPI 3.1.** Subscribe to CRM events with HMAC-SHA256 signatures (`whsec_...`), SSRF and redirect blocking, retries, dead-letter storage, and 1-click replay. Machine-readable API docs publish at `GET /v1/openapi.json`.
 - **Scoped agent principals and kill switch.** Issue org-scoped agent keys (`acrm_ag.<org>.<hex>`) verified under `FORCE RLS` with tool allowlists, hourly mutation budgets, `shadow_mode` read-only enforcement, graduation readiness counters, and an emergency org-wide kill switch on `/governance`.

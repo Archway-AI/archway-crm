@@ -129,7 +129,7 @@ async function main() {
   console.log(
     JSON.stringify({
       service: 'archway-crm-worker',
-      version: '0.8.2',
+      version: '0.8.3',
       pg_role: role,
       orgs,
       ai_provider: ai?.provider ?? 'deterministic',

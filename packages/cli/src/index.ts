@@ -468,7 +468,7 @@ export async function runCli(argv: string[]): Promise<number> {
   console.log(
     JSON.stringify({
       cli: 'archway-crm',
-      version: '0.8.2',
+      version: '0.8.3',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo]',

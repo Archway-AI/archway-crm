@@ -33,7 +33,7 @@ describe('@archwayai/crm-mcp', () => {
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '0.8.2');
+    assert.equal(initRes.result.serverInfo.version, '0.8.3');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
