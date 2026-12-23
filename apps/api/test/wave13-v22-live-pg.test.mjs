@@ -152,11 +152,13 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
 
     // Log an inbound email mentioning two brand-new external stakeholders for Auto-Capture
     const actRes = await app.fetch(
-      new Request(`http://local/v1/objects/deal/records/${deal.id}/activities`, {
+      new Request('http://local/v1/activities', {
         method: 'POST',
         headers: authHeaders(ORG_A, 'rep_maya', 'member'),
         body: JSON.stringify({
-          activity_kind: 'email',
+          object_slug: 'deal',
+          record_id: deal.id,
+          kind: 'email',
           summary: 'Inbound reply from Nora Bell: pricing and Net-30 question',
           body_text:
             'Hi team, can you sharpen pricing on the 20-pallet tier? Looping in Elena Vance <elena@summitfoods.co> (VP Operations) and Daniel Ortiz <dortiz@harborlogistics.io> (CFO) for approval.',
