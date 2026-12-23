@@ -10,8 +10,11 @@ export interface CrmDomainEvent {
   properties: Record<string, unknown>;
 }
 
+export type CrmEventListener = (event: CrmDomainEvent) => void;
+
 export interface EventEmitterPort {
   emit(orgId: string, eventName: string, properties: Record<string, unknown>): Promise<CrmDomainEvent>;
+  subscribe?(orgId: string, listener: CrmEventListener): () => void;
 }
 
 export function signConnectionsEvent(rawBody: string, secret: string, nowSec = Math.floor(Date.now() / 1000)): string {
@@ -20,7 +23,9 @@ export function signConnectionsEvent(rawBody: string, secret: string, nowSec = M
 }
 
 export class ConnectionsEventEmitter implements EventEmitterPort {
+  private static readonly MAX_EMITTED_HISTORY = 500;
   private readonly fetchImpl: typeof fetch;
+  private readonly subscribers = new Map<string, Set<CrmEventListener>>();
   readonly emitted: Array<{ event: CrmDomainEvent; signature: string | null }> = [];
 
   constructor(
@@ -31,6 +36,34 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
     } = {},
   ) {
     this.fetchImpl = opts.fetch ?? fetch;
+  }
+
+  /**
+   * Subscribe to real-time domain events strictly scoped to a single verified orgId.
+   * Zero cross-tenant events are ever dispatched to another org's listeners.
+   */
+  subscribe(orgId: string, listener: CrmEventListener): () => void {
+    let orgSet = this.subscribers.get(orgId);
+    if (!orgSet) {
+      orgSet = new Set<CrmEventListener>();
+      this.subscribers.set(orgId, orgSet);
+    }
+    orgSet.add(listener);
+    return () => {
+      const current = this.subscribers.get(orgId);
+      if (!current) return;
+      current.delete(listener);
+      if (current.size === 0) {
+        this.subscribers.delete(orgId);
+      }
+    };
+  }
+
+  subscriberCount(orgId?: string): number {
+    if (orgId) return this.subscribers.get(orgId)?.size ?? 0;
+    let total = 0;
+    for (const set of this.subscribers.values()) total += set.size;
+    return total;
   }
 
   async emit(
@@ -53,6 +86,21 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
       : null;
 
     this.emitted.push({ event, signature });
+    if (this.emitted.length > ConnectionsEventEmitter.MAX_EMITTED_HISTORY) {
+      this.emitted.shift();
+    }
+
+    // Fan out synchronously to strictly org-isolated live SSE listeners
+    const orgListeners = this.subscribers.get(orgId);
+    if (orgListeners && orgListeners.size > 0) {
+      for (const listener of orgListeners) {
+        try {
+          listener(event);
+        } catch {
+          // Isolate broken listener so remaining subscribers & webhook still run
+        }
+      }
+    }
 
     if (this.opts.url) {
       await this.fetchImpl(this.opts.url, {

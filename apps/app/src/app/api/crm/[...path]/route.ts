@@ -16,6 +16,8 @@ import {
   DEMO_PEOPLE,
 } from '@/lib/demo-data';
 
+export const dynamic = 'force-dynamic';
+
 function getUpstreamConfig() {
   return {
     baseUrl: (process.env.CRM_API_URL ?? '').replace(/\/+$/, ''),
@@ -93,17 +95,32 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       authHeaders['x-archway-role'] = 'admin';
     }
 
+    const isSseStream = joined === 'events/stream' && req.method === 'GET';
     try {
       const qs = req.nextUrl.search;
       const upstream = await fetch(`${baseUrl}/v1/${joined}${qs}`, {
         method: req.method,
         body: bodyText,
         cache: 'no-store',
+        signal: isSseStream ? req.signal : undefined,
         headers: {
-          'content-type': 'application/json',
+          ...(isSseStream
+            ? { accept: 'text/event-stream' }
+            : { 'content-type': 'application/json' }),
           ...authHeaders,
         },
       });
+      if (isSseStream && upstream.ok && upstream.body) {
+        return new Response(upstream.body, {
+          status: upstream.status,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            connection: 'keep-alive',
+            'x-accel-buffering': 'no',
+          },
+        });
+      }
       const text = await upstream.text();
       return new NextResponse(text, {
         status: upstream.status,
@@ -112,6 +129,32 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     } catch {
       // Fall through to deterministic preview handlers below when API is offline
     }
+  }
+
+  // Preview SSE handshake when API is offline/unconfigured
+  if (joined === 'events/stream' && req.method === 'GET') {
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `event: ready\ndata: ${JSON.stringify({
+              org_id: 'preview',
+              mode: 'preview',
+              connected_at: new Date().toISOString(),
+            })}\n\n`,
+          ),
+        );
+        controller.close();
+      },
+    });
+    return new Response(body, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+      },
+    });
   }
 
   // Deterministic preview handlers so interactive UI works cleanly even without live API
@@ -164,6 +207,44 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       preview,
       job: parsedBody.dry_run === false ? { id: 'preview-job', status: 'completed', processed_rows: csv.rawRowCount, failed_rows: 0 } : undefined,
     });
+  }
+
+  const quoteDecideMatch = joined.match(/^quotes\/([^/]+)\/decide$/);
+  if (quoteDecideMatch && req.method === 'POST') {
+    const quoteId = quoteDecideMatch[1]!;
+    if (parsedBody.decision === 'decline') {
+      return NextResponse.json({
+        ok: true,
+        previewMode: true,
+        status: 'superseded',
+        quote: { id: quoteId, status: 'superseded' },
+      });
+    }
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        status: 'pending_approval',
+        actionId: `act_preview_${quoteId.slice(0, 8)}`,
+        approvalUrl: `https://ledger.archwayai.com/requests/act_preview_${quoteId.slice(0, 8)}`,
+      },
+      { status: 202 },
+    );
+  }
+
+  const stageApprovalMatch = joined.match(/^deals\/([^/]+)\/request-stage-approval$/);
+  if (stageApprovalMatch && req.method === 'POST') {
+    const dealId = stageApprovalMatch[1]!;
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        status: 'pending_approval',
+        actionId: `act_stage_${dealId.slice(0, 8)}`,
+        approvalUrl: `https://ledger.archwayai.com/requests/act_stage_${dealId.slice(0, 8)}`,
+      },
+      { status: 202 },
+    );
   }
 
   const patchDealMatch = joined.match(/^objects\/deal\/records\/([^/]+)$/);

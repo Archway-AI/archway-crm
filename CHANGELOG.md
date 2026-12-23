@@ -2,6 +2,20 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [0.2.0] - 2026-12-23
+
+### Agent-First Governance & Full 18-Tool MCP Server
+- **18 Risk-Tiered MCP Tools (`packages/mcp`, `POST /v1/mcp`)**: Expanded `/v1/mcp` from 6 to **18 typed tools** across 3 explicit risk tiers with MCP tool annotations (`readOnlyHint`, `idempotentHint`, `destructiveHint`, `requiresActionLedgerWarrant`):
+  - **9 Read-Only Intelligence Tools**: `crm_query_records`, `crm_get_record`, `crm_get_record_history`, `crm_score_dedupe`, `crm_get_today_briefing`, `crm_get_pipeline_board`, `crm_get_360_context`, `crm_compile_nl_filter`, `crm_assemble_meeting_brief`.
+  - **6 Audited Standard-Write Tools**: `crm_upsert_record`, `crm_composite_write`, `crm_log_activity`, `crm_create_task`, `crm_create_link`, `crm_mint_portal_link`.
+  - **3 High-Risk Action-Ledger-Governed Tools**: `crm_issue_quote`, `crm_advance_deal_stage`, `crm_propose_merge` — all fail-closed when Action Ledger is absent or denies, returning `pending_approval` + `approvalUrl` or executing atomically with single-use warrant verification and receipt completion.
+- **Closed-Loop Quote & Stage Decision API (`apps/api`, `packages/db`)**: Added `POST /v1/quotes/:quoteId/decide` (`approve` proposing to live Action Ledger + sending via Lane 2 Resend/SES with receipt, or `decline` marking quote `superseded` with structured `DeclineReasonCode` and audit trail) and `POST /v1/deals/:dealId/request-stage-approval`.
+- **Live `/today` Decision Execution (`apps/app`)**: Wired `<DecisionCard />` in `TodayWorkspace.tsx` directly to `/api/crm/quotes/:quoteId/decide` with inline Action Ledger approval links, warrant status badges, and sent-receipt feedback.
+
+### Real-Time Org-Scoped SSE & 3-Second Inline Stage-Gate Remediation
+- **Tenant-Isolated SSE Live Stream (`apps/api`, `apps/app`)**: Added org-scoped pubsub fan-out in `ConnectionsEventEmitter` and `GET /v1/events/stream` strictly bound to verified `actor.orgId` (zero cross-tenant leakage, 20s keep-alive heartbeats, zero open Postgres connections, clean disconnect unsubscribe), streamed unbuffered through Next.js BFF `/api/crm/events/stream`, and consumed by `TodayWorkspace` and `PipelineBoard` via `useCrmStream`.
+- **3-Second Inline Stage-Gate Remediation & 1-Click Approval (`apps/app`)**: Upgraded `PipelineBoard.tsx` so `422 STAGE_GATE_VIOLATION` renders an inline typed remediation form for missing exit-criteria fields (`close_date`, `amount_cents`, `probability_bps`, or custom fields) that atomically saves & advances in one click, and `403 APPROVAL_REQUIRED` offers a 1-click **Request Action Ledger approval** button with inline approval URL.
+
 ## [0.1.3] - 2026-12-22
 
 ### Design & UX Polish (Archway New v3 Paper Specs)

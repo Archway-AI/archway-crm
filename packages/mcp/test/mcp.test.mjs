@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { CRM_MCP_TOOLS, handleCrmMcpRequest } from '../dist/index.js';
+import { CrmDomainError } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { CRM_MCP_TOOLS, handleCrmMcpRequest } from '../dist/index.js';
 
 describe('@archwayai/crm-mcp', () => {
-  it('advertises agent-safe tools and gates high-risk tools behind Action Ledger', async () => {
+  const baseCtx = {
+    orgId: 'org_test',
+    actorId: 'agent_1',
+    actorKind: 'agent',
+    sourceKind: 'agent',
+    role: 'rep',
+  };
+
+  it('advertises all 18 risk-tiered tools with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {},
       mail: new SandboxMailTransport(),
@@ -12,21 +21,19 @@ describe('@archwayai/crm-mcp', () => {
       replyToDomain: 'inbound.archway.example',
       replySigningSecret: 'secret_1234567890',
     };
-    const ctx = {
-      orgId: 'org_test',
-      actorId: 'agent_1',
-      actorKind: 'agent',
-      sourceKind: 'agent',
-      role: 'rep',
-    };
 
-    const initRes = await handleCrmMcpRequest(runtime, ctx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
+    const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
+    assert.equal(initRes.result.serverInfo.version, '0.2.0');
 
-    const listRes = await handleCrmMcpRequest(runtime, ctx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    assert.equal(listRes.result.tools.length, 18);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
 
-    const dedupeRes = await handleCrmMcpRequest(runtime, ctx, {
+    const gated = listRes.result.tools.filter((t) => t.annotations.requiresActionLedgerWarrant).map((t) => t.name);
+    assert.deepEqual(gated, ['crm_issue_quote', 'crm_advance_deal_stage', 'crm_propose_merge']);
+
+    const dedupeRes = await handleCrmMcpRequest(runtime, baseCtx, {
       jsonrpc: '2.0',
       id: 3,
       method: 'tools/call',
@@ -42,5 +49,108 @@ describe('@archwayai/crm-mcp', () => {
     });
     assert.equal(dedupeRes.result.structuredContent.match_band, 'exact');
     assert.equal(dedupeRes.result.structuredContent.score_bps, 9800);
+  });
+
+  it('fails closed on destructive merge and quote issue when Action Ledger is absent', async () => {
+    const runtime = {
+      repo: {
+        getQuote: async () => ({ id: 'q_1', deal_id: 'd_1', total_cents: 4800000, currency: 'USD', version_num: 1, title: 'Q1' }),
+      },
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890',
+    };
+
+    const mergeRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: { name: 'crm_propose_merge', arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_1' } },
+    });
+    assert.equal(mergeRes.result.isError, true);
+    assert.ok(mergeRes.result.content[0].text.includes('LEDGER_REQUIRED'));
+
+    const quoteRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: { name: 'crm_issue_quote', arguments: { quote_id: 'q_1', recipient_email: 'maya@northstar.io' } },
+    });
+    assert.equal(quoteRes.result.isError, true);
+    assert.ok(quoteRes.result.content[0].text.includes('LEDGER_REQUIRED'));
+  });
+
+  it('handles pending_approval and approved Action Ledger round-trips for quotes, stage moves, and merges', async () => {
+    const events = [];
+    let pendingMarked = null;
+    const runtime = {
+      repo: {
+        getQuote: async () => ({ id: 'q_1', deal_id: 'd_1', total_cents: 4800000, currency: 'USD', version_num: 1, title: 'Q1' }),
+        markQuotePendingApproval: async (_ctx, qid, opts) => {
+          pendingMarked = { qid, ...opts };
+          return { id: qid, status: 'pending_approval' };
+        },
+        getRecord: async () => ({ record: { id: 'd_1', stage_slug: 'proposal', amount_cents: 4800000, currency: 'USD' } }),
+        updateRecord: async (_ctx, _slug, id, patch, opts) => {
+          if (!opts?.hasApprovalWarrant && patch.stage_slug === 'negotiation') {
+            throw new CrmDomainError(403, 'APPROVAL_REQUIRED', 'Approval needed');
+          }
+          return { id, ...patch, amount_cents: 4800000, currency: 'USD' };
+        },
+        mergeRecords: async (_ctx, _slug, winnerId, loserId) => ({ winnerId, loserId, redirectRecorded: true }),
+      },
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890',
+      ledger: {
+        propose: async (input) => {
+          if (input.action === 'crm.issue_quote') {
+            return { status: 'pending_approval', actionId: 'act_q1', approvalUrl: 'https://ledger.archwayai.com/requests?action=act_q1' };
+          }
+          return { status: 'approved', actionId: 'act_auto', warrantToken: 'war_v1.valid' };
+        },
+        verifyWarrant: async () => ({ valid: true, actionId: 'act_auto', warrantToken: 'war_v1.valid' }),
+        complete: async () => ({ receiptId: 'rcpt_123', status: 'succeeded' }),
+      },
+      onEvent: async (orgId, eventName, props) => {
+        events.push({ orgId, eventName, props });
+      },
+    };
+
+    // 1. Quote issue returns pending_approval + marks quote pending + emits SSE event
+    const qRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: { name: 'crm_issue_quote', arguments: { quote_id: 'q_1', recipient_email: 'maya@northstar.io' } },
+    });
+    assert.equal(qRes.result.structuredContent.governed, 'pending_approval');
+    assert.equal(qRes.result.structuredContent.approvalUrl, 'https://ledger.archwayai.com/requests?action=act_q1');
+    assert.equal(pendingMarked.ledgerActionId, 'act_q1');
+
+    // 2. Approval-gated deal stage move auto-proposes to ledger and completes with receipt
+    const dRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'crm_advance_deal_stage', arguments: { deal_id: 'd_1', stage_slug: 'negotiation' } },
+    });
+    assert.equal(dRes.result.structuredContent.record.stage_slug, 'negotiation');
+    assert.equal(dRes.result.structuredContent.ledgerReceiptId, 'rcpt_123');
+
+    // 3. Merge completes with Action Ledger receipt and emits crm_record_merged
+    const mRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: { name: 'crm_propose_merge', arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_1' } },
+    });
+    assert.equal(mRes.result.structuredContent.redirectRecorded, true);
+    assert.equal(mRes.result.structuredContent.ledgerReceiptId, 'rcpt_123');
+    assert.ok(events.some((e) => e.eventName === 'crm_approval_requested'));
+    assert.ok(events.some((e) => e.eventName === 'crm_deal_stage_changed'));
+    assert.ok(events.some((e) => e.eventName === 'crm_record_merged'));
   });
 });

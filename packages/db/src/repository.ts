@@ -1798,6 +1798,93 @@ export class CrmRepository {
     });
   }
 
+  async markQuotePendingApproval(
+    ctx: ActorContext,
+    quoteId: string,
+    opts: { ledgerActionId: string; approvalUrl?: string },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes SET
+           status = 'pending_approval',
+           ledger_action_id = $2,
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [quoteId, opts.ledgerActionId],
+      );
+      const quote = res.rows[0];
+      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, ledger_action_id)
+         VALUES ($1, 'deal', $2, 'note', $3, $4, $5, $6)`,
+        [
+          ctx.orgId,
+          quote.deal_id,
+          `Requested Action Ledger approval for Quote v${quote.version_num}: ${quote.title} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)})`,
+          ctx.actorKind,
+          ctx.actorId,
+          opts.ledgerActionId,
+        ],
+      );
+
+      await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.pending_approval', {
+        status: { before: 'draft', after: 'pending_approval' },
+        ledger_action_id: opts.ledgerActionId,
+        approval_url: opts.approvalUrl ?? null,
+      });
+      return quote;
+    });
+  }
+
+  async markQuoteDeclined(
+    ctx: ActorContext,
+    quoteId: string,
+    opts: { reasonCode: string; note?: string },
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const prevRes = await client.query<{ status: string }>(
+        `SELECT status FROM public.crm_quotes WHERE id = $1`,
+        [quoteId],
+      );
+      const prevStatus = prevRes.rows[0]?.status ?? 'draft';
+      const res = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_quotes SET
+           status = 'superseded',
+           updated_at = now()
+         WHERE id = $1
+         RETURNING *`,
+        [quoteId],
+      );
+      const quote = res.rows[0];
+      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${quoteId}' not found`);
+
+      const summary = `Declined Quote v${quote.version_num} (${opts.reasonCode})${opts.note ? `: ${opts.note}` : ''}`;
+      await client.query(
+        `INSERT INTO public.crm_activities
+          (org_id, object_slug, record_id, kind, summary, body_text, actor_kind, actor_id)
+         VALUES ($1, 'deal', $2, 'note', $3, $4, $5, $6)`,
+        [
+          ctx.orgId,
+          quote.deal_id,
+          summary,
+          opts.note ?? null,
+          ctx.actorKind,
+          ctx.actorId,
+        ],
+      );
+
+      await appendAuditEvent(client, ctx, 'quote', quoteId, 'quote.declined', {
+        status: { before: prevStatus, after: 'superseded' },
+        reason_code: opts.reasonCode,
+        note: opts.note ?? null,
+      });
+      return quote;
+    });
+  }
+
   async getQuote(ctx: ActorContext, quoteId: string): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<Record<string, unknown>>(

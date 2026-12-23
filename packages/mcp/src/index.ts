@@ -1,5 +1,19 @@
-import { compositeRequestSchema } from '@archwayai/crm-contracts';
-import { CrmDomainError, type ActorContext, type CrmRepository } from '@archwayai/crm-db';
+import {
+  compositeRequestSchema,
+  createActivityRequestSchema,
+  createLinkRequestSchema,
+  createPortalTokenRequestSchema,
+  createQuoteRequestSchema,
+  createTaskRequestSchema,
+  parseNaturalLanguageFilter,
+} from '@archwayai/crm-contracts';
+import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
+import {
+  CrmDomainError,
+  type ActorContext,
+  type CrmPhase2Repository,
+  type CrmRepository,
+} from '@archwayai/crm-db';
 import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
 import { buildSignedReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
 import type { ActionLedgerPort } from './ledger.js';
@@ -19,6 +33,9 @@ export interface McpToolDefinition {
 }
 
 export const CRM_MCP_TOOLS: McpToolDefinition[] = [
+  // =========================================================================
+  // READ-ONLY INTELLIGENCE & CONTEXT TOOLS (9)
+  // =========================================================================
   {
     name: 'crm_query_records',
     description: 'Query standard or custom CRM objects using a validated crm-kernel Filter AST (zero raw SQL).',
@@ -79,6 +96,66 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'crm_get_today_briefing',
+    description: 'Fetch the calm Today action briefing: open pipeline totals, pending quote decisions, rotting deals, open tasks, upcoming bookings, and recent agent/flow awareness.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'crm_get_pipeline_board',
+    description: 'Fetch a pipeline board with stages, Stage-Gate Blueprint specs, rotting SLAs, integer-cents raw/weighted totals, and open deals.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pipeline_slug: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'crm_get_360_context',
+    description: 'Fetch full 360 context for any Company, Person, Deal, or custom object: record, links, buying committee, related records, quotes, activities, tasks, history, and relationship score.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string' },
+        id: { type: 'string' },
+      },
+      required: ['object', 'id'],
+    },
+  },
+  {
+    name: 'crm_compile_nl_filter',
+    description: 'Deterministically compile a natural-language query into a validated crm-kernel Filter AST, sort spec, and removable filter chips.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string' },
+        query: { type: 'string' },
+      },
+      required: ['object', 'query'],
+    },
+  },
+  {
+    name: 'crm_get_meeting_brief',
+    description: 'Assemble a pre-meeting brief combining CRM 360 context, open tasks, rotting alerts, and Archway Estate signals (Commerce, Subscriptions, Helpdesk).',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string' },
+        id: { type: 'string' },
+      },
+      required: ['object', 'id'],
+    },
+  },
+
+  // =========================================================================
+  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (6)
+  // =========================================================================
+  {
     name: 'crm_composite',
     description: 'Execute up to 25 dependent create/upsert/update/link operations atomically in one Postgres transaction with @refId references.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
@@ -91,6 +168,96 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['operations'],
     },
   },
+  {
+    name: 'crm_create_task',
+    description: 'Create an audited follow-up task optionally linked to a Company, Person, Deal, or custom record.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'] },
+        assignee_id: { type: 'string' },
+        due_at: { type: 'string' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'crm_log_activity',
+    description: 'Log a call, meeting, note, or email activity onto a record timeline (updating last_contacted_at on people).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        kind: { type: 'string', enum: ['note', 'call', 'meeting', 'email', 'task_done'] },
+        summary: { type: 'string' },
+        body_text: { type: 'string' },
+        visibility_level: { type: 'string', enum: ['workspace', 'metadata_only', 'private'] },
+      },
+      required: ['object_slug', 'record_id', 'kind', 'summary'],
+    },
+  },
+  {
+    name: 'crm_create_link',
+    description: 'Create or update a labeled record association (e.g., Buying Committee champion, economic_buyer, blocker).',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        relation_slug: { type: 'string' },
+        source_object_slug: { type: 'string' },
+        source_record_id: { type: 'string' },
+        target_object_slug: { type: 'string' },
+        target_record_id: { type: 'string' },
+        role: { type: 'string' },
+        metadata: { type: 'object' },
+      },
+      required: ['relation_slug', 'source_object_slug', 'source_record_id', 'target_object_slug', 'target_record_id'],
+    },
+  },
+  {
+    name: 'crm_create_quote',
+    description: 'Draft a versioned B2B quote with integer-cents line items on a deal (surfaces as a Decision Card on /today for human/Action Ledger approval before sending).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deal_id: { type: 'string' },
+        title: { type: 'string' },
+        currency: { type: 'string' },
+        recipient_email: { type: 'string' },
+        expires_at: { type: 'string' },
+        line_items: { type: 'array' },
+      },
+      required: ['deal_id', 'title', 'line_items'],
+    },
+  },
+  {
+    name: 'crm_mint_portal_link',
+    description: 'Mint an HMAC-signed Public Buyer Portal token for a Quote Room (/q/), Wholesale Application (/apply/), or Meeting Scheduler (/book/).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        kind: { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] },
+        slug: { type: 'string' },
+        target_object_slug: { type: 'string' },
+        target_record_id: { type: 'string' },
+        expires_in_hours: { type: 'integer', minimum: 1, maximum: 8760 },
+        config: { type: 'object' },
+      },
+      required: ['kind'],
+    },
+  },
+
+  // =========================================================================
+  // HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS (3)
+  // =========================================================================
   {
     name: 'crm_issue_quote',
     description: 'Issue a versioned B2B quote via Lane 2 transactional mail. High-risk external side effect gated by Archway Action Ledger.',
@@ -110,15 +277,60 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['quote_id', 'recipient_email'],
     },
   },
+  {
+    name: 'crm_advance_deal_stage',
+    description: 'Advance a deal to a target pipeline stage while enforcing Stage-Gate Blueprints (422) and Action Ledger approval warrants (403) on approval-gated stages.',
+    annotations: {
+      readOnlyHint: false,
+      idempotentHint: false,
+      destructiveHint: false,
+      requiresActionLedgerWarrant: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        deal_id: { type: 'string' },
+        stage_slug: { type: 'string' },
+        patch: { type: 'object' },
+        warrant_token: { type: 'string' },
+      },
+      required: ['deal_id', 'stage_slug'],
+    },
+  },
+  {
+    name: 'crm_propose_merge',
+    description: 'Merge a duplicate loser record into a winner record (re-pointing links, activities, and recording X-Merged-Into tombstone). Destructive action strictly gated by Archway Action Ledger.',
+    annotations: {
+      readOnlyHint: false,
+      idempotentHint: false,
+      destructiveHint: true,
+      requiresActionLedgerWarrant: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object: { type: 'string' },
+        winner_id: { type: 'string' },
+        loser_id: { type: 'string' },
+        reason: { type: 'string' },
+        warrant_token: { type: 'string' },
+      },
+      required: ['object', 'winner_id', 'loser_id'],
+    },
+  },
 ];
 
 export interface CrmMcpRuntime {
   repo: CrmRepository;
+  phase2?: CrmPhase2Repository;
   mail: TransactionalMailTransport;
   mailFrom: string;
   replyToDomain: string;
   replySigningSecret: string;
+  portalSigningSecret?: string;
   ledger?: ActionLedgerPort;
+  assembleBrief?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
+  onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
 
 export interface JsonRpcRequest {
@@ -141,7 +353,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '0.1.0' },
+        serverInfo: { name: 'archway-crm', version: '0.2.0' },
         capabilities: { tools: {} },
       },
     };
@@ -178,12 +390,13 @@ export async function handleCrmMcpRequest(
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const code = err instanceof CrmDomainError ? err.code : 'TOOL_ERROR';
+      const details = err instanceof CrmDomainError ? err.details : undefined;
       return {
         jsonrpc: '2.0',
         id,
         result: {
           isError: true,
-          content: [{ type: 'text', text: JSON.stringify({ code, message }) }],
+          content: [{ type: 'text', text: JSON.stringify({ code, message, ...(details ? { details } : {}) }) }],
         },
       };
     }
@@ -196,12 +409,24 @@ export async function handleCrmMcpRequest(
   };
 }
 
+async function emitMcpEvent(
+  runtime: CrmMcpRuntime,
+  orgId: string,
+  eventName: string,
+  properties: Record<string, unknown>,
+) {
+  if (runtime.onEvent) {
+    await runtime.onEvent(orgId, eventName, { ...properties, source_channel: 'mcp' }).catch(() => {});
+  }
+}
+
 async function dispatchTool(
   runtime: CrmMcpRuntime,
   ctx: ActorContext,
   name: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  // === READ-ONLY TOOLS ===
   if (name === 'crm_query_records') {
     return runtime.repo.queryRecords(ctx, String(args.object), {
       filter: (args.filter as FilterNode | undefined) ?? null,
@@ -235,11 +460,139 @@ async function dispatchTool(
     });
   }
 
-  if (name === 'crm_composite') {
-    const parsed = compositeRequestSchema.parse(args);
-    return runtime.repo.executeComposite(ctx, parsed);
+  if (name === 'crm_get_today_briefing') {
+    return runtime.repo.getTodayBriefing(ctx);
   }
 
+  if (name === 'crm_get_pipeline_board') {
+    return runtime.repo.getPipelineBoard(
+      ctx,
+      args.pipeline_slug ? String(args.pipeline_slug) : undefined,
+    );
+  }
+
+  if (name === 'crm_get_360_context') {
+    return runtime.repo.getRecordContext(ctx, String(args.object), String(args.id));
+  }
+
+  if (name === 'crm_compile_nl_filter') {
+    const slug = String(args.object ?? 'deal');
+    const meta = await runtime.repo.getMetadata(ctx.orgId);
+    const obj = meta.objects.find((o) => o.slug === slug);
+    const customFields = Array.isArray(obj?.fields)
+      ? (obj.fields as Array<{ slug: string; label: string; field_type: string }>)
+      : [];
+    return parseNaturalLanguageFilter(slug, String(args.query ?? ''), { customFields });
+  }
+
+  if (name === 'crm_get_meeting_brief') {
+    const objectSlug = String(args.object ?? 'deal');
+    const recordId = String(args.id ?? '');
+    if (runtime.assembleBrief) {
+      return runtime.assembleBrief(ctx, objectSlug, recordId);
+    }
+    const ctx360 = await runtime.repo.getRecordContext(ctx, objectSlug, recordId);
+    return {
+      object: objectSlug,
+      record: ctx360.record,
+      openTasksCount: ctx360.tasks.filter((t) => t.status === 'open').length,
+      recentActivitiesCount: ctx360.activities.length,
+      related: ctx360.related,
+    };
+  }
+
+  // === LOW/STANDARD-RISK AUDITED WRITES ===
+  if (ctx.role === 'read_only') {
+    throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot invoke mutating tool '${name}'`);
+  }
+
+  if (name === 'crm_composite') {
+    const parsed = compositeRequestSchema.parse(args);
+    const out = await runtime.repo.executeComposite(ctx, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_composite_executed', {
+      operation_count: parsed.operations.length,
+    });
+    return out;
+  }
+
+  if (name === 'crm_create_task') {
+    const parsed = createTaskRequestSchema.parse(args);
+    const task = await runtime.repo.createTask(ctx, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_task_created', {
+      task_id: String(task.id),
+      object_slug: task.object_slug ?? null,
+      record_id: task.record_id ?? null,
+      title: String(task.title),
+    });
+    return { task };
+  }
+
+  if (name === 'crm_log_activity') {
+    const parsed = createActivityRequestSchema.parse(args);
+    const activity = await runtime.repo.createActivity(ctx, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_activity_created', {
+      activity_id: String(activity.id),
+      object_slug: String(activity.object_slug),
+      record_id: String(activity.record_id),
+      kind: String(activity.kind),
+    });
+    return { activity };
+  }
+
+  if (name === 'crm_create_link') {
+    const parsed = createLinkRequestSchema.parse(args);
+    const link = await runtime.repo.createLink(ctx, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_link_created', {
+      relation_slug: parsed.relation_slug,
+      source_record_id: parsed.source_record_id,
+      target_record_id: parsed.target_record_id,
+      role: parsed.role ?? null,
+    });
+    return { link };
+  }
+
+  if (name === 'crm_create_quote') {
+    const dealId = String(args.deal_id ?? '');
+    const parsed = createQuoteRequestSchema.parse({
+      title: args.title,
+      currency: args.currency ?? 'USD',
+      recipient_email: args.recipient_email,
+      expires_at: args.expires_at,
+      line_items: args.line_items,
+    });
+    const out = await runtime.repo.createQuote(ctx, dealId, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_created', {
+      quote_id: String(out.quote.id),
+      deal_id: dealId,
+      version_num: Number(out.quote.version_num),
+      total_cents: Number(out.quote.total_cents),
+      currency: String(out.quote.currency),
+    });
+    return out;
+  }
+
+  if (name === 'crm_mint_portal_link') {
+    if (!runtime.phase2) {
+      throw new CrmDomainError(503, 'PORTALS_UNAVAILABLE', 'Portal repository not attached to MCP runtime');
+    }
+    const parsed = createPortalTokenRequestSchema.parse(args);
+    const secret = runtime.portalSigningSecret ?? runtime.replySigningSecret;
+    const minted = mintSignedPortalToken(ctx.orgId, secret);
+    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
+    const portal = await runtime.phase2.createPortalToken(ctx, {
+      kind: parsed.kind,
+      slug: parsed.slug,
+      target_object_slug: parsed.target_object_slug,
+      target_record_id: parsed.target_record_id,
+      tokenSha256: minted.tokenSha256,
+      expiresAt,
+      config: parsed.config,
+    });
+    const prefix = parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
+    return { token: minted.rawToken, portal_path: `${prefix}${minted.rawToken}`, portal };
+  }
+
+  // === HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS ===
   if (name === 'crm_issue_quote') {
     const quoteId = String(args.quote_id ?? '');
     const recipientEmail = String(args.recipient_email ?? '');
@@ -271,20 +624,209 @@ async function dispatchTool(
         idempotencyKey: `crm:issue_quote:${quoteId}`,
       });
       if (proposal.status === 'pending_approval') {
+        await runtime.repo.markQuotePendingApproval(ctx, quoteId, {
+          ledgerActionId: proposal.actionId,
+          approvalUrl: proposal.approvalUrl,
+        });
+        await emitMcpEvent(runtime, ctx.orgId, 'crm_approval_requested', {
+          kind: 'quote_issue',
+          quote_id: quoteId,
+          deal_id: String(quote.deal_id),
+          action_id: proposal.actionId,
+          approval_url: proposal.approvalUrl,
+        });
         return {
           governed: 'pending_approval',
           actionId: proposal.actionId,
           approvalUrl: proposal.approvalUrl,
-          next_action: 'Wait for human approval in Action Ledger Cockpit or Slack, then re-invoke with warrant_token.',
+          next_action: 'Wait for human approval in Today / Action Ledger Cockpit or Slack, then re-invoke with warrant_token.',
         };
       }
       if (proposal.status === 'denied') {
         throw new CrmDomainError(403, 'ACTION_DENIED', `Action Ledger denied quote issuance: ${proposal.reason}`);
       }
-      return executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, proposal.warrantToken);
+      const sent = await executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, proposal.warrantToken);
+      await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_issued', {
+        quote_id: quoteId,
+        deal_id: String(quote.deal_id),
+        ledger_receipt_id: sent.ledgerReceiptId,
+      });
+      return sent;
     }
 
-    return executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, warrantToken);
+    const sent = await executeGovernedQuoteSend(runtime, ctx, quote, recipientEmail, warrantToken);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_quote_issued', {
+      quote_id: quoteId,
+      deal_id: String(quote.deal_id),
+      ledger_receipt_id: sent.ledgerReceiptId,
+    });
+    return sent;
+  }
+
+  if (name === 'crm_advance_deal_stage') {
+    const dealId = String(args.deal_id ?? '');
+    const targetStage = String(args.stage_slug ?? '');
+    const extraPatch = (args.patch && typeof args.patch === 'object' ? args.patch : {}) as Record<string, unknown>;
+    const patch = { ...extraPatch, stage_slug: targetStage };
+    const before = (await runtime.repo.getRecord(ctx, 'deal', dealId)).record;
+    const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
+
+    let hasApprovalWarrant = false;
+    let ledgerActionId: string | null = null;
+    if (warrantToken) {
+      if (!runtime.ledger) {
+        throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to verify deal stage warrants');
+      }
+      const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.update.deal');
+      if (!verified.valid) {
+        throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
+      }
+      hasApprovalWarrant = true;
+      ledgerActionId = verified.actionId;
+    }
+
+    try {
+      const record = await runtime.repo.updateRecord(ctx, 'deal', dealId, patch, { hasApprovalWarrant });
+      if (warrantToken && ledgerActionId && runtime.ledger) {
+        await runtime.ledger.complete(ledgerActionId, warrantToken, 'succeeded', String(record.id));
+      }
+      await emitMcpEvent(runtime, ctx.orgId, 'crm_deal_stage_changed', {
+        deal_id: dealId,
+        from_stage: String(before.stage_slug),
+        to_stage: String(record.stage_slug),
+        amount_cents: Number(record.amount_cents ?? 0),
+        currency: String(record.currency ?? 'USD'),
+      });
+      return { record };
+    } catch (err) {
+      // If Stage-Gate Blueprint requires approval and Action Ledger is configured, propose cleanly!
+      if (err instanceof CrmDomainError && err.code === 'APPROVAL_REQUIRED') {
+        if (!runtime.ledger) {
+          throw new CrmDomainError(
+            403,
+            'LEDGER_REQUIRED',
+            `Advancing deal '${dealId}' to '${targetStage}' requires Action Ledger approval, which is not configured`,
+          );
+        }
+        const proposal = await runtime.ledger.propose({
+          action: 'crm.update.deal',
+          target: `deal:${dealId}`,
+          subject: `deal:${dealId}`,
+          input: { dealId, fromStage: before.stage_slug, toStage: targetStage, patch },
+          risk: 'high',
+          amountCents: Number(before.amount_cents ?? 0),
+          currency: String(before.currency ?? 'USD'),
+          idempotencyKey: `crm:advance_stage:${dealId}:${targetStage}`,
+        });
+        if (proposal.status === 'pending_approval') {
+          await emitMcpEvent(runtime, ctx.orgId, 'crm_approval_requested', {
+            kind: 'deal_stage',
+            deal_id: dealId,
+            to_stage: targetStage,
+            action_id: proposal.actionId,
+            approval_url: proposal.approvalUrl,
+          });
+          return {
+            governed: 'pending_approval',
+            actionId: proposal.actionId,
+            approvalUrl: proposal.approvalUrl,
+            next_action: 'Approve in Action Ledger Cockpit or Slack, then re-invoke crm_advance_deal_stage with warrant_token.',
+          };
+        }
+        if (proposal.status === 'denied') {
+          throw new CrmDomainError(403, 'ACTION_DENIED', `Action Ledger denied stage move: ${proposal.reason}`);
+        }
+        const record = await runtime.repo.updateRecord(ctx, 'deal', dealId, patch, { hasApprovalWarrant: true });
+        const completion = await runtime.ledger.complete(
+          proposal.actionId,
+          proposal.warrantToken,
+          'succeeded',
+          String(record.id),
+        );
+        await emitMcpEvent(runtime, ctx.orgId, 'crm_deal_stage_changed', {
+          deal_id: dealId,
+          from_stage: String(before.stage_slug),
+          to_stage: String(record.stage_slug),
+          ledger_receipt_id: completion.receiptId,
+        });
+        return { record, ledgerActionId: proposal.actionId, ledgerReceiptId: completion.receiptId };
+      }
+      throw err;
+    }
+  }
+
+  if (name === 'crm_propose_merge') {
+    const objectSlug = String(args.object ?? '');
+    const winnerId = String(args.winner_id ?? '');
+    const loserId = String(args.loser_id ?? '');
+    const reason = args.reason ? String(args.reason) : undefined;
+
+    if (!runtime.ledger) {
+      throw new CrmDomainError(
+        403,
+        'LEDGER_REQUIRED',
+        'Destructive record merges via MCP fail closed when Action Ledger is not configured',
+      );
+    }
+
+    const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
+    if (!warrantToken) {
+      const proposal = await runtime.ledger.propose({
+        action: 'crm.merge_records',
+        target: `${objectSlug}:${winnerId}`,
+        subject: `${objectSlug}:${loserId}`,
+        input: { objectSlug, winnerId, loserId, reason: reason ?? null },
+        risk: 'high',
+        idempotencyKey: `crm:merge:${objectSlug}:${winnerId}:${loserId}`,
+      });
+      if (proposal.status === 'pending_approval') {
+        await emitMcpEvent(runtime, ctx.orgId, 'crm_approval_requested', {
+          kind: 'record_merge',
+          object_slug: objectSlug,
+          winner_id: winnerId,
+          loser_id: loserId,
+          action_id: proposal.actionId,
+          approval_url: proposal.approvalUrl,
+        });
+        return {
+          governed: 'pending_approval',
+          actionId: proposal.actionId,
+          approvalUrl: proposal.approvalUrl,
+          next_action: 'Approve in Action Ledger Cockpit or Slack, then re-invoke crm_propose_merge with warrant_token.',
+        };
+      }
+      if (proposal.status === 'denied') {
+        throw new CrmDomainError(403, 'ACTION_DENIED', `Action Ledger denied merge: ${proposal.reason}`);
+      }
+      const merged = await runtime.repo.mergeRecords(ctx, objectSlug, winnerId, loserId, reason);
+      const completion = await runtime.ledger.complete(
+        proposal.actionId,
+        proposal.warrantToken,
+        'succeeded',
+        winnerId,
+      );
+      await emitMcpEvent(runtime, ctx.orgId, 'crm_record_merged', {
+        object_slug: objectSlug,
+        winner_id: winnerId,
+        loser_id: loserId,
+        ledger_receipt_id: completion.receiptId,
+      });
+      return { ...merged, ledgerActionId: proposal.actionId, ledgerReceiptId: completion.receiptId };
+    }
+
+    const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.merge_records');
+    if (!verified.valid) {
+      throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid merge warrant');
+    }
+    const merged = await runtime.repo.mergeRecords(ctx, objectSlug, winnerId, loserId, reason);
+    const completion = await runtime.ledger.complete(verified.actionId, warrantToken, 'succeeded', winnerId);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_record_merged', {
+      object_slug: objectSlug,
+      winner_id: winnerId,
+      loser_id: loserId,
+      ledger_receipt_id: completion.receiptId,
+    });
+    return { ...merged, ledgerActionId: verified.actionId, ledgerReceiptId: completion.receiptId };
   }
 
   throw new CrmDomainError(404, 'UNKNOWN_TOOL', `Unknown MCP tool '${name}'`);
