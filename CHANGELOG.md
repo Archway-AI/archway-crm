@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [1.0.0] - 2026-12-23
+
+### Multi-agent company operations, 38-tool MCP parity, TypeScript SDK, and local stdio bridge
+
+- **Postgres 18 migration `0007_multi_agent_coordination.sql` (46 `FORCE RLS` tables).** Added `crm_agent_leases` (atomic per-record mutual exclusion with `409 RECORD_LEASE_HELD` remediation) and `crm_agent_runs` (shared cross-bot trace and handoff feed emitting `crm_agent_handoff` SSE/webhook events) under `FORCE ROW LEVEL SECURITY`.
+- **Multi-agent REST API and Governance visibility.** Added `GET/POST /v1/agents/leases`, `POST /v1/agents/leases/release`, `DELETE /v1/agents/leases/:objectSlug/:recordId`, and `GET/POST /v1/agents/runs`, plus Active Record Leases (with admin force-release) and Cross-Bot Runs & Handoffs cards on `/governance`.
+- **Full 38-tool MCP parity and 6 live resources.** Added `crm_claim_record`, `crm_release_record`, `crm_log_handoff`, `crm_list_agent_runs`, `crm_list_catalog_and_calendars`, `crm_manage_list_entry`, `crm_enroll_cadence`, and `crm_manage_documents`, plus the `crm://agents/runs` resource.
+- **`@archwayai/crm-sdk` and `archway-crm mcp-stdio`.** Added zero-dependency `packages/sdk` (`createCrmClient` with automatic `Idempotency-Key` retries, agent budget tracking, and `verifyArchwayWebhookSignature`) and `archway-crm mcp-stdio` in `packages/cli` for local MCP desktop and CLI runners.
+
 ## [0.9.0] - 2026-12-23
 
 ### Universal agent connectivity for OpenClaw, Hermes, Grok Bot, Eve, and the Archway Estate

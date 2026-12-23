@@ -16,8 +16,8 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '0.9.0',
-      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS, 30-tool MCP server, A2A Agent Card, llms.txt, signed webhooks, CPQ, and Action Ledger governance.',
+      version: '1.0.0',
+      summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (46 tables), 38-tool MCP server, multi-agent record leases, cross-bot handoffs, A2A Agent Card, llms.txt, signed webhooks, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
     servers: [
@@ -321,6 +321,54 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Queued proposal'),
         },
       },
+      '/v1/agents/leases': {
+        get: {
+          tags: ['Multi-Agent Coordination'],
+          security: bearerSecurity,
+          summary: 'List active unexpired per-record leases held by agents',
+          responses: okResponse('Active leases'),
+        },
+        post: {
+          tags: ['Multi-Agent Coordination'],
+          security: bearerSecurity,
+          summary: 'Claim or renew an exclusive time-bounded lease on a CRM record (returns 409 RECORD_LEASE_HELD if owned by another bot)',
+          requestBody: jsonBody('Lease claim', {
+            type: 'object',
+            required: ['object_slug', 'record_id', 'purpose'],
+          }),
+          responses: okResponse('Claimed lease'),
+        },
+      },
+      '/v1/agents/leases/release': {
+        post: {
+          tags: ['Multi-Agent Coordination'],
+          security: bearerSecurity,
+          summary: 'Release an active record lease using lease_token or admin privileges',
+          requestBody: jsonBody('Lease release', {
+            type: 'object',
+            required: ['object_slug', 'record_id'],
+          }),
+          responses: okResponse('Released lease'),
+        },
+      },
+      '/v1/agents/runs': {
+        get: {
+          tags: ['Multi-Agent Coordination'],
+          security: bearerSecurity,
+          summary: 'List recent cross-bot execution traces and handoffs (filterable by agent_slug or handoff_to_agent)',
+          responses: okResponse('Agent runs'),
+        },
+        post: {
+          tags: ['Multi-Agent Coordination'],
+          security: bearerSecurity,
+          summary: 'Record a cross-bot run or handoff trace (emits crm_agent_handoff SSE and webhook event)',
+          requestBody: jsonBody('Run or handoff trace', {
+            type: 'object',
+            required: ['summary'],
+          }),
+          responses: okResponse('Logged run'),
+        },
+      },
       '/v1/agents/eval': {
         post: {
           tags: ['Agent Governance'],
@@ -387,7 +435,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (30 tools, 5 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (38 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

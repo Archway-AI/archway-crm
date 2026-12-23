@@ -210,3 +210,29 @@ export const runShadowEvalSchema = z.object({
     .optional(),
   mode: z.enum(['deterministic', 'live_ai', 'both']).default('both'),
 }).strict();
+
+export const claimAgentLeaseSchema = z.object({
+  object_slug: z.string().regex(/^[a-z][a-z0-9_]{1,62}$/),
+  record_id: z.string().uuid(),
+  purpose: z.string().min(1).max(200),
+  ttl_seconds: z.number().int().min(30).max(3600).default(300),
+  holder_agent_slug: z.string().min(1).max(80).optional(),
+}).strict();
+
+export const releaseAgentLeaseSchema = z.object({
+  object_slug: z.string().regex(/^[a-z][a-z0-9_]{1,62}$/),
+  record_id: z.string().uuid(),
+  lease_token: z.string().min(1).max(128).optional(),
+}).strict();
+
+export const logAgentRunSchema = z.object({
+  run_kind: z.enum(['tool_call', 'workflow', 'handoff', 'proposal', 'eval']).default('handoff'),
+  status: z.enum(['running', 'completed', 'handoff', 'blocked', 'failed']).optional(),
+  object_slug: z.string().regex(/^[a-z][a-z0-9_]{1,62}$/).optional(),
+  record_id: z.string().uuid().optional(),
+  handoff_to_agent: z.string().min(1).max(80).optional(),
+  summary: z.string().min(1).max(2000),
+  input: z.record(z.unknown()).default({}),
+  output: z.record(z.unknown()).default({}),
+  duration_ms: z.number().int().min(0).optional(),
+}).strict();

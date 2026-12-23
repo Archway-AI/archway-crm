@@ -575,5 +575,83 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
       )
       .then((r) => r.json());
     assert.equal(replayed.delivery.status, 'delivered');
+
+    // 8. Multi-agent record lease mutual exclusion, cross-org FORCE RLS isolation, and handoff log
+    const leaseClaimA = await app.fetch(
+      new Request('http://local/v1/agents/leases', {
+        method: 'POST',
+        headers: { ...authHeaders(ORG_A), 'x-archway-actor-id': 'hermes-sdr' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          record_id: deal.record.id,
+          purpose: 'quote_revision',
+          ttl_seconds: 300,
+        }),
+      }),
+    );
+    assert.equal(leaseClaimA.status, 201);
+    const leaseJsonA = await leaseClaimA.json();
+    assert.ok(leaseJsonA.lease.lease_token.startsWith('acl_'));
+
+    // Concurrent bot in same org gets 409 RECORD_LEASE_HELD with remediation hint
+    const leaseConflict = await app.fetch(
+      new Request('http://local/v1/agents/leases', {
+        method: 'POST',
+        headers: { ...authHeaders(ORG_A), 'x-archway-actor-id': 'grok-bot' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          record_id: deal.record.id,
+          purpose: 'competing_edit',
+        }),
+      }),
+    );
+    assert.equal(leaseConflict.status, 409);
+    const conflictBody = await leaseConflict.json();
+    assert.equal(conflictBody.error.code, 'RECORD_LEASE_HELD');
+    assert.equal(conflictBody.error.details.holder_agent_slug, 'hermes-sdr');
+    assert.equal(conflictBody.error.remediation.action, 'wait_or_handoff');
+
+    // ORG_B sees zero ORG_A leases under FORCE RLS
+    const leasesOrgB = await app
+      .fetch(new Request('http://local/v1/agents/leases', { headers: authHeaders(ORG_B) }))
+      .then((r) => r.json());
+    assert.equal(leasesOrgB.leases.length, 0);
+
+    // Log handoff trace from hermes-sdr to eve and release lease
+    const handoffPost = await app.fetch(
+      new Request('http://local/v1/agents/runs', {
+        method: 'POST',
+        headers: { ...authHeaders(ORG_A), 'x-archway-actor-id': 'hermes-sdr' },
+        body: JSON.stringify({
+          run_kind: 'handoff',
+          object_slug: 'deal',
+          record_id: deal.record.id,
+          handoff_to_agent: 'eve',
+          summary: 'Verified buyer Net-30 terms and attached W-9; ready for quote approval.',
+        }),
+      }),
+    );
+    assert.equal(handoffPost.status, 201);
+
+    const eveRuns = await app
+      .fetch(new Request('http://local/v1/agents/runs?handoff_to_agent=eve', { headers: authHeaders(ORG_A) }))
+      .then((r) => r.json());
+    assert.equal(eveRuns.runs.length, 1);
+    assert.equal(eveRuns.runs[0].agent_slug, 'hermes-sdr');
+
+    const releaseRes = await app.fetch(
+      new Request('http://local/v1/agents/leases/release', {
+        method: 'POST',
+        headers: { ...authHeaders(ORG_A), 'x-archway-actor-id': 'hermes-sdr' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          record_id: deal.record.id,
+          lease_token: leaseJsonA.lease.lease_token,
+        }),
+      }),
+    );
+    assert.equal(releaseRes.status, 200);
+    const releasedJson = await releaseRes.json();
+    assert.equal(releasedJson.released, true);
   });
 });

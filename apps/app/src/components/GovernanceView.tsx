@@ -3,16 +3,19 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  ArrowRightLeft,
   Bot,
   Check,
   Copy,
   FlaskConical,
   KeyRound,
+  Lock,
   OctagonAlert,
   Play,
   RefreshCw,
   ShieldAlert,
   Terminal,
+  Unlock,
   Webhook,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
@@ -67,6 +70,27 @@ interface PlaybookRunRow {
   started_at: string;
 }
 
+interface AgentLeaseRow {
+  id: string;
+  object_slug: string;
+  record_id: string;
+  holder_agent_slug: string;
+  purpose: string;
+  expires_at: string;
+}
+
+interface AgentRunRow {
+  id: string;
+  agent_slug: string;
+  run_kind: string;
+  status: string;
+  object_slug: string | null;
+  record_id: string | null;
+  handoff_to_agent: string | null;
+  summary: string;
+  created_at: string;
+}
+
 interface EvalReport {
   evaluated_at: string;
   case_count: number;
@@ -81,6 +105,8 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const [webhooks, setWebhooks] = useState<WebhookSubRow[]>([]);
   const [deliveries, setDeliveries] = useState<WebhookDeliveryRow[]>([]);
   const [playbookRuns, setPlaybookRuns] = useState<PlaybookRunRow[]>([]);
+  const [leases, setLeases] = useState<AgentLeaseRow[]>([]);
+  const [agentRuns, setAgentRuns] = useState<AgentRunRow[]>([]);
   const [evalReport, setEvalReport] = useState<EvalReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -90,7 +116,7 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const [agentName, setAgentName] = useState('');
   const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('human_approved');
   const [mintedKey, setMintedKey] = useState<string | null>(null);
-  const [connectClient, setConnectClient] = useState<'mcp' | 'grok' | 'eve' | 'estate'>('mcp');
+  const [connectClient, setConnectClient] = useState<'mcp' | 'grok' | 'eve' | 'stdio' | 'estate'>('mcp');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
   const [whName, setWhName] = useState('');
@@ -101,16 +127,20 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [pRes, wRes, dRes, pbRes] = await Promise.all([
+      const [pRes, wRes, dRes, pbRes, lRes, rRes] = await Promise.all([
         fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/webhooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/webhooks/deliveries?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/playbooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/agents/leases').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/agents/runs?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
       if (pRes?.ok && Array.isArray(pRes.principals)) setPrincipals(pRes.principals);
       if (wRes?.ok && Array.isArray(wRes.subscriptions)) setWebhooks(wRes.subscriptions);
       if (dRes?.ok && Array.isArray(dRes.deliveries)) setDeliveries(dRes.deliveries);
       if (pbRes?.ok && Array.isArray(pbRes.runs)) setPlaybookRuns(pbRes.runs);
+      if (lRes?.ok && Array.isArray(lRes.leases)) setLeases(lRes.leases);
+      if (rRes?.ok && Array.isArray(rRes.runs)) setAgentRuns(rRes.runs);
     } finally {
       setLoading(false);
     }
@@ -273,6 +303,22 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
     }
   };
 
+  const handleReleaseLease = async (lease: AgentLeaseRow) => {
+    setBusy(true);
+    try {
+      const res = await fetch(
+        `/api/crm/agents/leases/${encodeURIComponent(lease.object_slug)}/${encodeURIComponent(lease.record_id)}`,
+        { method: 'DELETE' },
+      );
+      if (res.ok) {
+        setLeases((prev) => prev.filter((l) => l.id !== lease.id));
+        setBanner({ tone: 'ok', text: `Released ${lease.object_slug} lease held by ${lease.holder_agent_slug}.` });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const tokenPlaceholder = mintedKey ?? '$ARCHWAY_CRM_AGENT_KEY';
   const connectSnippet =
     connectClient === 'mcp'
@@ -331,18 +377,28 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
               null,
               2,
             )
-          : JSON.stringify(
-              {
-                appSlug: 'crm',
-                mcpUrl: `${apiBaseUrl}/v1/mcp`,
-                agentCardUrl: `${apiBaseUrl}/v1/agent-card.json`,
-                openapiUrl: `${apiBaseUrl}/v1/openapi.json`,
-                auth: 'archway_console_oidc_jwt_v1',
-                governance: 'archway_action_ledger_v2',
-              },
-              null,
-              2,
-            );
+          : connectClient === 'stdio'
+            ? [
+                `# Local MCP stdio bridge (Claude Desktop, local OpenClaw, Hermes CLI)`,
+                `archway-crm mcp-stdio --api-url ${apiBaseUrl} --token ${tokenPlaceholder}`,
+                ``,
+                `// TypeScript SDK (@archwayai/crm-sdk) with auto Idempotency-Key retries`,
+                `import { createCrmClient } from '@archwayai/crm-sdk';`,
+                `const crm = createCrmClient({ baseUrl: '${apiBaseUrl}', token: '${tokenPlaceholder}' });`,
+                `await crm.claimLease({ object_slug: 'deal', record_id: '<deal_uuid>', purpose: 'quote_draft' });`,
+              ].join('\n')
+            : JSON.stringify(
+                {
+                  appSlug: 'crm',
+                  mcpUrl: `${apiBaseUrl}/v1/mcp`,
+                  agentCardUrl: `${apiBaseUrl}/v1/agent-card.json`,
+                  openapiUrl: `${apiBaseUrl}/v1/openapi.json`,
+                  auth: 'archway_console_oidc_jwt_v1',
+                  governance: 'archway_action_ledger_v2',
+                },
+                null,
+                2,
+              );
 
   const handleCopyConnect = async () => {
     try {
@@ -455,7 +511,7 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-              <Terminal size={14} /> Connect Any Agent (30-tool MCP · A2A Agent Card · REST)
+              <Terminal size={14} /> Connect Any Agent (38-tool MCP · A2A Agent Card · SDK &amp; stdio)
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
               <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">
@@ -477,6 +533,7 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
                   ['mcp', 'OpenClaw / Hermes / MCP'],
                   ['grok', 'Grok Bot / REST'],
                   ['eve', 'Eve / Proposal Inbox'],
+                  ['stdio', 'Local stdio / SDK'],
                   ['estate', 'Archway Estate'],
                 ] as const
               ).map(([key, label]) => (
@@ -693,6 +750,105 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
           </div>
         )}
       </section>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
+        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+              <Lock size={16} /> Active Record Leases
+            </h2>
+            <span className="crm-dim crm-mono">{leases.length} active</span>
+          </div>
+          {leases.length === 0 ? (
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              No active record leases. Bots call <span className="crm-mono">crm_claim_record</span> to avoid colliding on the same deal or buyer.
+            </p>
+          ) : (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              {leases.map((lease) => (
+                <div
+                  key={lease.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                    paddingTop: '0.5rem',
+                    borderTop: '1px solid var(--ds-line)',
+                    fontSize: '0.8125rem',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600 }}>
+                      {lease.holder_agent_slug} · <span className="crm-mono">{lease.object_slug}</span>
+                    </div>
+                    <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      {lease.purpose} · {lease.record_id.slice(0, 8)}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-sm"
+                    disabled={busy}
+                    onClick={() => handleReleaseLease(lease)}
+                  >
+                    <Unlock size={12} /> Release
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+              <ArrowRightLeft size={16} /> Cross-Bot Runs &amp; Handoffs
+            </h2>
+            <span className="crm-dim crm-mono">crm://agents/runs</span>
+          </div>
+          {agentRuns.length === 0 ? (
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              No cross-bot traces yet. Agents log runs and handoffs via <span className="crm-mono">crm_log_handoff</span> to coordinate across bots.
+            </p>
+          ) : (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              {agentRuns.slice(0, 8).map((run) => (
+                <div
+                  key={run.id}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                    paddingTop: '0.5rem',
+                    borderTop: '1px solid var(--ds-line)',
+                    fontSize: '0.8125rem',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600 }}>
+                      {run.agent_slug}
+                      {run.handoff_to_agent ? ` → ${run.handoff_to_agent}` : ''}
+                    </div>
+                    <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                      {run.summary}
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+                    <span className={`crm-pill ${run.status === 'handoff' ? 'crm-pill-agent' : run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+                      {run.status}
+                    </span>
+                    <span className="crm-dim crm-mono" style={{ fontSize: '0.6875rem' }}>
+                      {formatRelativeTime(run.created_at)}
+                    </span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
         <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>

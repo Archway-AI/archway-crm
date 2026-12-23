@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { planConfigApply, validateConfigPack } from '@archwayai/crm-config';
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
@@ -465,10 +466,55 @@ export async function runCli(argv: string[]): Promise<number> {
     return res.ok && json.ok && json.report?.overall_passed ? 0 : 1;
   }
 
+  if (command === 'mcp-stdio') {
+    const apiUrl = (
+      typeof flags['api-url'] === 'string'
+        ? flags['api-url']
+        : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
+    ).replace(/\/+$/, '');
+    const token =
+      typeof flags.token === 'string'
+        ? flags.token
+        : (process.env.ARCHWAY_CRM_AGENT_KEY ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
+    const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
+    if (!token) {
+      console.error('mcp-stdio requires --token or ARCHWAY_CRM_AGENT_KEY / ARCHWAY_CRM_TOKEN');
+      return 2;
+    }
+
+    const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let parsedId: string | number | null = null;
+      try {
+        const rpc = JSON.parse(line) as { id?: string | number | null };
+        parsedId = rpc.id ?? null;
+        const res = await fetch(`${apiUrl}/v1/mcp`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            authorization: `Bearer ${token}`,
+            ...(orgId ? { 'x-archway-org-id': orgId } : {}),
+          },
+          body: line,
+        });
+        const text = await res.text();
+        process.stdout.write(`${text.replace(/\r?\n/g, ' ')}\n`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        process.stdout.write(
+          `${JSON.stringify({ jsonrpc: '2.0', id: parsedId, error: { code: -32603, message: msg } })}\n`,
+        );
+      }
+    }
+    return 0;
+  }
+
   console.log(
     JSON.stringify({
       cli: 'archway-crm',
-      version: '0.9.0',
+      version: '1.0.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo]',
@@ -479,6 +525,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'export --database-url <appUrl> [--org org_demo]',
         'query <objectSlug> "<nl query>" --database-url <appUrl>',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
+        'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
       ],
     }),
   );

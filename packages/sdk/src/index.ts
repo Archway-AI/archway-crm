@@ -1,0 +1,223 @@
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+
+export interface CrmClientConfig {
+  baseUrl: string;
+  token: string;
+  orgId?: string;
+  actorId?: string;
+  role?: 'admin' | 'rep' | 'read_only';
+  maxRetries?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export interface AgentBudgetSnapshot {
+  slug: string | null;
+  autonomyRung: string | null;
+  limit: number | null;
+  remaining: number | null;
+}
+
+export class CrmApiError extends Error {
+  constructor(
+    public readonly status: number,
+    public readonly code: string,
+    message: string,
+    public readonly details?: unknown,
+    public readonly remediation?: { action: string; suggested_tool?: string; hint: string },
+  ) {
+    super(message);
+    this.name = 'CrmApiError';
+  }
+}
+
+export function verifyArchwayWebhookSignature(input: {
+  secret: string;
+  signatureHeader: string;
+  rawBody: string | Buffer;
+  maxAgeSeconds?: number;
+  nowUnixSeconds?: number;
+}): { valid: boolean; reason?: string; timestamp?: number } {
+  const parts = Object.fromEntries(
+    input.signatureHeader
+      .split(',')
+      .map((seg) => seg.trim().split('=', 2))
+      .filter((pair): pair is [string, string] => pair.length === 2),
+  );
+  const ts = Number(parts.t);
+  const sigHex = parts.v1 ?? '';
+  if (!Number.isFinite(ts) || !sigHex) {
+    return { valid: false, reason: 'Malformed x-archway-signature header' };
+  }
+  const now = input.nowUnixSeconds ?? Math.floor(Date.now() / 1000);
+  const maxAge = input.maxAgeSeconds ?? 300;
+  if (Math.abs(now - ts) > maxAge) {
+    return { valid: false, reason: 'Webhook signature timestamp outside replay window', timestamp: ts };
+  }
+  const payload = typeof input.rawBody === 'string' ? input.rawBody : input.rawBody.toString('utf8');
+  const expected = createHmac('sha256', input.secret).update(`${ts}.${payload}`).digest('hex');
+  const a = Buffer.from(sigHex, 'hex');
+  const b = Buffer.from(expected, 'hex');
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { valid: false, reason: 'Signature digest mismatch', timestamp: ts };
+  }
+  return { valid: true, timestamp: ts };
+}
+
+export function createCrmClient(cfg: CrmClientConfig) {
+  const baseUrl = cfg.baseUrl.replace(/\/+$/, '');
+  const fetchFn = cfg.fetchImpl ?? fetch;
+  const maxRetries = Math.min(Math.max(cfg.maxRetries ?? 2, 0), 5);
+  let lastBudget: AgentBudgetSnapshot = { slug: null, autonomyRung: null, limit: null, remaining: null };
+
+  const request = async <T = Record<string, unknown>>(
+    method: string,
+    path: string,
+    opts: { body?: unknown; idempotencyKey?: string; skipAuth?: boolean; expectText?: boolean } = {},
+  ): Promise<T> => {
+    const isWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+    const idemKey = opts.idempotencyKey ?? (isWrite && path !== '/v1/mcp' ? randomUUID() : undefined);
+
+    let attempt = 0;
+    while (true) {
+      const headers: Record<string, string> = {};
+      if (!opts.skipAuth) headers.authorization = `Bearer ${cfg.token}`;
+      if (cfg.orgId) headers['x-archway-org-id'] = cfg.orgId;
+      if (cfg.actorId) headers['x-archway-actor-id'] = cfg.actorId;
+      if (cfg.role) headers['x-archway-role'] = cfg.role;
+      if (idemKey) headers['idempotency-key'] = idemKey;
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+
+      const res = await fetchFn(`${baseUrl}${path}`, {
+        method,
+        headers,
+        body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      });
+
+      const slugHeader = res.headers.get('x-agent-slug');
+      if (slugHeader) {
+        lastBudget = {
+          slug: slugHeader,
+          autonomyRung: res.headers.get('x-agent-autonomy-rung'),
+          limit: res.headers.get('x-agent-mutations-limit') ? Number(res.headers.get('x-agent-mutations-limit')) : null,
+          remaining: res.headers.get('x-agent-mutations-remaining')
+            ? Number(res.headers.get('x-agent-mutations-remaining'))
+            : null,
+        };
+      }
+
+      if ((res.status === 429 || res.status >= 502) && attempt < maxRetries) {
+        attempt += 1;
+        await new Promise((r) => setTimeout(r, 150 * attempt));
+        continue;
+      }
+
+      if (opts.expectText) {
+        const text = await res.text();
+        if (!res.ok) throw new CrmApiError(res.status, 'HTTP_ERROR', text || `HTTP ${res.status}`);
+        return text as T;
+      }
+
+      const json = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: { code?: string; message?: string; details?: unknown; remediation?: CrmApiError['remediation'] };
+      };
+      if (!res.ok) {
+        throw new CrmApiError(
+          res.status,
+          json.error?.code ?? 'API_ERROR',
+          json.error?.message ?? `Request failed (${res.status})`,
+          json.error?.details,
+          json.error?.remediation,
+        );
+      }
+      return json as T;
+    }
+  };
+
+  let rpcSeq = 0;
+
+  return {
+    get lastAgentBudget(): AgentBudgetSnapshot {
+      return { ...lastBudget };
+    },
+    healthz: () => request('GET', '/healthz', { skipAuth: true }),
+    getAgentCard: () => request('GET', '/v1/agent-card.json', { skipAuth: true }),
+    getLlmsTxt: () => request<string>('GET', '/v1/llms.txt', { skipAuth: true, expectText: true }),
+    getOpenApi: () => request('GET', '/v1/openapi.json', { skipAuth: true }),
+
+    queryRecords: (
+      slug: string,
+      opts: { filter?: unknown; sort?: unknown; limit?: number; compact?: boolean; fields?: string[] } = {},
+    ) => request('POST', `/v1/objects/${encodeURIComponent(slug)}/query`, { body: opts }),
+    createRecord: (slug: string, data: Record<string, unknown>, idempotencyKey?: string) =>
+      request('POST', `/v1/objects/${encodeURIComponent(slug)}/records`, { body: data, idempotencyKey }),
+    getRecord: (slug: string, id: string) =>
+      request('GET', `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}`),
+    getRecord360: (slug: string, id: string, compact = false) =>
+      request(
+        'GET',
+        `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}/360${compact ? '?compact=1' : ''}`,
+      ),
+    updateRecord: (slug: string, id: string, patch: Record<string, unknown>, idempotencyKey?: string) =>
+      request('PATCH', `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}`, {
+        body: patch,
+        idempotencyKey,
+      }),
+    archiveRecord: (slug: string, id: string) =>
+      request('DELETE', `/v1/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}`),
+
+    hybridSearch: (query: string, opts: { object_slugs?: string[]; limit?: number } = {}) =>
+      request('POST', '/v1/search/hybrid', { body: { query, ...opts } }),
+    simulate: (input: Record<string, unknown>) => request('POST', '/v1/agents/simulate', { body: input }),
+    getForecast: (opts: { quarter?: string; currency?: string } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.quarter) qs.set('quarter', opts.quarter);
+      if (opts.currency) qs.set('currency', opts.currency);
+      const q = qs.toString();
+      return request('GET', `/v1/forecast${q ? `?${q}` : ''}`);
+    },
+
+    listLeases: (opts: { object_slug?: string; record_id?: string; holder_agent_slug?: string } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.object_slug) qs.set('object_slug', opts.object_slug);
+      if (opts.record_id) qs.set('record_id', opts.record_id);
+      if (opts.holder_agent_slug) qs.set('holder_agent_slug', opts.holder_agent_slug);
+      const q = qs.toString();
+      return request('GET', `/v1/agents/leases${q ? `?${q}` : ''}`);
+    },
+    claimLease: (input: { object_slug: string; record_id: string; purpose: string; ttl_seconds?: number }) =>
+      request('POST', '/v1/agents/leases', { body: input }),
+    releaseLease: (input: { object_slug: string; record_id: string; lease_token?: string }) =>
+      request('POST', '/v1/agents/leases/release', { body: input }),
+    listRuns: (opts: { agent_slug?: string; handoff_to_agent?: string; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.agent_slug) qs.set('agent_slug', opts.agent_slug);
+      if (opts.handoff_to_agent) qs.set('handoff_to_agent', opts.handoff_to_agent);
+      if (opts.limit) qs.set('limit', String(opts.limit));
+      const q = qs.toString();
+      return request('GET', `/v1/agents/runs${q ? `?${q}` : ''}`);
+    },
+    logHandoff: (input: {
+      summary: string;
+      run_kind?: 'tool_call' | 'workflow' | 'handoff' | 'proposal' | 'eval';
+      status?: 'running' | 'completed' | 'handoff' | 'blocked' | 'failed';
+      object_slug?: string;
+      record_id?: string;
+      handoff_to_agent?: string;
+      input?: Record<string, unknown>;
+      output?: Record<string, unknown>;
+      duration_ms?: number;
+    }) => request('POST', '/v1/agents/runs', { body: input }),
+    queueProposal: (input: Record<string, unknown>, idempotencyKey?: string) =>
+      request('POST', '/v1/agent-proposals', { body: input, idempotencyKey }),
+
+    mcp: (method: string, params?: Record<string, unknown>) =>
+      request('POST', '/v1/mcp', {
+        body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },
+      }),
+    callTool: (name: string, args: Record<string, unknown> = {}) =>
+      request('POST', '/v1/mcp', {
+        body: { jsonrpc: '2.0', id: ++rpcSeq, method: 'tools/call', params: { name, arguments: args } },
+      }),
+  };
+}

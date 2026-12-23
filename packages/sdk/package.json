@@ -1,0 +1,22 @@
+{
+  "name": "@archwayai/crm-sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript SDK and webhook verifier for Archway CRM (REST, 38-tool MCP, multi-agent leases, and Idempotency-Key retries).",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -b && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -343,7 +343,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(mcpRes.status, 200);
     const mcpBody = await mcpRes.json();
-    assert.equal(mcpBody.result.tools.length, 30);
+    assert.equal(mcpBody.result.tools.length, 38);
 
     // Reply-intent classification endpoint returns structured classification + SSE event
     const classifyRes = await app.fetch(
@@ -364,10 +364,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 0.9.0 and AI provider readiness
+    // /healthz returns version 1.0.0 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '0.9.0');
+    assert.equal(healthBody.version, '1.0.0');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
     // Public A2A Agent Card and llms.txt discovery endpoints honor x-forwarded-proto
@@ -378,8 +378,8 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
-    assert.equal(cardJson.version, '0.9.0');
-    assert.equal(cardJson.capabilities.mcp_tools, 30);
+    assert.equal(cardJson.version, '1.0.0');
+    assert.equal(cardJson.capabilities.mcp_tools, 38);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
 
     const wellKnownCard = await app.fetch(new Request('http://local/.well-known/agent-card.json'));
@@ -407,10 +407,12 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '0.9.0');
+    assert.equal(openapiJson.info.version, '1.0.0');
     assert.ok(openapiJson.paths['/v1/docs']);
     assert.ok(openapiJson.paths['/v1/agent-card.json']);
     assert.ok(openapiJson.paths['/v1/llms.txt']);
+    assert.ok(openapiJson.paths['/v1/agents/leases']);
+    assert.ok(openapiJson.paths['/v1/agents/runs']);
     assert.ok(openapiJson.paths['/v1/objects/{slug}/records/{id}']?.delete);
     assert.ok(openapiJson.paths['/v1/records/links/{id}']?.delete);
 

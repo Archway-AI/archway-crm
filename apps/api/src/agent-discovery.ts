@@ -4,7 +4,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
     name: 'Archway CRM',
-    version: '0.9.0',
+    version: '1.0.0',
     license: 'Apache-2.0',
     description:
       'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',
@@ -16,6 +16,8 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
       events_sse: `${origin}/v1/events/stream`,
       simulate: `${origin}/v1/agents/simulate`,
       proposals: `${origin}/v1/agent-proposals`,
+      leases: `${origin}/v1/agents/leases`,
+      runs: `${origin}/v1/agents/runs`,
       eval: `${origin}/v1/agents/eval`,
       health: `${origin}/healthz`,
     },
@@ -50,13 +52,15 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     capabilities: {
       mcp_protocol_version: '2026-07-28',
       mcp_transport: 'streamable-http',
-      mcp_tools: 30,
-      mcp_resources: 5,
+      mcp_tools: 38,
+      mcp_resources: 6,
       mcp_prompts: 4,
       streaming_sse: true,
       signed_webhooks: true,
       idempotency_keys: true,
       compact_projections: true,
+      multi_agent_leases: true,
+      cross_bot_handoffs: true,
       zero_write_simulation: true,
       human_approval_inbox: true,
       action_ledger_governance: true,
@@ -88,13 +92,15 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (44 tables), 30-tool MCP, signed webhooks, CPQ, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (46 tables), 38-tool MCP, multi-agent leases, signed webhooks, CPQ, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,
+    `- Local MCP stdio bridge: archway-crm mcp-stdio --api-url ${origin} --token $ARCHWAY_CRM_AGENT_KEY`,
     `- OpenAPI 3.1 JSON: ${origin}/v1/openapi.json`,
     `- Interactive API Explorer: ${origin}/v1/docs`,
     `- Agent Card (A2A): ${origin}/v1/agent-card.json`,
+    `- Multi-Agent Leases & Handoffs: ${origin}/v1/agents/leases and ${origin}/v1/agents/runs`,
     `- Org SSE Event Stream: ${origin}/v1/events/stream`,
     '',
     '## Authentication',
@@ -253,6 +259,17 @@ export function buildErrorRemediation(code: string, details?: unknown): AgentErr
         action: 'use_allowed_mcp_tools',
         suggested_tool: 'tools/list',
         hint: 'Call POST /v1/mcp with method "tools/list" to inspect the exact tools permitted for this scoped agent key.',
+      };
+    case 'RECORD_LEASE_HELD':
+      return {
+        action: 'wait_or_handoff',
+        suggested_tool: 'crm_list_agent_runs',
+        hint: 'Another agent holds an active lease on this record. Wait until error.details.expires_at, check crm_list_agent_runs for status, or log a handoff via crm_log_handoff.',
+      };
+    case 'LEASE_NOT_OWNED':
+      return {
+        action: 'pass_matching_lease_token',
+        hint: 'Only the lease holder (with matching lease_token) or a human org admin can release an active record lease.',
       };
     case 'IDEMPOTENCY_KEY_REUSED':
       return {

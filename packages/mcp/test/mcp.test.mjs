@@ -13,12 +13,14 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 30 risk-tiered tools, 5 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 38 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
         createRecord: async (_ctx, slug, data) => ({ id: 'rec_new_1', object_slug: slug, ...data }),
         updateRecord: async (_ctx, slug, id, patch) => ({ id, object_slug: slug, ...patch }),
+        upsertListEntry: async (_ctx, listSlug, recordId) => ({ list_slug: listSlug, record_id: recordId }),
+        removeListEntry: async (_ctx, listSlug, recordId) => ({ removed: true, list_slug: listSlug, record_id: recordId }),
       },
       mail: new SandboxMailTransport(),
       mailFrom: 'quotes@archway.example',
@@ -33,17 +35,24 @@ describe('@archwayai/crm-mcp', () => {
       priceQuotePreview: async (_ctx, input) => ({ currency: input.target_currency ?? 'USD', total_cents: 4400000 }),
       listPlaybooks: async () => ({ playbooks: [{ slug: 'deal_won_onboarding' }], runs: [] }),
       queueProposal: async (_ctx, input) => ({ id: 'prop_1', status: 'pending', headline: input.headline }),
+      claimLease: async (_ctx, input) => ({ id: 'ls_1', lease_token: 'acl_test', ...input }),
+      releaseLease: async (_ctx, input) => ({ released: true, ...input }),
+      logAgentRun: async (_ctx, input) => ({ id: 'run_1', status: 'handoff', ...input }),
+      listAgentRuns: async () => [{ id: 'run_1', agent_slug: 'hermes', handoff_to_agent: 'eve' }],
+      listDealDocuments: async () => [{ id: 'doc_1', title: 'W-9' }],
+      createDealDocument: async (_ctx, _s, _id, input) => ({ id: 'doc_2', ...input }),
+      getCatalogAndCalendars: async () => ({ products: [], price_books: [], fx_rates: [], calendars: [] }),
       getOpenApiSpec: () => ({ openapi: '3.1.0', info: { title: 'Archway CRM API' } }),
     };
 
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '0.9.0');
+    assert.equal(initRes.result.serverInfo.version, '1.0.0');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 30);
+    assert.equal(listRes.result.tools.length, 38);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
 
     const resList = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 201, method: 'resources/list' });
@@ -130,6 +139,43 @@ describe('@archwayai/crm-mcp', () => {
       params: { name: 'crm_price_quote_preview', arguments: { items: [{ sku: 'SKU-1', quantity: 10 }] } },
     });
     assert.equal(pricePrev.result.structuredContent.pricing.total_cents, 4400000);
+
+    const leaseClaim = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 211,
+      method: 'tools/call',
+      params: {
+        name: 'crm_claim_record',
+        arguments: {
+          object_slug: 'deal',
+          record_id: '00000000-0000-0000-0000-000000000001',
+          purpose: 'quote_revision',
+        },
+      },
+    });
+    assert.equal(leaseClaim.result.structuredContent.lease.lease_token, 'acl_test');
+
+    const handoffRes = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 212,
+      method: 'tools/call',
+      params: {
+        name: 'crm_log_handoff',
+        arguments: {
+          handoff_to_agent: 'eve',
+          summary: 'Enriched account and verified Net-30 objection; ready for quote draft.',
+        },
+      },
+    });
+    assert.equal(handoffRes.result.structuredContent.run.id, 'run_1');
+
+    const runsResource = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 213,
+      method: 'resources/read',
+      params: { uri: 'crm://agents/runs' },
+    });
+    assert.ok(runsResource.result.contents[0].text.includes('hermes'));
 
     const gated = listRes.result.tools.filter((t) => t.annotations.requiresActionLedgerWarrant).map((t) => t.name);
     assert.deepEqual(gated, ['crm_issue_quote', 'crm_advance_deal_stage', 'crm_propose_merge']);

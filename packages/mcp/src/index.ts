@@ -1,17 +1,22 @@
 import {
+  claimAgentLeaseSchema,
   classifyReplyRequestSchema,
   compositeRequestSchema,
   createAccountMemorySchema,
   createActivityRequestSchema,
+  createDealDocumentSchema,
   createLinkRequestSchema,
   createPortalTokenRequestSchema,
   createQuoteRequestSchema,
   createTaskRequestSchema,
+  enrollCadenceRequestSchema,
   enrichRecordRequestSchema,
   hybridSearchRequestSchema,
+  logAgentRunSchema,
   parseNaturalLanguageFilter,
   priceQuotePreviewSchema,
   queueAgentProposalRequestSchema,
+  releaseAgentLeaseSchema,
   simulateActionRequestSchema,
 } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
@@ -263,10 +268,129 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: 'crm_list_agent_runs',
+    description: 'Read shared cross-bot run traces and handoffs (filterable by agent_slug, handoff_to_agent, or record_id) so multiple bots coordinate cleanly.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        agent_slug: { type: 'string' },
+        handoff_to_agent: { type: 'string' },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+    },
+  },
+  {
+    name: 'crm_list_catalog_and_calendars',
+    description: 'Fetch org CPQ products, price books, FX rates, and active calendar working-hours rules in one read-only call.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: { type: 'object', properties: {} },
+  },
 
   // =========================================================================
-  // LOW/STANDARD-RISK AUDITED WRITE TOOLS (12)
+  // LOW/STANDARD-RISK AUDITED WRITE, COORDINATION & INBOX TOOLS (18)
   // =========================================================================
+  {
+    name: 'crm_claim_record',
+    description: 'Claim an exclusive time-bounded lease on a CRM record so concurrent bots (Grok Bot, Hermes, OpenClaw, Eve) never collide on the same deal or buyer.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        purpose: { type: 'string' },
+        ttl_seconds: { type: 'integer', minimum: 30, maximum: 3600 },
+      },
+      required: ['object_slug', 'record_id', 'purpose'],
+    },
+  },
+  {
+    name: 'crm_release_record',
+    description: 'Release an active exclusive record lease when work finishes.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        lease_token: { type: 'string' },
+      },
+      required: ['object_slug', 'record_id'],
+    },
+  },
+  {
+    name: 'crm_log_handoff',
+    description: 'Record a cross-bot run summary or handoff (emits crm_agent_handoff SSE/webhook event so another agent wakes up with full context).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        run_kind: { type: 'string', enum: ['tool_call', 'workflow', 'handoff', 'proposal', 'eval'] },
+        status: { type: 'string', enum: ['running', 'completed', 'handoff', 'blocked', 'failed'] },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        handoff_to_agent: { type: 'string' },
+        summary: { type: 'string' },
+        input: { type: 'object' },
+        output: { type: 'object' },
+        duration_ms: { type: 'integer', minimum: 0 },
+      },
+      required: ['summary'],
+    },
+  },
+  {
+    name: 'crm_manage_list_entry',
+    description: 'Add, update, or remove a Contact, Company, or Deal in a Folk-style curated list.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        list_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        action: { type: 'string', enum: ['upsert', 'remove'] },
+        entry_values: { type: 'object' },
+      },
+      required: ['list_slug', 'record_id'],
+    },
+  },
+  {
+    name: 'crm_enroll_cadence',
+    description: 'Enroll a Contact or Deal into a rep follow-up cadence (automatically stops on reply, opt-out, or deal close).',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cadence_slug: { type: 'string' },
+        person_id: { type: 'string' },
+        deal_id: { type: 'string' },
+        mailbox_id: { type: 'string' },
+        steps: { type: 'array' },
+      },
+      required: ['cadence_slug', 'person_id'],
+    },
+  },
+  {
+    name: 'crm_manage_documents',
+    description: 'List or attach Deal/Account documents (W-9, MSA, SOC 2, Order Form) optionally shared in the Buyer Quote Room.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'attach'] },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        title: { type: 'string' },
+        doc_kind: { type: 'string', enum: ['w9', 'msa', 'soc2', 'proposal_pdf', 'order_form', 'other'] },
+        storage_ref: { type: 'string' },
+        share_with_buyer_portal: { type: 'boolean' },
+      },
+      required: ['action', 'object_slug', 'record_id'],
+    },
+  },
   {
     name: 'crm_create_record',
     description: 'Create a single Contact (person), Company (company), Deal (deal), or Custom Object record with crm-kernel validation and immutable audit trail.',
@@ -572,6 +696,12 @@ export const CRM_MCP_RESOURCES: McpResourceDefinition[] = [
     mimeType: 'application/json',
   },
   {
+    uri: 'crm://agents/runs',
+    name: 'Shared Cross-Bot Runs & Handoffs',
+    description: 'Recent multi-agent execution traces and handoffs across Grok Bot, Hermes, OpenClaw, Eve, and Estate agents.',
+    mimeType: 'application/json',
+  },
+  {
     uri: 'crm://openapi',
     name: 'Archway CRM OpenAPI 3.1 Spec',
     description: 'Machine-readable OpenAPI 3.1.0 specification for all Archway CRM REST and MCP routes.',
@@ -683,6 +813,51 @@ export interface CrmMcpRuntime {
       payload: Record<string, unknown>;
     },
   ) => Promise<Record<string, unknown>>;
+  claimLease?: (
+    ctx: ActorContext,
+    input: { object_slug: string; record_id: string; purpose: string; ttl_seconds?: number; holder_agent_slug?: string },
+  ) => Promise<unknown>;
+  releaseLease?: (
+    ctx: ActorContext,
+    input: { object_slug: string; record_id: string; lease_token?: string },
+  ) => Promise<{ released: boolean; object_slug: string; record_id: string }>;
+  logAgentRun?: (
+    ctx: ActorContext,
+    input: {
+      run_kind: 'tool_call' | 'workflow' | 'handoff' | 'proposal' | 'eval';
+      status?: 'running' | 'completed' | 'handoff' | 'blocked' | 'failed';
+      object_slug?: string | null;
+      record_id?: string | null;
+      handoff_to_agent?: string | null;
+      summary: string;
+      input?: Record<string, unknown>;
+      output?: Record<string, unknown>;
+      duration_ms?: number | null;
+    },
+  ) => Promise<{ id?: string }>;
+  listAgentRuns?: (
+    ctx: ActorContext,
+    opts?: { agentSlug?: string; handoffToAgent?: string; objectSlug?: string; recordId?: string; limit?: number },
+  ) => Promise<unknown>;
+  enrollCadence?: (
+    ctx: ActorContext,
+    input: ReturnType<(typeof enrollCadenceRequestSchema)['parse']>,
+  ) => Promise<unknown>;
+  listDealDocuments?: (ctx: ActorContext, objectSlug: string, recordId: string) => Promise<unknown>;
+  createDealDocument?: (
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    input: {
+      title: string;
+      doc_kind: 'w9' | 'msa' | 'soc2' | 'proposal_pdf' | 'order_form' | 'other';
+      storage_ref: string;
+      content_type: string;
+      byte_size: number;
+      share_with_buyer_portal: boolean;
+    },
+  ) => Promise<unknown>;
+  getCatalogAndCalendars?: (ctx: ActorContext) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -711,17 +886,23 @@ function assertAgentToolPolicy(ctx: ActorContext, toolName: string): void {
     );
   }
 
+  const SHADOW_MODE_SAFE_TOOLS = new Set([
+    'crm_queue_proposal',
+    'crm_claim_record',
+    'crm_release_record',
+    'crm_log_handoff',
+  ]);
   const toolDef = CRM_MCP_TOOLS.find((t) => t.name === toolName);
   if (
     principal.autonomyRung === 'shadow_mode' &&
     toolDef &&
     !toolDef.annotations.readOnlyHint &&
-    toolName !== 'crm_queue_proposal'
+    !SHADOW_MODE_SAFE_TOOLS.has(toolName)
   ) {
     throw new CrmDomainError(
       403,
       'SHADOW_MODE_ONLY',
-      `Agent principal '${principal.slug}' is in shadow_mode and cannot execute mutating tool '${toolName}'. Invoke crm_simulate_action or crm_queue_proposal instead, or graduate autonomy_rung.`,
+      `Agent principal '${principal.slug}' is in shadow_mode and cannot execute mutating tool '${toolName}'. Invoke crm_simulate_action, crm_queue_proposal, or crm_log_handoff instead, or graduate autonomy_rung.`,
     );
   }
 }
@@ -739,7 +920,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2026-07-28',
-        serverInfo: { name: 'archway-crm', version: '0.9.0' },
+        serverInfo: { name: 'archway-crm', version: '1.0.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -790,6 +971,11 @@ export async function handleCrmMcpRequest(
         data = runtime.listAgentPrincipals
           ? await runtime.listAgentPrincipals(ctx)
           : { principals: [] };
+      } else if (uri === 'crm://agents/runs') {
+        assertAgentToolPolicy(ctx, 'crm_list_agent_runs');
+        data = runtime.listAgentRuns
+          ? await runtime.listAgentRuns(ctx, { limit: 40 })
+          : [];
       } else if (uri === 'crm://openapi') {
         data = runtime.getOpenApiSpec ? runtime.getOpenApiSpec() : { openapi: '3.1.0', info: { title: 'Archway CRM API' } };
       } else {
@@ -979,6 +1165,27 @@ async function dispatchTool(
     }
     const limit = args.limit ? Math.min(Math.max(Number(args.limit), 1), 100) : 25;
     return runtime.listPlaybooks(ctx, limit);
+  }
+
+  if (name === 'crm_list_agent_runs') {
+    if (!runtime.listAgentRuns) {
+      throw new CrmDomainError(501, 'COORDINATION_NOT_CONFIGURED', 'Agent runs log is not enabled on this server');
+    }
+    const runs = await runtime.listAgentRuns(ctx, {
+      agentSlug: args.agent_slug ? String(args.agent_slug) : undefined,
+      handoffToAgent: args.handoff_to_agent ? String(args.handoff_to_agent) : undefined,
+      objectSlug: args.object_slug ? String(args.object_slug) : undefined,
+      recordId: args.record_id ? String(args.record_id) : undefined,
+      limit: args.limit ? Number(args.limit) : 40,
+    });
+    return { runs };
+  }
+
+  if (name === 'crm_list_catalog_and_calendars') {
+    if (!runtime.getCatalogAndCalendars) {
+      throw new CrmDomainError(501, 'CATALOG_NOT_CONFIGURED', 'Catalog and calendars lookup is not enabled on this server');
+    }
+    return runtime.getCatalogAndCalendars(ctx);
   }
 
   if (name === 'crm_get_record') {
@@ -1275,6 +1482,101 @@ async function dispatchTool(
       headline: parsed.headline,
     });
     return { proposal, inbox_url: '/today' };
+  }
+
+  if (name === 'crm_claim_record') {
+    if (!runtime.claimLease) {
+      throw new CrmDomainError(501, 'COORDINATION_NOT_CONFIGURED', 'Record leases are not enabled on this server');
+    }
+    const parsed = claimAgentLeaseSchema.parse(args);
+    const lease = await runtime.claimLease(ctx, parsed);
+    await emitMcpEvent(runtime, ctx.orgId, 'crm_record_lease_claimed', {
+      object_slug: parsed.object_slug,
+      record_id: parsed.record_id,
+      purpose: parsed.purpose,
+    });
+    return { lease };
+  }
+
+  if (name === 'crm_release_record') {
+    if (!runtime.releaseLease) {
+      throw new CrmDomainError(501, 'COORDINATION_NOT_CONFIGURED', 'Record leases are not enabled on this server');
+    }
+    const parsed = releaseAgentLeaseSchema.parse(args);
+    const result = await runtime.releaseLease(ctx, parsed);
+    if (result.released) {
+      await emitMcpEvent(runtime, ctx.orgId, 'crm_record_lease_released', {
+        object_slug: parsed.object_slug,
+        record_id: parsed.record_id,
+      });
+    }
+    return result;
+  }
+
+  if (name === 'crm_log_handoff') {
+    if (!runtime.logAgentRun) {
+      throw new CrmDomainError(501, 'COORDINATION_NOT_CONFIGURED', 'Agent run logging is not enabled on this server');
+    }
+    const parsed = logAgentRunSchema.parse(args);
+    const run = await runtime.logAgentRun(ctx, parsed);
+    if (parsed.handoff_to_agent) {
+      await emitMcpEvent(runtime, ctx.orgId, 'crm_agent_handoff', {
+        run_id: String(run.id ?? ''),
+        from_agent: ctx.agentPrincipal?.slug ?? ctx.actorId,
+        to_agent: parsed.handoff_to_agent,
+        object_slug: parsed.object_slug ?? null,
+        record_id: parsed.record_id ?? null,
+        summary: parsed.summary,
+      });
+    }
+    return { run };
+  }
+
+  if (name === 'crm_manage_list_entry') {
+    const listSlug = String(args.list_slug ?? '');
+    const recordId = String(args.record_id ?? '');
+    const action = String(args.action ?? 'upsert');
+    if (action === 'remove') {
+      return runtime.repo.removeListEntry(ctx, listSlug, recordId);
+    }
+    const entryValues = (args.entry_values && typeof args.entry_values === 'object'
+      ? args.entry_values
+      : {}) as Record<string, unknown>;
+    const entry = await runtime.repo.upsertListEntry(ctx, listSlug, recordId, entryValues);
+    return { entry };
+  }
+
+  if (name === 'crm_enroll_cadence') {
+    if (!runtime.enrollCadence) {
+      throw new CrmDomainError(501, 'CADENCE_NOT_CONFIGURED', 'Cadence enrollment is not enabled on this server');
+    }
+    const parsed = enrollCadenceRequestSchema.parse(args);
+    const run = await runtime.enrollCadence(ctx, parsed);
+    return { run };
+  }
+
+  if (name === 'crm_manage_documents') {
+    const action = String(args.action ?? 'list');
+    const objectSlug = String(args.object_slug ?? '');
+    const recordId = String(args.record_id ?? '');
+    if (action === 'list') {
+      if (!runtime.listDealDocuments) {
+        throw new CrmDomainError(501, 'DOCUMENTS_NOT_CONFIGURED', 'Document vault is not enabled on this server');
+      }
+      const documents = await runtime.listDealDocuments(ctx, objectSlug, recordId);
+      return { documents };
+    }
+    if (!runtime.createDealDocument) {
+      throw new CrmDomainError(501, 'DOCUMENTS_NOT_CONFIGURED', 'Document vault is not enabled on this server');
+    }
+    const parsed = createDealDocumentSchema.parse({
+      title: args.title,
+      doc_kind: args.doc_kind,
+      storage_ref: args.storage_ref,
+      share_with_buyer_portal: args.share_with_buyer_portal,
+    });
+    const document = await runtime.createDealDocument(ctx, objectSlug, recordId, parsed);
+    return { document };
   }
 
   if (name === 'crm_issue_quote') {

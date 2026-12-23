@@ -5,6 +5,7 @@ import {
   batchUpsertRequestSchema,
   cdpCohortSyncRequestSchema,
   chunkedCsvIngestRequestSchema,
+  claimAgentLeaseSchema,
   classifyReplyRequestSchema,
   commercePaymentWebhookSchema,
   composeRecordEmailSchema,
@@ -34,6 +35,7 @@ import {
   inboundBccWebhookSchema,
   inboundLeadRouteRequestSchema,
   listEntryRequestSchema,
+  logAgentRunSchema,
   mergeRecordsRequestSchema,
   migrationImportRequestSchema,
   nlFilterRequestSchema,
@@ -45,6 +47,7 @@ import {
   publicLeadFormSubmitSchema,
   publicQuoteCheckoutSchema,
   queueAgentProposalRequestSchema,
+  releaseAgentLeaseSchema,
   runShadowEvalSchema,
   sendMailboxEmailRequestSchema,
   simulateActionRequestSchema,
@@ -66,6 +69,7 @@ import {
   type CrmConsoleAuthConfig,
 } from '@archwayai/crm-contracts/server';
 import {
+  CrmCoordinationRepository,
   CrmDomainError,
   CrmEnterpriseRepository,
   CrmPhase2Repository,
@@ -176,6 +180,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const enterprise = new CrmEnterpriseRepository(cfg.repo.pool);
   const revenue = new CrmRevenueRepository(cfg.repo.pool);
   const workspace = new CrmWorkspaceRepository(cfg.repo.pool);
+  const coordination = new CrmCoordinationRepository(cfg.repo.pool);
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
@@ -257,6 +262,43 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ctx: ActorContext,
       input: Parameters<CrmWave6Repository['createAgentProposal']>[1],
     ) => wave6.createAgentProposal(ctx, input),
+    claimLease: (
+      ctx: ActorContext,
+      input: Parameters<CrmCoordinationRepository['claimLease']>[1],
+    ) => coordination.claimLease(ctx, input),
+    releaseLease: (
+      ctx: ActorContext,
+      input: Parameters<CrmCoordinationRepository['releaseLease']>[1],
+    ) => coordination.releaseLease(ctx, input),
+    logAgentRun: (
+      ctx: ActorContext,
+      input: Parameters<CrmCoordinationRepository['logAgentRun']>[1],
+    ) => coordination.logAgentRun(ctx, input),
+    listAgentRuns: (
+      ctx: ActorContext,
+      opts?: Parameters<CrmCoordinationRepository['listAgentRuns']>[1],
+    ) => coordination.listAgentRuns(ctx, opts),
+    enrollCadence: (
+      ctx: ActorContext,
+      input: Parameters<typeof enrollRepCadence>[2],
+    ) => enrollRepCadence(workerDeps, ctx, input),
+    listDealDocuments: (ctx: ActorContext, objectSlug: string, recordId: string) =>
+      workspace.listDealDocuments(ctx, objectSlug, recordId),
+    createDealDocument: (
+      ctx: ActorContext,
+      objectSlug: string,
+      recordId: string,
+      input: Parameters<CrmWorkspaceRepository['createDealDocument']>[3],
+    ) => workspace.createDealDocument(ctx, objectSlug, recordId, input),
+    getCatalogAndCalendars: async (ctx: ActorContext) => {
+      const [products, price_books, fx_rates, calendars] = await Promise.all([
+        revenue.listProducts(ctx),
+        revenue.listPriceBooks(ctx),
+        revenue.listFxRates(ctx),
+        workspace.listCalendarConnections(ctx),
+      ]);
+      return { products, price_books, fx_rates, calendars };
+    },
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -312,7 +354,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '0.9.0',
+      version: '1.0.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -452,6 +494,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p === '/v1/mcp' ||
         p === '/v1/agents/simulate' ||
         p === '/v1/agent-proposals' ||
+        p === '/v1/agents/leases' ||
+        p === '/v1/agents/leases/release' ||
+        p === '/v1/agents/runs' ||
         p === '/v1/search/hybrid' ||
         p === '/v1/nl-filter' ||
         p === '/v1/quotes/price-preview' ||
@@ -2173,6 +2218,100 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 20;
     const proposals = await wave6.listAgentProposals(actor, { status, limit });
     return c.json({ ok: true, proposals });
+  });
+
+  // =========================================================================
+  // MULTI-AGENT COORDINATION: RECORD LEASES & SHARED CROSS-BOT RUN / HANDOFF LOG
+  // =========================================================================
+
+  app.get('/v1/agents/leases', async (c) => {
+    const actor = c.get('actor');
+    const leases = await coordination.listActiveLeases(actor, {
+      objectSlug: c.req.query('object_slug') || undefined,
+      recordId: c.req.query('record_id') || undefined,
+      holderAgentSlug: c.req.query('holder_agent_slug') || undefined,
+    });
+    return c.json({ ok: true, leases });
+  });
+
+  app.post('/v1/agents/leases', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot claim record leases');
+    }
+    const parsed = claimAgentLeaseSchema.parse(await c.req.json());
+    const lease = await coordination.claimLease(actor, parsed);
+    await events.emit(actor.orgId, 'crm_record_lease_claimed', {
+      object_slug: lease.object_slug,
+      record_id: lease.record_id,
+      holder_agent_slug: lease.holder_agent_slug,
+      purpose: lease.purpose,
+      expires_at: lease.expires_at,
+    });
+    return c.json({ ok: true, lease }, 201);
+  });
+
+  app.post('/v1/agents/leases/release', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot release record leases');
+    }
+    const parsed = releaseAgentLeaseSchema.parse(await c.req.json());
+    const result = await coordination.releaseLease(actor, parsed);
+    if (result.released) {
+      await events.emit(actor.orgId, 'crm_record_lease_released', {
+        object_slug: result.object_slug,
+        record_id: result.record_id,
+        released_by: actor.agentPrincipal?.slug ?? actor.actorId,
+      });
+    }
+    return c.json({ ok: true, ...result });
+  });
+
+  app.delete('/v1/agents/leases/:objectSlug/:recordId', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot release record leases');
+    }
+    const leaseToken = c.req.header('x-lease-token') ?? c.req.query('lease_token') ?? undefined;
+    const result = await coordination.releaseLease(actor, {
+      object_slug: c.req.param('objectSlug'),
+      record_id: c.req.param('recordId'),
+      lease_token: leaseToken,
+    });
+    return c.json({ ok: true, ...result });
+  });
+
+  app.get('/v1/agents/runs', async (c) => {
+    const actor = c.get('actor');
+    const runs = await coordination.listAgentRuns(actor, {
+      agentSlug: c.req.query('agent_slug') || undefined,
+      handoffToAgent: c.req.query('handoff_to_agent') || undefined,
+      objectSlug: c.req.query('object_slug') || undefined,
+      recordId: c.req.query('record_id') || undefined,
+      limit: c.req.query('limit') ? Number(c.req.query('limit')) : 40,
+    });
+    return c.json({ ok: true, runs });
+  });
+
+  app.post('/v1/agents/runs', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot log agent runs');
+    }
+    const parsed = logAgentRunSchema.parse(await c.req.json());
+    const run = await coordination.logAgentRun(actor, parsed);
+    if (run.handoff_to_agent) {
+      await events.emit(actor.orgId, 'crm_agent_handoff', {
+        run_id: run.id,
+        from_agent: run.agent_slug,
+        to_agent: run.handoff_to_agent,
+        object_slug: run.object_slug,
+        record_id: run.record_id,
+        summary: run.summary,
+      });
+    }
+    return c.json({ ok: true, run }, 201);
   });
 
   app.post('/v1/agent-proposals', async (c) => {
