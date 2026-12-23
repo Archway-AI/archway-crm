@@ -57,12 +57,12 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
       replySigningSecret: REPLY_SECRET,
       portalSigningSecret: PORTAL_SECRET,
       portalsBaseUrl: 'https://portals.crm.archwayai.com',
-      authToken: TOKEN,
+      auth: { standaloneToken: TOKEN, defaultOrgId: ORG_A },
     });
     app = created.app;
 
     const pack = JSON.parse(
-      readFileSync(new URL('../../../packs/b2b-wholesale/b2b-wholesale.crm.json', import.meta.url), 'utf8'),
+      readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'),
     );
     for (const orgId of [ORG_A, ORG_B]) {
       const res = await app.fetch(
@@ -138,7 +138,7 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
           headers: authHeaders(ORG_A),
           body: JSON.stringify({
             title: 'Northstar Q1 Regional Wholesale Rollout',
-            pipeline_slug: 'wholesale_b2b',
+            pipeline_slug: 'wholesale',
             stage_slug: 'proposal',
             amount_cents: 4_800_000,
             currency: 'USD',
@@ -153,11 +153,10 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
 
     const quoteA = await app
       .fetch(
-        new Request('http://local/v1/quotes', {
+        new Request(`http://local/v1/deals/${dealA.record.id}/quotes`, {
           method: 'POST',
           headers: authHeaders(ORG_A),
           body: JSON.stringify({
-            deal_id: dealA.record.id,
             title: 'Northstar Q1 Net-30 Order Form',
             currency: 'USD',
             line_items: [
@@ -181,7 +180,7 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          reply_to_address: 'reply+org_wave8_alpha.d.aaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbb@inbound.crm.archwayai.com',
+          reply_address: 'reply+org_wave8_alpha.d.aaaaaaaaaaaaaaaaaaaaaaaaaa.bbbbbbbbbbbbb@inbound.crm.archwayai.com',
           from_email: 'maya@northstarroasters.com',
           subject: 'Re: Quote',
           body_text: 'Forged message',
@@ -202,17 +201,17 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          reply_to_address: signedReplyTo,
+          reply_address: signedReplyTo,
           from_email: 'maya@northstarroasters.com',
           subject: 'Re: Northstar Q1 Net-30 Order Form',
           body_text: 'Looks great, ready to sign with PO #PO-2026-991 once MSA is attached.',
         }),
       }),
     );
-    assert.equal(validReplyRes.status, 201);
+    assert.equal(validReplyRes.status, 200);
     const validReplyJson = await validReplyRes.json();
     assert.equal(validReplyJson.ok, true);
-    assert.equal(validReplyJson.target.record_id, dealA.record.id);
+    assert.equal(validReplyJson.record_id, dealA.record.id);
 
     // 3. v1.3.0 Saved Views CRUD + cross-tenant isolation
     const saveViewRes = await app.fetch(
