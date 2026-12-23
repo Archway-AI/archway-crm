@@ -1,7 +1,8 @@
 'use client';
 
-import { useState } from 'react';
-import { Upload, X } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { FileSpreadsheet, Upload, X } from 'lucide-react';
+import { formatHumanLabel } from '@/lib/format';
 
 interface PreviewRow {
   rowIndex: number;
@@ -55,14 +56,35 @@ export function CsvImportDialog({
   onImported?: () => void;
 }) {
   const defaults = SAMPLE_CSV_BY_OBJECT[objectSlug] ?? SAMPLE_CSV_BY_OBJECT.company!;
+  const fileRef = useRef<HTMLInputElement>(null);
   const [uniqueField, setUniqueField] = useState(defaults.uniqueField);
   const [csvText, setCsvText] = useState(defaults.csv);
+  const [fileName, setFileName] = useState<string>('sample-import.csv');
   const [loading, setLoading] = useState(false);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [doneMessage, setDoneMessage] = useState<string | null>(null);
 
+  const detectedHeaders = useMemo(() => {
+    const firstLine = csvText.split(/\r?\n/).find((l) => l.trim().length > 0) ?? '';
+    return firstLine
+      .split(',')
+      .map((h) => h.trim().replace(/^"|"$/g, ''))
+      .filter(Boolean);
+  }, [csvText]);
+
   if (!open) return null;
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setFileName(file.name);
+    const text = await file.text();
+    setCsvText(text);
+    setPreview(null);
+    setError(null);
+    setDoneMessage(null);
+  };
 
   const runCsv = async (dryRun: boolean) => {
     setLoading(true);
@@ -107,14 +129,22 @@ export function CsvImportDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="crm-modal crm-modal-lg" style={{ padding: '1.25rem', gap: '1rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+      <div className="crm-modal crm-modal-lg">
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '1.125rem 1.375rem',
+            borderBottom: '1px solid var(--ds-line)',
+          }}
+        >
           <div>
             <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>
-              CSV Bulk Import &amp; Dedupe Preview ({objectSlug})
+              CSV Bulk Import · {formatHumanLabel(objectSlug)}
             </h2>
-            <p className="crm-muted" style={{ margin: '0.25rem 0 0' }}>
-              Every row is normalized and scored by <span className="crm-mono">crm-kernel</span> before writing.
+            <p className="crm-muted" style={{ margin: '0.1875rem 0 0', fontSize: '0.8125rem' }}>
+              Rows are normalized and fuzzy-scored by <span className="crm-mono">crm-kernel</span> before any write.
             </p>
           </div>
           <button type="button" className="crm-btn crm-btn-ghost" onClick={onClose} aria-label="Close">
@@ -122,98 +152,141 @@ export function CsvImportDialog({
           </button>
         </div>
 
-        <div style={{ display: 'grid', gap: '0.5rem' }}>
-          <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-            Upsert Unique Field
-            <input
-              className="crm-input crm-mono"
-              style={{ width: '100%', marginTop: '0.25rem' }}
-              value={uniqueField}
-              onChange={(e) => setUniqueField(e.target.value)}
-            />
-          </label>
-          <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-            CSV Payload
-            <textarea
-              className="crm-textarea crm-mono"
-              style={{ width: '100%', marginTop: '0.25rem', minHeight: '7.5rem', fontSize: '0.8125rem' }}
-              value={csvText}
-              onChange={(e) => setCsvText(e.target.value)}
-            />
-          </label>
+        <div style={{ padding: '1rem 1.375rem', display: 'grid', gap: '0.875rem' }}>
+          {/* File upload & column mapping summary */}
+          <div className="crm-subtle-banner">
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+              <FileSpreadsheet size={15} style={{ color: 'var(--ds-foreground)' }} />
+              <strong style={{ color: 'var(--ds-foreground)' }}>{fileName}</strong>
+              <span className="crm-dim crm-mono">Upsert key: {uniqueField}</span>
+            </span>
+            <div>
+              <input
+                ref={fileRef}
+                type="file"
+                accept=".csv,text/csv"
+                style={{ display: 'none' }}
+                onChange={handleFileChange}
+              />
+              <button type="button" className="crm-btn crm-btn-sm" onClick={() => fileRef.current?.click()}>
+                Upload .csv file
+              </button>
+            </div>
+          </div>
+
+          {detectedHeaders.length > 0 && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              {detectedHeaders.map((col) => (
+                <span key={col} className="crm-pill crm-mono" style={{ borderRadius: '6px' }}>
+                  {col}
+                </span>
+              ))}
+            </div>
+          )}
+
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
+              Upsert unique field
+              <input
+                className="crm-input crm-mono"
+                style={{ width: '100%', marginTop: '0.25rem' }}
+                value={uniqueField}
+                onChange={(e) => setUniqueField(e.target.value)}
+              />
+            </label>
+            <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
+              CSV payload
+              <textarea
+                className="crm-textarea crm-mono"
+                style={{ width: '100%', marginTop: '0.25rem', minHeight: '6.5rem', fontSize: '0.8125rem' }}
+                value={csvText}
+                onChange={(e) => setCsvText(e.target.value)}
+              />
+            </label>
+          </div>
+
+          {error && <div className="crm-gate-callout">{error}</div>}
+          {doneMessage && (
+            <div
+              className="crm-subtle-banner"
+              style={{
+                borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+                backgroundColor: 'var(--ds-success-soft)',
+                color: 'var(--ds-success)',
+              }}
+            >
+              {doneMessage}
+            </div>
+          )}
+
+          {preview && (
+            <div style={{ display: 'grid', gap: '0.625rem' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                <span className="crm-pill crm-pill-ok crm-mono">Create: {preview.creates}</span>
+                <span className="crm-pill crm-pill-agent crm-mono">Exact update: {preview.exactUpdates}</span>
+                <span className="crm-pill crm-pill-warn crm-mono">Possible duplicate: {preview.possibleDuplicates}</span>
+                {preview.invalid > 0 && <span className="crm-pill crm-pill-danger crm-mono">Invalid: {preview.invalid}</span>}
+              </div>
+              <div className="crm-table-wrap" style={{ maxHeight: '14rem', overflowY: 'auto', boxShadow: 'none' }}>
+                <table className="crm-table">
+                  <thead>
+                    <tr>
+                      <th>Row</th>
+                      <th>Normalized key</th>
+                      <th>Disposition</th>
+                      <th>crm-kernel score &amp; reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.preview.map((r) => (
+                      <tr key={r.rowIndex}>
+                        <td className="crm-mono crm-dim">{r.rowIndex + 1}</td>
+                        <td className="crm-mono">{r.key ?? '—'}</td>
+                        <td>
+                          <span
+                            className={`crm-pill crm-mono ${
+                              r.disposition === 'create'
+                                ? 'crm-pill-ok'
+                                : r.disposition === 'update_exact'
+                                  ? 'crm-pill-agent'
+                                  : r.disposition === 'possible_duplicate'
+                                    ? 'crm-pill-warn'
+                                    : 'crm-pill-danger'
+                            }`}
+                          >
+                            {r.disposition}
+                          </span>
+                        </td>
+                        <td className="crm-muted">
+                          {r.matchedLabel
+                            ? `${r.matchedLabel} (${Math.round((r.dedupeScoreBps ?? 0) / 100)}%)`
+                            : r.reason ?? 'New record'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </div>
 
-        {error && <div className="crm-gate-callout">{error}</div>}
-        {doneMessage && (
-          <div className="crm-card" style={{ borderColor: 'var(--ds-success)' }}>
-            {doneMessage}
+        <div className="crm-cmd-footer" style={{ padding: '0.875rem 1.375rem' }}>
+          <span>Possible duplicates and invalid rows are never overwritten automatically.</span>
+          <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <button type="button" className="crm-btn" disabled={loading} onClick={() => runCsv(true)}>
+              Preview dedupe
+            </button>
+            <button
+              type="button"
+              className="crm-btn crm-btn-primary"
+              disabled={loading}
+              onClick={() => runCsv(false)}
+            >
+              <Upload size={14} />
+              Run import
+            </button>
           </div>
-        )}
-
-        {preview && (
-          <div style={{ display: 'grid', gap: '0.625rem' }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-              <span className="crm-pill crm-pill-ok">Create: {preview.creates}</span>
-              <span className="crm-pill crm-pill-brand">Exact Update: {preview.exactUpdates}</span>
-              <span className="crm-pill crm-pill-warn">Possible Duplicate: {preview.possibleDuplicates}</span>
-              {preview.invalid > 0 && <span className="crm-pill crm-pill-danger">Invalid: {preview.invalid}</span>}
-            </div>
-            <div className="crm-table-wrap" style={{ maxHeight: '14rem', overflowY: 'auto' }}>
-              <table className="crm-table">
-                <thead>
-                  <tr>
-                    <th>Row</th>
-                    <th>Key</th>
-                    <th>Disposition</th>
-                    <th>Dedupe Match</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {preview.preview.map((r) => (
-                    <tr key={r.rowIndex}>
-                      <td className="crm-mono">{r.rowIndex + 1}</td>
-                      <td className="crm-mono">{r.key ?? '—'}</td>
-                      <td>
-                        <span
-                          className={`crm-pill ${
-                            r.disposition === 'create'
-                              ? 'crm-pill-ok'
-                              : r.disposition === 'update_exact'
-                                ? 'crm-pill-brand'
-                                : r.disposition === 'possible_duplicate'
-                                  ? 'crm-pill-warn'
-                                  : 'crm-pill-danger'
-                          }`}
-                        >
-                          {r.disposition}
-                        </span>
-                      </td>
-                      <td className="crm-muted">
-                        {r.matchedLabel
-                          ? `${r.matchedLabel} (${Math.round((r.dedupeScoreBps ?? 0) / 100)}%)`
-                          : r.reason ?? 'New record'}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-          <button type="button" className="crm-btn" disabled={loading} onClick={() => runCsv(true)}>
-            Preview Dedupe
-          </button>
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary"
-            disabled={loading}
-            onClick={() => runCsv(false)}
-          >
-            <Upload size={14} />
-            Run Import
-          </button>
         </div>
       </div>
     </div>

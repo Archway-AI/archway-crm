@@ -1,13 +1,22 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowRight, Search, Sparkles } from 'lucide-react';
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 
 interface CustomObjectLink {
   slug: string;
   pluralName: string;
+}
+
+interface CommandItem {
+  id: string;
+  section: 'nl' | 'nav';
+  label: string;
+  detail?: string;
+  hint: string;
+  href: string;
 }
 
 export function CommandBar({
@@ -22,10 +31,66 @@ export function CommandBar({
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
+  const [focusIdx, setFocusIdx] = useState(0);
+
+  const trimmed = query.trim();
+  const inferredSlug = /\b(people|person|contact|warm|intro)\b/i.test(trimmed)
+    ? 'person'
+    : /\b(company|companies|account|arr|customer)\b/i.test(trimmed)
+      ? 'company'
+      : 'deal';
+  const nlPreview = useMemo(
+    () => (trimmed ? parseNaturalLanguageFilter(inferredSlug, trimmed) : null),
+    [inferredSlug, trimmed],
+  );
+
+  const items = useMemo<CommandItem[]>(() => {
+    const out: CommandItem[] = [];
+    if (nlPreview && trimmed) {
+      const targetLabel =
+        inferredSlug === 'company' ? 'Companies' : inferredSlug === 'person' ? 'People' : 'Deals';
+      out.push({
+        id: 'nl-filter',
+        section: 'nl',
+        label: `Filter ${targetLabel} in Directory`,
+        detail: nlPreview.chips.map((c) => c.label).join(' · ') || trimmed,
+        hint: '↵',
+        href: `/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`,
+      });
+    }
+
+    const allNav: CommandItem[] = [
+      { id: 'nav-today', section: 'nav', label: 'Today · Action & Briefing Inbox', hint: '/today', href: '/today' },
+      { id: 'nav-pipeline', section: 'nav', label: 'Pipeline · Focused Deal Board', hint: '/pipeline', href: '/pipeline' },
+      { id: 'nav-deals', section: 'nav', label: 'Directory · Deals', hint: '/directory/deal', href: '/directory/deal' },
+      { id: 'nav-companies', section: 'nav', label: 'Directory · Companies', hint: '/directory/company', href: '/directory/company' },
+      { id: 'nav-people', section: 'nav', label: 'Directory · People & Warm Intros', hint: '/directory/person', href: '/directory/person' },
+      { id: 'nav-lists', section: 'nav', label: 'Directory · Curated Lists', hint: '/directory/lists', href: '/directory/lists' },
+      ...customObjects.map((o) => ({
+        id: `nav-custom-${o.slug}`,
+        section: 'nav' as const,
+        label: `${o.pluralName} · Custom Object`,
+        hint: `/directory/${o.slug}`,
+        href: `/directory/${o.slug}`,
+      })),
+    ];
+    const nav = allNav.filter((item) => !trimmed || item.label.toLowerCase().includes(trimmed.toLowerCase()));
+
+    return [...out, ...nav];
+  }, [customObjects, inferredSlug, nlPreview, trimmed]);
+
+  const go = useCallback(
+    (href: string) => {
+      onClose();
+      router.push(href);
+    },
+    [onClose, router],
+  );
 
   useEffect(() => {
     if (!open) return;
     setQuery('');
+    setFocusIdx(0);
     const timer = setTimeout(() => inputRef.current?.focus(), 20);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
@@ -37,34 +102,32 @@ export function CommandBar({
     };
   }, [open, onClose]);
 
+  useEffect(() => {
+    setFocusIdx(0);
+  }, [trimmed]);
+
   if (!open) return null;
 
-  const trimmed = query.trim();
-  const inferredSlug = /\b(people|person|contact|warm|intro)\b/i.test(trimmed)
-    ? 'person'
-    : /\b(company|companies|account|arr|customer)\b/i.test(trimmed)
-      ? 'company'
-      : 'deal';
-  const nlPreview = trimmed ? parseNaturalLanguageFilter(inferredSlug, trimmed) : null;
+  const nlItems = items.filter((i) => i.section === 'nl');
+  const navItems = items.filter((i) => i.section === 'nav');
 
-  const go = (href: string) => {
-    onClose();
-    router.push(href);
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setFocusIdx((idx) => (items.length > 0 ? (idx + 1) % items.length : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setFocusIdx((idx) => (items.length > 0 ? (idx - 1 + items.length) % items.length : 0));
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const target = items[focusIdx];
+      if (target) {
+        go(target.href);
+      } else if (trimmed) {
+        go(`/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`);
+      }
+    }
   };
-
-  const quickNav = [
-    { label: 'Today — Action & Briefing Inbox', hint: '/today', href: '/today' },
-    { label: 'Pipeline — Focused Deal Board', hint: '/pipeline', href: '/pipeline' },
-    { label: 'Directory — Deals', hint: '/directory/deal', href: '/directory/deal' },
-    { label: 'Directory — Companies', hint: '/directory/company', href: '/directory/company' },
-    { label: 'Directory — People & Warm Intros', hint: '/directory/person', href: '/directory/person' },
-    { label: 'Directory — Curated Lists', hint: '/directory/lists', href: '/directory/lists' },
-    ...customObjects.map((o) => ({
-      label: `Custom Object — ${o.pluralName}`,
-      hint: `/directory/${o.slug}`,
-      href: `/directory/${o.slug}`,
-    })),
-  ].filter((item) => !trimmed || item.label.toLowerCase().includes(trimmed.toLowerCase()));
 
   return (
     <div
@@ -82,20 +145,16 @@ export function CommandBar({
             display: 'flex',
             alignItems: 'center',
             gap: '0.625rem',
-            padding: '0.75rem 1rem',
+            padding: '0.875rem 1rem',
             borderBottom: '1px solid var(--ds-line)',
           }}
         >
-          <Search size={16} style={{ color: 'var(--ds-muted)', flexShrink: 0 }} />
+          <Search size={16} style={{ color: 'var(--ds-foreground)', flexShrink: 0 }} />
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && trimmed) {
-                go(`/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`);
-              }
-            }}
+            onKeyDown={handleKeyDown}
             placeholder='Jump to a screen or filter naturally (e.g. "open deals > $25k in proposal")'
             style={{
               width: '100%',
@@ -106,37 +165,75 @@ export function CommandBar({
               fontSize: '0.9375rem',
             }}
           />
-          <span className="crm-pill crm-mono">ESC</span>
+          <span className="crm-pill crm-mono" style={{ borderRadius: '4px', fontSize: '0.6875rem' }}>
+            ESC
+          </span>
         </div>
 
-        <div style={{ maxHeight: '22rem', overflowY: 'auto' }}>
-          {nlPreview && (
-            <button
-              type="button"
-              className="crm-cmd-item"
-              onClick={() => go(`/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`)}
-            >
-              <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <Sparkles size={15} style={{ color: 'var(--ds-brand)' }} />
-                <span>
-                  Filter <strong>{inferredSlug}s</strong>:{' '}
-                  <span className="crm-muted">
-                    {nlPreview.chips.map((c) => c.label).join(' · ') || trimmed}
-                  </span>
-                </span>
-              </span>
-              <ArrowRight size={14} style={{ color: 'var(--ds-muted)' }} />
-            </button>
+        <div style={{ maxHeight: '22rem', overflowY: 'auto', padding: '0.5rem', display: 'grid', gap: '0.25rem' }}>
+          {nlItems.length > 0 && (
+            <>
+              <div className="crm-cmd-section">Natural language filter · crm-kernel AST</div>
+              {nlItems.map((item) => {
+                const idx = items.indexOf(item);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="crm-cmd-item"
+                    data-focused={idx === focusIdx}
+                    onMouseEnter={() => setFocusIdx(idx)}
+                    onClick={() => go(item.href)}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
+                      <Sparkles size={15} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
+                      <span style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+                        <strong style={{ fontWeight: 600 }}>{item.label}</strong>
+                        {item.detail && (
+                          <span className="crm-mono crm-muted" style={{ fontSize: '0.75rem' }}>
+                            {item.detail}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span className="crm-pill crm-mono" style={{ borderRadius: '4px', fontSize: '0.6875rem' }}>
+                      {item.hint}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
           )}
 
-          {quickNav.map((item) => (
-            <button key={item.href} type="button" className="crm-cmd-item" onClick={() => go(item.href)}>
-              <span>{item.label}</span>
-              <span className="crm-mono crm-muted" style={{ fontSize: '0.75rem' }}>
-                {item.hint}
-              </span>
-            </button>
-          ))}
+          {navItems.length > 0 && (
+            <>
+              <div className="crm-cmd-section">Jump to surface</div>
+              {navItems.map((item) => {
+                const idx = items.indexOf(item);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="crm-cmd-item"
+                    data-focused={idx === focusIdx}
+                    onMouseEnter={() => setFocusIdx(idx)}
+                    onClick={() => go(item.href)}
+                  >
+                    <span>{item.label}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                      <span className="crm-mono crm-dim">{item.hint}</span>
+                      {idx === focusIdx && <ArrowRight size={13} style={{ color: 'var(--ds-muted)' }} />}
+                    </span>
+                  </button>
+                );
+              })}
+            </>
+          )}
+        </div>
+
+        <div className="crm-cmd-footer">
+          <span>↑↓ Navigate · ↵ Open or filter · Esc Close</span>
+          <span className="crm-mono">Zero raw SQL · crm-kernel</span>
         </div>
       </div>
     </div>

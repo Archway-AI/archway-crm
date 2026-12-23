@@ -5,6 +5,7 @@ import { usePathname, useRouter } from 'next/navigation';
 import {
   AppFrame,
   type FrameAccount,
+  type FrameActions,
   type FrameAssistant,
   type FrameConsole,
   type FrameNav,
@@ -148,6 +149,18 @@ export function CrmAppFrame({
     [customObjects, meta.currentId, pendingDecisions],
   );
 
+  const actions: FrameActions = useMemo(
+    () => ({
+      secondary: [
+        {
+          label: mode === 'light' ? 'Dark' : 'Light',
+          onSelect: toggleMode,
+        },
+      ],
+    }),
+    [mode, toggleMode],
+  );
+
   const account: FrameAccount = useMemo(
     () => ({
       name: accountName ?? (dataSource === 'live' ? 'Operator · Live' : 'Operator · Preview'),
@@ -191,44 +204,56 @@ export function CrmAppFrame({
   const assistant: FrameAssistant = useMemo(
     () => ({
       name: 'Revenue Agent',
-      context: `Viewing ${meta.title}`,
+      context: `Viewing ${meta.title}${pendingDecisions > 0 ? ` · ${pendingDecisions} pending` : ''}`,
       open: assistantOpen,
       onOpenChange: setAssistantOpen,
       ask: {
-        placeholder: 'e.g. open deals > $25k in proposal closing this quarter',
+        placeholder: 'Ask about deals, quotes, or accounts...',
         onAsk: handleAssistantAsk,
       },
       content: (
-        <div style={{ display: 'grid', gap: '0.75rem', fontSize: '0.875rem' }}>
-          <p className="crm-muted" style={{ margin: 0 }}>
-            Natural language compiles deterministically into a <span className="crm-mono">crm-kernel</span> Filter AST
-            with zero raw SQL. Sensitive mutations always route through Action Ledger approval warrants.
-          </p>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-            {[
-              'open deals > $25k in proposal',
-              'warm intros warmest',
-              'customer companies',
-            ].map((sample) => (
-              <button
-                key={sample}
-                type="button"
-                className="crm-btn"
-                onClick={() => handleAssistantAsk(sample)}
-              >
-                {sample}
-              </button>
-            ))}
+        <div style={{ display: 'grid', gap: '0.875rem', fontSize: '0.8125rem' }}>
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            <span className="crm-dim">Prompt starters</span>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              {[
+                'open deals > $25k in proposal',
+                'warm intros warmest',
+                'customer companies',
+              ].map((sample) => (
+                <button
+                  key={sample}
+                  type="button"
+                  className="crm-chip"
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => handleAssistantAsk(sample)}
+                >
+                  {sample}
+                </button>
+              ))}
+            </div>
           </div>
+
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            Natural language compiles deterministically into a <span className="crm-mono">crm-kernel</span> Filter AST
+            with zero raw SQL. Governed writes route through Action Ledger warrants.
+          </p>
+
           {assistantLog.length > 0 && (
-            <div style={{ display: 'grid', gap: '0.5rem', marginTop: '0.25rem' }}>
+            <div style={{ display: 'grid', gap: '0.625rem' }}>
               {assistantLog.map((item, idx) => (
-                <div key={`${item.q}-${idx}`} className="crm-card" style={{ padding: '0.75rem' }}>
+                <div key={`${item.q}-${idx}`} className="crm-card crm-card-agent" style={{ padding: '0.75rem', gap: '0.375rem' }}>
                   <div style={{ fontWeight: 600 }}>{item.q}</div>
-                  <div className="crm-muted" style={{ fontSize: '0.75rem' }}>{item.summary}</div>
-                  <NextLink href={item.href} style={{ fontSize: '0.8125rem', color: 'var(--ds-brand)' }}>
-                    Open filtered view →
-                  </NextLink>
+                  <div className="crm-mono crm-muted" style={{ fontSize: '0.75rem' }}>{item.summary}</div>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.125rem' }}>
+                    <NextLink
+                      href={item.href}
+                      style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-info)', textDecoration: 'none' }}
+                    >
+                      Open filtered Directory →
+                    </NextLink>
+                    <span className="crm-dim">Read-only</span>
+                  </div>
                 </div>
               ))}
             </div>
@@ -236,7 +261,7 @@ export function CrmAppFrame({
         </div>
       ),
     }),
-    [assistantLog, assistantOpen, handleAssistantAsk, meta.title],
+    [assistantLog, assistantOpen, handleAssistantAsk, meta.title, pendingDecisions],
   );
 
   return (
@@ -247,8 +272,9 @@ export function CrmAppFrame({
         console={consoleState}
         nav={nav}
         title={meta.title}
+        actions={actions}
         search={{
-          label: 'Jump or filter',
+          label: 'Jump or filter...',
           shortcut: '⌘K',
           onOpen: () => setCmdOpen(true),
         }}

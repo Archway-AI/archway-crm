@@ -8,8 +8,22 @@ import {
   type FilterChip,
   type FilterNode,
 } from '@archwayai/crm-contracts';
-import { formatCurrencyCents, formatShortDate, recordDisplayTitle } from '@/lib/format';
+import {
+  formatCurrencyCents,
+  formatHumanLabel,
+  formatShortDate,
+  recordDisplayTitle,
+} from '@/lib/format';
 import { CsvImportDialog } from './CsvImportDialog';
+
+interface CuratedListEntry {
+  record_id: string;
+  label: string;
+  sublabel?: string;
+  warmth?: number;
+  arr_cents?: number;
+  values?: Record<string, string>;
+}
 
 export function DirectoryView({
   activeSlug,
@@ -37,6 +51,9 @@ export function DirectoryView({
   const [showAst, setShowAst] = useState(false);
   const [loading, setLoading] = useState(false);
   const [csvOpen, setCsvOpen] = useState(false);
+  const [selectedListSlug, setSelectedListSlug] = useState<string>(
+    lists[0] ? String(lists[0].slug) : '',
+  );
 
   const activeObject = objects.find((o) => String(o.slug) === activeSlug);
   const isCustom = String(activeObject?.kind ?? '') === 'custom';
@@ -93,11 +110,18 @@ export function DirectoryView({
     await runQuery(nextFilter);
   };
 
+  const clearAllFilters = async () => {
+    setChips([]);
+    setFilterAst(null);
+    setQueryText('');
+    await runQuery(null);
+  };
+
   const navTabs = [
     { slug: 'deal', label: 'Deals' },
     { slug: 'company', label: 'Companies' },
     { slug: 'person', label: 'People' },
-    { slug: 'lists', label: `Lists (${lists.length})` },
+    { slug: 'lists', label: `Lists · ${lists.length}` },
     ...objects
       .filter((o) => o.kind === 'custom')
       .map((o) => ({ slug: String(o.slug), label: String(o.plural_name) })),
@@ -109,16 +133,21 @@ export function DirectoryView({
     person: 'Ask naturally: e.g. "warm intros warmest" or "email:@northstarroasters.com"',
   };
 
+  const activeList = lists.find((l) => String(l.slug) === selectedListSlug) ?? lists[0] ?? null;
+  const activeListColumns = (activeList?.columns as string[] | undefined) ?? [];
+  const activeListEntries = (activeList?.entries as CuratedListEntry[] | undefined) ?? [];
+  const activeListTarget = activeList ? String(activeList.target_object_slug ?? 'company') : 'company';
+
   return (
     <div className="crm-page">
-      {/* Object switcher + CSV import button */}
-      <div className="crm-section-head">
-        <div className="crm-tabs" role="tablist" aria-label="CRM Directory Objects">
+      {/* Estate underline object switcher + CSV import button */}
+      <div className="crm-underline-bar">
+        <div className="crm-underline-tabs" role="tablist" aria-label="CRM Directory Objects">
           {navTabs.map((t) => (
             <Link
               key={t.slug}
               href={`/directory/${t.slug}`}
-              className="crm-tab"
+              className="crm-underline-tab"
               data-active={activeSlug === t.slug}
             >
               {t.label}
@@ -126,55 +155,147 @@ export function DirectoryView({
           ))}
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
           {activeSlug !== 'lists' && (
-            <button type="button" className="crm-btn" onClick={() => setCsvOpen(true)}>
-              <Upload size={14} /> Import CSV
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setCsvOpen(true)}>
+              <Upload size={13} /> Import CSV
             </button>
           )}
-          <span className="crm-pill">
-            {dataSource === 'live' && <span className="crm-live-dot" aria-hidden="true" />}
+          <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
+            <span className={`crm-live-dot ${dataSource === 'live' ? '' : 'crm-live-dot-warn'}`} aria-hidden="true" />
             {dataSource === 'live' ? 'Live' : 'Preview'}
           </span>
         </div>
       </div>
 
-      {/* Folk-style Curated Lists Tab */}
+      {/* Folk-style Curated Lists Table View */}
       {activeSlug === 'lists' ? (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(18rem, 1fr))', gap: '1rem' }}>
-          {lists.length === 0 ? (
-            <div className="crm-card">
-              <p className="crm-muted" style={{ margin: 0 }}>
-                No curated lists yet. Define lists in your CRM config pack or sync a cohort from{' '}
-                <span className="crm-mono">connections-cdp</span>.
-              </p>
+        lists.length === 0 ? (
+          <div className="crm-empty-card">
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>No curated lists yet</h2>
+            <p className="crm-muted" style={{ margin: 0, maxWidth: '28rem' }}>
+              Define lists in your CRM GitOps pack or sync a high-intent cohort from{' '}
+              <span className="crm-mono">connections-cdp</span>.
+            </p>
+          </div>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.875rem' }}>
+            <div className="crm-section-head">
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+                {lists.map((l) => {
+                  const lSlug = String(l.slug);
+                  const isActive = lSlug === String(activeList?.slug ?? '');
+                  return (
+                    <button
+                      key={lSlug}
+                      type="button"
+                      className={`crm-btn crm-btn-sm ${isActive ? 'crm-btn-primary' : ''}`}
+                      style={{ borderRadius: '999px' }}
+                      onClick={() => setSelectedListSlug(lSlug)}
+                    >
+                      <span>{String(l.name)}</span>
+                      <span className="crm-mono" style={{ opacity: 0.78 }}>
+                        {String(l.entry_count ?? 0)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="crm-dim">Custom list columns scoped to this list only</span>
             </div>
-          ) : (
-            lists.map((l) => (
-              <div key={String(l.slug)} className="crm-card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong>{String(l.name)}</strong>
-                  <span className="crm-pill crm-mono">{String(l.entry_count ?? 0)}</span>
-                </div>
-                <div className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-                  Slug: <span className="crm-mono">{String(l.slug)}</span> · Target:{' '}
-                  <span className="crm-mono">{String(l.target_object_slug)}</span>
-                </div>
-                <div>
-                  <Link href={`/directory/${String(l.target_object_slug)}`} className="crm-btn">
-                    Browse{' '}
-                    {String(l.target_object_slug) === 'company'
-                      ? 'Companies'
-                      : String(l.target_object_slug) === 'person'
-                        ? 'People'
-                        : `${String(l.target_object_slug)}s`}{' '}
-                    →
+
+            {activeList && activeListEntries.length > 0 ? (
+              <div className="crm-table-wrap">
+                <table className="crm-table">
+                  <thead>
+                    <tr>
+                      <th>{formatHumanLabel(activeListTarget)}</th>
+                      {activeListColumns.map((col) => (
+                        <th key={col} style={{ color: 'var(--ds-info)' }}>
+                          {col} ✦
+                        </th>
+                      ))}
+                      <th>Warmth</th>
+                      {activeListTarget === 'company' && <th style={{ textAlign: 'right' }}>ARR</th>}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {activeListEntries.map((entry) => (
+                      <tr key={entry.record_id}>
+                        <td>
+                          <Link
+                            href={`/records/${activeListTarget}/${entry.record_id}`}
+                            style={{ fontWeight: 600, textDecoration: 'none' }}
+                          >
+                            {entry.label}
+                          </Link>
+                          {entry.sublabel && <div className="crm-dim crm-mono">{entry.sublabel}</div>}
+                        </td>
+                        {activeListColumns.map((col) => {
+                          const val = entry.values?.[col] ?? '—';
+                          return (
+                            <td key={col}>
+                              <span className="crm-pill">{val}</span>
+                            </td>
+                          );
+                        })}
+                        <td>
+                          {entry.warmth !== undefined ? (
+                            <span
+                              className={`crm-pill crm-num ${
+                                entry.warmth >= 70 ? 'crm-pill-ok' : entry.warmth >= 45 ? 'crm-pill-agent' : ''
+                              }`}
+                            >
+                              {entry.warmth}/100
+                            </span>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        {activeListTarget === 'company' && (
+                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                            {entry.arr_cents ? formatCurrencyCents(entry.arr_cents) : '—'}
+                          </td>
+                        )}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div className="crm-table-footer">
+                  <span className="crm-mono">
+                    {activeListEntries.length} records in {String(activeList.name)}
+                  </span>
+                  <Link
+                    href={`/directory/${activeListTarget}`}
+                    style={{ color: 'var(--ds-foreground)', fontWeight: 500, textDecoration: 'none' }}
+                  >
+                    Browse all {activeListTarget === 'company' ? 'Companies' : activeListTarget === 'person' ? 'People' : `${activeListTarget}s`} →
                   </Link>
                 </div>
               </div>
-            ))
-          )}
-        </div>
+            ) : (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(18rem, 1fr))', gap: '1rem' }}>
+                {lists.map((l) => (
+                  <div key={String(l.slug)} className="crm-card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                      <strong>{String(l.name)}</strong>
+                      <span className="crm-pill crm-mono">{String(l.entry_count ?? 0)}</span>
+                    </div>
+                    <div className="crm-dim">
+                      Slug: <span className="crm-mono">{String(l.slug)}</span> · Target:{' '}
+                      <span className="crm-mono">{String(l.target_object_slug)}</span>
+                    </div>
+                    <div>
+                      <Link href={`/directory/${String(l.target_object_slug)}`} className="crm-btn crm-btn-sm">
+                        Open {formatHumanLabel(String(l.target_object_slug))} →
+                      </Link>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )
       ) : (
         <>
           {/* Natural Language -> crm-kernel Filter AST Bar */}
@@ -188,12 +309,12 @@ export function DirectoryView({
                   alignItems: 'center',
                   gap: '0.5rem',
                   padding: '0 0.75rem',
-                  border: '1px solid var(--ds-line-strong)',
+                  border: '1px solid var(--crm-line-control)',
                   borderRadius: 'var(--ds-radius-sm)',
                   backgroundColor: 'var(--ds-ground)',
                 }}
               >
-                <Sparkles size={15} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} />
+                <Sparkles size={14} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
                 <input
                   value={queryText}
                   onChange={(e) => setQueryText(e.target.value)}
@@ -214,7 +335,7 @@ export function DirectoryView({
               </button>
               <button
                 type="button"
-                className="crm-btn"
+                className="crm-btn crm-mono"
                 onClick={() => setShowAst((v) => !v)}
                 aria-expanded={showAst}
               >
@@ -223,32 +344,29 @@ export function DirectoryView({
             </form>
 
             {chips.length > 0 && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                {chips.map((chip) => (
-                  <span key={chip.id} className="crm-chip">
-                    <span>{chip.label}</span>
-                    <button
-                      type="button"
-                      aria-label={`Remove filter ${chip.label}`}
-                      onClick={() => removeChip(chip.id)}
-                    >
-                      <X size={13} />
-                    </button>
-                  </span>
-                ))}
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost"
-                  style={{ minHeight: '1.75rem', fontSize: '0.75rem' }}
-                  onClick={() => {
-                    setChips([]);
-                    setFilterAst(null);
-                    setQueryText('');
-                    runQuery(null);
-                  }}
-                >
-                  Clear all
-                </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                  {chips.map((chip) => (
+                    <span key={chip.id} className="crm-chip crm-mono">
+                      <span>{chip.label}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove filter ${chip.label}`}
+                        onClick={() => removeChip(chip.id)}
+                      >
+                        <X size={12} />
+                      </button>
+                    </span>
+                  ))}
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm"
+                    onClick={clearAllFilters}
+                  >
+                    Clear all
+                  </button>
+                </div>
+                <span className="crm-dim crm-mono">Compiled by crm-kernel</span>
               </div>
             )}
 
@@ -258,7 +376,7 @@ export function DirectoryView({
                 style={{
                   margin: 0,
                   padding: '0.75rem',
-                  borderRadius: 'var(--ds-radius-xs)',
+                  borderRadius: '6px',
                   backgroundColor: 'var(--ds-subtle)',
                   fontSize: '0.75rem',
                   overflowX: 'auto',
@@ -269,163 +387,224 @@ export function DirectoryView({
             )}
           </section>
 
-          {/* Fast Paginated Calm Table */}
-          <div className="crm-table-wrap">
-            <table className="crm-table">
-              <thead>
-                {activeSlug === 'deal' && (
-                  <tr>
-                    <th>Deal</th>
-                    <th>Stage</th>
-                    <th>Status</th>
-                    <th>Amount</th>
-                    <th>Close Date</th>
-                    <th>Owner</th>
-                  </tr>
+          {/* Fast Paginated Calm Table / Loading Skeleton / Zero-Results Empty State */}
+          {!loading && rows.length === 0 ? (
+            <div className="crm-empty-card">
+              <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
+                No matching {activeSlug === 'company' ? 'companies' : activeSlug === 'person' ? 'people' : `${activeSlug}s`}
+              </h2>
+              <p className="crm-muted" style={{ margin: 0 }}>
+                Remove a filter chip above, clear all filters, or import records from a CSV.
+              </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.25rem' }}>
+                {chips.length > 0 && (
+                  <button type="button" className="crm-btn crm-btn-primary" onClick={clearAllFilters}>
+                    Clear filters
+                  </button>
                 )}
-                {activeSlug === 'company' && (
-                  <tr>
-                    <th>Company</th>
-                    <th>Domain</th>
-                    <th>Industry</th>
-                    <th>ARR</th>
-                    <th>Lifecycle</th>
-                    <th>Owner</th>
-                  </tr>
-                )}
-                {activeSlug === 'person' && (
-                  <tr>
-                    <th>Person</th>
-                    <th>Title</th>
-                    <th>Email</th>
-                    <th>Warmth</th>
-                    <th>Consent</th>
-                    <th>Owner</th>
-                  </tr>
-                )}
-                {isCustom && (
-                  <tr>
-                    <th>Record</th>
-                    {customFields.slice(0, 4).map((f) => (
-                      <th key={String(f.slug)}>{String(f.label ?? f.slug)}</th>
-                    ))}
-                    <th>Owner</th>
-                  </tr>
-                )}
-              </thead>
-              <tbody>
-                {rows.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="crm-muted" style={{ textAlign: 'center', padding: '2rem' }}>
-                      No matching {activeSlug} records. Try clearing a filter chip or importing a CSV.
-                    </td>
-                  </tr>
-                ) : (
-                  rows.map((row) => {
-                    const id = String(row.id);
-                    const href = `/records/${activeSlug}/${id}`;
-
-                    if (activeSlug === 'deal') {
-                      return (
-                        <tr key={id}>
-                          <td>
-                            <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-                              {String(row.title)}
-                            </Link>
-                          </td>
-                          <td>
-                            <span className="crm-pill">{String(row.stage_slug)}</span>
-                          </td>
-                          <td>{String(row.status)}</td>
-                          <td className="crm-num">
-                            {formatCurrencyCents(Number(row.amount_cents ?? 0), String(row.currency ?? 'USD'))}
-                          </td>
-                          <td className="crm-num">{formatShortDate(row.close_date ? String(row.close_date) : null)}</td>
-                          <td className="crm-muted">{String(row.owner_id ?? '—')}</td>
+                <button type="button" className="crm-btn" onClick={() => setCsvOpen(true)}>
+                  <Upload size={14} /> Import CSV
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="crm-table-wrap">
+              <table className="crm-table">
+                <thead>
+                  {activeSlug === 'deal' && (
+                    <tr>
+                      <th>Deal</th>
+                      <th>Stage</th>
+                      <th>Status</th>
+                      <th style={{ textAlign: 'right' }}>Amount</th>
+                      <th style={{ textAlign: 'right' }}>Close date</th>
+                      <th style={{ textAlign: 'right' }}>Owner</th>
+                    </tr>
+                  )}
+                  {activeSlug === 'company' && (
+                    <tr>
+                      <th>Company</th>
+                      <th>Domain</th>
+                      <th>Industry</th>
+                      <th style={{ textAlign: 'right' }}>ARR</th>
+                      <th>Lifecycle</th>
+                      <th style={{ textAlign: 'right' }}>Owner</th>
+                    </tr>
+                  )}
+                  {activeSlug === 'person' && (
+                    <tr>
+                      <th>Person</th>
+                      <th>Title</th>
+                      <th>Email</th>
+                      <th>Warmth</th>
+                      <th>Consent</th>
+                      <th style={{ textAlign: 'right' }}>Owner</th>
+                    </tr>
+                  )}
+                  {isCustom && (
+                    <tr>
+                      <th>Record</th>
+                      {customFields.slice(0, 4).map((f) => (
+                        <th key={String(f.slug)} style={f.field_type === 'money' ? { textAlign: 'right' } : undefined}>
+                          {String(f.label ?? f.slug)}
+                        </th>
+                      ))}
+                      <th style={{ textAlign: 'right' }}>Owner</th>
+                    </tr>
+                  )}
+                </thead>
+                <tbody>
+                  {loading
+                    ? [0, 1, 2].map((idx) => (
+                        <tr key={`skel-${idx}`} aria-hidden="true">
+                          <td><div className="crm-skeleton-bar" style={{ width: '11rem' }} /></td>
+                          <td><div className="crm-skeleton-bar" style={{ width: '7rem' }} /></td>
+                          <td><div className="crm-skeleton-bar" style={{ width: '5rem' }} /></td>
+                          <td><div className="crm-skeleton-bar" style={{ width: '5.5rem', marginLeft: 'auto' }} /></td>
+                          <td><div className="crm-skeleton-bar" style={{ width: '5rem', marginLeft: 'auto' }} /></td>
+                          <td><div className="crm-skeleton-bar" style={{ width: '4rem', marginLeft: 'auto' }} /></td>
                         </tr>
-                      );
-                    }
+                      ))
+                    : rows.map((row) => {
+                        const id = String(row.id);
+                        const href = `/records/${activeSlug}/${id}`;
 
-                    if (activeSlug === 'company') {
-                      const lifecycle = String(row.lifecycle_stage ?? 'prospect');
-                      return (
-                        <tr key={id}>
-                          <td>
-                            <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-                              {String(row.name)}
-                            </Link>
-                          </td>
-                          <td className="crm-mono crm-muted">{String(row.domain_norm ?? '—')}</td>
-                          <td>{String(row.industry ?? '—')}</td>
-                          <td className="crm-num">
-                            {row.arr_cents
-                              ? formatCurrencyCents(Number(row.arr_cents), String(row.currency ?? 'USD'))
-                              : '—'}
-                          </td>
-                          <td>
-                            <span className={`crm-pill ${lifecycle === 'customer' ? 'crm-pill-ok' : ''}`}>
-                              {lifecycle.charAt(0).toUpperCase() + lifecycle.slice(1)}
-                            </span>
-                          </td>
-                          <td className="crm-muted">{String(row.owner_id ?? '—')}</td>
-                        </tr>
-                      );
-                    }
-
-                    if (activeSlug === 'person') {
-                      const score = Number(row.relationship_score ?? 0);
-                      return (
-                        <tr key={id}>
-                          <td>
-                            <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-                              {recordDisplayTitle('person', row)}
-                            </Link>
-                          </td>
-                          <td className="crm-muted">{String(row.title ?? '—')}</td>
-                          <td className="crm-mono">{String(row.primary_email_norm ?? '—')}</td>
-                          <td>
-                            <span
-                              className={`crm-pill crm-num ${
-                                score >= 70 ? 'crm-pill-ok' : score >= 45 ? 'crm-pill-brand' : ''
-                              }`}
-                            >
-                              {score}/100
-                            </span>
-                          </td>
-                          <td>{String(row.consent_state ?? 'unknown')}</td>
-                          <td className="crm-muted">{String(row.owner_id ?? '—')}</td>
-                        </tr>
-                      );
-                    }
-
-                    const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
-                    return (
-                      <tr key={id}>
-                        <td>
-                          <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-                            {recordDisplayTitle(activeSlug, row)}
-                          </Link>
-                        </td>
-                        {customFields.slice(0, 4).map((f) => {
-                          const v = vals[String(f.slug)];
+                        if (activeSlug === 'deal') {
+                          const stageSlug = String(row.stage_slug ?? '');
                           return (
-                            <td key={String(f.slug)} className={f.field_type === 'money' ? 'crm-num' : ''}>
-                              {f.field_type === 'money' && typeof v === 'number'
-                                ? formatCurrencyCents(v)
-                                : v !== undefined && v !== null
-                                  ? String(v)
-                                  : '—'}
-                            </td>
+                            <tr key={id}>
+                              <td>
+                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                                  <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
+                                    {String(row.title)}
+                                  </Link>
+                                  {Boolean(row.is_rotting) && (
+                                    <span className="crm-pill crm-pill-danger crm-mono" style={{ fontSize: '0.6875rem' }}>
+                                      {String(row.days_in_stage)}d
+                                    </span>
+                                  )}
+                                </span>
+                              </td>
+                              <td>
+                                <span className={`crm-pill ${stageSlug === 'negotiation' ? 'crm-pill-warn' : ''}`}>
+                                  {formatHumanLabel(stageSlug)}
+                                </span>
+                              </td>
+                              <td className="crm-muted">{formatHumanLabel(String(row.status ?? 'open'))}</td>
+                              <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                                {formatCurrencyCents(Number(row.amount_cents ?? 0), String(row.currency ?? 'USD'))}
+                              </td>
+                              <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                                {formatShortDate(row.close_date ? String(row.close_date) : null)}
+                              </td>
+                              <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                {String(row.owner_id ?? '—')}
+                              </td>
+                            </tr>
                           );
-                        })}
-                        <td className="crm-muted">{String(row.owner_id ?? '—')}</td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                        }
+
+                        if (activeSlug === 'company') {
+                          const lifecycle = String(row.lifecycle_stage ?? 'prospect');
+                          return (
+                            <tr key={id}>
+                              <td>
+                                <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
+                                  {String(row.name)}
+                                </Link>
+                              </td>
+                              <td className="crm-mono crm-muted">{String(row.domain_norm ?? '—')}</td>
+                              <td>{String(row.industry ?? '—')}</td>
+                              <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                                {row.arr_cents
+                                  ? formatCurrencyCents(Number(row.arr_cents), String(row.currency ?? 'USD'))
+                                  : '—'}
+                              </td>
+                              <td>
+                                <span className={`crm-pill ${lifecycle === 'customer' ? 'crm-pill-ok' : ''}`}>
+                                  {formatHumanLabel(lifecycle)}
+                                </span>
+                              </td>
+                              <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                {String(row.owner_id ?? '—')}
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        if (activeSlug === 'person') {
+                          const score = Number(row.relationship_score ?? 0);
+                          return (
+                            <tr key={id}>
+                              <td>
+                                <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
+                                  {recordDisplayTitle('person', row)}
+                                </Link>
+                              </td>
+                              <td className="crm-muted">{String(row.title ?? '—')}</td>
+                              <td className="crm-mono">{String(row.primary_email_norm ?? '—')}</td>
+                              <td>
+                                <span
+                                  className={`crm-pill crm-num ${
+                                    score >= 70 ? 'crm-pill-ok' : score >= 45 ? 'crm-pill-agent' : ''
+                                  }`}
+                                >
+                                  {score}/100
+                                </span>
+                              </td>
+                              <td>{formatHumanLabel(String(row.consent_state ?? 'unknown'))}</td>
+                              <td className="crm-dim" style={{ textAlign: 'right' }}>
+                                {String(row.owner_id ?? '—')}
+                              </td>
+                            </tr>
+                          );
+                        }
+
+                        const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
+                        return (
+                          <tr key={id}>
+                            <td>
+                              <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
+                                {recordDisplayTitle(activeSlug, row)}
+                              </Link>
+                            </td>
+                            {customFields.slice(0, 4).map((f) => {
+                              const v = vals[String(f.slug)];
+                              const isMoney = f.field_type === 'money';
+                              return (
+                                <td
+                                  key={String(f.slug)}
+                                  className={isMoney || f.field_type === 'date' ? 'crm-num' : ''}
+                                  style={isMoney ? { textAlign: 'right', fontWeight: 600 } : undefined}
+                                >
+                                  {isMoney && typeof v === 'number'
+                                    ? formatCurrencyCents(v)
+                                    : v !== undefined && v !== null
+                                      ? f.field_type === 'select'
+                                        ? formatHumanLabel(String(v))
+                                        : String(v)
+                                      : '—'}
+                                </td>
+                              );
+                            })}
+                            <td className="crm-dim" style={{ textAlign: 'right' }}>
+                              {String(row.owner_id ?? '—')}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                </tbody>
+              </table>
+              <div className="crm-table-footer">
+                <span className="crm-mono">
+                  {loading
+                    ? 'Running crm-kernel keyset scan...'
+                    : `Showing 1–${rows.length} of ${rows.length} ${rows.length === 1 ? 'record' : 'records'}`}
+                </span>
+                <span>Keyset pagination · Zero raw SQL</span>
+              </div>
+            </div>
+          )}
 
           <CsvImportDialog
             objectSlug={activeSlug}

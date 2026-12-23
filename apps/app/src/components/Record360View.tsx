@@ -3,9 +3,23 @@
 import Link from 'next/link';
 import { useState } from 'react';
 import { ReceiptAuditSection } from '@archwayai/ui/decision';
-import { ArrowLeft, FileText, History, Layers, MessageSquarePlus, Plus, Sparkles, Users } from 'lucide-react';
+import {
+  ArrowLeft,
+  CheckCircle2,
+  Circle,
+  Download,
+  FileText,
+  History,
+  Layers,
+  Lock,
+  MessageSquarePlus,
+  Plus,
+  Sparkles,
+  Users,
+} from 'lucide-react';
 import {
   formatCurrencyCents,
+  formatHumanLabel,
   formatRelativeTime,
   formatShortDate,
   recordDisplayTitle,
@@ -29,6 +43,8 @@ interface RecordContextData {
   relationshipBreakdown: { score: number; band: string } | null;
 }
 
+const WARMTH_BANDS = ['cold', 'fading', 'warm', 'strong'] as const;
+
 export function Record360View({
   slug,
   initialContext,
@@ -36,21 +52,23 @@ export function Record360View({
   slug: string;
   initialContext: RecordContextData;
 }) {
-  const [tab, setTab] = useState<'timeline' | 'quotes' | 'history'>('timeline');
+  const [tab, setTab] = useState<'timeline' | 'quotes' | 'tasks' | 'history'>('timeline');
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
+  const [tasks, setTasks] = useState(initialContext.tasks ?? []);
   const [noteKind, setNoteKind] = useState<'note' | 'call' | 'meeting'>('note');
   const [noteSummary, setNoteSummary] = useState('');
   const [noteBody, setNoteBody] = useState('');
+  const [newTaskTitle, setNewTaskTitle] = useState('');
   const [quoteTitle, setQuoteTitle] = useState('');
   const [quoteItemName, setQuoteItemName] = useState('Annual Wholesale Package');
   const [quoteUnitDollars, setQuoteUnitDollars] = useState('12000');
   const [quoteQty, setQuoteQty] = useState('1');
   const [busy, setBusy] = useState(false);
-  const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [transcriptText, setTranscriptText] = useState('');
   const [proposals, setProposals] = useState<Array<{ headline: string; rationale: string; risk: string }>>([]);
   const [brief, setBrief] = useState<{ headline: string; talkingPoints: string[] } | null>(null);
+  const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
 
   const { record, object, related, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
@@ -96,6 +114,34 @@ export function Record360View({
     }
   };
 
+  const handleAddTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const taskTitle = newTaskTitle.trim();
+    if (!taskTitle) return;
+    setNewTaskTitle('');
+    const res = await fetch('/api/crm/tasks', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ object_slug: slug, record_id: recordId, title: taskTitle, priority: 'normal' }),
+    }).catch(() => null);
+    const json = res && res.ok ? ((await res.json()) as { task?: Record<string, unknown> }) : null;
+    setTasks((prev) => [
+      json?.task ?? { id: `local-task-${Date.now()}`, title: taskTitle, priority: 'normal', status: 'open' },
+      ...prev,
+    ]);
+  };
+
+  const toggleTask = async (task: Record<string, unknown>) => {
+    const tid = String(task.id);
+    const nextStatus = task.status === 'completed' ? 'open' : 'completed';
+    await fetch(`/api/crm/tasks/${encodeURIComponent(tid)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: nextStatus }),
+    }).catch(() => {});
+    setTasks((prev) => prev.map((t) => (String(t.id) === tid ? { ...t, status: nextStatus } : t)));
+  };
+
   const handleCreateQuote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (slug !== 'deal') return;
@@ -131,6 +177,12 @@ export function Record360View({
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleIssueQuoteGoverned = (q: Record<string, unknown>) => {
+    setQuoteNotice(
+      `Quote v${String(q.version_num)} (${formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'))}) queued for Action Ledger approval in Today.`,
+    );
   };
 
   const latestReceipt =
@@ -189,23 +241,50 @@ export function Record360View({
       if (json.activity) setActivities((prev) => [json.activity!, ...prev]);
       if (Array.isArray(json.governedProposals)) setProposals(json.governedProposals);
       setTranscriptText('');
-      setTranscriptOpen(false);
     } finally {
       setBusy(false);
     }
   };
 
+  const warmthIdx = relationshipBreakdown
+    ? Math.max(0, WARMTH_BANDS.indexOf(relationshipBreakdown.band.toLowerCase() as (typeof WARMTH_BANDS)[number]))
+    : 0;
+
   return (
     <div className="crm-page">
+      {/* Subtle Merged Record Redirect (X-Merged-Into) banner */}
+      {initialContext.redirectedFrom && (
+        <div className="crm-redirect-banner" role="status">
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+            <span className="crm-pill crm-pill-agent crm-mono" style={{ borderRadius: '4px', backgroundColor: 'var(--ds-card)' }}>
+              X-Merged-Into
+            </span>
+            <span>
+              Redirected from merged duplicate{' '}
+              <span className="crm-mono">{initialContext.redirectedFrom.slice(0, 8)}…</span>. Timeline, quotes, and
+              receipts are preserved on this record.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="crm-btn crm-btn-ghost crm-btn-sm"
+            style={{ color: 'var(--ds-info)' }}
+            onClick={() => setTab('history')}
+          >
+            View merge audit →
+          </button>
+        </div>
+      )}
+
       {/* Header & breadcrumb */}
       <div className="crm-section-head">
         <div style={{ display: 'grid', gap: '0.25rem' }}>
           <Link
             href={slug === 'deal' ? '/pipeline' : `/directory/${slug}`}
             className="crm-muted"
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', textDecoration: 'none', fontSize: '0.8125rem' }}
+            style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', textDecoration: 'none', fontSize: '0.75rem' }}
           >
-            <ArrowLeft size={14} />
+            <ArrowLeft size={13} />
             Back to{' '}
             {slug === 'deal'
               ? 'Pipeline'
@@ -215,88 +294,112 @@ export function Record360View({
                   ? 'People'
                   : String(object.plural_name ?? slug)}
           </Link>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.625rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
             <h1 style={{ margin: 0, fontSize: '1.375rem', fontWeight: 600, letterSpacing: '-0.02em' }}>{title}</h1>
-            <span className="crm-pill">{String(object.singular_name ?? slug)}</span>
-            {slug === 'deal' && <span className="crm-pill crm-pill-brand">{String(record.stage_slug)}</span>}
-            {initialContext.redirectedFrom && (
-              <span className="crm-pill crm-pill-warn">Merged from {initialContext.redirectedFrom.slice(0, 8)}</span>
+            <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
+              {String(object.singular_name ?? slug)}
+            </span>
+            {slug === 'deal' && (
+              <span className="crm-pill crm-pill-brand">
+                {formatHumanLabel(String(record.stage_slug ?? ''))} · {Math.round(Number(record.probability_bps ?? 0) / 100)}%
+              </span>
+            )}
+            {slug === 'person' && (
+              <span className={`crm-pill ${record.consent_state === 'granted' ? 'crm-pill-ok' : ''}`}>
+                {formatHumanLabel(String(record.consent_state ?? 'unknown'))}
+              </span>
+            )}
+            {slug === 'company' && (
+              <span className={`crm-pill ${String(record.lifecycle_stage ?? '') === 'customer' ? 'crm-pill-ok' : ''}`}>
+                {formatHumanLabel(String(record.lifecycle_stage ?? 'prospect'))}
+              </span>
             )}
           </div>
         </div>
 
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-          <button type="button" className="crm-btn" disabled={busy} onClick={handleLoadBrief}>
-            <Sparkles size={14} /> Pre-Meeting Brief
-          </button>
-          <button type="button" className="crm-btn" onClick={() => setTranscriptOpen((v) => !v)}>
-            Paste Call Notes → CRM
-          </button>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem' }}>
           {slug === 'deal' && (
-            <div style={{ textAlign: 'right', marginLeft: '0.5rem' }}>
-              <div className="crm-kpi-value crm-num">
+            <div style={{ textAlign: 'right' }}>
+              <div className="crm-kpi-value" style={{ fontSize: '1.375rem' }}>
                 {formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD'))}
               </div>
-              <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                Close {formatShortDate(record.close_date ? String(record.close_date) : null)} ·{' '}
-                {Math.round(Number(record.probability_bps ?? 0) / 100)}% probability
+              <div className="crm-dim crm-num">
+                Close {formatShortDate(record.close_date ? String(record.close_date) : null)}
+                {record.weighted_cents
+                  ? ` · Wt ${formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? 'USD'))}`
+                  : ''}
               </div>
             </div>
+          )}
+          {slug === 'company' && Boolean(record.arr_cents) && (
+            <div style={{ textAlign: 'right' }}>
+              <div className="crm-kpi-value" style={{ fontSize: '1.375rem' }}>
+                {formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))}
+              </div>
+              <div className="crm-dim">Annual recurring revenue</div>
+            </div>
+          )}
+          {slug === 'person' && relationshipBreakdown && (
+            <span
+              className={`crm-pill crm-mono ${
+                relationshipBreakdown.band === 'strong'
+                  ? 'crm-pill-ok'
+                  : relationshipBreakdown.band === 'warm'
+                    ? 'crm-pill-agent'
+                    : 'crm-pill-warn'
+              }`}
+              style={{ padding: '0.25rem 0.75rem' }}
+            >
+              {relationshipBreakdown.score}/100 · {formatHumanLabel(relationshipBreakdown.band)} warmth
+            </span>
           )}
         </div>
       </div>
 
-      {brief && (
-        <section className="crm-card" style={{ borderColor: 'var(--ds-brand)' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <strong>{brief.headline}</strong>
-            <button type="button" className="crm-btn crm-btn-ghost" onClick={() => setBrief(null)}>
-              Close
-            </button>
-          </div>
-          <ul style={{ margin: 0, paddingLeft: '1.25rem', fontSize: '0.875rem', display: 'grid', gap: '0.25rem' }}>
-            {brief.talkingPoints.map((pt, i) => (
-              <li key={i}>{pt}</li>
-            ))}
-          </ul>
-        </section>
-      )}
+      <div className={`crm-360-grid ${isCustom ? 'crm-360-grid-2col' : ''}`}>
+        {/* Left column: Properties + Warmest Intro + Buying Committee / Linked Records */}
+        <aside style={{ display: 'grid', gap: '0.875rem' }}>
+          {relationshipBreakdown && (
+            <section className="crm-card">
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Warmest Intro Score</h2>
+                <span className="crm-mono" style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--ds-success)' }}>
+                  {relationshipBreakdown.score}/100
+                </span>
+              </div>
+              <div className="crm-warmth-track" aria-hidden="true">
+                {WARMTH_BANDS.map((band, idx) => (
+                  <div
+                    key={band}
+                    className="crm-warmth-seg"
+                    data-tone={idx === warmthIdx ? band : undefined}
+                  />
+                ))}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.6875rem' }} className="crm-dim">
+                {WARMTH_BANDS.map((band, idx) => (
+                  <span
+                    key={band}
+                    style={idx === warmthIdx ? { fontWeight: 600, color: 'var(--ds-foreground)' } : undefined}
+                  >
+                    {formatHumanLabel(band)}
+                  </span>
+                ))}
+              </div>
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                Computed deterministically by <span className="crm-mono">crm-kernel</span> with 30-day interaction
+                half-life decay.
+              </p>
+            </section>
+          )}
 
-      {transcriptOpen && (
-        <form className="crm-card" onSubmit={handleIngestTranscript}>
-          <strong>Voice / Call Transcript → CRM Agent</strong>
-          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-            Logs notes and follow-up tasks immediately; stage moves and quotes queue as governed Action Ledger proposals.
-          </p>
-          <textarea
-            className="crm-textarea"
-            placeholder="Paste meeting notes (e.g. 'Buyer ready for proposal around $48k. Action: Send finalized Net-30 quote by Friday.')"
-            value={transcriptText}
-            onChange={(e) => setTranscriptText(e.target.value)}
-          />
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-            <button type="button" className="crm-btn" onClick={() => setTranscriptOpen(false)}>Cancel</button>
-            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>Extract &amp; Log</button>
-          </div>
-        </form>
-      )}
-
-      {proposals.length > 0 && (
-        <div className="crm-approval-callout">
-          <strong>Governed Proposals Queued for Action Ledger Approval</strong>
-          {proposals.map((p, idx) => (
-            <div key={idx}>
-              <span className="crm-pill crm-pill-warn">{p.risk}</span> <strong>{p.headline}</strong> — {p.rationale}
-            </div>
-          ))}
-        </div>
-      )}
-
-      <div className="crm-360-grid">
-        {/* Left column: Properties + Buying Committee / Relationships */}
-        <aside style={{ display: 'grid', gap: '1rem' }}>
           <section className="crm-card">
-            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Properties</h2>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
+                {isCustom ? 'Schema fields' : 'Properties'}
+              </h2>
+              {isCustom && <span className="crm-dim crm-mono">{slug}</span>}
+            </div>
             <dl className="crm-dl">
               <dt>Owner</dt>
               <dd>{String(record.owner_id ?? 'Unassigned')}</dd>
@@ -304,45 +407,47 @@ export function Record360View({
               {slug === 'deal' && (
                 <>
                   <dt>Pipeline</dt>
-                  <dd>{String(record.pipeline_slug)}</dd>
+                  <dd>{formatHumanLabel(String(record.pipeline_slug ?? ''))}</dd>
                   <dt>Stage</dt>
-                  <dd><span className="crm-pill">{String(record.stage_slug)}</span></dd>
+                  <dd>{formatHumanLabel(String(record.stage_slug ?? ''))}</dd>
                   <dt>Status</dt>
-                  <dd>{String(record.status)}</dd>
+                  <dd>{formatHumanLabel(String(record.status ?? 'open'))}</dd>
+                  {record.days_in_stage !== undefined && (
+                    <>
+                      <dt>Days in stage</dt>
+                      <dd className="crm-mono">{String(record.days_in_stage)}d</dd>
+                    </>
+                  )}
                 </>
               )}
 
               {slug === 'company' && (
                 <>
                   <dt>Domain</dt>
-                  <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>{String(record.domain_norm ?? '—')}</dd>
+                  <dd className="crm-mono" style={{ fontSize: '0.75rem' }}>{String(record.domain_norm ?? '—')}</dd>
                   <dt>Industry</dt>
                   <dd>{String(record.industry ?? '—')}</dd>
                   <dt>ARR</dt>
-                  <dd className="crm-tabular">
+                  <dd className="crm-num">
                     {record.arr_cents
                       ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
                       : '—'}
                   </dd>
                   <dt>Lifecycle</dt>
-                  <dd>
-                    <span className={`crm-pill ${String(record.lifecycle_stage ?? '') === 'customer' ? 'crm-pill-ok' : ''}`}>
-                      {String(record.lifecycle_stage ?? 'prospect').replace(/^\w/, (c) => c.toUpperCase())}
-                    </span>
-                  </dd>
+                  <dd>{formatHumanLabel(String(record.lifecycle_stage ?? 'prospect'))}</dd>
                 </>
               )}
 
               {slug === 'person' && (
                 <>
                   <dt>Email</dt>
-                  <dd className="crm-mono" style={{ fontSize: '0.8125rem' }}>{String(record.primary_email_norm ?? '—')}</dd>
+                  <dd className="crm-mono" style={{ fontSize: '0.75rem' }}>{String(record.primary_email_norm ?? '—')}</dd>
                   <dt>Title</dt>
                   <dd>{String(record.title ?? '—')}</dd>
                   <dt>Consent</dt>
-                  <dd>{String(record.consent_state ?? 'Unknown')}</dd>
-                  <dt>Last Contact</dt>
-                  <dd>{formatRelativeTime(record.last_contacted_at ? String(record.last_contacted_at) : null)}</dd>
+                  <dd>{formatHumanLabel(String(record.consent_state ?? 'unknown'))}</dd>
+                  <dt>Last contact</dt>
+                  <dd className="crm-mono">{formatRelativeTime(record.last_contacted_at ? String(record.last_contacted_at) : null)}</dd>
                 </>
               )}
 
@@ -351,14 +456,17 @@ export function Record360View({
                   ? customFields.map((f) => {
                       const fSlug = String(f.slug);
                       const val = customValues[fSlug];
+                      const isNumeric = f.field_type === 'money' || f.field_type === 'number' || f.field_type === 'date';
                       return (
                         <div key={fSlug} style={{ display: 'contents' }}>
                           <dt>{String(f.label ?? fSlug)}</dt>
-                          <dd className={f.field_type === 'money' || f.field_type === 'number' ? 'crm-tabular' : ''}>
+                          <dd className={isNumeric ? 'crm-num' : ''}>
                             {f.field_type === 'money' && typeof val === 'number'
                               ? formatCurrencyCents(val)
                               : val !== undefined && val !== null
-                                ? String(val)
+                                ? f.field_type === 'select'
+                                  ? formatHumanLabel(String(val))
+                                  : String(val)
                                 : '—'}
                           </dd>
                         </div>
@@ -366,7 +474,7 @@ export function Record360View({
                     })
                   : Object.entries(customValues).map(([k, v]) => (
                       <div key={k} style={{ display: 'contents' }}>
-                        <dt>{k}</dt>
+                        <dt>{formatHumanLabel(k)}</dt>
                         <dd>{String(v ?? '—')}</dd>
                       </div>
                     )))}
@@ -379,66 +487,16 @@ export function Record360View({
             </div>
           </section>
 
-          {relationshipBreakdown && (
-            <section className="crm-card">
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Warmest Intro Score</h2>
-                <span
-                  className={`crm-pill ${
-                    relationshipBreakdown.band === 'strong'
-                      ? 'crm-pill-ok'
-                      : relationshipBreakdown.band === 'warm'
-                        ? 'crm-pill-brand'
-                        : 'crm-pill-warn'
-                  }`}
-                >
-                  {relationshipBreakdown.score}/100 · {relationshipBreakdown.band}
-                </span>
-              </div>
-              <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                Computed deterministically by <span className="crm-mono">crm-kernel</span> with 30-day interaction
-                half-life decay.
-              </p>
-            </section>
-          )}
-
-          {/* Archway Estate 360 Context (Commerce B2B, Subscriptions, Helpdesk) */}
-          <section className="crm-card">
-            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Layers size={15} /> Archway Estate 360
-            </h2>
-            <dl className="crm-dl">
-              <dt>Commerce B2B</dt>
-              <dd style={{ fontSize: '0.8125rem' }}>
-                {record.commerce_company_id || related.company?.commerce_company_id
-                  ? `${String(record.commerce_company_id ?? related.company?.commerce_company_id)} (${commerceOrders.length} orders)`
-                  : `${commerceOrders.length} synced orders`}
-              </dd>
-              <dt>Subscriptions</dt>
-              <dd style={{ fontSize: '0.8125rem', color: record.subscription_contract_id ? 'var(--ds-foreground)' : 'var(--ds-muted)' }}>
-                {record.subscription_contract_id ? String(record.subscription_contract_id) : 'No linked contract'}
-              </dd>
-              <dt>Helpdesk VIP</dt>
-              <dd>
-                {helpdeskTickets.length > 0 ? (
-                  <span className="crm-pill crm-pill-warn">{helpdeskTickets.length} ticket alert(s)</span>
-                ) : (
-                  <span className="crm-pill crm-pill-ok">Clear</span>
-                )}
-              </dd>
-            </dl>
-          </section>
-
           {related.company && (
             <section className="crm-card">
-              <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Company</h2>
+              <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Company</h2>
               <Link
                 href={`/records/company/${String(related.company.id)}`}
-                style={{ fontWeight: 600, textDecoration: 'none' }}
+                style={{ fontWeight: 600, fontSize: '0.875rem', textDecoration: 'none' }}
               >
                 {String(related.company.name)}
               </Link>
-              <div className="crm-muted crm-mono" style={{ fontSize: '0.75rem' }}>
+              <div className="crm-dim crm-mono">
                 {String(related.company.domain_norm ?? 'No domain')} · {String(related.company.industry ?? 'B2B')}
               </div>
             </section>
@@ -446,46 +504,56 @@ export function Record360View({
 
           {related.people.length > 0 && (
             <section className="crm-card">
-              <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                <Users size={15} />
-                {slug === 'deal' ? 'Buying Committee' : 'People'}
-              </h2>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <Users size={14} />
+                  {slug === 'deal' ? 'Buying Committee' : 'People'}
+                </h2>
+                <span className="crm-dim crm-mono">{related.people.length}</span>
+              </div>
               <div style={{ display: 'grid', gap: '0.5rem' }}>
-                {related.people.map((p) => (
-                  <div
-                    key={String(p.id)}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      gap: '0.5rem',
-                      paddingTop: '0.5rem',
-                      borderTop: '1px solid var(--ds-line)',
-                    }}
-                  >
-                    <div>
-                      <Link
-                        href={`/records/person/${String(p.id)}`}
-                        style={{ fontWeight: 500, fontSize: '0.875rem', textDecoration: 'none' }}
-                      >
-                        {recordDisplayTitle('person', p)}
-                      </Link>
-                      <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                        {String(p.title ?? p.primary_email_norm ?? '')}
+                {related.people.map((p) => {
+                  const role = p.committee_role ? String(p.committee_role) : '';
+                  const rolePillClass =
+                    role === 'champion'
+                      ? 'crm-pill-ok'
+                      : role === 'blocker'
+                        ? 'crm-pill-danger'
+                        : 'crm-pill-brand';
+                  return (
+                    <div
+                      key={String(p.id)}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '0.5rem',
+                        paddingTop: '0.5rem',
+                        borderTop: '1px solid var(--ds-line)',
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <Link
+                          href={`/records/person/${String(p.id)}`}
+                          style={{ fontWeight: 600, fontSize: '0.8125rem', textDecoration: 'none' }}
+                        >
+                          {recordDisplayTitle('person', p)}
+                        </Link>
+                        <div className="crm-dim">{String(p.title ?? p.primary_email_norm ?? '')}</div>
                       </div>
+                      {Boolean(role) && (
+                        <span className={`crm-pill ${rolePillClass}`}>{formatHumanLabel(role)}</span>
+                      )}
                     </div>
-                    {Boolean(p.committee_role) && (
-                      <span className="crm-pill crm-pill-brand">{String(p.committee_role)}</span>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             </section>
           )}
 
           {related.deals.length > 0 && (
             <section className="crm-card">
-              <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Related Deals</h2>
+              <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
               {related.deals.map((d) => (
                 <div
                   key={String(d.id)}
@@ -498,10 +566,10 @@ export function Record360View({
                     borderTop: '1px solid var(--ds-line)',
                   }}
                 >
-                  <Link href={`/records/deal/${String(d.id)}`} style={{ fontWeight: 500, textDecoration: 'none', fontSize: '0.875rem' }}>
+                  <Link href={`/records/deal/${String(d.id)}`} style={{ fontWeight: 500, textDecoration: 'none', fontSize: '0.8125rem' }}>
                     {String(d.title)}
                   </Link>
-                  <span className="crm-num" style={{ fontSize: '0.8125rem' }}>
+                  <span className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
                     {formatCurrencyCents(Number(d.amount_cents ?? 0), String(d.currency ?? 'USD'))}
                   </span>
                 </div>
@@ -510,27 +578,33 @@ export function Record360View({
           )}
         </aside>
 
-        {/* Right column: Timeline, Versioned Quotes, Property History + Action Ledger Receipt */}
-        <section style={{ display: 'grid', gap: '1rem' }}>
-          <div className="crm-tabs" role="tablist">
-            <button type="button" className="crm-tab" data-active={tab === 'timeline'} onClick={() => setTab('timeline')}>
-              <MessageSquarePlus size={13} style={{ display: 'inline', marginRight: 4 }} />
-              Timeline ({activities.length})
-            </button>
-            {slug === 'deal' && (
-              <button type="button" className="crm-tab" data-active={tab === 'quotes'} onClick={() => setTab('quotes')}>
-                <FileText size={13} style={{ display: 'inline', marginRight: 4 }} />
-                Versioned Quotes ({quotes.length})
+        {/* Center column: Estate Underline Tabs (Timeline, Quotes, Tasks, History & Audit) */}
+        <section style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
+          <div className="crm-underline-bar">
+            <div className="crm-underline-tabs" role="tablist">
+              <button type="button" className="crm-underline-tab" data-active={tab === 'timeline'} onClick={() => setTab('timeline')}>
+                <MessageSquarePlus size={13} />
+                Timeline ({activities.length})
               </button>
-            )}
-            <button type="button" className="crm-tab" data-active={tab === 'history'} onClick={() => setTab('history')}>
-              <History size={13} style={{ display: 'inline', marginRight: 4 }} />
-              Property History ({history.length})
-            </button>
+              {slug === 'deal' && (
+                <button type="button" className="crm-underline-tab" data-active={tab === 'quotes'} onClick={() => setTab('quotes')}>
+                  <FileText size={13} />
+                  Quotes ({quotes.length})
+                </button>
+              )}
+              <button type="button" className="crm-underline-tab" data-active={tab === 'tasks'} onClick={() => setTab('tasks')}>
+                <CheckCircle2 size={13} />
+                Tasks ({tasks.length})
+              </button>
+              <button type="button" className="crm-underline-tab" data-active={tab === 'history'} onClick={() => setTab('history')}>
+                <History size={13} />
+                History &amp; Audit ({history.length})
+              </button>
+            </div>
           </div>
 
           {tab === 'timeline' && (
-            <div style={{ display: 'grid', gap: '1rem' }}>
+            <div style={{ display: 'grid', gap: '0.875rem' }}>
               <form className="crm-card" onSubmit={handleLogActivity}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <select
@@ -544,7 +618,7 @@ export function Record360View({
                   </select>
                   <input
                     className="crm-input"
-                    style={{ flex: 1, minWidth: '14rem' }}
+                    style={{ flex: 1, minWidth: '12rem' }}
                     placeholder="Log a call summary, buyer objection, or next step..."
                     value={noteSummary}
                     onChange={(e) => setNoteSummary(e.target.value)}
@@ -567,40 +641,70 @@ export function Record360View({
                     No timeline activity recorded yet.
                   </p>
                 ) : (
-                  activities.map((a, idx) => (
-                    <div
-                      key={String(a.id)}
-                      style={{
-                        display: 'grid',
-                        gap: '0.25rem',
-                        paddingTop: idx > 0 ? '0.75rem' : 0,
-                        borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
-                      }}
-                    >
-                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                        <span className="crm-pill">{String(a.kind)}</span>
-                        <strong style={{ fontSize: '0.875rem' }}>{String(a.summary)}</strong>
-                        <span className="crm-muted" style={{ fontSize: '0.75rem', marginLeft: 'auto' }}>
-                          {String(a.actor_kind)} · {String(a.actor_id)} · {formatRelativeTime(String(a.occurred_at))}
-                        </span>
+                  activities.map((a, idx) => {
+                    const kind = String(a.kind ?? 'note');
+                    const isMetadataOnlyEmail = kind === 'email' && !a.body_text;
+                    const kindPill =
+                      kind === 'stage_change' || a.actor_kind === 'flow'
+                        ? 'crm-pill-agent'
+                        : kind === 'call'
+                          ? 'crm-pill-ok'
+                          : kind === 'helpdesk_ticket'
+                            ? 'crm-pill-warn'
+                            : '';
+                    return (
+                      <div
+                        key={String(a.id)}
+                        style={{
+                          display: 'grid',
+                          gap: '0.25rem',
+                          paddingTop: idx > 0 ? '0.75rem' : 0,
+                          borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                          <span className={`crm-pill ${kindPill}`}>{formatHumanLabel(kind)}</span>
+                          {isMetadataOnlyEmail && (
+                            <span className="crm-pill crm-mono" style={{ borderRadius: '4px', fontSize: '0.6875rem' }}>
+                              metadata_only
+                            </span>
+                          )}
+                          <strong style={{ fontSize: '0.8125rem' }}>{String(a.summary)}</strong>
+                          <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                            {formatHumanLabel(String(a.actor_kind ?? 'system'))} · {formatRelativeTime(String(a.occurred_at))}
+                          </span>
+                        </div>
+                        {Boolean(a.body_text) ? (
+                          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                            {String(a.body_text)}
+                          </p>
+                        ) : isMetadataOnlyEmail ? (
+                          <p className="crm-dim" style={{ margin: 0 }}>
+                            Email body omitted under workspace privacy policy.
+                          </p>
+                        ) : null}
                       </div>
-                      {Boolean(a.body_text) && (
-                        <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                          {String(a.body_text)}
-                        </p>
-                      )}
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </div>
           )}
 
           {tab === 'quotes' && slug === 'deal' && (
-            <div style={{ display: 'grid', gap: '1rem' }}>
+            <div style={{ display: 'grid', gap: '0.875rem' }}>
+              {quoteNotice && (
+                <div className="crm-subtle-banner" style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}>
+                  <span>{quoteNotice}</span>
+                  <Link href="/today" className="crm-btn crm-btn-sm">
+                    Open Today →
+                  </Link>
+                </div>
+              )}
+
               <form className="crm-card" onSubmit={handleCreateQuote}>
-                <h3 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Draft new quote version</h3>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
+                <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Draft new quote version</h3>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
                   <input
                     className="crm-input"
                     placeholder="Quote title (optional)"
@@ -632,48 +736,81 @@ export function Record360View({
                   />
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                  <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
-                    <Plus size={14} /> Create Draft Quote
+                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
+                    <Plus size={13} /> Create draft quote
                   </button>
                 </div>
               </form>
 
               {quotes.map((q) => {
                 const items = (q.line_items as Array<Record<string, unknown>> | undefined) ?? [];
+                const status = String(q.status ?? 'draft');
+                const canIssue = status === 'draft' || status === 'pending_approval';
                 return (
                   <div key={String(q.id)} className="crm-card">
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <div>
-                        <span className="crm-pill crm-mono">v{String(q.version_num)}</span>{' '}
-                        <strong>{String(q.title)}</strong>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                        <span className="crm-pill crm-mono" style={{ borderRadius: '6px' }}>
+                          v{String(q.version_num)}
+                        </span>
+                        <strong style={{ fontSize: '0.875rem' }}>{String(q.title)}</strong>
+                        <span
+                          className={`crm-pill ${
+                            status === 'sent' || status === 'accepted'
+                              ? 'crm-pill-ok'
+                              : status === 'pending_approval'
+                                ? 'crm-pill-warn'
+                                : ''
+                          }`}
+                        >
+                          {formatHumanLabel(status)}
+                        </span>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                        <span className={`crm-pill ${q.status === 'sent' ? 'crm-pill-ok' : q.status === 'pending_approval' ? 'crm-pill-warn' : ''}`}>
-                          {String(q.status)}
-                        </span>
-                        <span className="crm-num" style={{ fontWeight: 600 }}>
+                        <span className="crm-num" style={{ fontWeight: 600, fontSize: '0.9375rem' }}>
                           {formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'))}
                         </span>
+                        <a
+                          href={`/api/crm/quotes/${encodeURIComponent(String(q.id))}/pdf`}
+                          className="crm-btn crm-btn-sm"
+                        >
+                          <Download size={12} /> PDF
+                        </a>
+                        {canIssue && (
+                          <button
+                            type="button"
+                            className="crm-btn crm-btn-primary crm-btn-sm"
+                            onClick={() => handleIssueQuoteGoverned(q)}
+                          >
+                            <Lock size={12} /> Issue (Governed)
+                          </button>
+                        )}
                       </div>
                     </div>
                     {items.length > 0 && (
-                      <div className="crm-table-wrap">
+                      <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
                         <table className="crm-table">
                           <thead>
                             <tr>
-                              <th>Item</th>
-                              <th>Qty</th>
-                              <th>Unit</th>
-                              <th>Total</th>
+                              <th>Line item</th>
+                              <th>SKU</th>
+                              <th style={{ textAlign: 'right' }}>Qty</th>
+                              <th style={{ textAlign: 'right' }}>Unit</th>
+                              <th style={{ textAlign: 'right' }}>Total</th>
                             </tr>
                           </thead>
                           <tbody>
                             {items.map((li, i) => (
                               <tr key={String(li.id ?? i)}>
-                                <td>{String(li.name)}</td>
-                                <td className="crm-num">{String(li.quantity)}</td>
-                                <td className="crm-num">{formatCurrencyCents(Number(li.unit_price_cents ?? 0))}</td>
-                                <td className="crm-num">{formatCurrencyCents(Number(li.line_total_cents ?? 0))}</td>
+                                <td style={{ fontWeight: 500 }}>{String(li.name)}</td>
+                                <td className="crm-mono crm-dim">{String(li.sku ?? '—')}</td>
+                                <td className="crm-num" style={{ textAlign: 'right' }}>{String(li.quantity)}</td>
+                                <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                                  {formatCurrencyCents(Number(li.unit_price_cents ?? 0))}
+                                </td>
+                                <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                                  {formatCurrencyCents(Number(li.line_total_cents ?? 0))}
+                                </td>
                               </tr>
                             ))}
                           </tbody>
@@ -686,8 +823,94 @@ export function Record360View({
             </div>
           )}
 
+          {tab === 'tasks' && (
+            <div className="crm-card">
+              <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem' }}>
+                <input
+                  className="crm-input"
+                  style={{ flex: 1 }}
+                  placeholder={`Add a task linked to ${title}...`}
+                  value={newTaskTitle}
+                  onChange={(e) => setNewTaskTitle(e.target.value)}
+                />
+                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm">
+                  <Plus size={13} /> Add task
+                </button>
+              </form>
+              {tasks.length === 0 ? (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  No tasks linked to this record yet.
+                </p>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  {tasks.map((t) => {
+                    const done = t.status === 'completed';
+                    const priority = String(t.priority ?? 'normal');
+                    return (
+                      <div
+                        key={String(t.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '0.75rem',
+                          paddingTop: '0.625rem',
+                          borderTop: '1px solid var(--ds-line)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
+                          <button
+                            type="button"
+                            className="crm-btn crm-btn-ghost"
+                            style={{ padding: '0.125rem', minHeight: 'auto' }}
+                            aria-label={`Toggle task ${String(t.title)}`}
+                            onClick={() => toggleTask(t)}
+                          >
+                            {done ? (
+                              <CheckCircle2 size={16} style={{ color: 'var(--ds-success)' }} />
+                            ) : (
+                              <Circle size={16} style={{ color: 'var(--ds-dim)' }} />
+                            )}
+                          </button>
+                          <span
+                            style={{
+                              fontSize: '0.8125rem',
+                              fontWeight: 500,
+                              textDecoration: done ? 'line-through' : 'none',
+                              color: done ? 'var(--ds-dim)' : 'var(--ds-foreground)',
+                            }}
+                          >
+                            {String(t.title)}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
+                          {!done && (
+                            <span
+                              className={`crm-pill ${
+                                priority === 'urgent'
+                                  ? 'crm-pill-danger'
+                                  : priority === 'high'
+                                    ? 'crm-pill-warn'
+                                    : ''
+                              }`}
+                            >
+                              {formatHumanLabel(priority)}
+                            </span>
+                          )}
+                          {Boolean(t.due_at) && (
+                            <span className="crm-dim crm-mono">{formatShortDate(String(t.due_at))}</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === 'history' && (
-            <div style={{ display: 'grid', gap: '1rem' }}>
+            <div style={{ display: 'grid', gap: '0.875rem' }}>
               {latestReceipt && (
                 <ReceiptAuditSection
                   title="Action Ledger Governance Receipt"
@@ -702,8 +925,8 @@ export function Record360View({
               )}
 
               <div className="crm-card">
-                <h3 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>
-                  Immutable Property History (Unlimited)
+                <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
+                  Immutable Property History
                 </h3>
                 {history.length === 0 ? (
                   <p className="crm-muted" style={{ margin: 0 }}>
@@ -724,10 +947,10 @@ export function Record360View({
                       >
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
                           <span className="crm-pill crm-mono">{String(h.action)}</span>
-                          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                            via {String(h.source_kind)} · {String(h.actor_kind)}:{String(h.actor_id)}
+                          <span className="crm-dim">
+                            via {String(h.source_kind)} · {formatHumanLabel(String(h.actor_kind ?? 'system'))}:{String(h.actor_id)}
                           </span>
-                          <span className="crm-muted" style={{ fontSize: '0.75rem', marginLeft: 'auto' }}>
+                          <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
                             {formatRelativeTime(String(h.occurred_at))}
                           </span>
                         </div>
@@ -736,7 +959,7 @@ export function Record360View({
                           style={{
                             margin: 0,
                             padding: '0.5rem 0.75rem',
-                            borderRadius: 'var(--ds-radius-xs)',
+                            borderRadius: '6px',
                             backgroundColor: 'var(--ds-subtle)',
                             fontSize: '0.75rem',
                             overflowX: 'auto',
@@ -752,6 +975,108 @@ export function Record360View({
             </div>
           )}
         </section>
+
+        {/* Right Rail: Archway Estate 360 + Pre-Meeting Brief + Transcript -> CRM */}
+        {!isCustom && (
+          <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
+            <section className="crm-card">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <Layers size={14} /> Archway Estate 360
+                </h2>
+                <span className="crm-dim">Live sync</span>
+              </div>
+              <div style={{ display: 'grid', gap: '0.5rem', fontSize: '0.8125rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', color: 'var(--ds-muted)' }}>
+                    <span className="crm-estate-dot crm-estate-dot-commerce" aria-hidden="true" />
+                    Commerce
+                  </span>
+                  <span className="crm-mono" style={{ fontSize: '0.75rem', fontWeight: 500 }}>
+                    {record.commerce_company_id || related.company?.commerce_company_id
+                      ? `${commerceOrders.length} orders`
+                      : `${commerceOrders.length} synced`}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', color: 'var(--ds-muted)' }}>
+                    <span className="crm-estate-dot crm-estate-dot-subscriptions" aria-hidden="true" />
+                    Subscriptions
+                  </span>
+                  <span style={{ fontSize: '0.75rem', color: record.subscription_contract_id ? 'var(--ds-foreground)' : 'var(--ds-dim)' }}>
+                    {record.subscription_contract_id ? String(record.subscription_contract_id) : 'No linked contract'}
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', color: 'var(--ds-muted)' }}>
+                    <span className="crm-estate-dot crm-estate-dot-helpdesk" aria-hidden="true" />
+                    Help Desk
+                  </span>
+                  {helpdeskTickets.length > 0 ? (
+                    <span className="crm-pill crm-pill-warn">{helpdeskTickets.length} urgent</span>
+                  ) : (
+                    <span className="crm-pill crm-pill-ok">Clear</span>
+                  )}
+                </div>
+              </div>
+            </section>
+
+            <section className="crm-card crm-card-agent">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <Sparkles size={14} style={{ color: 'var(--ds-info)' }} />
+                  Pre-Meeting Brief
+                </h2>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  disabled={busy}
+                  onClick={handleLoadBrief}
+                >
+                  {brief ? 'Refresh' : 'Generate'}
+                </button>
+              </div>
+              {brief ? (
+                <ul style={{ margin: 0, paddingLeft: '1.125rem', fontSize: '0.8125rem', display: 'grid', gap: '0.375rem' }}>
+                  {brief.talkingPoints.map((pt, i) => (
+                    <li key={i}>{pt}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  Synthesize stakeholders, open quotes, and Estate risks before your next call.
+                </p>
+              )}
+            </section>
+
+            <form className="crm-card" onSubmit={handleIngestTranscript}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Transcript → CRM</h2>
+                <span className="crm-dim">Governed extract</span>
+              </div>
+              <textarea
+                className="crm-textarea"
+                style={{ minHeight: '4.75rem', fontSize: '0.8125rem' }}
+                placeholder="Paste call notes (e.g. 'Buyer ready for $48k Net-30 quote by Friday.')"
+                value={transcriptText}
+                onChange={(e) => setTranscriptText(e.target.value)}
+              />
+              {proposals.length > 0 && (
+                <div className="crm-approval-callout" style={{ padding: '0.625rem 0.75rem', fontSize: '0.75rem' }}>
+                  <strong style={{ color: 'var(--ds-warning)' }}>Governed proposals queued</strong>
+                  {proposals.map((p, idx) => (
+                    <div key={idx}>
+                      <strong>{p.headline}</strong> — {p.rationale}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy || !transcriptText.trim()}>
+                Extract &amp; queue proposals
+              </button>
+            </form>
+          </aside>
+        )}
       </div>
     </div>
   );

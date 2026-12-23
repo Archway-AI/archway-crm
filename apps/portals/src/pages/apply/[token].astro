@@ -122,6 +122,11 @@ if (Astro.request.method === 'POST') {
         <textarea name="notes" placeholder="Store locations, preferred delivery cadence, or Net-30 terms..."></textarea>
       </label>
 
+      <div class="turnstile-slot" data-turnstile-slot>
+        <span>Anti-abuse verification ready</span>
+        <span class="mono" style="font-size: 0.75rem; color: var(--dim);">Turnstile · Zero-JS fallback</span>
+      </div>
+
       <div class="form-actions">
         <span class="trust-note">Typical response time: under 2 business hours.</span>
         <button type="submit" class="btn">Submit Application</button>

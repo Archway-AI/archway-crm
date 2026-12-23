@@ -11,8 +11,14 @@ import {
   type DeclineReasonCode,
   type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { CheckCircle2, Circle, Plus } from 'lucide-react';
-import { formatCurrencyCents, formatRelativeTime, formatShortDate } from '@/lib/format';
+import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, Plus } from 'lucide-react';
+import {
+  formatBookingSlot,
+  formatCurrencyCents,
+  formatHumanLabel,
+  formatRelativeTime,
+  formatShortDate,
+} from '@/lib/format';
 
 interface TodayData {
   source: 'live' | 'preview';
@@ -30,6 +36,7 @@ interface TodayData {
   rottingDeals: Array<Record<string, unknown>>;
   openTasks: Array<Record<string, unknown>>;
   recentActivities: Array<Record<string, unknown>>;
+  upcomingBookings?: Array<Record<string, unknown>>;
 }
 
 export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
@@ -41,50 +48,64 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [declineNote, setDeclineNote] = useState('');
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   const { summary } = initialData;
+  const bookings = initialData.upcomingBookings ?? [];
 
   const approveQuote = async (quote: Record<string, unknown>) => {
     const qid = String(quote.id);
     const dealId = String(quote.deal_id);
     setStatusNote(null);
-    await fetch('/api/crm/activities', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        object_slug: 'deal',
-        record_id: dealId,
-        kind: 'note',
-        summary: `Approved Quote v${quote.version_num} (${formatCurrencyCents(Number(quote.total_cents ?? 0), String(quote.currency ?? 'USD'))}) for governed send`,
-      }),
-    }).catch(() => {});
-    setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
-    setStatusNote(`Quote v${quote.version_num} queued for Action Ledger warrant issuance.`);
+    setErrorBanner(null);
+    try {
+      await fetch('/api/crm/activities', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          record_id: dealId,
+          kind: 'note',
+          summary: `Approved Quote v${quote.version_num} (${formatCurrencyCents(Number(quote.total_cents ?? 0), String(quote.currency ?? 'USD'))}) for governed send`,
+        }),
+      });
+      setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
+      setStatusNote(`Quote v${quote.version_num} queued for Action Ledger warrant issuance.`);
+    } catch {
+      setErrorBanner('Could not reach Archway CRM API. Approval was not recorded.');
+    }
   };
 
   const submitDecline = async (quote: Record<string, unknown>) => {
     const qid = String(quote.id);
     const dealId = String(quote.deal_id);
-    await fetch('/api/crm/activities', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        object_slug: 'deal',
-        record_id: dealId,
-        kind: 'note',
-        summary: `Declined Quote v${quote.version_num} (${declineCode ?? 'changes_requested'}): ${declineNote || 'Revise pricing/terms'}`,
-      }),
-    }).catch(() => {});
-    setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
-    setDecliningId(null);
-    setDeclineCode(undefined);
-    setDeclineNote('');
-    setStatusNote(`Recorded decline feedback for Quote v${quote.version_num}.`);
+    setErrorBanner(null);
+    try {
+      await fetch('/api/crm/activities', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          object_slug: 'deal',
+          record_id: dealId,
+          kind: 'note',
+          summary: `Declined Quote v${quote.version_num} (${declineCode ?? 'changes_requested'}): ${declineNote || 'Revise pricing/terms'}`,
+        }),
+      });
+      setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
+      setDecliningId(null);
+      setDeclineCode(undefined);
+      setDeclineNote('');
+      setStatusNote(`Recorded decline feedback for Quote v${quote.version_num}.`);
+    } catch {
+      setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
+    }
   };
 
   const scheduleRottingFollowUp = async (deal: Record<string, unknown>) => {
     const dealId = String(deal.id);
-    const title = `Unblock ${String(deal.title)} (${String(deal.days_in_stage)}d in ${String(deal.stage_name ?? deal.stage_slug)})`;
+    const stageName = String(deal.stage_name ?? formatHumanLabel(String(deal.stage_slug ?? '')));
+    const title = `Unblock ${String(deal.title)} (${String(deal.days_in_stage)}d in ${stageName})`;
+    setErrorBanner(null);
     const res = await fetch('/api/crm/tasks', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -142,7 +163,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const awarenessRows: ExecutiveAwarenessRow[] = initialData.recentActivities.slice(0, 8).map((a) => ({
     id: String(a.id),
     timeLabel: formatRelativeTime(String(a.occurred_at)),
-    actorLabel: `${String(a.actor_kind)} · ${String(a.actor_id)}`,
+    actorLabel: `${formatHumanLabel(String(a.actor_kind ?? 'system'))} · ${String(a.actor_id)}`,
     summary: String(a.summary),
     inspectHref: `/records/${String(a.object_slug)}/${String(a.record_id)}`,
   }));
@@ -151,18 +172,42 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     <div className="crm-page">
       {initialData.source === 'preview' && (
         <div className="crm-subtle-banner">
-          <span>
-            Showing sample B2B workspace dataset. Set <span className="crm-mono">CRM_API_URL</span> to connect live
-            Postgres 18 <span className="crm-mono">FORCE RLS</span> records.
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
+            <span>
+              Preview dataset active. Set <span className="crm-mono">CRM_API_URL</span> to connect live Postgres 18{' '}
+              <span className="crm-mono">FORCE RLS</span> records.
+            </span>
           </span>
           <AutonomyLadderBadge rung="human_approved" acceptanceRatePct={96} />
         </div>
       )}
 
+      {errorBanner && (
+        <div className="crm-gate-callout" role="alert">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600, color: 'var(--ds-danger)' }}>
+              <AlertTriangle size={15} />
+              {errorBanner}
+            </span>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setErrorBanner(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       {statusNote && (
-        <div className="crm-subtle-banner" style={{ borderColor: 'var(--ds-success)', color: 'var(--ds-foreground)' }}>
+        <div
+          className="crm-subtle-banner"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+            backgroundColor: 'var(--ds-success-soft)',
+            color: 'var(--ds-success)',
+          }}
+        >
           <span>{statusNote}</span>
-          <button type="button" className="crm-btn crm-btn-ghost" onClick={() => setStatusNote(null)}>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setStatusNote(null)}>
             Dismiss
           </button>
         </div>
@@ -171,48 +216,74 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       {/* Calm integer-cents summary strip */}
       <section className="crm-kpi-strip" aria-label="Pipeline summary">
         <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Open Pipeline</span>
+          <span className="crm-kpi-label">Open pipeline</span>
           <span className="crm-kpi-value">
             {formatCurrencyCents(summary.openPipelineCents, summary.currency)}
           </span>
           <span className="crm-kpi-sub">{summary.openDealsCount} active B2B deals</span>
         </div>
         <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Weighted Forecast</span>
+          <span className="crm-kpi-label">Weighted forecast</span>
           <span className="crm-kpi-value">
             {formatCurrencyCents(summary.weightedPipelineCents, summary.currency)}
           </span>
-          <span className="crm-kpi-sub">Stage-probability weighted</span>
+          <span className="crm-kpi-sub">Probability-weighted</span>
         </div>
         <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Needs Decision</span>
-          <span className="crm-kpi-value">{quotes.length + rottingDeals.length}</span>
+          <span className="crm-kpi-label">Rotting deals</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <span
+              className="crm-kpi-value"
+              style={{ color: rottingDeals.length > 0 ? 'var(--ds-danger)' : 'var(--ds-foreground)' }}
+            >
+              {rottingDeals.length}
+            </span>
+            {rottingDeals.length > 0 && (
+              <span className="crm-pill crm-pill-danger">Needs follow-up</span>
+            )}
+          </div>
           <span className="crm-kpi-sub">
-            {quotes.length} quote approval · {rottingDeals.length} rotting alert
+            {rottingDeals.length > 0 ? 'Exceeds configured stage SLA' : 'All deals inside SLA'}
           </span>
         </div>
         <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Open Tasks</span>
-          <span className="crm-kpi-value">{tasks.length}</span>
-          <span className="crm-kpi-sub">SLA &amp; deal follow-ups</span>
+          <span className="crm-kpi-label">Pending decisions</span>
+          <span className="crm-kpi-value">{quotes.length + rottingDeals.length}</span>
+          <span className="crm-kpi-sub">
+            {quotes.length + rottingDeals.length === 0
+              ? 'Inbox clear'
+              : `${quotes.length} quote · ${rottingDeals.length} rotting alert`}
+          </span>
         </div>
       </section>
 
       <div className="crm-today-grid">
-        {/* Left: Needs Your Decision (Action Ledger Decision Cards) */}
+        {/* Left: Needs Your Decision (Action Ledger Decision Cards) + Rotting Watch Strip */}
         <section className="crm-section" aria-label="Needs your decision">
           <div className="crm-section-head">
             <h2>Needs your decision</h2>
-            <Link href="/pipeline" className="crm-btn">
+            <Link href="/pipeline" className="crm-btn crm-btn-sm">
               Open Pipeline →
             </Link>
           </div>
 
           {quotes.length === 0 && rottingDeals.length === 0 ? (
-            <div className="crm-card">
-              <p className="crm-muted" style={{ margin: 0 }}>
-                Inbox clear. Every deal stage and versioned quote is governed and up to date.
+            <div className="crm-empty-card">
+              <div className="crm-empty-icon crm-empty-icon-ok" aria-hidden="true">
+                <Check size={20} />
+              </div>
+              <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>All caught up</h3>
+              <p className="crm-muted" style={{ margin: 0, maxWidth: '25rem' }}>
+                No quotes or stage-gate approvals are waiting, and every open wholesale deal is inside its stage SLA.
               </p>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.375rem' }}>
+                <Link href="/pipeline" className="crm-btn crm-btn-primary">
+                  Review Pipeline
+                </Link>
+                <Link href="/directory/deal" className="crm-btn">
+                  Open Directory
+                </Link>
+              </div>
             </div>
           ) : (
             <div style={{ display: 'grid', gap: '1rem' }}>
@@ -220,22 +291,22 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 const qid = String(q.id);
                 const amount = formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'));
                 return (
-                  <div key={qid} style={{ display: 'grid', gap: '0.5rem' }}>
+                  <div key={qid} style={{ display: 'grid', gap: '0.625rem' }}>
                     <DecisionCard
                       eyebrow={`Quote v${String(q.version_num)} · ${String(q.company_name ?? 'B2B Account')}`}
-                      urgencyLabel="Action Ledger Gate"
+                      urgencyLabel="Action Ledger gate"
                       highRisk
                       headline={`Issue ${amount} quote to ${String(q.recipient_email ?? 'buyer')}`}
                       artifact={
                         <ImpactPreview
                           scopeLabel={String(q.deal_title ?? q.title)}
                           metrics={[
-                            { label: 'Quote Total', value: amount, tone: 'positive' },
+                            { label: 'Quote total', value: amount, tone: 'positive' },
                             { label: 'Version', value: `v${String(q.version_num)}`, tone: 'neutral' },
-                            { label: 'Deal Stage', value: String(q.stage_slug ?? 'proposal'), tone: 'neutral' },
-                            { label: 'Mail Lane', value: 'Lane 2 Transactional', tone: 'neutral' },
+                            { label: 'Deal stage', value: formatHumanLabel(String(q.stage_slug ?? 'proposal')), tone: 'neutral' },
+                            { label: 'Mail lane', value: 'Lane 2 Transactional', tone: 'neutral' },
                           ]}
-                          notice="Cold outbound is hard-blocked on Lane 2; send executes only with a verified warrant."
+                          notice="Cold outbound is blocked on Lane 2. Send runs only with a verified warrant."
                         />
                       }
                       trustLine="Syncs total to deal and records an immutable Action Ledger receipt."
@@ -259,46 +330,71 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 );
               })}
 
-              {rottingDeals.map((deal) => {
-                const amount = formatCurrencyCents(Number(deal.amount_cents ?? 0), String(deal.currency ?? 'USD'));
-                return (
-                  <DecisionCard
-                    key={String(deal.id)}
-                    eyebrow={`Pipeline Risk · ${String(deal.company_name ?? 'Account')}`}
-                    urgencyLabel={`${String(deal.days_in_stage)}d in ${String(deal.stage_name ?? deal.stage_slug)}`}
-                    headline={`${String(deal.title)} exceeded ${String(deal.rotting_days)}d stage SLA`}
-                    artifact={
-                      <ImpactPreview
-                        scopeLabel="Deal Velocity Check"
-                        metrics={[
-                          { label: 'Deal Value', value: amount, tone: 'warning' },
-                          { label: 'Days In Stage', value: `${String(deal.days_in_stage)}d`, delta: `SLA ${String(deal.rotting_days)}d`, tone: 'danger' },
-                          { label: 'Target Close', value: formatShortDate(String(deal.close_date ?? '')), tone: 'neutral' },
-                        ]}
-                        exceptionsCount={1}
-                        exceptionsLabel="No stage advancement past configured rotting threshold"
-                      />
-                    }
-                    trustLine="Creating a follow-up task assigns ownership without mutating forecast stage."
-                    primaryLabel="Create 24h follow-up task"
-                    onPrimary={() => scheduleRottingFollowUp(deal)}
-                    detailsHref={`/records/deal/${String(deal.id)}`}
-                  />
-                );
-              })}
+              {rottingDeals.length > 0 && (
+                <div style={{ display: 'grid', gap: '0.5rem', marginTop: quotes.length > 0 ? '0.25rem' : 0 }}>
+                  <div className="crm-section-head">
+                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Rotting deals watch</h3>
+                    <span className="crm-dim">Past configured stage SLA</span>
+                  </div>
+                  {rottingDeals.map((deal) => {
+                    const amount = formatCurrencyCents(Number(deal.amount_cents ?? 0), String(deal.currency ?? 'USD'));
+                    const stageLabel = String(deal.stage_name ?? formatHumanLabel(String(deal.stage_slug ?? '')));
+                    return (
+                      <div key={String(deal.id)} className="crm-rotting-row">
+                        <div style={{ display: 'grid', gap: '0.25rem', flex: 1, minWidth: '14rem' }}>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                            <Link
+                              href={`/records/deal/${String(deal.id)}`}
+                              style={{ fontWeight: 600, fontSize: '0.875rem', textDecoration: 'none' }}
+                            >
+                              {String(deal.title)}
+                            </Link>
+                            <span className="crm-pill crm-pill-danger crm-mono">
+                              {String(deal.days_in_stage)}d / {String(deal.rotting_days)}d SLA
+                            </span>
+                          </div>
+                          <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                            {String(deal.company_name ?? 'Account')} · {stageLabel} ·{' '}
+                            <span className="crm-num" style={{ fontWeight: 600, color: 'var(--ds-foreground)' }}>
+                              {amount}
+                            </span>{' '}
+                            · Close {formatShortDate(deal.close_date ? String(deal.close_date) : null)}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="crm-btn crm-btn-sm"
+                            onClick={() => scheduleRottingFollowUp(deal)}
+                          >
+                            Add 24h follow-up
+                          </button>
+                          <Link
+                            href={`/records/deal/${String(deal.id)}`}
+                            className="crm-muted"
+                            style={{ fontSize: '0.75rem', fontWeight: 500, textDecoration: 'none' }}
+                          >
+                            Open →
+                          </Link>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </section>
 
-        {/* Right: Open Tasks + Executive Awareness Log */}
-        <div style={{ display: 'grid', gap: '1.5rem' }}>
+        {/* Right: Open Tasks + Upcoming Bookings + Executive Awareness Log */}
+        <div style={{ display: 'grid', gap: '1.25rem' }}>
           <section className="crm-section" aria-label="Open tasks">
-            <div className="crm-section-head">
-              <h2>Open tasks</h2>
-              <span className="crm-pill crm-mono">{tasks.length}</span>
-            </div>
-
             <div className="crm-card">
+              <div className="crm-section-head">
+                <h2 style={{ fontSize: '0.875rem' }}>Open tasks</h2>
+                <span className="crm-pill crm-mono">{tasks.length}</span>
+              </div>
+
               <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem' }}>
                 <input
                   className="crm-input"
@@ -313,62 +409,134 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               </form>
 
               {tasks.length === 0 ? (
-                <p className="crm-muted" style={{ margin: 0 }}>
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
                   All tasks completed.
                 </p>
               ) : (
                 <div style={{ display: 'grid', gap: '0.5rem' }}>
-                  {tasks.map((t) => (
-                    <div
-                      key={String(t.id)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: '0.625rem',
-                        paddingTop: '0.5rem',
-                        borderTop: '1px solid var(--ds-line)',
-                      }}
-                    >
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost"
-                        style={{ padding: '0.125rem', minHeight: 'auto' }}
-                        aria-label={`Complete task ${String(t.title)}`}
-                        onClick={() => toggleTaskDone(String(t.id))}
+                  {tasks.map((t) => {
+                    const priority = String(t.priority ?? 'normal');
+                    return (
+                      <div
+                        key={String(t.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'flex-start',
+                          gap: '0.625rem',
+                          paddingTop: '0.5rem',
+                          borderTop: '1px solid var(--ds-line)',
+                        }}
                       >
-                        {t.status === 'completed' ? <CheckCircle2 size={16} /> : <Circle size={16} />}
-                      </button>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div style={{ fontSize: '0.875rem', fontWeight: 500 }}>{String(t.title)}</div>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.75rem' }}>
-                          <span
-                            className={`crm-pill ${
-                              t.priority === 'urgent'
-                                ? 'crm-pill-danger'
-                                : t.priority === 'high'
-                                  ? 'crm-pill-warn'
-                                  : ''
-                            }`}
-                          >
-                            {String(t.priority ?? 'normal')}
-                          </span>
-                          {Boolean(t.due_at) && <span className="crm-muted">Due {formatShortDate(String(t.due_at))}</span>}
-                          {Boolean(t.object_slug && t.record_id) && (
-                            <Link
-                              href={`/records/${String(t.object_slug)}/${String(t.record_id)}`}
-                              style={{ color: 'var(--ds-brand)', textDecoration: 'none' }}
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-ghost"
+                          style={{ padding: '0.125rem', minHeight: 'auto' }}
+                          aria-label={`Complete task ${String(t.title)}`}
+                          onClick={() => toggleTaskDone(String(t.id))}
+                        >
+                          {t.status === 'completed' ? <CheckCircle2 size={16} /> : <Circle size={16} />}
+                        </button>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontSize: '0.8125rem', fontWeight: 500 }}>{String(t.title)}</div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.75rem' }}>
+                            <span
+                              className={`crm-pill ${
+                                priority === 'urgent'
+                                  ? 'crm-pill-danger'
+                                  : priority === 'high'
+                                    ? 'crm-pill-warn'
+                                    : ''
+                              }`}
                             >
-                              Open record →
-                            </Link>
-                          )}
+                              {formatHumanLabel(priority)}
+                            </span>
+                            {Boolean(t.due_at) && (
+                              <span className="crm-dim crm-mono">Due {formatShortDate(String(t.due_at))}</span>
+                            )}
+                            {Boolean(t.object_slug && t.record_id) && (
+                              <Link
+                                href={`/records/${String(t.object_slug)}/${String(t.record_id)}`}
+                                style={{ color: 'var(--ds-foreground)', fontWeight: 500, textDecoration: 'none' }}
+                              >
+                                Open record →
+                              </Link>
+                            )}
+                          </div>
                         </div>
                       </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
           </section>
+
+          {bookings.length > 0 && (
+            <section className="crm-section" aria-label="Upcoming bookings">
+              <div className="crm-card">
+                <div className="crm-section-head">
+                  <h2 style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                    <Calendar size={14} style={{ color: 'var(--ds-muted)' }} />
+                    Upcoming bookings
+                  </h2>
+                  <span className="crm-dim">Confirmed</span>
+                </div>
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  {bookings.slice(0, 4).map((b) => {
+                    const slot = formatBookingSlot(b.slot_start_at ? String(b.slot_start_at) : null);
+                    const href = b.deal_id
+                      ? `/records/deal/${String(b.deal_id)}`
+                      : b.person_id
+                        ? `/records/person/${String(b.person_id)}`
+                        : null;
+                    return (
+                      <div
+                        key={String(b.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '0.75rem',
+                          paddingTop: '0.5rem',
+                          borderTop: '1px solid var(--ds-line)',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
+                          <div style={{ width: '3.25rem', flexShrink: 0, display: 'grid' }}>
+                            <span className="crm-mono" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
+                              {slot.time}
+                            </span>
+                            <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
+                              {slot.day}
+                            </span>
+                          </div>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
+                              {String(b.guest_name ?? b.guest_email_norm ?? 'Guest')}
+                              {b.company_name ? ` · ${String(b.company_name)}` : ''}
+                            </div>
+                            {Boolean(b.notes) && (
+                              <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                                {String(b.notes)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        {href && (
+                          <Link
+                            href={href}
+                            style={{ fontSize: '0.75rem', fontWeight: 500, color: 'var(--ds-info)', textDecoration: 'none', flexShrink: 0 }}
+                          >
+                            Brief →
+                          </Link>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+          )}
 
           <section className="crm-section" aria-label="Agent and Flow awareness">
             {awarenessRows.length > 0 ? (
