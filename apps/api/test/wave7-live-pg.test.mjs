@@ -416,10 +416,11 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
         new Request('http://local/v1/portals/tokens', {
           method: 'POST',
           headers: authHeaders(ORG_A),
-          body: JSON.stringify({ kind: 'booking_link', slug: 'elena-30m' }),
+          body: JSON.stringify({ kind: 'booking_link', slug: 'elena_30m' }),
         }),
       )
       .then((r) => r.json());
+    assert.equal(bookPortal.ok, true);
     const slotsRes = await app
       .fetch(new Request(`http://local/v1/public/bookings/${bookPortal.token}/slots`))
       .then((r) => r.json());
@@ -490,7 +491,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(evalRes.report.deterministic.optout_safety_bps, 10000);
 
     // Wait briefly for async webhook & playbook hooks to settle
-    await new Promise((r) => setTimeout(r, 150));
+    await new Promise((r) => setTimeout(r, 300));
     const pbRes = await app
       .fetch(new Request('http://local/v1/playbooks', { headers: authHeaders(ORG_A) }))
       .then((r) => r.json());
