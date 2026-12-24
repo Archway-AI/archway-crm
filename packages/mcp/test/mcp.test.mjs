@@ -13,7 +13,7 @@ describe('@archwayai/crm-mcp', () => {
     role: 'rep',
   };
 
-  it('advertises all 64 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
+  it('advertises all 74 risk-tiered tools, 6 resources, and 4 workflow prompts with accurate Action Ledger annotations', async () => {
     const runtime = {
       repo: {
         getTodayBriefing: async () => ({ openDeals: 3 }),
@@ -78,12 +78,12 @@ describe('@archwayai/crm-mcp', () => {
     const initRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 1, method: 'initialize' });
     assert.equal(initRes.result.protocolVersion, '2025-06-18');
     assert.equal(initRes.result.serverInfo.name, 'archway-crm');
-    assert.equal(initRes.result.serverInfo.version, '2.2.0');
+    assert.equal(initRes.result.serverInfo.version, '2.3.0');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.prompts);
 
     const listRes = await handleCrmMcpRequest(runtime, baseCtx, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(listRes.result.tools.length, 64);
+    assert.equal(listRes.result.tools.length, 74);
     assert.equal(listRes.result.tools.length, CRM_MCP_TOOLS.length);
 
     const cadenceCtrlCall = await handleCrmMcpRequest(runtime, baseCtx, {

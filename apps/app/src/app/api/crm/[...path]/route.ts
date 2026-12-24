@@ -77,6 +77,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
 
     if (consoleAccessToken) {
       authHeaders.authorization = `Bearer ${consoleAccessToken}`;
+      authHeaders['x-archway-channel'] = 'in_app';
     } else if (consoleConfigured && !allowStandaloneFallback) {
       return NextResponse.json(
         {
@@ -93,6 +94,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       authHeaders['x-archway-org-id'] = orgId;
       authHeaders['x-archway-actor-id'] = actorId;
       authHeaders['x-archway-role'] = 'admin';
+      authHeaders['x-archway-channel'] = 'in_app';
     }
 
     const isSseStream = joined === 'events/stream' && req.method === 'GET';
@@ -2140,6 +2142,333 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         confidence: 0.91,
         ai_meta: { provider: 'deterministic', model: 'preview-copilot-v1', usedLlm: false, latencyMs: 11 },
       },
+    });
+  }
+
+  if (joined === 'filesystem' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      mode: 'standalone',
+      files: [
+        {
+          id: '01890000-0000-7000-8000-000000001001',
+          root: 'knowledge',
+          scope: 'workspace',
+          path: 'knowledge/workspace/icp-and-pricing.md',
+          title: 'B2B Wholesale ICP & Net-30 Tier Pricing',
+          tldr: 'Target regional specialty grocers and roasters ordering 10+ pallets per quarter; Net-30 requires CFO sign-off above $40k.',
+          content_markdown: '# B2B Wholesale ICP & Pricing\n\n- Ideal buyers: Regional specialty roasters and cold-chain grocers.\n- Standard discount ceiling without Deal Desk approval: 10%.\n- Net-30 terms above $40k require Finance approval.',
+          updated_at: new Date().toISOString(),
+        },
+        {
+          id: '01890000-0000-7000-8000-000000001002',
+          root: 'skills',
+          scope: 'system',
+          path: 'skills/system/meddicc-qualification.md',
+          title: 'MEDDICC Deal Qualification',
+          tldr: 'Audit Metrics, Economic Buyer, Decision Criteria, Decision Process, Identify Pain, Champion, and Competition.',
+          content_markdown: '# MEDDICC Deal Qualification\n\n1. Verify quantified metrics.\n2. Confirm Economic Buyer engagement.\n3. Document Decision Criteria and Paper Process.\n4. Flag missing fields before Proposal stage.',
+          updated_at: new Date().toISOString(),
+        },
+        {
+          id: '01890000-0000-7000-8000-000000001003',
+          root: 'skills',
+          scope: 'system',
+          path: 'skills/system/stale-deal-rescue.md',
+          title: 'Stale Deal Rescue Playbook',
+          tldr: 'Diagnose silent deals past stage SLA and propose a low-friction executive re-engagement.',
+          content_markdown: '# Stale Deal Rescue\n\n1. Check consent and Helpdesk P1 tickets.\n2. Reference the last concrete buyer metric.\n3. Propose a 10-minute alignment check.',
+          updated_at: new Date().toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (joined.startsWith('filesystem/') && req.method === 'GET') {
+    const filePath = decodeURIComponent(joined.slice('filesystem/'.length));
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      file: {
+        path: filePath,
+        root: filePath.startsWith('skills/') ? 'skills' : 'knowledge',
+        scope: filePath.includes('/system/') ? 'system' : filePath.includes('/user/') ? 'user' : 'workspace',
+        title: filePath.split('/').pop() ?? filePath,
+        tldr: 'Preview markdown file.',
+        content_markdown: `# ${filePath}\n\nPreview content for ${filePath}.`,
+      },
+    });
+  }
+
+  if (joined.startsWith('filesystem/') && (req.method === 'PUT' || req.method === 'DELETE')) {
+    const filePath = decodeURIComponent(joined.slice('filesystem/'.length));
+    return NextResponse.json({ ok: true, previewMode: true, path: filePath, deleted: req.method === 'DELETE' });
+  }
+
+  if (joined === 'kb/propose' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, mode: 'standalone', proposal: parsedBody }, { status: 201 });
+  }
+
+  if (joined === 'agent/memory' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      memories: [
+        {
+          id: '01890000-0000-7000-8000-000000001101',
+          kind: 'preference',
+          content: 'Keep executive summaries under 4 bullets and lead with dollar impact.',
+          created_at: new Date().toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (joined === 'agent/memory' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        memory: {
+          id: `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`,
+          kind: String(parsedBody.kind ?? 'preference'),
+          content: String(parsedBody.content ?? ''),
+          created_at: new Date().toISOString(),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined.startsWith('agent/memory/') && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, deleted: true });
+  }
+
+  if (joined === 'governance/policies' && (req.method === 'GET' || req.method === 'PUT')) {
+    const policies = [
+      { domain: 'data_model', channel: 'in_app', level: 'owners_and_admins' },
+      { domain: 'data_model', channel: 'agents', level: 'owners_only' },
+      { domain: 'data_model', channel: 'api', level: 'owners_and_admins' },
+      { domain: 'playbooks', channel: 'in_app', level: 'owners_and_admins' },
+      { domain: 'playbooks', channel: 'agents', level: 'owners_only' },
+      { domain: 'playbooks', channel: 'api', level: 'owners_and_admins' },
+      { domain: 'connectors', channel: 'in_app', level: 'owners_and_admins' },
+      { domain: 'connectors', channel: 'agents', level: 'no_one' },
+      { domain: 'connectors', channel: 'api', level: 'owners_only' },
+      { domain: 'deletion', channel: 'in_app', level: 'owners_and_admins' },
+      { domain: 'deletion', channel: 'agents', level: 'no_one' },
+      { domain: 'deletion', channel: 'api', level: 'owners_only' },
+    ];
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      policies: Array.isArray(parsedBody.policies) ? parsedBody.policies : policies,
+    });
+  }
+
+  if (joined === 'agent/settings' && (req.method === 'GET' || req.method === 'PUT')) {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      settings: {
+        record_edits: String(parsedBody.record_edits ?? 'ask'),
+        external_calls: String(parsedBody.external_calls ?? 'ask'),
+        delete_always_confirms: true,
+      },
+    });
+  }
+
+  if (joined === 'connectors/mcp' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      connectors: [
+        {
+          id: '01890000-0000-7000-8000-000000001201',
+          slug: 'archway-kb',
+          name: 'Archway Knowledge (archway.kb.v1)',
+          endpoint_url: 'https://kb.archwayai.com/v1/mcp',
+          transport: 'archway_estate',
+          auth_mode: 'estate_oidc',
+          credential_ref: 'connect:archway-kb',
+          allow_in_playbooks: true,
+          allow_writes: false,
+          status: 'active',
+          discovered_tools_json: [
+            { name: 'kb_search', readOnlyHint: true },
+            { name: 'kb_read', readOnlyHint: true },
+            { name: 'kb_context', readOnlyHint: true },
+            { name: 'kb_propose_update', readOnlyHint: false },
+          ],
+        },
+      ],
+    });
+  }
+
+  if (joined === 'connectors/mcp' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, connector: parsedBody }, { status: 201 });
+  }
+
+  if (joined.startsWith('connectors/mcp/') && joined.endsWith('/discover') && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, discovered_count: 4, tools: [] });
+  }
+
+  if (joined.startsWith('connectors/mcp/') && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, deleted: true });
+  }
+
+  if (joined === 'deleted-items' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      items: [
+        {
+          id: '01890000-0000-7000-8000-000000001301',
+          object_slug: 'company',
+          title: 'Legacy Test Distributor LLC',
+          archived_at: new Date(Date.now() - 86_400_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (/^objects\/[^/]+\/records\/[^/]+\/restore$/.test(joined) && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, restored: true });
+  }
+
+  if (joined === 'capture/policy' && (req.method === 'GET' || req.method === 'PUT')) {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      mode: String(parsedBody.mode ?? 'on_outreach'),
+      capture_mode: String(parsedBody.capture_mode ?? 'on_outbound'),
+      exclusion_categories: Array.isArray(parsedBody.exclusion_categories)
+        ? parsedBody.exclusion_categories
+        : [
+            { slug: 'cold_sales_pitches', label: 'Cold sales pitches', enabled: true, is_custom: false },
+            { slug: 'mass_advertising', label: 'Mass advertising', enabled: true, is_custom: false },
+            { slug: 'promotional_events', label: 'Promotional events', enabled: true, is_custom: false },
+            { slug: 'personal', label: 'Personal', enabled: true, is_custom: false },
+            { slug: 'automated_noise', label: 'Automated noise', enabled: true, is_custom: false },
+          ],
+    });
+  }
+
+  if (joined === 'capture/exclusions' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      exclusions: [
+        {
+          id: '01890000-0000-7000-8000-000000001401',
+          source_kind: 'email',
+          category_slug: 'cold_sales_pitches',
+          category_name: 'Cold sales pitches',
+          subject: 'Quick question about boosting your outbound SEO rankings',
+          sender_email: 'sdr@growthblast.example',
+          snippet: 'Quarantined automatically under Cold sales pitches.',
+          status: 'quarantined',
+          created_at: new Date(Date.now() - 7200_000).toISOString(),
+        },
+      ],
+    });
+  }
+
+  if (/^capture\/exclusions\/[^/]+\/restore$/.test(joined) && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, restored: true });
+  }
+
+  if (joined === 'validation-rules' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      rules: [
+        {
+          id: '01890000-0000-7000-8000-000000001501',
+          object_slug: 'deal',
+          slug: 'proposal_requires_stakeholder',
+          name: 'Proposal requires stakeholder & close date',
+          enabled: true,
+          conditions_json: { stage_slug: 'proposal' },
+          requirements_json: { required_fields: ['close_date'], min_linked_people: 1 },
+        },
+      ],
+    });
+  }
+
+  if (joined === 'validation-rules' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, rule: { id: `rule-${Date.now()}`, ...parsedBody } }, { status: 201 });
+  }
+
+  if (joined.startsWith('validation-rules/') && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, deleted: true });
+  }
+
+  if (joined === 'formula-fields' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      fields: [
+        {
+          id: '01890000-0000-7000-8000-000000001601',
+          object_slug: 'deal',
+          slug: 'deal_value_usd',
+          label: 'Deal Value (USD)',
+          output_type: 'currency',
+          expression: 'ROUND(amount_cents / 100, 2)',
+          enabled: true,
+        },
+        {
+          id: '01890000-0000-7000-8000-000000001602',
+          object_slug: 'company',
+          slug: 'open_pipeline_rollup',
+          label: 'Open Pipeline Rollup',
+          output_type: 'currency',
+          expression: 'SUM(deals.amount_cents, status="open")',
+          enabled: true,
+        },
+      ],
+    });
+  }
+
+  if (joined === 'formula-fields' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, field: { id: `ff-${Date.now()}`, ...parsedBody } }, { status: 201 });
+  }
+
+  if (joined.startsWith('formula-fields/') && req.method === 'DELETE') {
+    return NextResponse.json({ ok: true, previewMode: true, deleted: true });
+  }
+
+  if (joined === 'meetings/prep' && (req.method === 'GET' || req.method === 'POST')) {
+    const topDeal = DEMO_DEALS[0]!;
+    const prep = {
+      id: '01890000-0000-7000-8000-000000001701',
+      object_slug: String(parsedBody.object_slug ?? 'deal'),
+      record_id: String(parsedBody.record_id ?? topDeal.id),
+      title: `Meeting Prep · ${String(topDeal.title)}`,
+      brief_markdown: `### CRM-First Meeting Brief\n\n- **Deal:** ${String(topDeal.title)} ($48,000, Proposal)\n- **Primary Stakeholder:** Maya Chen (VP of Wholesale Buying, Warmth 86/100)\n- **Open Commitment:** Confirm Net-30 finance approval before Friday close.`,
+      attendees_json: [{ name: 'Maya Chen', email: 'maya@northstarroasters.com', title: 'VP of Wholesale Buying', warmth_band: 'strong', warmth_score: 86 }],
+      talking_points_json: [
+        'Confirm CFO Daniel Ortiz review on Net-30 terms for 20-pallet Q1 rollout.',
+        'Walk through cold-chain dock delivery SLA in Buyer Deal Room.',
+        'Lock target e-sign date before Friday afternoon.',
+      ],
+      risk_flags_json: ['Net-30 approval above $40k requires Finance sign-off per ICP & Pricing policy'],
+      kb_sources_json: [{ title: 'B2B Wholesale ICP & Net-30 Tier Pricing', path: 'knowledge/workspace/icp-and-pricing.md' }],
+      user_corrections_json: [],
+      updated_at: new Date().toISOString(),
+    };
+    return NextResponse.json(
+      req.method === 'GET' ? { ok: true, previewMode: true, preps: [prep] } : { ok: true, previewMode: true, prep },
+    );
+  }
+
+  if (/^meetings\/prep\/[^/]+\/correction$/.test(joined) && req.method === 'PATCH') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      prep: { id: joined.split('/')[2], user_corrections_json: [String(parsedBody.correction ?? '')] },
     });
   }
 

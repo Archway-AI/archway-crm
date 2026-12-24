@@ -13,6 +13,17 @@ import {
   CrmRepository,
   withOrgTx,
 } from '@archwayai/crm-db';
+import { formatCliOutput, type CliOutputFormat } from './v23-formatters.js';
+
+export * from './v23-formatters.js';
+
+function emitFormatted(data: unknown, flags: Record<string, string | boolean>): void {
+  const rawFmt = typeof flags.format === 'string' ? flags.format.toLowerCase() : 'json';
+  const format: CliOutputFormat =
+    rawFmt === 'jsonl' || rawFmt === 'yaml' || rawFmt === 'pretty' ? rawFmt : 'json';
+  const transform = typeof flags.transform === 'string' ? flags.transform : undefined;
+  console.log(formatCliOutput(data, format, transform));
+}
 
 function parseArgs(argv: string[]) {
   const positionals: string[] = [];
@@ -511,10 +522,113 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
-  console.log(
-    JSON.stringify({
+  if (command === 'ask') {
+    const question = args.join(' ').trim();
+    if (!question) {
+      console.error('Usage: archway-crm ask "<question>" [--api-url <url>] [--token <token>] [--org <orgId>] [--format json|jsonl|yaml|pretty] [--transform <path>]');
+      return 2;
+    }
+    const apiUrl = (
+      typeof flags['api-url'] === 'string'
+        ? flags['api-url']
+        : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
+    ).replace(/\/+$/, '');
+    const token =
+      typeof flags.token === 'string'
+        ? flags.token
+        : (process.env.ARCHWAY_CRM_AGENT_KEY ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
+    const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
+    if (!token) {
+      console.error('ask requires --token or ARCHWAY_CRM_AGENT_KEY / ARCHWAY_CRM_TOKEN');
+      return 2;
+    }
+    const res = await fetch(`${apiUrl}/v1/agent/ask`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${token}`,
+        ...(orgId ? { 'x-archway-org-id': orgId } : {}),
+      },
+      body: JSON.stringify({
+        question,
+        record_object_slug: typeof flags.object === 'string' ? flags.object : undefined,
+        record_id: typeof flags.record === 'string' ? flags.record : undefined,
+      }),
+    });
+    const data = await res.json();
+    emitFormatted(data, flags);
+    return res.ok ? 0 : 1;
+  }
+
+  if (command === 'fs') {
+    const sub = args[0] ?? 'ls';
+    const targetPath = args[1] ?? '';
+    const apiUrl = (
+      typeof flags['api-url'] === 'string'
+        ? flags['api-url']
+        : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
+    ).replace(/\/+$/, '');
+    const token =
+      typeof flags.token === 'string'
+        ? flags.token
+        : (process.env.ARCHWAY_CRM_AGENT_KEY ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
+    const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
+    if (!token) {
+      console.error('fs requires --token or ARCHWAY_CRM_AGENT_KEY / ARCHWAY_CRM_TOKEN');
+      return 2;
+    }
+    const headers: Record<string, string> = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${token}`,
+      ...(orgId ? { 'x-archway-org-id': orgId } : {}),
+    };
+    let res: Response;
+    if (sub === 'ls') {
+      res = await fetch(`${apiUrl}/v1/filesystem`, { headers });
+    } else if (sub === 'get') {
+      if (!targetPath) {
+        console.error('Usage: archway-crm fs get <knowledge|skills>/<scope>/<file.md>');
+        return 2;
+      }
+      res = await fetch(`${apiUrl}/v1/filesystem/${targetPath.replace(/^\/+/, '')}`, { headers });
+    } else if (sub === 'put') {
+      const localFile = args[2];
+      if (!targetPath || !localFile) {
+        console.error('Usage: archway-crm fs put <knowledge|skills>/<scope>/<file.md> <localFile.md>');
+        return 2;
+      }
+      const content = readFileSync(localFile, 'utf8');
+      res = await fetch(`${apiUrl}/v1/filesystem/${targetPath.replace(/^\/+/, '')}`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({
+          title: typeof flags.title === 'string' ? flags.title : targetPath.split('/').pop(),
+          tldr: typeof flags.tldr === 'string' ? flags.tldr : undefined,
+          content_markdown: content,
+        }),
+      });
+    } else if (sub === 'rm') {
+      if (!targetPath) {
+        console.error('Usage: archway-crm fs rm <knowledge|skills>/<scope>/<file.md>');
+        return 2;
+      }
+      res = await fetch(`${apiUrl}/v1/filesystem/${targetPath.replace(/^\/+/, '')}`, {
+        method: 'DELETE',
+        headers,
+      });
+    } else {
+      console.error('Usage: archway-crm fs <ls|get|put|rm> [path] [localFile]');
+      return 2;
+    }
+    const data = await res.json();
+    emitFormatted(data, flags);
+    return res.ok ? 0 : 1;
+  }
+
+  emitFormatted(
+    {
       cli: 'archway-crm',
-      version: '1.0.0',
+      version: '2.3.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo]',
@@ -524,10 +638,13 @@ export async function runCli(argv: string[]): Promise<number> {
         'apply <pack.json> --dry-run=false',
         'export --database-url <appUrl> [--org org_demo]',
         'query <objectSlug> "<nl query>" --database-url <appUrl>',
+        'ask "<question>" [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty] [--transform <path>]',
+        'fs <ls|get|put|rm> [path] [localFile] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
         'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
       ],
-    }),
+    },
+    flags,
   );
   return 0;
 }

@@ -69,7 +69,7 @@ export function parseMeetingPrep(value: unknown): MeetingPrep {
     })),
     risks: textList(list(row.risk_flags, row.risk_flags_json)),
     talkingPoints: textList(list(row.talking_points, row.talking_points_json)),
-    sources: list(row.sources, row.sources_json, row.citations, row.citations_json).flatMap((s) => {
+    sources: list(row.sources, row.sources_json, row.kb_sources, row.kb_sources_json, row.citations, row.citations_json).flatMap((s) => {
       const source = asObject(s);
       const href = asText(source.href, source.url);
       const label = asText(s, source.label, source.title, source.path) || href;

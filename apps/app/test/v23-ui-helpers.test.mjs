@@ -158,7 +158,8 @@ describe('Capture and formula helpers', () => {
   it('accepts well-formed expressions', () => {
     const valid = [
       'ROUND(amount_cents / 100, 2)', 'SUM(deals.amount_cents)', '-amount * (1 + rate)', 'now()',
-      'if(stage == "won" and not archived, 1, 0)', "a != 'it\\'s' || !b", '1 - -2',
+      'if(stage == "won" and not archived, 1, 0)', 'if(stage = "won" AND status != "lost", 1, 0)',
+      "a != 'it\\'s' || !b", '1 - -2',
     ];
     for (const expr of valid) assert.equal(validateFormulaSyntaxPreview(expr).ok, true, expr);
   });
@@ -167,7 +168,7 @@ describe('Capture and formula helpers', () => {
     const invalid = {
       '': /Enter an expression/, 'ROUND(a, 2': /missing "\)"/, 'a)': /extra "\)"/, 'a +': /incomplete/, '* a': /value before \*/,
       'a b': /operator before b/, 'f(a,)': /value before "\)"/, '(a, b)': /comma/, '()': /value before "\)"/, 'a; b': /character ";"/,
-      '"open': /Close the quoted text/, '1.2.3': /valid number/, '2(3)': /operator before "\("/, 'a = b': /character "="/, 'a ! b': /Unexpected !/,
+      '"open': /Close the quoted text/, '1.2.3': /valid number/, '2(3)': /operator before "\("/, 'a ! b': /Unexpected !/,
     };
     for (const [expr, reason] of Object.entries(invalid)) {
       const result = validateFormulaSyntaxPreview(expr);

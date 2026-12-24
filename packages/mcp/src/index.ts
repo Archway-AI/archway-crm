@@ -950,6 +950,140 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['thread_key'],
     },
   },
+  {
+    name: 'crm_list_filesystem',
+    description: 'List Knowledge and Skills Markdown files across workspace, user, and built-in system scopes (or search paired archway-kb via archway.kb.v1).',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        root: { type: 'string', enum: ['knowledge', 'skills'] },
+        scope: { type: 'string', enum: ['workspace', 'user', 'system'] },
+        query: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'crm_read_filesystem',
+    description: 'Read a Knowledge or Skills Markdown file by virtual path (e.g. skills/system/meddicc-qualification.md or knowledge/workspace/icp.md).',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: { path: { type: 'string' } },
+      required: ['path'],
+    },
+  },
+  {
+    name: 'crm_put_filesystem',
+    description: 'Create or update a Knowledge or Skills file in standalone mode, or submit a kb_propose_update draft when paired with archway-kb.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        title: { type: 'string' },
+        tldr: { type: 'string' },
+        content_markdown: { type: 'string' },
+        decline_code: { type: 'string' },
+      },
+      required: ['path', 'content_markdown'],
+    },
+  },
+  {
+    name: 'crm_manage_user_memory',
+    description: 'List, add, or forget private per-user cross-chat agent preferences and corrections isolated to the calling actor.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'add', 'delete'] },
+        kind: { type: 'string', enum: ['preference', 'follow_up', 'correction', 'context'] },
+        content: { type: 'string' },
+        memory_id: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_get_workspace_policy',
+    description: 'Inspect the three-channel workspace governance policy matrix (in_app, agents, api) and personal agent autonomy settings.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'crm_restore_deleted_record',
+    description: 'List soft-deleted CRM records in Deleted Items or restore an archived record back to active state under deletion policy checks.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'restore'] },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        limit: { type: 'integer', minimum: 1, maximum: 100 },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_manage_capture_policy',
+    description: 'Inspect or update mailbox auto-capture mode (off, on_reply, on_outbound, always) and exclusion categories, or list and restore quarantined activities.',
+    annotations: { readOnlyHint: false, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get_policy', 'list_exclusions', 'restore_exclusion'] },
+        mailbox_key: { type: 'string' },
+        exclusion_id: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_invoke_mcp_connector',
+    description: 'List registered outbound MCP client connectors, discover tools on an external or Estate MCP endpoint, or invoke a connector tool under SSRF and Action Ledger guards.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'discover', 'invoke'] },
+        connector_slug: { type: 'string' },
+        tool_name: { type: 'string' },
+        arguments: { type: 'object' },
+        warrant_token: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_manage_rules_and_formulas',
+    description: 'List cross-record validation rules and computed formula fields, or evaluate them against a live CRM record.',
+    annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'evaluate'] },
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'crm_generate_meeting_prep',
+    description: 'Generate an autonomous CRM-first Meeting Prep brief combining attendee warmth, deal risks, active Knowledge/Skills context, and prior rep corrections.',
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        object_slug: { type: 'string' },
+        record_id: { type: 'string' },
+        booking_id: { type: 'string' },
+        title: { type: 'string' },
+      },
+      required: ['object_slug', 'record_id'],
+    },
+  },
 
   // =========================================================================
   // HIGH-RISK / DESTRUCTIVE ACTION-LEDGER-GOVERNED TOOLS (3)
@@ -1284,6 +1418,37 @@ export interface CrmMcpRuntime {
     threadKey: string,
     input: { tone?: 'concise' | 'warm' | 'executive' | 'objection_handle'; instruction?: string },
   ) => Promise<unknown>;
+  listFilesystem?: (ctx: ActorContext, opts?: { root?: string; scope?: string; query?: string }) => Promise<unknown>;
+  readFilesystem?: (ctx: ActorContext, path: string) => Promise<unknown>;
+  putFilesystem?: (
+    ctx: ActorContext,
+    input: { path: string; title?: string; tldr?: string; content_markdown: string; decline_code?: string },
+  ) => Promise<unknown>;
+  manageUserMemory?: (
+    ctx: ActorContext,
+    input: { action: 'list' | 'add' | 'delete'; kind?: string; content?: string; memory_id?: string },
+  ) => Promise<unknown>;
+  getWorkspacePolicy?: (ctx: ActorContext) => Promise<unknown>;
+  restoreDeletedRecord?: (
+    ctx: ActorContext,
+    input: { action: 'list' | 'restore'; object_slug?: string; record_id?: string; limit?: number },
+  ) => Promise<unknown>;
+  manageCapturePolicy?: (
+    ctx: ActorContext,
+    input: { action: 'get_policy' | 'list_exclusions' | 'restore_exclusion'; mailbox_key?: string; exclusion_id?: string },
+  ) => Promise<unknown>;
+  invokeMcpConnector?: (
+    ctx: ActorContext,
+    input: { action: 'list' | 'discover' | 'invoke'; connector_slug?: string; tool_name?: string; arguments?: Record<string, unknown>; warrant_token?: string },
+  ) => Promise<unknown>;
+  manageRulesAndFormulas?: (
+    ctx: ActorContext,
+    input: { action: 'list' | 'evaluate'; object_slug?: string; record_id?: string },
+  ) => Promise<unknown>;
+  generateMeetingPrep?: (
+    ctx: ActorContext,
+    input: { object_slug: string; record_id: string; booking_id?: string; title?: string },
+  ) => Promise<unknown>;
   getOpenApiSpec?: () => Record<string, unknown>;
   onEvent?: (orgId: string, eventName: string, properties: Record<string, unknown>) => Promise<unknown>;
 }
@@ -1346,7 +1511,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '2.2.0' },
+        serverInfo: { name: 'archway-crm', version: '2.3.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -2324,6 +2489,123 @@ async function dispatchTool(
           ? (args.tone as 'concise' | 'warm' | 'executive' | 'objection_handle')
           : undefined,
       instruction: typeof args.instruction === 'string' ? args.instruction : undefined,
+    });
+  }
+
+  if (name === 'crm_list_filesystem') {
+    if (!runtime.listFilesystem) throw new CrmDomainError(501, 'FILESYSTEM_NOT_CONFIGURED', 'Knowledge and Skills filesystem is not enabled');
+    return runtime.listFilesystem(ctx, {
+      root: typeof args.root === 'string' ? args.root : undefined,
+      scope: typeof args.scope === 'string' ? args.scope : undefined,
+      query: typeof args.query === 'string' ? args.query : undefined,
+    });
+  }
+
+  if (name === 'crm_read_filesystem') {
+    if (!runtime.readFilesystem) throw new CrmDomainError(501, 'FILESYSTEM_NOT_CONFIGURED', 'Knowledge and Skills filesystem is not enabled');
+    const p = String(args.path ?? '').trim();
+    if (!p) throw new CrmDomainError(422, 'INVALID_REQUEST', 'path is required');
+    return runtime.readFilesystem(ctx, p);
+  }
+
+  if (name === 'crm_put_filesystem') {
+    if (!runtime.putFilesystem) throw new CrmDomainError(501, 'FILESYSTEM_NOT_CONFIGURED', 'Knowledge and Skills filesystem is not enabled');
+    const p = String(args.path ?? '').trim();
+    const content = typeof args.content_markdown === 'string' ? args.content_markdown : '';
+    if (!p || !content) throw new CrmDomainError(422, 'INVALID_REQUEST', 'path and content_markdown are required');
+    return runtime.putFilesystem(ctx, {
+      path: p,
+      title: typeof args.title === 'string' ? args.title : undefined,
+      tldr: typeof args.tldr === 'string' ? args.tldr : undefined,
+      content_markdown: content,
+      decline_code: typeof args.decline_code === 'string' ? args.decline_code : undefined,
+    });
+  }
+
+  if (name === 'crm_manage_user_memory') {
+    if (!runtime.manageUserMemory) throw new CrmDomainError(501, 'MEMORY_NOT_CONFIGURED', 'User agent memory is not enabled');
+    const action = String(args.action ?? '');
+    if (action !== 'list' && action !== 'add' && action !== 'delete') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'list', 'add', or 'delete'");
+    }
+    return runtime.manageUserMemory(ctx, {
+      action,
+      kind: typeof args.kind === 'string' ? args.kind : undefined,
+      content: typeof args.content === 'string' ? args.content : undefined,
+      memory_id: typeof args.memory_id === 'string' ? args.memory_id : undefined,
+    });
+  }
+
+  if (name === 'crm_get_workspace_policy') {
+    if (!runtime.getWorkspacePolicy) throw new CrmDomainError(501, 'POLICY_NOT_CONFIGURED', 'Workspace policies are not enabled');
+    return runtime.getWorkspacePolicy(ctx);
+  }
+
+  if (name === 'crm_restore_deleted_record') {
+    if (!runtime.restoreDeletedRecord) throw new CrmDomainError(501, 'DELETED_ITEMS_NOT_CONFIGURED', 'Deleted items restore is not enabled');
+    const action = String(args.action ?? '');
+    if (action !== 'list' && action !== 'restore') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'list' or 'restore'");
+    }
+    return runtime.restoreDeletedRecord(ctx, {
+      action,
+      object_slug: typeof args.object_slug === 'string' ? args.object_slug : undefined,
+      record_id: typeof args.record_id === 'string' ? args.record_id : undefined,
+      limit: typeof args.limit === 'number' ? args.limit : undefined,
+    });
+  }
+
+  if (name === 'crm_manage_capture_policy') {
+    if (!runtime.manageCapturePolicy) throw new CrmDomainError(501, 'CAPTURE_POLICY_NOT_CONFIGURED', 'Capture policies are not enabled');
+    const action = String(args.action ?? '');
+    if (action !== 'get_policy' && action !== 'list_exclusions' && action !== 'restore_exclusion') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'get_policy', 'list_exclusions', or 'restore_exclusion'");
+    }
+    return runtime.manageCapturePolicy(ctx, {
+      action,
+      mailbox_key: typeof args.mailbox_key === 'string' ? args.mailbox_key : undefined,
+      exclusion_id: typeof args.exclusion_id === 'string' ? args.exclusion_id : undefined,
+    });
+  }
+
+  if (name === 'crm_invoke_mcp_connector') {
+    if (!runtime.invokeMcpConnector) throw new CrmDomainError(501, 'CONNECTORS_NOT_CONFIGURED', 'Outbound MCP connectors are not enabled');
+    const action = String(args.action ?? '');
+    if (action !== 'list' && action !== 'discover' && action !== 'invoke') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'list', 'discover', or 'invoke'");
+    }
+    return runtime.invokeMcpConnector(ctx, {
+      action,
+      connector_slug: typeof args.connector_slug === 'string' ? args.connector_slug : undefined,
+      tool_name: typeof args.tool_name === 'string' ? args.tool_name : undefined,
+      arguments: args.arguments && typeof args.arguments === 'object' ? (args.arguments as Record<string, unknown>) : undefined,
+      warrant_token: typeof args.warrant_token === 'string' ? args.warrant_token : undefined,
+    });
+  }
+
+  if (name === 'crm_manage_rules_and_formulas') {
+    if (!runtime.manageRulesAndFormulas) throw new CrmDomainError(501, 'RULES_NOT_CONFIGURED', 'Validation rules and formulas are not enabled');
+    const action = String(args.action ?? '');
+    if (action !== 'list' && action !== 'evaluate') {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', "action must be 'list' or 'evaluate'");
+    }
+    return runtime.manageRulesAndFormulas(ctx, {
+      action,
+      object_slug: typeof args.object_slug === 'string' ? args.object_slug : undefined,
+      record_id: typeof args.record_id === 'string' ? args.record_id : undefined,
+    });
+  }
+
+  if (name === 'crm_generate_meeting_prep') {
+    if (!runtime.generateMeetingPrep) throw new CrmDomainError(501, 'MEETING_PREP_NOT_CONFIGURED', 'Meeting prep is not enabled');
+    const objectSlug = String(args.object_slug ?? '').trim();
+    const recordId = String(args.record_id ?? '').trim();
+    if (!objectSlug || !recordId) throw new CrmDomainError(422, 'INVALID_REQUEST', 'object_slug and record_id are required');
+    return runtime.generateMeetingPrep(ctx, {
+      object_slug: objectSlug,
+      record_id: recordId,
+      booking_id: typeof args.booking_id === 'string' ? args.booking_id : undefined,
+      title: typeof args.title === 'string' ? args.title : undefined,
     });
   }
 

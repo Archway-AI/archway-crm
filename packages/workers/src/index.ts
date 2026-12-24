@@ -643,6 +643,8 @@ export * from './cadence-controls.js';
 export * from './auto-capture.js';
 export * from './revenue-agent-ask.js';
 export * from './inbox-copilot.js';
+export * from './kb-and-connectors.js';
+export * from './meeting-prep.js';
 export * from './eval-harness.js';
 export * from './oauth-broker.js';
 export * from './runner.js';

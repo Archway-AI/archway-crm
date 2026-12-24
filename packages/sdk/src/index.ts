@@ -423,6 +423,81 @@ export function createCrmClient(cfg: CrmClientConfig) {
       input: { tone?: 'concise' | 'warm' | 'executive' | 'objection_handle'; instruction?: string } = {},
     ) => request('POST', `/v1/inbox/threads/${encodeURIComponent(threadKey)}/copilot-draft`, { body: input }),
 
+    listFilesystem: (opts: { root?: 'knowledge' | 'skills'; scope?: 'workspace' | 'user' | 'system'; query?: string } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.root) qs.set('root', opts.root);
+      if (opts.scope) qs.set('scope', opts.scope);
+      if (opts.query) qs.set('q', opts.query);
+      const q = qs.toString();
+      return request('GET', `/v1/filesystem${q ? `?${q}` : ''}`);
+    },
+    readFilesystem: (path: string) => request('GET', `/v1/filesystem/${path.replace(/^\/+/, '')}`),
+    putFilesystem: (path: string, input: { title?: string; tldr?: string; content_markdown: string; frontmatter?: Record<string, unknown> }) =>
+      request('PUT', `/v1/filesystem/${path.replace(/^\/+/, '')}`, { body: input }),
+    deleteFilesystem: (path: string) => request('DELETE', `/v1/filesystem/${path.replace(/^\/+/, '')}`),
+    proposeKbUpdate: (input: { path: string; title?: string; tldr?: string; content_markdown: string; decline_code?: string }) =>
+      request('POST', '/v1/kb/propose', { body: input }),
+
+    listUserMemories: () => request('GET', '/v1/agent/memory'),
+    addUserMemory: (input: { content: string; kind?: 'preference' | 'follow_up' | 'correction' | 'context' }) =>
+      request('POST', '/v1/agent/memory', { body: input }),
+    deleteUserMemory: (id: string) => request('DELETE', `/v1/agent/memory/${encodeURIComponent(id)}`),
+
+    getWorkspacePolicy: () => request('GET', '/v1/governance/policies'),
+    updateWorkspacePolicy: (input: Record<string, unknown>) => request('PUT', '/v1/governance/policies', { body: input }),
+    getAgentSettings: () => request('GET', '/v1/agent/settings'),
+    updateAgentSettings: (input: Record<string, unknown>) => request('PUT', '/v1/agent/settings', { body: input }),
+
+    listDeletedItems: (opts: { object_slug?: string; limit?: number } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.object_slug) qs.set('object_slug', opts.object_slug);
+      if (opts.limit) qs.set('limit', String(opts.limit));
+      const q = qs.toString();
+      return request('GET', `/v1/deleted-items${q ? `?${q}` : ''}`);
+    },
+    restoreDeletedRecord: (objectSlug: string, recordId: string) =>
+      request('POST', `/v1/objects/${encodeURIComponent(objectSlug)}/records/${encodeURIComponent(recordId)}/restore`, { body: {} }),
+
+    getCapturePolicy: (mailboxKey?: string) =>
+      request('GET', `/v1/capture/policy${mailboxKey ? `?mailbox_key=${encodeURIComponent(mailboxKey)}` : ''}`),
+    updateCapturePolicy: (input: Record<string, unknown>) => request('PUT', '/v1/capture/policy', { body: input }),
+    listExcludedActivities: (status?: string) =>
+      request('GET', `/v1/capture/exclusions${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+    restoreExcludedActivity: (id: string) =>
+      request('POST', `/v1/capture/exclusions/${encodeURIComponent(id)}/restore`, { body: {} }),
+
+    listMcpConnectors: () => request('GET', '/v1/connectors/mcp'),
+    saveMcpConnector: (input: Record<string, unknown>) => request('POST', '/v1/connectors/mcp', { body: input }),
+    discoverMcpConnector: (slug: string) => request('POST', `/v1/connectors/mcp/${encodeURIComponent(slug)}/discover`, { body: {} }),
+    invokeMcpConnector: (slug: string, input: { tool_name: string; arguments?: Record<string, unknown>; warrant_token?: string }) =>
+      request('POST', `/v1/connectors/mcp/${encodeURIComponent(slug)}/invoke`, { body: input }),
+    deleteMcpConnector: (slug: string) => request('DELETE', `/v1/connectors/mcp/${encodeURIComponent(slug)}`),
+
+    listValidationRules: (objectSlug?: string) =>
+      request('GET', `/v1/validation-rules${objectSlug ? `?object_slug=${encodeURIComponent(objectSlug)}` : ''}`),
+    saveValidationRule: (input: Record<string, unknown>) => request('POST', '/v1/validation-rules', { body: input }),
+    deleteValidationRule: (id: string) => request('DELETE', `/v1/validation-rules/${encodeURIComponent(id)}`),
+    listFormulaFields: (objectSlug?: string) =>
+      request('GET', `/v1/formula-fields${objectSlug ? `?object_slug=${encodeURIComponent(objectSlug)}` : ''}`),
+    saveFormulaField: (input: Record<string, unknown>) => request('POST', '/v1/formula-fields', { body: input }),
+    deleteFormulaField: (id: string) => request('DELETE', `/v1/formula-fields/${encodeURIComponent(id)}`),
+
+    listMeetingPreps: (opts: { object_slug?: string; record_id?: string } = {}) => {
+      const qs = new URLSearchParams();
+      if (opts.object_slug) qs.set('object_slug', opts.object_slug);
+      if (opts.record_id) qs.set('record_id', opts.record_id);
+      const q = qs.toString();
+      return request('GET', `/v1/meetings/prep${q ? `?${q}` : ''}`);
+    },
+    generateMeetingPrep: (input: { object_slug: string; record_id: string; booking_id?: string; title?: string }) =>
+      request('POST', '/v1/meetings/prep', { body: input }),
+    correctMeetingPrep: (id: string, correction: string) =>
+      request('PATCH', `/v1/meetings/prep/${encodeURIComponent(id)}/correction`, { body: { correction } }),
+
+    releasePlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/release`, { body: {} }),
+    dismissPlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/dismiss`, { body: {} }),
+    retryPlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/retry`, { body: {} }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

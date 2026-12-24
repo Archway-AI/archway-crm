@@ -35,6 +35,8 @@ import {
   estateCommerceOrderSyncSchema,
   estateHelpdeskTicketSchema,
   estateSubscriptionRenewalSchema,
+  evaluateFormulaFieldsForRecord,
+  evaluateValidationRules,
   extractTemplateVariables,
   filterAndMaskHybridSearchHits,
   filterAndMaskInboxThreads,
@@ -54,6 +56,7 @@ import {
   migrationImportRequestSchema,
   nlFilterRequestSchema,
   parseCsvRecords,
+  parseFormulaExpression,
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
   priceQuotePreviewSchema,
@@ -78,6 +81,8 @@ import {
   upsertEmailTemplateSchema,
   upsertFxRateSchema,
   upsertRepQuotaSchema,
+  type FormulaFieldDefinition,
+  type ValidationRuleDefinition,
 } from '@archwayai/crm-contracts';
 import {
   mintSignedPortalToken,
@@ -87,6 +92,7 @@ import {
   type CrmConsoleAuthConfig,
 } from '@archwayai/crm-contracts/server';
 import {
+  assertChannelPolicyAllowed,
   buildPostSignEstateHandoff,
   CrmCoordinationRepository,
   CrmDealRoomRepository,
@@ -101,15 +107,27 @@ import {
   CrmV20Repository,
   CrmV21WorkerRepository,
   CrmV22Repository,
+  CrmV23Repository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
+  extractUserPreferenceCandidates,
   normalizeThreadKey,
   simulateCrmAction,
   verifySignedWebhookSignature,
   type ActorContext,
+  type CaptureMode,
   type CrmRepository,
+  type EffectiveCapturePolicy,
+  type ExclusionCategory,
+  type ExclusionSourceKind,
   type LedgerDryRunFn,
   type MilestoneStatus,
+  type PolicyAccess,
+  type PolicyChannel,
+  type PolicyDomain,
+  type UserMemoryKind,
+  type WorkspacePolicy,
+  type WorkspacePolicyPatch,
 } from '@archwayai/crm-db';
 import {
   loadCrmFlowExtensionManifest,
@@ -149,6 +167,7 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import {
+  CRM_MCP_TOOLS,
   executeGovernedQuoteSend,
   handleCrmMcpRequest,
   type ActionLedgerPort,
@@ -156,12 +175,14 @@ import {
 } from '@archwayai/crm-mcp';
 import {
   advanceRepCadenceStep,
+  ArchwayKbBridge,
   askRevenueAgent,
   assembleMeetingBrief,
   cancelRepCadenceRun,
   CRM_BUILTIN_PLAYBOOKS,
   CRM_WORKFLOW_SPECS,
   deriveOrgTranscriptWebhookSecret,
+  discoverExternalMcpTools,
   draftInboxCopilotReply,
   enrichRecordWaterfall,
   enrollRepCadence,
@@ -169,6 +190,8 @@ import {
   evaluateAndRunPlaybooks,
   evaluateCustomPlaybookRules,
   extractMeddpiccSignals,
+  generateMeetingPrepBrief,
+  invokeExternalMcpTool,
   listCadenceRuns,
   listPlaybookRuns,
   normalizeCallTranscriptWebhook,
@@ -195,6 +218,7 @@ import {
   type CrmAiClient,
   type CrmWorkerDeps,
   type InboxCopilotTone,
+  type KbDeclineCode,
   type TranscriptProvider,
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
@@ -202,6 +226,7 @@ import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
+  buildLlmsFullTxt,
   buildLlmsTxt,
   compactRecordContext,
   projectQueryRows,
@@ -271,6 +296,47 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const v20 = new CrmV20Repository(cfg.repo.pool);
   const v21Worker = new CrmV21WorkerRepository(cfg.repo.pool);
   const v22 = new CrmV22Repository(cfg.repo.pool);
+  const v23 = new CrmV23Repository(cfg.repo.pool);
+  const kbBridge = new ArchwayKbBridge({
+    kbUrl: process.env.ARCHWAY_KB_URL,
+    kbToken: process.env.ARCHWAY_KB_TOKEN,
+    standaloneSearch: async (ctx, query, opts) => {
+      const hits = await v23.searchFilesystem(ctx, query, { limit: opts?.limit ?? 8 });
+      return hits.map((h) => ({
+        path: h.path,
+        title: h.title,
+        tldr: h.tldr ?? undefined,
+        snippet: h.snippet,
+        scope: h.scope,
+        root: h.root,
+      }));
+    },
+    standaloneRead: async (ctx, path) => {
+      const file = await v23.readFilesystemFile(ctx, path);
+      if (!file) return null;
+      return {
+        path: file.path,
+        title: file.title,
+        tldr: file.tldr ?? undefined,
+        content_markdown: file.content_markdown,
+        etag: file.etag,
+      };
+    },
+    standalonePropose: async (ctx, input) => {
+      const saved = await v23.putFilesystemFile(ctx, {
+        path: input.path,
+        title: input.title,
+        tldr: input.tldr,
+        content_markdown: input.content_markdown,
+      });
+      return {
+        mode: 'standalone',
+        status: 'saved',
+        path: saved.path,
+        etag: saved.etag,
+      };
+    },
+  });
   const captureInternalDomains = Array.from(
     new Set(
       [
@@ -1105,6 +1171,134 @@ export function createCrmApp(cfg: CrmApiConfig) {
       threadKey: string,
       input: { tone?: InboxCopilotTone; instruction?: string },
     ) => draftInboxCopilotForActor(ctx, threadKey, input),
+    listFilesystem: async (ctx: ActorContext, opts?: { root?: string; scope?: string; query?: string }) => {
+      if (opts?.query?.trim()) {
+        const res = await kbBridge.search(ctx, opts.query, { limit: 20 });
+        return { kb_url: process.env.ARCHWAY_KB_URL ?? null, ...res };
+      }
+      const files = await v23.listFilesystemEntries(ctx, {
+        root: opts?.root === 'knowledge' || opts?.root === 'skills' ? opts.root : undefined,
+        scope: opts?.scope === 'workspace' || opts?.scope === 'user' || opts?.scope === 'system' ? opts.scope : undefined,
+      });
+      return { mode: kbBridge.mode, kb_url: process.env.ARCHWAY_KB_URL ?? null, files };
+    },
+    readFilesystem: async (ctx: ActorContext, path: string) => {
+      const file = await v23.readFilesystemFile(ctx, path);
+      if (!file) throw new CrmDomainError(404, 'FILE_NOT_FOUND', `Filesystem path '${path}' not found`);
+      return { mode: kbBridge.mode, file };
+    },
+    putFilesystem: async (
+      ctx: ActorContext,
+      input: { path: string; title?: string; tldr?: string; content_markdown: string; decline_code?: string },
+    ) => {
+      if (kbBridge.mode === 'archway_kb') {
+        return kbBridge.proposeUpdate(ctx, {
+          target_ref: input.path,
+          rationale: input.tldr?.trim() || input.title?.trim() || `Update ${input.path}`,
+          proposed_markdown: input.content_markdown,
+          decline_code: input.decline_code as KbDeclineCode | undefined,
+        });
+      }
+      const file = await v23.putFilesystemFile(ctx, input);
+      return { mode: 'standalone', file };
+    },
+    manageUserMemory: async (
+      ctx: ActorContext,
+      input: { action: 'list' | 'add' | 'delete'; kind?: string; content?: string; memory_id?: string },
+    ) => {
+      if (input.action === 'list') return { memories: await v23.listUserMemories(ctx) };
+      if (input.action === 'delete') {
+        if (!input.memory_id) throw new CrmDomainError(422, 'INVALID_REQUEST', 'memory_id is required');
+        return v23.deleteUserMemory(ctx, input.memory_id);
+      }
+      if (!input.content?.trim()) throw new CrmDomainError(422, 'INVALID_REQUEST', 'content is required');
+      const kind: UserMemoryKind =
+        input.kind === 'follow_up' || input.kind === 'correction' || input.kind === 'context' ? input.kind : 'preference';
+      const memory = await v23.addUserMemory(ctx, { content: input.content, kind });
+      return { memory };
+    },
+    getWorkspacePolicy: async (ctx: ActorContext) => {
+      const [policy, settings] = await Promise.all([v23.getWorkspacePolicy(ctx), v23.getUserAgentSettings(ctx)]);
+      return { policy, policies: flattenWorkspacePolicy(policy), settings: formatAgentSettingsForUi(settings) };
+    },
+    restoreDeletedRecord: async (
+      ctx: ActorContext,
+      input: { action: 'list' | 'restore'; object_slug?: string; record_id?: string; limit?: number },
+    ) => {
+      if (input.action === 'list') {
+        return { items: await v23.listDeletedItems(ctx, { objectSlug: input.object_slug, limit: input.limit }) };
+      }
+      if (!input.object_slug || !input.record_id) {
+        throw new CrmDomainError(422, 'INVALID_REQUEST', 'object_slug and record_id are required');
+      }
+      return restoreDeletedRecordForActor(ctx, input.object_slug, input.record_id);
+    },
+    manageCapturePolicy: async (
+      ctx: ActorContext,
+      input: { action: 'get_policy' | 'list_exclusions' | 'restore_exclusion'; mailbox_key?: string; exclusion_id?: string },
+    ) => {
+      if (input.action === 'get_policy') return formatCapturePolicyForUi(await v23.getCapturePolicy(ctx, input.mailbox_key));
+      if (input.action === 'list_exclusions') return { exclusions: await v23.listExcludedActivities(ctx) };
+      if (!input.exclusion_id) throw new CrmDomainError(422, 'INVALID_REQUEST', 'exclusion_id is required');
+      return restoreExcludedActivityForActor(ctx, input.exclusion_id);
+    },
+    invokeMcpConnector: async (
+      ctx: ActorContext,
+      input: { action: 'list' | 'discover' | 'invoke'; connector_slug?: string; tool_name?: string; arguments?: Record<string, unknown>; warrant_token?: string },
+    ) => {
+      if (input.action === 'list') return { connectors: await v23.listMcpConnectors(ctx) };
+      if (!input.connector_slug) throw new CrmDomainError(422, 'INVALID_REQUEST', 'connector_slug is required');
+      if (input.action === 'discover') return discoverConnectorForActor(ctx, input.connector_slug);
+      if (!input.tool_name) throw new CrmDomainError(422, 'INVALID_REQUEST', 'tool_name is required');
+      return invokeConnectorForActor(ctx, input.connector_slug, input.tool_name, input.arguments ?? {}, input.warrant_token);
+    },
+    manageRulesAndFormulas: async (
+      ctx: ActorContext,
+      input: { action: 'list' | 'evaluate'; object_slug?: string; record_id?: string },
+    ) => {
+      const [rules, fields] = await Promise.all([
+        v23.listValidationRules(ctx, input.object_slug),
+        v23.listFormulaFields(ctx, input.object_slug),
+      ]);
+      if (input.action === 'list' || !input.object_slug || !input.record_id) {
+        return { rules, fields };
+      }
+      const ctx360 = await cfg.repo.getRecordContext(ctx, input.object_slug, input.record_id);
+      const related = {
+        people: (ctx360.related?.people ?? []) as Array<Record<string, unknown>>,
+        deals: (ctx360.related?.deals ?? []) as Array<Record<string, unknown>>,
+        quotes: (ctx360.related?.quotes ?? []) as Array<Record<string, unknown>>,
+        activities: (ctx360.activities ?? []) as Array<Record<string, unknown>>,
+      };
+      const validation = evaluateValidationRules(
+        rules.map((r) => ({
+          id: r.id,
+          slug: r.slug,
+          name: r.name,
+          object_slug: r.object_slug,
+          enabled: r.enabled,
+          conditions: (r.conditions_json ?? {}) as ValidationRuleDefinition['conditions'],
+          requirements: (r.requirements_json ?? {}) as ValidationRuleDefinition['requirements'],
+        })),
+        ctx360.record,
+        related,
+      );
+      const formulas = evaluateFormulaFieldsForRecord(
+        fields.map((f) => ({
+          slug: f.slug,
+          label: f.label,
+          output_type: f.output_type,
+          expression: f.expression,
+          enabled: f.enabled,
+        })) as FormulaFieldDefinition[],
+        { record: ctx360.record, related },
+      );
+      return { validation, formulas };
+    },
+    generateMeetingPrep: async (
+      ctx: ActorContext,
+      input: { object_slug: string; record_id: string; booking_id?: string; title?: string },
+    ) => generateMeetingPrepForActor(ctx, input),
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -1194,6 +1388,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
       focusedRecord,
     };
 
+    const prefCandidates = extractUserPreferenceCandidates(question);
+    for (const cand of prefCandidates) {
+      await v23.addUserMemory(ctx, { content: cand.content, kind: cand.kind }).catch(() => null);
+    }
+    const [userMemories, kbPacket] = await Promise.all([
+      v23.listUserMemories(ctx).catch(() => []),
+      kbBridge.getContextPacket(ctx, question, { limit: 4 }).catch(() => null),
+    ]);
+
     const askResult = await askRevenueAgent(
       cfg.ai,
       {
@@ -1225,7 +1428,217 @@ export function createCrmApp(cfg: CrmApiConfig) {
       citations: askResult.citations,
       proposed_actions: askResult.proposed_actions,
       ai_meta: askResult.ai_meta,
+      kb_mode: kbBridge.mode,
+      kb_sources: (kbPacket?.sources ?? []).map((s) => ({ title: s.title, path: s.ref })),
+      user_memories_applied: userMemories.length,
       created_at: saved.created_at,
+    };
+  };
+
+  const flattenWorkspacePolicy = (policy: WorkspacePolicy) => {
+    const domains: PolicyDomain[] = ['data_model', 'playbooks', 'connectors', 'deletion'];
+    const channels: PolicyChannel[] = ['in_app', 'agents', 'api'];
+    const rows: Array<{ domain: PolicyDomain; channel: PolicyChannel; level: PolicyAccess }> = [];
+    for (const domain of domains) {
+      for (const channel of channels) {
+        rows.push({ domain, channel, level: policy[channel][domain] });
+      }
+    }
+    return rows;
+  };
+
+  const formatAgentSettingsForUi = (s: { record_writes: string; external_http: string; delete_always_confirms: boolean }) => ({
+    ...s,
+    record_edits: s.record_writes === 'always_allow' ? 'auto_run' : 'ask',
+    external_calls: s.external_http === 'always_allow' ? 'auto_approve' : 'ask',
+    delete_always_confirms: true,
+  });
+
+  const formatCapturePolicyForUi = (p: EffectiveCapturePolicy) => ({
+    mailbox_key: p.mailbox_key,
+    capture_mode: p.capture_mode,
+    mode: p.capture_mode === 'on_outbound' ? 'on_outreach' : p.capture_mode,
+    source: p.source,
+    exclusion_categories_json: p.exclusion_categories_json,
+    exclusion_categories: p.exclusion_categories_json.map((cat) => ({
+      ...cat,
+      label: cat.name,
+      is_custom: !['cold_sales_pitches', 'mass_advertising', 'promotional_events', 'personal', 'automated_noise'].includes(cat.slug),
+    })),
+  });
+
+  const restoreDeletedRecordForActor = async (ctx: ActorContext, objectSlug: string, recordId: string) => {
+    const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+    assertChannelPolicyAllowed(wsPolicy, ctx, 'deletion');
+    assertObjectAccess(rbacPolicy, objectSlug, 'update');
+    const restored = await v23.restoreDeletedRecord(ctx, objectSlug, recordId);
+    await events.emit(ctx.orgId, 'crm_record_restored', { object_slug: objectSlug, record_id: recordId });
+    return { restored: true, ...restored };
+  };
+
+  const restoreExcludedActivityForActor = async (ctx: ActorContext, id: string) => {
+    const restored = await v23.restoreExcludedActivity(ctx, id);
+    const payload = (restored.payload_json ?? {}) as Record<string, unknown>;
+    if (typeof payload.object_slug === 'string' && typeof payload.record_id === 'string') {
+      await cfg.repo
+        .createActivity(ctx, {
+          object_slug: payload.object_slug,
+          record_id: payload.record_id,
+          kind: restored.source_kind === 'email' ? 'email' : restored.source_kind === 'calendar' ? 'meeting' : 'call',
+          summary: restored.subject,
+          body_text: restored.snippet ?? undefined,
+        })
+        .catch(() => null);
+    }
+    return { restored: true, exclusion: restored };
+  };
+
+  const discoverConnectorForActor = async (ctx: ActorContext, slug: string) => {
+    const conn = await v23.getMcpConnector(ctx, slug);
+    if (!conn) throw new CrmDomainError(404, 'CONNECTOR_NOT_FOUND', `MCP connector '${slug}' not found`);
+    const tools = await discoverExternalMcpTools(conn.endpoint_url, { timeoutMs: 8000 });
+    const updated = await v23.updateConnectorDiscoveredTools(ctx, slug, tools, 'active');
+    return { connector: updated, tools, discovered_count: tools.length };
+  };
+
+  const invokeConnectorForActor = async (
+    ctx: ActorContext,
+    slug: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    warrantToken?: string,
+  ) => {
+    const conn = await v23.getMcpConnector(ctx, slug);
+    if (!conn) throw new CrmDomainError(404, 'CONNECTOR_NOT_FOUND', `MCP connector '${slug}' not found`);
+    const cachedTool = (Array.isArray(conn.discovered_tools_json) ? conn.discovered_tools_json : []).find(
+      (t) => t.name === toolName,
+    );
+    const readOnly = cachedTool ? cachedTool.readOnlyHint !== false : true;
+    const res = await invokeExternalMcpTool(conn.endpoint_url, toolName, args, {
+      allowWrites: conn.allow_writes,
+      readOnlyHint: readOnly,
+      warrantToken,
+      verifyWarrant:
+        !readOnly && cfg.ledger
+          ? async (tok, expectedAction) => {
+              const v = await cfg.ledger!.verifyWarrant(tok, expectedAction);
+              return { valid: v.valid, actionId: v.actionId ?? '', reason: v.reason };
+            }
+          : undefined,
+    });
+    return { connector: slug, tool: toolName, ...res };
+  };
+
+  const generateMeetingPrepForActor = async (
+    ctx: ActorContext,
+    input: { object_slug: string; record_id: string; booking_id?: string; title?: string },
+  ) => {
+    const rbacPolicy = await resolveActorPolicy(ctx);
+    assertObjectAccess(rbacPolicy, input.object_slug, 'read');
+    const raw360 = await cfg.repo.getRecordContext(ctx, input.object_slug, input.record_id);
+    const masked360 = filterAndMaskRecordContext(
+      raw360 as Parameters<typeof filterAndMaskRecordContext>[0],
+      input.object_slug,
+      rbacPolicy,
+      ctx.actorId,
+      ctx.teamIds ?? [],
+    );
+    const rec = masked360.record as Record<string, unknown>;
+    const rel = (masked360.related ?? {}) as Record<string, unknown>;
+    const title =
+      input.title?.trim() ||
+      `Meeting Prep: ${String(rec.title ?? rec.name ?? (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || input.record_id))}`;
+    const [existingPreps, kbPacket] = await Promise.all([
+      v23.listMeetingPreps(ctx, { object_slug: input.object_slug, record_id: input.record_id, limit: 3 }).catch(() => []),
+      kbBridge.getContextPacket(ctx, title, { limit: 4 }).catch(() => null),
+    ]);
+    const priorCorrections = existingPreps.flatMap((p) =>
+      Array.isArray(p.user_corrections_json)
+        ? p.user_corrections_json.map((c) => (typeof c === 'string' ? c : c.text)).filter(Boolean)
+        : [],
+    );
+    const relatedPeople = (Array.isArray(rel.people) ? rel.people : []) as Array<Record<string, unknown>>;
+    const rawDeals = (Array.isArray(rel.deals) ? rel.deals : []) as Array<Record<string, unknown>>;
+    const dealRow = input.object_slug === 'deal' ? rec : (rawDeals[0] ?? null);
+    const companyRow =
+      input.object_slug === 'company'
+        ? rec
+        : rel.company && typeof rel.company === 'object'
+          ? (rel.company as Record<string, unknown>)
+          : null;
+    const rawActivities = (Array.isArray(masked360.activities) ? masked360.activities : []) as Array<Record<string, unknown>>;
+    const generated = await generateMeetingPrepBrief(cfg.ai, {
+      meeting: { title },
+      deal: dealRow
+        ? {
+            id: String(dealRow.id ?? input.record_id),
+            title: String(dealRow.title ?? title),
+            stage_slug: typeof dealRow.stage_slug === 'string' ? dealRow.stage_slug : null,
+            status: typeof dealRow.status === 'string' ? dealRow.status : null,
+            amount_cents:
+              typeof dealRow.amount_cents === 'number' || typeof dealRow.amount_cents === 'string'
+                ? dealRow.amount_cents
+                : null,
+            currency: typeof dealRow.currency === 'string' ? dealRow.currency : null,
+            close_date: typeof dealRow.close_date === 'string' ? dealRow.close_date : null,
+          }
+        : null,
+      company: companyRow
+        ? {
+            id: String(companyRow.id ?? input.record_id),
+            name: String(companyRow.name ?? title),
+            domain_norm: typeof companyRow.domain_norm === 'string' ? companyRow.domain_norm : null,
+            industry: typeof companyRow.industry === 'string' ? companyRow.industry : null,
+            lifecycle_stage: typeof companyRow.lifecycle_stage === 'string' ? companyRow.lifecycle_stage : null,
+            arr_cents:
+              typeof companyRow.arr_cents === 'number' || typeof companyRow.arr_cents === 'string'
+                ? companyRow.arr_cents
+                : null,
+          }
+        : null,
+      attendees: relatedPeople.map((p) => ({
+        id: typeof p.id === 'string' ? p.id : null,
+        first_name: typeof p.first_name === 'string' ? p.first_name : null,
+        last_name: typeof p.last_name === 'string' ? p.last_name : null,
+        email: typeof p.primary_email_norm === 'string' ? p.primary_email_norm : null,
+        title: typeof p.title === 'string' ? p.title : null,
+        relationship_score: typeof p.relationship_score === 'number' ? p.relationship_score : null,
+      })),
+      recentActivities: rawActivities.slice(0, 12).map((a) => ({
+        id: typeof a.id === 'string' ? a.id : null,
+        kind: String(a.kind ?? 'activity'),
+        summary: String(a.summary ?? ''),
+        body_text: typeof a.body_text === 'string' ? a.body_text : null,
+        occurred_at: String(a.occurred_at ?? new Date().toISOString()),
+      })),
+      knowledge: (kbPacket?.sources ?? []).map((s) => ({
+        id: s.ref,
+        title: s.title,
+        excerpt: kbPacket?.markdown?.slice(0, 400) || s.title,
+        kind: s.ref.startsWith('skills/') ? 'skill' : 'knowledge',
+        status: 'active',
+        href: null,
+      })),
+      priorCorrections,
+    });
+    const saved = await v23.upsertMeetingPrep(ctx, {
+      booking_id: input.booking_id ?? null,
+      object_slug: input.object_slug,
+      record_id: input.record_id,
+      title: generated.title,
+      brief_markdown: generated.brief_markdown,
+      attendees: generated.attendees as unknown as Array<Record<string, unknown>>,
+      talking_points: generated.talking_points,
+      risk_flags: generated.risk_flags as unknown as Array<Record<string, unknown>>,
+      kb_sources: generated.kb_sources as unknown as Array<Record<string, unknown>>,
+      generated_by: generated.ai_meta.provider,
+    });
+    return {
+      prep: {
+        ...saved,
+        sources: saved.kb_sources_json,
+      },
+      ai_meta: generated.ai_meta,
     };
   };
 
@@ -1438,7 +1851,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.2.0',
+      version: '2.3.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -1496,6 +1909,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
   app.get('/v1/llms.txt', (c) => sendLlmsTxt(c.req.url, c.req.raw.headers));
   app.get('/llms.txt', (c) => sendLlmsTxt(c.req.url, c.req.raw.headers));
+  const sendLlmsFullTxt = (reqUrl: string, headers: Headers) => {
+    const origin = resolveOrigin(reqUrl, headers);
+    const spec = buildCrmOpenApiSpec(origin) as { paths?: Record<string, Record<string, { summary?: string; tags?: string[] }>> };
+    return new Response(buildLlmsFullTxt(origin, CRM_MCP_TOOLS, spec.paths ?? {}), {
+      status: 200,
+      headers: { 'content-type': 'text/markdown; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  };
+  app.get('/v1/llms-full.txt', (c) => sendLlmsFullTxt(c.req.url, c.req.raw.headers));
+  app.get('/llms-full.txt', (c) => sendLlmsFullTxt(c.req.url, c.req.raw.headers));
   const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
   const sendDocsHtml = () =>
     new Response(docsHtml, {
@@ -1521,6 +1944,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/openapi.json' ||
       c.req.path === '/v1/agent-card.json' ||
       c.req.path === '/v1/llms.txt' ||
+      c.req.path === '/v1/llms-full.txt' ||
       c.req.path === '/v1/docs' ||
       c.req.path === '/v1/extensions/manifest' ||
       c.req.path === '/v1/extensions/templates' ||
@@ -1541,6 +1965,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     let actor: ActorContext | null = null;
+    const channelHeader = c.req.header('x-archway-channel');
+    const sourceKind: ActorContext['sourceKind'] = channelHeader === 'in_app' ? 'ui' : 'api';
     if (token.startsWith('acrm_ag.')) {
       const agentAuth = await enterprise.authenticateAgentToken(token);
       if (!agentAuth.ok) {
@@ -1557,7 +1983,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           orgId: verified.orgId,
           actorId: verified.subject,
           actorKind: 'person',
-          sourceKind: 'api',
+          sourceKind,
           role: verified.crmRole,
           teamIds: [],
         };
@@ -1575,7 +2001,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         orgId,
         actorId,
         actorKind: 'person',
-        sourceKind: 'api',
+        sourceKind,
         role,
         teamIds,
       };
@@ -2022,6 +2448,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
+    if (cfg.repo.pool) {
+      const wsPolicy = await v23.getWorkspacePolicy(actor);
+      assertChannelPolicyAllowed(wsPolicy, actor, 'deletion');
+    }
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, slug, 'read');
     const { record, redirectedFrom } = await cfg.repo.getRecord(actor, slug, id);
@@ -2039,6 +2469,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update records');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
+    if (cfg.repo.pool) {
+      const wsPolicy = await v23.getWorkspacePolicy(actor);
+      assertChannelPolicyAllowed(wsPolicy, actor, 'deletion');
+    }
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, slug, 'update');
     const body = (await c.req.json()) as Record<string, unknown>;
@@ -2049,6 +2483,39 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
     }
     const before = slug === 'deal' ? existing : null;
+
+    const activeRules = (await v23.listValidationRules(actor, slug).catch(() => [])).filter((r) => r.enabled);
+    if (activeRules.length > 0) {
+      const ctx360 = await cfg.repo.getRecordContext(actor, slug, id).catch(() => null);
+      const mergedRecord = { ...(ctx360?.record ?? existing ?? {}), ...body };
+      const docs = await workspace.listDealDocuments(actor, slug, id).catch(() => []);
+      const ruleEval = evaluateValidationRules(
+        activeRules.map((r) => ({
+          id: r.id,
+          slug: r.slug,
+          name: r.name,
+          object_slug: r.object_slug,
+          enabled: r.enabled,
+          conditions: (r.conditions_json ?? {}) as ValidationRuleDefinition['conditions'],
+          requirements: (r.requirements_json ?? {}) as ValidationRuleDefinition['requirements'],
+        })),
+        mergedRecord,
+        {
+          people: (ctx360?.related?.people ?? []) as Array<Record<string, unknown>>,
+          deals: (ctx360?.related?.deals ?? []) as Array<Record<string, unknown>>,
+          quotes: (ctx360?.related?.quotes ?? []) as Array<Record<string, unknown>>,
+          documents: docs as Array<Record<string, unknown>>,
+        },
+      );
+      if (!ruleEval.valid) {
+        throw new CrmDomainError(
+          422,
+          'VALIDATION_RULE_FAILED',
+          `Validation rules failed for ${slug}: ${ruleEval.violations.map((v) => v.message).join('; ')}`,
+          { violations: ruleEval.violations },
+        );
+      }
+    }
 
     // Optional Action Ledger warrant header for approval-gated stage moves
     const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
@@ -2099,6 +2566,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const slug = c.req.param('slug');
     const id = c.req.param('id');
+    if (cfg.repo.pool) {
+      const wsPolicy = await v23.getWorkspacePolicy(actor);
+      assertChannelPolicyAllowed(wsPolicy, actor, 'deletion');
+    }
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, slug, 'delete');
     if (policy.policy_slugs.length > 0) {
@@ -2648,8 +3119,34 @@ export function createCrmApp(cfg: CrmApiConfig) {
     };
   };
   app.get('/v1/objects/:slug/records/:id/context', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
     const compact = c.req.query('compact') === '1' || c.req.query('compact') === 'true';
-    const out = await buildContextPayload(c.get('actor'), c.req.param('slug'), c.req.param('id'), compact);
+    const out = await buildContextPayload(actor, slug, id, compact);
+    const formulaDefs = (await v23.listFormulaFields(actor, slug).catch(() => [])).filter((f) => f.enabled);
+    if (formulaDefs.length > 0) {
+      const b = out.body as Record<string, unknown>;
+      const rel = (b.related ?? {}) as Record<string, unknown>;
+      b.computed_formulas = evaluateFormulaFieldsForRecord(
+        formulaDefs.map((f) => ({
+          slug: f.slug,
+          label: f.label,
+          output_type: f.output_type,
+          expression: f.expression,
+          enabled: f.enabled,
+        })) as FormulaFieldDefinition[],
+        {
+          record: (b.record ?? {}) as Record<string, unknown>,
+          related: {
+            deals: (rel.deals ?? []) as Array<Record<string, unknown>>,
+            people: (rel.people ?? []) as Array<Record<string, unknown>>,
+            quotes: (rel.quotes ?? []) as Array<Record<string, unknown>>,
+            activities: (b.activities ?? []) as Array<Record<string, unknown>>,
+          },
+        },
+      );
+    }
     if (out.redirectedFrom) c.header('X-Merged-Into', out.redirectTargetId);
     return c.json(out.body);
   });
@@ -5710,6 +6207,400 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const out = await v20.deleteSequenceTemplate(actor, c.req.param('slug'));
     return c.json({ ok: true, ...out });
+  });
+
+  // =========================================================================
+  // V2.3.0: DUAL-MODE KB & SKILLS FILESYSTEM, USER MEMORY, CHANNEL GOVERNANCE,
+  //         SOFT DELETE RESTORE, CAPTURE POLICIES, OUTBOUND MCP, VALIDATION
+  //         RULES & FORMULAS, DURABLE HELD PLAYBOOKS, AND MEETING PREP
+  // =========================================================================
+
+  app.get('/v1/filesystem', async (c) => {
+    const actor = c.get('actor');
+    const out = await mcpRuntime.listFilesystem(actor, {
+      root: c.req.query('root') || undefined,
+      scope: c.req.query('scope') || undefined,
+      query: c.req.query('q') || undefined,
+    });
+    return c.json({ ok: true, ...(out as Record<string, unknown>) });
+  });
+
+  app.get('/v1/filesystem/*', async (c) => {
+    const actor = c.get('actor');
+    const rawPath = decodeURIComponent(c.req.path.replace(/^\/v1\/filesystem\/?/, ''));
+    const out = await mcpRuntime.readFilesystem(actor, rawPath);
+    return c.json({ ok: true, ...(out as Record<string, unknown>) });
+  });
+
+  app.put('/v1/filesystem/*', async (c) => {
+    const actor = c.get('actor');
+    const rawPath = decodeURIComponent(c.req.path.replace(/^\/v1\/filesystem\/?/, ''));
+    const body = (await c.req.json().catch(() => ({}))) as {
+      title?: string;
+      tldr?: string;
+      content_markdown?: string;
+      frontmatter?: Record<string, unknown>;
+    };
+    const file = await v23.putFilesystemFile(actor, {
+      path: rawPath,
+      title: body.title,
+      tldr: body.tldr,
+      content_markdown: String(body.content_markdown ?? ''),
+      frontmatter: body.frontmatter,
+    });
+    return c.json({ ok: true, mode: kbBridge.mode, file });
+  });
+
+  app.patch('/v1/filesystem/*', async (c) => {
+    const actor = c.get('actor');
+    const fromPath = decodeURIComponent(c.req.path.replace(/^\/v1\/filesystem\/?/, ''));
+    const body = (await c.req.json().catch(() => ({}))) as { to_path?: string };
+    if (!body.to_path) throw new CrmDomainError(422, 'INVALID_REQUEST', 'to_path is required');
+    const file = await v23.moveFilesystemFile(actor, fromPath, body.to_path);
+    return c.json({ ok: true, file });
+  });
+
+  app.delete('/v1/filesystem/*', async (c) => {
+    const actor = c.get('actor');
+    const rawPath = decodeURIComponent(c.req.path.replace(/^\/v1\/filesystem\/?/, ''));
+    const out = await v23.deleteFilesystemFile(actor, rawPath);
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/kb/propose', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      target_ref?: string;
+      rationale?: string;
+      proposed_markdown?: string;
+      path?: string;
+      title?: string;
+      tldr?: string;
+      content_markdown?: string;
+      decline_code?: KbDeclineCode;
+    };
+    const out = await kbBridge.proposeUpdate(actor, {
+      target_ref: String(body.target_ref ?? body.path ?? ''),
+      rationale: String(body.rationale ?? body.tldr ?? body.title ?? 'Proposed knowledge update'),
+      proposed_markdown: body.proposed_markdown ?? body.content_markdown,
+      decline_code: body.decline_code,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.get('/v1/agent/memory', async (c) => {
+    const actor = c.get('actor');
+    const memories = await v23.listUserMemories(actor);
+    return c.json({ ok: true, memories });
+  });
+
+  app.post('/v1/agent/memory', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { content?: string; kind?: UserMemoryKind };
+    const memory = await v23.addUserMemory(actor, {
+      content: String(body.content ?? ''),
+      kind: body.kind,
+    });
+    return c.json({ ok: true, memory }, 201);
+  });
+
+  app.delete('/v1/agent/memory/:id', async (c) => {
+    const actor = c.get('actor');
+    const out = await v23.deleteUserMemory(actor, c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/governance/policies', async (c) => {
+    const actor = c.get('actor');
+    const policy = await v23.getWorkspacePolicy(actor);
+    return c.json({ ok: true, policy, policies: flattenWorkspacePolicy(policy) });
+  });
+
+  app.put('/v1/governance/policies', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    let patch: WorkspacePolicyPatch = {};
+    if (Array.isArray(body.policies)) {
+      for (const item of body.policies as Array<{ domain?: PolicyDomain; channel?: PolicyChannel; level?: PolicyAccess }>) {
+        if (item.channel && item.domain && item.level) {
+          patch[item.channel] = { ...(patch[item.channel] ?? {}), [item.domain]: item.level };
+        }
+      }
+    } else if (body.policy && typeof body.policy === 'object') {
+      patch = body.policy as WorkspacePolicyPatch;
+    } else {
+      patch = body as WorkspacePolicyPatch;
+    }
+    const policy = await v23.upsertWorkspacePolicy(actor, patch);
+    return c.json({ ok: true, policy, policies: flattenWorkspacePolicy(policy) });
+  });
+
+  app.get('/v1/agent/settings', async (c) => {
+    const actor = c.get('actor');
+    const settings = await v23.getUserAgentSettings(actor);
+    return c.json({ ok: true, settings: formatAgentSettingsForUi(settings) });
+  });
+
+  app.put('/v1/agent/settings', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const mapMode = (v: unknown): 'ask_every_time' | 'always_allow' | 'never' | undefined => {
+      if (v === 'auto_run' || v === 'auto_approve' || v === 'always_allow') return 'always_allow';
+      if (v === 'ask' || v === 'ask_every_time') return 'ask_every_time';
+      if (v === 'never') return 'never';
+      return undefined;
+    };
+    const settings = await v23.upsertUserAgentSettings(actor, {
+      record_writes: mapMode(body.record_writes ?? body.record_edits),
+      external_http: mapMode(body.external_http ?? body.external_calls),
+      delete_always_confirms: true,
+    });
+    return c.json({ ok: true, settings: formatAgentSettingsForUi(settings) });
+  });
+
+  app.get('/v1/deleted-items', async (c) => {
+    const actor = c.get('actor');
+    const items = await v23.listDeletedItems(actor, {
+      objectSlug: c.req.query('object_slug') || undefined,
+      limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
+    });
+    return c.json({ ok: true, items });
+  });
+
+  app.post('/v1/objects/:slug/records/:id/restore', async (c) => {
+    const actor = c.get('actor');
+    const out = await restoreDeletedRecordForActor(actor, c.req.param('slug'), c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/capture/policy', async (c) => {
+    const actor = c.get('actor');
+    const policy = await v23.getCapturePolicy(actor, c.req.query('mailbox_key') || undefined);
+    return c.json({ ok: true, ...formatCapturePolicyForUi(policy) });
+  });
+
+  app.put('/v1/capture/policy', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const rawMode = String(body.capture_mode ?? body.mode ?? 'on_outbound');
+    const captureMode: CaptureMode =
+      rawMode === 'on_outreach'
+        ? 'on_outbound'
+        : rawMode === 'off' || rawMode === 'on_reply' || rawMode === 'on_outbound' || rawMode === 'always'
+          ? rawMode
+          : 'on_outbound';
+    const rawCats = Array.isArray(body.exclusion_categories) ? (body.exclusion_categories as Array<Record<string, unknown>>) : undefined;
+    const normalizeAppliesTo = (val: unknown): ExclusionSourceKind[] => {
+      if (Array.isArray(val)) {
+        const filtered = val.filter(
+          (v): v is ExclusionSourceKind => v === 'email' || v === 'calendar' || v === 'booking' || v === 'transcript',
+        );
+        return filtered.length > 0 ? filtered : ['email', 'calendar'];
+      }
+      if (val === 'email') return ['email'];
+      if (val === 'calendar') return ['calendar'];
+      if (val === 'booking') return ['booking'];
+      if (val === 'transcript') return ['transcript'];
+      return ['email', 'calendar'];
+    };
+    const exclusion_categories: ExclusionCategory[] | undefined = rawCats?.map((cat) => ({
+      slug: String(cat.slug ?? '').trim().toLowerCase().replace(/[^a-z0-9_]+/g, '_'),
+      name: String(cat.name ?? cat.label ?? cat.slug ?? 'Custom'),
+      description: String(cat.description ?? cat.label ?? cat.name ?? 'Excluded activity'),
+      applies_to: normalizeAppliesTo(cat.applies_to),
+      enabled: cat.enabled !== false,
+      ...(Array.isArray(cat.keywords) ? { keywords: cat.keywords.map(String) } : {}),
+    }));
+    const saved = await v23.upsertCapturePolicy(actor, {
+      mailbox_key: typeof body.mailbox_key === 'string' ? body.mailbox_key : undefined,
+      capture_mode: captureMode,
+      exclusion_categories,
+    });
+    return c.json({ ok: true, ...formatCapturePolicyForUi(saved) });
+  });
+
+  app.get('/v1/capture/exclusions', async (c) => {
+    const actor = c.get('actor');
+    const rawStatus = c.req.query('status') || 'quarantined';
+    const status = rawStatus === 'restored' || rawStatus === 'all' ? rawStatus : 'quarantined';
+    const exclusions = await v23.listExcludedActivities(actor, { status });
+    return c.json({ ok: true, exclusions });
+  });
+
+  app.post('/v1/capture/exclusions/:id/restore', async (c) => {
+    const actor = c.get('actor');
+    const out = await restoreExcludedActivityForActor(actor, c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/connectors/mcp', async (c) => {
+    const actor = c.get('actor');
+    const connectors = await v23.listMcpConnectors(actor);
+    return c.json({ ok: true, connectors });
+  });
+
+  app.post('/v1/connectors/mcp', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as Parameters<CrmV23Repository['upsertMcpConnector']>[1];
+    const connector = await v23.upsertMcpConnector(actor, body);
+    return c.json({ ok: true, connector }, 201);
+  });
+
+  app.delete('/v1/connectors/mcp/:slug', async (c) => {
+    const actor = c.get('actor');
+    const out = await v23.deleteMcpConnector(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/connectors/mcp/:slug/discover', async (c) => {
+    const actor = c.get('actor');
+    const out = await discoverConnectorForActor(actor, c.req.param('slug'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.post('/v1/connectors/mcp/:slug/invoke', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      tool_name?: string;
+      arguments?: Record<string, unknown>;
+      warrant_token?: string;
+    };
+    if (!body.tool_name) throw new CrmDomainError(422, 'INVALID_REQUEST', 'tool_name is required');
+    const out = await invokeConnectorForActor(
+      actor,
+      c.req.param('slug'),
+      body.tool_name,
+      body.arguments ?? {},
+      body.warrant_token ?? c.req.header('x-archway-warrant') ?? undefined,
+    );
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/validation-rules', async (c) => {
+    const actor = c.get('actor');
+    const rules = await v23.listValidationRules(actor, c.req.query('object_slug') || undefined);
+    return c.json({ ok: true, rules });
+  });
+
+  app.post('/v1/validation-rules', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const rawName = String(body.name ?? '').trim();
+    const rawSlug =
+      typeof body.slug === 'string' && body.slug.trim()
+        ? body.slug.trim()
+        : rawName.toLowerCase().replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 60) || 'custom_rule';
+    const rule = await v23.upsertValidationRule(actor, {
+      object_slug: String(body.object_slug ?? 'deal'),
+      slug: rawSlug,
+      name: rawName || rawSlug,
+      description: typeof body.description === 'string' ? body.description : undefined,
+      enabled: body.enabled !== false,
+      conditions: (body.conditions ?? body.conditions_json ?? {}) as Record<string, unknown>,
+      requirements: (body.requirements ?? body.requirements_json ?? {}) as Record<string, unknown>,
+    });
+    return c.json({ ok: true, rule }, 201);
+  });
+
+  app.delete('/v1/validation-rules/:id', async (c) => {
+    const actor = c.get('actor');
+    const out = await v23.deleteValidationRuleById(actor, c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/formula-fields', async (c) => {
+    const actor = c.get('actor');
+    const fields = await v23.listFormulaFields(actor, c.req.query('object_slug') || undefined);
+    return c.json({ ok: true, fields });
+  });
+
+  app.post('/v1/formula-fields', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const expr = String(body.expression ?? '').trim();
+    try {
+      parseFormulaExpression(expr);
+    } catch (err) {
+      throw new CrmDomainError(422, 'INVALID_FORMULA_EXPRESSION', err instanceof Error ? err.message : 'Invalid formula expression');
+    }
+    const field = await v23.upsertFormulaField(actor, {
+      object_slug: String(body.object_slug ?? 'deal'),
+      slug: String(body.slug ?? ''),
+      label: String(body.label ?? body.slug ?? ''),
+      description: typeof body.description === 'string' ? body.description : undefined,
+      output_type: (body.output_type === 'currency' || body.output_type === 'text' || body.output_type === 'boolean'
+        ? body.output_type
+        : 'number'),
+      expression: expr,
+      enabled: body.enabled !== false,
+    });
+    return c.json({ ok: true, field }, 201);
+  });
+
+  app.delete('/v1/formula-fields/:id', async (c) => {
+    const actor = c.get('actor');
+    const out = await v23.deleteFormulaFieldById(actor, c.req.param('id'));
+    return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/meetings/prep', async (c) => {
+    const actor = c.get('actor');
+    const preps = await v23.listMeetingPreps(actor, {
+      object_slug: c.req.query('object_slug') || undefined,
+      record_id: c.req.query('record_id') || undefined,
+      booking_id: c.req.query('booking_id') || undefined,
+    });
+    return c.json({
+      ok: true,
+      preps: preps.map((p) => ({ ...p, sources: p.kb_sources_json })),
+    });
+  });
+
+  app.post('/v1/meetings/prep', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      object_slug?: string;
+      record_id?: string;
+      booking_id?: string;
+      title?: string;
+    };
+    const out = await generateMeetingPrepForActor(actor, {
+      object_slug: String(body.object_slug ?? 'deal'),
+      record_id: String(body.record_id ?? ''),
+      booking_id: body.booking_id,
+      title: body.title,
+    });
+    return c.json({ ok: true, ...out }, 201);
+  });
+
+  app.patch('/v1/meetings/prep/:id/correction', async (c) => {
+    const actor = c.get('actor');
+    const body = (await c.req.json().catch(() => ({}))) as { correction?: string; section?: string };
+    const text = String(body.correction ?? '').trim();
+    if (!text) throw new CrmDomainError(422, 'INVALID_REQUEST', 'correction is required');
+    const prep = await v23.saveMeetingPrepCorrection(actor, c.req.param('id'), {
+      text,
+      section: body.section ?? null,
+    });
+    return c.json({ ok: true, prep: { ...prep, sources: prep.kb_sources_json } });
+  });
+
+  app.post('/v1/playbooks/runs/:id/release', async (c) => {
+    const actor = c.get('actor');
+    const run = await v23.releaseHeldPlaybookRun(actor, c.req.param('id'));
+    return c.json({ ok: true, run });
+  });
+
+  app.post('/v1/playbooks/runs/:id/dismiss', async (c) => {
+    const actor = c.get('actor');
+    const run = await v23.dismissHeldPlaybookRun(actor, c.req.param('id'));
+    return c.json({ ok: true, run });
+  });
+
+  app.post('/v1/playbooks/runs/:id/retry', async (c) => {
+    const actor = c.get('actor');
+    const run = await v23.retryPlaybookRun(actor, c.req.param('id'));
+    return c.json({ ok: true, run });
   });
 
   // =========================================================================

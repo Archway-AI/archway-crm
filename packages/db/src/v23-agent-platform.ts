@@ -1824,6 +1824,18 @@ export class CrmV23Repository {
     return this.deleteDataModelRow(ctx, 'public.crm_validation_rules', 'validation_rule', objectSlug, slug);
   }
 
+  async deleteValidationRuleById(ctx: ActorContext, id: string): Promise<{ id: string; deleted: boolean }> {
+    if (!UUID_RE.test(id)) return { id, deleted: false };
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      await requireDomain(client, ctx, 'data_model');
+      const res = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_validation_rules WHERE id = $1 RETURNING id`,
+        [id],
+      );
+      return { id, deleted: (res.rowCount ?? 0) > 0 };
+    });
+  }
+
   async listFormulaFields(ctx: ActorContext, objectSlug?: string): Promise<FormulaFieldRow[]> {
     return withOrgRead(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<FormulaFieldRow>(
@@ -1882,6 +1894,18 @@ export class CrmV23Repository {
 
   async deleteFormulaField(ctx: ActorContext, objectSlug: string, slug: string): Promise<{ slug: string; deleted: boolean }> {
     return this.deleteDataModelRow(ctx, 'public.crm_formula_fields', 'formula_field', objectSlug, slug);
+  }
+
+  async deleteFormulaFieldById(ctx: ActorContext, id: string): Promise<{ id: string; deleted: boolean }> {
+    if (!UUID_RE.test(id)) return { id, deleted: false };
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      await requireDomain(client, ctx, 'data_model');
+      const res = await client.query<{ id: string }>(
+        `DELETE FROM public.crm_formula_fields WHERE id = $1 RETURNING id`,
+        [id],
+      );
+      return { id, deleted: (res.rowCount ?? 0) > 0 };
+    });
   }
 
   private async deleteDataModelRow(

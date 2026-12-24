@@ -91,8 +91,9 @@ jobs:
           CRM_REQUIRE_PG: "1"
           CRM_LIVE_DOMAIN_ENRICH: "0"
         run: pnpm -r --workspace-concurrency=1 test
-      - name: Run Calm 4-Screen Next.js, Astro Portals & Estate contract checks
+      - name: Run Calm 4-Screen Next.js, Astro Portals, Python SDK & Estate contract checks
         run: |
+          PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v
           node scripts/verify-estate-contracts.mjs
           node scripts/smoke-ssr.mjs
           node scripts/smoke-portals.mjs

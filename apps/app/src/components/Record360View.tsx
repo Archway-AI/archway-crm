@@ -45,6 +45,7 @@ import { DealRoomSellerPanel } from './DealRoomSellerPanel';
 import { EstateSignalsCard } from './EstateSignalsCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
+import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
 
 interface RecordContextData {
@@ -1637,6 +1638,8 @@ export function Record360View({
         {!isCustom && (
           <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
             <EstateSignalsCard objectSlug={slug} recordId={recordId} />
+
+            <MeetingPrepPanel objectSlug={slug} recordId={recordId} compact={true} />
 
             <section className="crm-card crm-card-agent">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>

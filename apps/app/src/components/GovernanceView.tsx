@@ -22,6 +22,7 @@ import {
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
+import { GovernancePoliciesPanel } from './GovernancePoliciesPanel';
 import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
 import { WorkerHealthCard } from './WorkerHealthCard';
 
@@ -654,7 +655,7 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-              <Terminal size={14} /> Connect Any Agent (64-tool MCP · A2A Agent Card · SDK &amp; stdio)
+              <Terminal size={14} /> Connect Any Agent (74-tool MCP · A2A Agent Card · SDK &amp; stdio)
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
               <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">
@@ -1222,6 +1223,8 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
       </section>
 
       <WorkerHealthCard />
+
+      <GovernancePoliciesPanel />
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 22rem), 1fr))', gap: '0.875rem' }}>
         <TranscriptConnectorsPanel apiBaseUrl={apiBaseUrl} />

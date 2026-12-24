@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '2.2.0',
+      version: '2.3.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -924,11 +924,296 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Inbox Copilot draft'),
         },
       },
+      '/v1/llms-full.txt': {
+        get: {
+          tags: ['System'],
+          summary: 'Single-file Markdown API, MCP, SDK, and agent specification for coding agents',
+          responses: okResponse('Full LLMs text reference'),
+        },
+      },
+      '/v1/filesystem': {
+        get: {
+          tags: ['Knowledge & Skills'],
+          security: bearerSecurity,
+          summary: 'List or search Knowledge and Skills virtual filesystem (Dual-Mode archway-kb bridge or standalone)',
+          responses: okResponse('Filesystem entries'),
+        },
+      },
+      '/v1/filesystem/{path}': {
+        get: {
+          tags: ['Knowledge & Skills'],
+          security: bearerSecurity,
+          summary: 'Read a Knowledge or Skills Markdown file by virtual path',
+          parameters: [{ name: 'path', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Filesystem file'),
+        },
+        put: {
+          tags: ['Knowledge & Skills'],
+          security: bearerSecurity,
+          summary: 'Create or update a standalone Knowledge or Skills Markdown file',
+          parameters: [{ name: 'path', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Saved file'),
+        },
+        delete: {
+          tags: ['Knowledge & Skills'],
+          security: bearerSecurity,
+          summary: 'Delete a non-system Knowledge or Skills file',
+          parameters: [{ name: 'path', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted file'),
+        },
+      },
+      '/v1/kb/propose': {
+        post: {
+          tags: ['Knowledge & Skills'],
+          security: bearerSecurity,
+          summary: 'Submit a governed kb_propose_update draft to archway-kb (or standalone fallback) with Action Ledger decline codes',
+          responses: okResponse('KB proposal receipt'),
+        },
+      },
+      '/v1/agent/memory': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List private per-user cross-chat agent preferences and corrections',
+          responses: okResponse('User agent memories'),
+        },
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Save a private per-user cross-chat agent preference or correction',
+          responses: okResponse('Created user memory'),
+        },
+      },
+      '/v1/agent/memory/{id}': {
+        delete: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Forget a private per-user cross-chat agent memory',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted user memory'),
+        },
+      },
+      '/v1/governance/policies': {
+        get: {
+          tags: ['Governance'],
+          security: bearerSecurity,
+          summary: 'Read the three-channel workspace governance policy matrix (in_app, agents, api)',
+          responses: okResponse('Workspace channel policy'),
+        },
+        put: {
+          tags: ['Governance'],
+          security: bearerSecurity,
+          summary: 'Update the three-channel workspace governance policy matrix',
+          responses: okResponse('Updated channel policy'),
+        },
+      },
+      '/v1/agent/settings': {
+        get: {
+          tags: ['Governance'],
+          security: bearerSecurity,
+          summary: 'Read personal agent autonomy settings (ask every time vs auto-run)',
+          responses: okResponse('Personal agent settings'),
+        },
+        put: {
+          tags: ['Governance'],
+          security: bearerSecurity,
+          summary: 'Update personal agent autonomy settings while preserving mandatory delete confirmation',
+          responses: okResponse('Updated agent settings'),
+        },
+      },
+      '/v1/deleted-items': {
+        get: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'List soft-deleted companies, contacts, deals, and custom records available for restore',
+          responses: okResponse('Deleted items'),
+        },
+      },
+      '/v1/objects/{slug}/records/{id}/restore': {
+        post: {
+          tags: ['Records'],
+          security: bearerSecurity,
+          summary: 'Restore a soft-deleted CRM record back to active state',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: okResponse('Restored record'),
+        },
+      },
+      '/v1/capture/policy': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Read mailbox auto-capture mode and plain-English exclusion categories',
+          responses: okResponse('Capture policy'),
+        },
+        put: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Update mailbox auto-capture mode and exclusion categories',
+          responses: okResponse('Updated capture policy'),
+        },
+      },
+      '/v1/capture/exclusions': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List reversibly quarantined emails and meetings excluded by capture rules',
+          responses: okResponse('Quarantined activities'),
+        },
+      },
+      '/v1/capture/exclusions/{id}/restore': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Restore a quarantined activity back into the CRM',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Restored activity'),
+        },
+      },
+      '/v1/connectors/mcp': {
+        get: {
+          tags: ['Connectors'],
+          security: bearerSecurity,
+          summary: 'List registered outbound MCP client connectors',
+          responses: okResponse('MCP connectors'),
+        },
+        post: {
+          tags: ['Connectors'],
+          security: bearerSecurity,
+          summary: 'Register or update an outbound MCP client connector with sealed credential refs',
+          responses: okResponse('Saved MCP connector'),
+        },
+      },
+      '/v1/connectors/mcp/{slug}': {
+        delete: {
+          tags: ['Connectors'],
+          security: bearerSecurity,
+          summary: 'Remove an outbound MCP client connector',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted connector'),
+        },
+      },
+      '/v1/connectors/mcp/{slug}/discover': {
+        post: {
+          tags: ['Connectors'],
+          security: bearerSecurity,
+          summary: 'Discover remote tools from an SSRF-verified outbound MCP server',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Discovered tools'),
+        },
+      },
+      '/v1/connectors/mcp/{slug}/invoke': {
+        post: {
+          tags: ['Connectors'],
+          security: bearerSecurity,
+          summary: 'Invoke a tool on a registered outbound MCP connector under SSRF and Action Ledger guards',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Connector tool result'),
+        },
+      },
+      '/v1/validation-rules': {
+        get: {
+          tags: ['Data Model'],
+          security: bearerSecurity,
+          summary: 'List cross-record validation rules',
+          responses: okResponse('Validation rules'),
+        },
+        post: {
+          tags: ['Data Model'],
+          security: bearerSecurity,
+          summary: 'Create or update a cross-record validation rule',
+          responses: okResponse('Saved validation rule'),
+        },
+      },
+      '/v1/validation-rules/{id}': {
+        delete: {
+          tags: ['Data Model'],
+          security: bearerSecurity,
+          summary: 'Delete a cross-record validation rule by ID',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted rule'),
+        },
+      },
+      '/v1/formula-fields': {
+        get: {
+          tags: ['Data Model'],
+          security: bearerSecurity,
+          summary: 'List computed formula and rollup field definitions',
+          responses: okResponse('Formula fields'),
+        },
+        post: {
+          tags: ['Data Model'],
+          security: bearerSecurity,
+          summary: 'Create or update a safe computed formula or rollup field',
+          responses: okResponse('Saved formula field'),
+        },
+      },
+      '/v1/formula-fields/{id}': {
+        delete: {
+          tags: ['Data Model'],
+          security: bearerSecurity,
+          summary: 'Delete a formula field by ID',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted formula field'),
+        },
+      },
+      '/v1/meetings/prep': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List saved autonomous CRM-first Meeting Prep briefs',
+          responses: okResponse('Meeting preps'),
+        },
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Generate an autonomous CRM-first Meeting Prep brief combining CRM records, KB/Skills, and prior corrections',
+          responses: okResponse('Generated meeting prep'),
+        },
+      },
+      '/v1/meetings/prep/{id}/correction': {
+        patch: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Save a rep correction on a Meeting Prep brief so future briefs incorporate it',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Saved correction'),
+        },
+      },
+      '/v1/playbooks/runs/{id}/release': {
+        post: {
+          tags: ['Playbooks'],
+          security: bearerSecurity,
+          summary: 'Release a held durable playbook run back to queued execution',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Released playbook run'),
+        },
+      },
+      '/v1/playbooks/runs/{id}/dismiss': {
+        post: {
+          tags: ['Playbooks'],
+          security: bearerSecurity,
+          summary: 'Dismiss a held durable playbook run permanently',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Dismissed playbook run'),
+        },
+      },
+      '/v1/playbooks/runs/{id}/retry': {
+        post: {
+          tags: ['Playbooks'],
+          security: bearerSecurity,
+          summary: 'Retry a failed durable playbook run from its last checkpointed step',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Retried playbook run'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (64 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (74 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

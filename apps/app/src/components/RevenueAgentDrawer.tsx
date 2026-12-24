@@ -154,7 +154,7 @@ export function asText(...values: unknown[]): string {
 }
 
 /** Calls the CRM API and throws an `Error` with a readable message unless the response is `{ ok: true }`. */
-export async function crmRequest(path: string, method: 'GET' | 'POST' | 'PATCH' = 'GET', body?: JsonObject): Promise<JsonObject> {
+export async function crmRequest(path: string, method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE' = 'GET', body?: JsonObject): Promise<JsonObject> {
   const res = await fetch(`/api/crm/${path}`, {
     method,
     ...(method === 'GET' ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),

@@ -2,6 +2,17 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.0] - 2026-12-23
+
+### Agent-First Platform Release: Dual-Mode `archway-kb` & Skills Virtual Filesystem, Per-User Cross-Chat Memory, Three-Channel Governance Policies, Soft Delete Restore, Capture Policies & Exclusion Quarantine, Outbound MCP Connectors, Cross-Record Validation & Formula Engine, Durable Held Playbooks, Autonomous Meeting Prep, Python SDK, and `/v1/llms-full.txt`
+
+- **Dual-Mode Knowledge & Skills Virtual Filesystem (`archway.kb.v1` + Standalone).** Added `GET/PUT/PATCH/DELETE /v1/filesystem/*`, `POST /v1/kb/propose`, `ArchwayKbBridge`, four built-in read-only system skills (`meddicc-qualification`, `discovery-followup`, `stale-deal-rescue`, `executive-qbr-brief`), and `KnowledgeSkillsPanel.tsx` in `/catalog` so Archway CRM pairs cleanly with `Archway-AI/archway-kb` across the Estate while running self-contained standalone.
+- **Private Per-User Cross-Chat Agent Memory (`crm_user_agent_memories`).** Added `GET/POST/DELETE /v1/agent/memory` isolated per `(org_id, actor_id)` with automatic preference extraction during `/v1/agent/ask`.
+- **Three-Channel Governance Policy Matrix, Personal Agent Settings, and Soft Delete Restore (`crm_workspace_policies`, `GovernancePoliciesPanel.tsx`).** Added `GET/PUT /v1/governance/policies` enforcing `owners_only`, `owners_and_admins`, and `no_one` separately across `in_app`, `agents`, and `api` channels, `GET/PUT /v1/agent/settings` with mandatory delete confirmation, and `GET /v1/deleted-items` + `POST /v1/objects/:slug/records/:id/restore`.
+- **Mailbox Capture Modes, Reversible Exclusion Quarantine & Outbound MCP Client Connectors (`crm_capture_policies`, `crm_excluded_activities`, `crm_mcp_connectors`, `CaptureRulesStudioPanel.tsx`).** Added four-mode mail capture policies (`off`, `on_reply`, `on_outbound`, `always`), five built-in plus custom plain-English exclusion categories with one-click restore from quarantine, and SSRF-hardened outbound MCP client connectors refusing `env:` secret refs and enforcing Action Ledger warrants on connector writes.
+- **Cross-Record Validation Rules, Safe Formula/Rollup Engine, Durable Held Playbooks & Autonomous Meeting Prep (`v23-rules-formulas.ts`, `meeting-prep.ts`, `MeetingPrepPanel.tsx`).** Enforced cross-record validation rules live on `PATCH /v1/objects/:slug/records/:id`, exposed evaluated `computed_formulas` (including `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` rollups) on record context, added held-run release/dismiss/retry routes (`POST /v1/playbooks/runs/:id/{release,dismiss,retry}`), and launched editable CRM-first Meeting Prep briefs with learned rep corrections.
+- **SQL Migration `0017_v23_kb_policies_exclusions_rules_prep.sql` (75 `FORCE RLS` tables), 74-Tool MCP, `/v1/llms-full.txt`, Zero-Dep Python SDK (`packages/sdk-python`), and Enhanced CLI.** Added nine `FORCE RLS` tables, 10 new MCP tools (74 total), 123+ OpenAPI paths, single-file `/v1/llms-full.txt`, zero-dependency Python 3.10+ SDK `archway-crm`, `--format json|jsonl|yaml|pretty` + `--transform` + `ask`/`fs` CLI commands, and the Wave 14 live Postgres 18 E2E suite.
+
 ## [2.2.0] - 2026-12-23
 
 ### Agent-Native Daily Driver Release: Grounded Ask & Act Revenue Agent, Zero-Entry Auto-Capture, Collaborative Inbox 2.0 with AI Copilot, SQL 0016 (66 FORCE RLS tables), and 64-Tool MCP

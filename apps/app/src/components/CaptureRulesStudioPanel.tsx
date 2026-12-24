@@ -46,10 +46,10 @@ const BUILT_IN_EXCLUSIONS = [
 ];
 
 // The same tokens and limits as the formula parser in crates/crm-kernel.
-const TOKEN_RE = /\s*(?:(\d[\d.]*)|([A-Za-z_][\w.]*)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(==|!=|>=|<=|&&|\|\||[-+*/(),<>!]))/y;
+const TOKEN_RE = /\s*(?:(\d[\d.]*)|([A-Za-z_][\w.]*)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")|(==|!=|>=|<=|&&|\|\||[-+*/(),<>!=]))/y;
 const MAX_TOKENS = 160;
-const MAX_NESTING = 24;
-const BINARY = new Set(['+', '-', '*', '/', '==', '!=', '>', '>=', '<', '<=', '&&', '||', 'and', 'or']);
+const MAX_NESTING = 16;
+const BINARY = new Set(['+', '-', '*', '/', '=', '==', '!=', '>', '>=', '<', '<=', '&&', '||', 'and', 'or']);
 const UNARY = new Set(['-', '!', 'not']);
 
 /** Checks the shape of a formula while the user types. The server still checks fields, functions, and types. */
@@ -69,7 +69,7 @@ export function validateFormulaSyntaxPreview(expr: string): { ok: boolean; messa
     }
     const [, number, word, text, op] = match;
     if (number && !/^\d+(\.\d*)?$/.test(number)) return fail(`"${number}" is not a valid number.`);
-    if (word && ['and', 'or', 'not'].includes(word)) tokens.push({ text: word, kind: 'op' });
+    if (word && ['and', 'or', 'not'].includes(word.toLowerCase())) tokens.push({ text: word.toLowerCase(), kind: 'op' });
     else if (word) tokens.push({ text: word, kind: 'name' });
     else tokens.push({ text: (number ?? text ?? op)!, kind: op ? 'op' : 'value' });
   }

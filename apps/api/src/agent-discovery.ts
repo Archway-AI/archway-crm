@@ -4,7 +4,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
     name: 'Archway CRM',
-    version: '2.2.0',
+    version: '2.3.0',
     license: 'Apache-2.0',
     description:
       'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',
@@ -13,6 +13,10 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
       openapi: `${origin}/v1/openapi.json`,
       docs: `${origin}/v1/docs`,
       llms_txt: `${origin}/v1/llms.txt`,
+      llms_full_txt: `${origin}/v1/llms-full.txt`,
+      filesystem: `${origin}/v1/filesystem`,
+      connectors_mcp: `${origin}/v1/connectors/mcp`,
+      governance_policies: `${origin}/v1/governance/policies`,
       events_sse: `${origin}/v1/events/stream`,
       simulate: `${origin}/v1/agents/simulate`,
       proposals: `${origin}/v1/agent-proposals`,
@@ -54,12 +58,20 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     capabilities: {
       mcp_protocol_version: '2025-06-18',
       mcp_transport: 'streamable-http',
-      mcp_tools: 64,
+      mcp_tools: 74,
       mcp_resources: 6,
       mcp_prompts: 4,
       grounded_ask_and_act: true,
       zero_entry_auto_capture: true,
       collaborative_inbox_copilot: true,
+      dual_mode_kb_filesystem: true,
+      per_user_agent_memory: true,
+      per_channel_governance_policy: true,
+      soft_delete_restore: true,
+      outbound_mcp_connectors: true,
+      cross_record_validation_and_formulas: true,
+      durable_held_playbooks: true,
+      autonomous_meeting_prep: true,
       streaming_sse: true,
       signed_webhooks: true,
       idempotency_keys: true,
@@ -99,7 +111,7 @@ export function buildLlmsTxt(baseUrl: string): string {
   return [
     '# Archway CRM',
     '',
-    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (66 tables), 64-tool MCP, grounded Ask & Act Revenue Agent, zero-entry contact and company auto-capture, Collaborative Inbox 2.0 with AI Copilot and private team notes, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC, direct public HMAC call transcript webhooks, SSRF-hardened live domain enrichment, reusable multi-step sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 rep connectors, CPQ, and Action Ledger governance.',
+    '> Agent-first, Apache-2.0 B2B CRM backed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS (75 tables), 74-tool MCP, Dual-Mode archway.kb.v1 Knowledge and Skills virtual filesystem, private per-user cross-chat memory, three-channel governance policies, soft delete and restore, mailbox capture modes with reversible exclusion quarantine, outbound MCP client connectors, cross-record validation rules and computed formula/rollup fields, durable held-run playbooks, autonomous CRM-first meeting prep, grounded Ask & Act Revenue Agent, zero-entry auto-capture, Collaborative Inbox 2.0 with AI Copilot, cadence controls, real-time SSE notifications, TypeScript and Python SDKs, and Action Ledger governance.',
     '',
     '## Quick connect',
     `- MCP JSON-RPC 2.0 (Streamable HTTP): ${origin}/v1/mcp`,
@@ -285,6 +297,16 @@ export function buildErrorRemediation(code: string, details?: unknown): AgentErr
         action: 'generate_fresh_idempotency_key',
         hint: 'Idempotency-Key was already used with a different request payload. Generate a new UUID key for distinct writes.',
       };
+    case 'WORKSPACE_POLICY_DENIED':
+      return {
+        action: 'respect_channel_governance_policy',
+        hint: 'Workspace channel policy blocks this mutation on the current channel (in_app, agents, or api). Queue a human proposal or ask an org owner to adjust /governance channel policies.',
+      };
+    case 'VALIDATION_RULE_FAILED':
+      return {
+        action: 'satisfy_cross_record_validation_rules',
+        hint: 'Inspect error.details.violations for missing fields, required linked contacts/documents, or linked-record field conditions before retrying.',
+      };
     default:
       if (details && typeof details === 'object' && 'violations' in details) {
         return {
@@ -294,4 +316,49 @@ export function buildErrorRemediation(code: string, details?: unknown): AgentErr
       }
       return undefined;
   }
+}
+
+export function buildLlmsFullTxt(
+  baseUrl: string,
+  tools: Array<{ name: string; description: string; annotations?: { readOnlyHint?: boolean; requiresActionLedgerWarrant?: boolean } }>,
+  openapiPaths: Record<string, Record<string, { summary?: string; tags?: string[] }>>,
+): string {
+  const origin = baseUrl.replace(/\/+$/, '');
+  const lines: string[] = [
+    buildLlmsTxt(origin),
+    '',
+    '## Single-File Reference (`llms-full.txt`)',
+    `- Base URL: ${origin}`,
+    `- OpenAPI JSON: ${origin}/v1/openapi.json`,
+    `- Dual-Mode Knowledge & Skills (` + '`archway.kb.v1`' + `): GET/PUT/DELETE ${origin}/v1/filesystem/{path}, POST ${origin}/v1/kb/propose`,
+    `- Per-User Agent Memory: GET/POST/DELETE ${origin}/v1/agent/memory`,
+    `- Per-Channel Governance Matrix & Agent Settings: GET/PUT ${origin}/v1/governance/policies, GET/PUT ${origin}/v1/agent/settings`,
+    `- Soft Delete & Restore: GET ${origin}/v1/deleted-items, POST ${origin}/v1/objects/{slug}/records/{id}/restore`,
+    `- Outbound MCP Client Connectors: GET/POST/DELETE ${origin}/v1/connectors/mcp, POST ${origin}/v1/connectors/mcp/{slug}/discover, POST ${origin}/v1/connectors/mcp/{slug}/invoke`,
+    `- Capture Policies & Reversible Exclusion Quarantine: GET/PUT ${origin}/v1/capture/policy, GET ${origin}/v1/capture/exclusions, POST ${origin}/v1/capture/exclusions/{id}/restore`,
+    `- Cross-Record Validation Rules & Computed Formulas: GET/POST/DELETE ${origin}/v1/validation-rules, GET/POST/DELETE ${origin}/v1/formula-fields`,
+    `- Autonomous CRM-First Meeting Prep: GET/POST ${origin}/v1/meetings/prep, PATCH ${origin}/v1/meetings/prep/{id}/correction`,
+    `- Durable Playbook Held Runs: POST ${origin}/v1/playbooks/runs/{id}/{release,dismiss,retry}`,
+    `- SDKs: TypeScript (@archwayai/crm-sdk), Python (archway-crm, zero runtime deps), CLI (@archwayai/crm-cli with --format json|jsonl|yaml|pretty and --transform)`,
+    '',
+    `## Complete MCP Tool Catalog (${tools.length} tools)`,
+  ];
+
+  for (const t of tools) {
+    const mode = t.annotations?.requiresActionLedgerWarrant
+      ? 'action-ledger-warrant'
+      : t.annotations?.readOnlyHint
+        ? 'read-only'
+        : 'write';
+    lines.push(`- \`${t.name}\` (${mode}): ${t.description}`);
+  }
+
+  lines.push('', `## Complete REST API Endpoints (${Object.keys(openapiPaths).length} paths)`);
+  for (const [pathKey, methods] of Object.entries(openapiPaths)) {
+    for (const [method, meta] of Object.entries(methods)) {
+      lines.push(`- \`${method.toUpperCase()} ${pathKey}\`: ${meta.summary ?? ''}`);
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
 }

@@ -23,6 +23,7 @@ import {
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
+import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
 import { TodayOnboardingChecklist } from './TodayOnboardingChecklist';
 
@@ -921,6 +922,8 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               </div>
             </section>
           )}
+
+          <MeetingPrepPanel bookings={bookings} compact={true} />
 
           <section className="crm-section" aria-label="Agent and Flow awareness">
             {awarenessRows.length > 0 ? (

@@ -2,12 +2,14 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Blocks, BookOpen, CalendarClock, Coins, Lock, Package, Plus, RefreshCw, Zap } from 'lucide-react';
+import { Blocks, BookOpen, Brain, CalendarClock, Coins, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
+import { CaptureRulesStudioPanel } from './CaptureRulesStudioPanel';
+import { KnowledgeSkillsPanel } from './KnowledgeSkillsPanel';
 import { RolesAndRulesPanel } from './RolesAndRulesPanel';
 import { WorkspaceStudioPanel } from './WorkspaceStudioPanel';
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'playbooks' | 'rbac';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
 
 interface VolumeTier {
   min_qty: number;
@@ -413,6 +415,28 @@ export function CatalogSettingsView() {
           >
             <Blocks size={13} />
             Data Model &amp; Stages
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'knowledge'}
+            data-active={tab === 'knowledge'}
+            className="crm-underline-tab"
+            onClick={() => setTab('knowledge')}
+          >
+            <Brain size={13} />
+            Knowledge &amp; Skills
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'capture_rules'}
+            data-active={tab === 'capture_rules'}
+            className="crm-underline-tab"
+            onClick={() => setTab('capture_rules')}
+          >
+            <ShieldCheck size={13} />
+            Capture &amp; Rules
           </button>
           <button
             type="button"
@@ -976,6 +1000,8 @@ export function CatalogSettingsView() {
         </div>
       )}
       {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
+      {tab === 'knowledge' && <KnowledgeSkillsPanel />}
+      {tab === 'capture_rules' && <CaptureRulesStudioPanel />}
       {tab === 'playbooks' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
           <RolesAndRulesPanel mode="rules" />

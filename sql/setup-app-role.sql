@@ -74,6 +74,15 @@ DECLARE
     'crm_capture_suggestions',
     'crm_inbox_thread_states',
     'crm_inbox_thread_notes',
+    'crm_workspace_files',
+    'crm_user_agent_memories',
+    'crm_workspace_policies',
+    'crm_capture_policies',
+    'crm_excluded_activities',
+    'crm_mcp_connectors',
+    'crm_validation_rules',
+    'crm_formula_fields',
+    'crm_meeting_preps',
     'crm_audit_events',
     'crm_config_revisions'
   ];
