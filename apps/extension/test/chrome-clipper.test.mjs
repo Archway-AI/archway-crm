@@ -277,6 +277,30 @@ describe('chrome-clipper popup', () => {
     assert.equal(await popup.save(), 'Nothing was saved. The CRM did not accept person email (Invalid email).');
   });
 
+  it('keeps the button disabled while a save is running', async () => {
+    let answer;
+    const popup = openPopup({ url: 'https://northstar.example/', reply: () => new Promise((done) => { answer = done; }) });
+    popup.$('firstName').value = 'Maya';
+
+    const saving = popup.save();
+    assert.equal(popup.$('submitBtn').disabled, true);
+
+    answer(toolRefusal('TOOL_NOT_ALLOWED'));
+    await saving;
+    assert.equal(popup.$('submitBtn').disabled, false);
+  });
+
+  for (const url of ['chrome://extensions/', 'file:///tmp/notes.html', `https://northstar.example/${'a'.repeat(1000)}`]) {
+    it(`sends the CRM address for a page address it cannot store: ${url.slice(0, 40)}`, async () => {
+      const popup = openPopup({ url, reply: () => toolRefusal('TOOL_NOT_ALLOWED') });
+      popup.$('firstName').value = 'Maya';
+
+      await popup.save();
+
+      assert.equal(popup.calls[0].args.source_url, 'https://app.crm.archwayai.com/');
+    });
+  }
+
   it('asks for a first name or an email before saving a contact', async () => {
     const popup = openPopup({ url: 'https://northstar.example/', reply: () => assert.fail('no request') });
     popup.$('lastName').value = 'Chen';
@@ -313,6 +337,7 @@ describe('chrome-clipper popup', () => {
     ['a reply with no record', () => toolValue({ company: null, person: null }), /may have been saved/],
     ['a paused key', () => json({ ok: false, error: { code: 'AGENT_PAUSED', message: 'Agent is paused' } }, 403), /Agent is paused/],
     ['a lost connection', () => { throw new TypeError('fetch failed'); }, /may have been saved/],
+    ['a server error', () => json({ ok: false, error: { message: 'Internal error' } }, 500), /may have been saved.*Internal error/s],
   ]) {
     it(`never reports a save on ${name}`, async () => {
       const popup = openPopup({ url: 'https://northstar.example/', reply });

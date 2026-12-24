@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { applyCrmMigrations, createCrmPool, CrmRepository } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { storeClip } from '../dist/clipper.js';
 import { createCrmApp } from '../dist/index.js';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
@@ -429,5 +430,31 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
     const res = await mcp(org, FULL, await mint('clipper', ['crm_clip_upsert']));
     assert.ok(res.body.result.structuredContent.note.id, JSON.stringify(res.body));
     assert.equal((await stored(org)).notes.length, 1);
+  });
+});
+
+describe('a clip write that fails', () => {
+  const clip = { source_url: 'https://acme.example/', company: { name: 'Acme Robotics', domain: 'acme.example' } };
+  const failingOnce = (code) => {
+    const repo = {
+      writes: 0,
+      async upsertByUniqueField() {
+        if (++repo.writes === 1) throw Object.assign(new Error(code), { code });
+        return { record: { id: 'company-1' } };
+      },
+    };
+    return repo;
+  };
+
+  it('is tried again after a duplicate key, which means another clip got there first', async () => {
+    const repo = failingOnce('23505');
+    assert.deepEqual((await storeClip(repo, {}, clip)).company, { id: 'company-1' });
+    assert.equal(repo.writes, 2);
+  });
+
+  it('is not tried again after any other error', async () => {
+    const repo = failingOnce('40001');
+    await assert.rejects(() => storeClip(repo, {}, clip), { code: '40001' });
+    assert.equal(repo.writes, 1);
   });
 });
