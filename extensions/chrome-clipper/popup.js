@@ -12,6 +12,7 @@ const els = {
   companyName: document.getElementById('companyName'),
   domain: document.getElementById('domain'),
   industry: document.getElementById('industry'),
+  note: document.getElementById('note'),
   form: document.getElementById('clipForm'),
   submitBtn: document.getElementById('submitBtn'),
   status: document.getElementById('status'),
@@ -142,16 +143,17 @@ els.form.addEventListener('submit', async (e) => {
     setStatus('Enter a company name.', true);
     return;
   }
-  if (!isCompany && !person.first_name) {
-    // Without one, a match on email would be renamed to a placeholder.
-    setStatus('Enter a first name.', true);
+  if (!isCompany && !person.first_name && !person.email) {
+    setStatus('Enter a first name or an email.', true);
     return;
   }
   const webPage = /^https?:\/\//i.test(pageUrl) && pageUrl.length <= 1000;
+  const note = els.note.value.trim();
   const args = {
     source_url: webPage ? pageUrl : 'https://app.crm.archwayai.com/',
     source_kind: sourceKind(pageUrl),
     ...(isCompany ? { company } : { person }),
+    ...(note ? { note } : {}),
     auto_enrich: false,
   };
 
@@ -169,8 +171,17 @@ els.form.addEventListener('submit', async (e) => {
     const missing = [];
     if (isCompany && company.domain && !record.domain_norm) missing.push('domain');
     if (isCompany && company.industry && record.industry !== company.industry) missing.push('industry');
-    const note = missing.length > 0 ? ` Not stored: ${missing.join(', ')}.` : '';
-    setStatus(`Saved ${isCompany ? 'company' : 'contact'} (${String(record.id).slice(0, 8)}).${note}`);
+    if (record.custom_fields?.source_url !== args.source_url) missing.push('page address');
+    if (record.custom_fields?.source_kind !== args.source_kind) missing.push('source type');
+    if (note && !saved.note?.id) missing.push('note');
+    const renamed = isCompany
+      ? record.name !== company.name
+      : ['first_name', 'last_name'].some((part) => person[part] && record[part] !== person[part]);
+    const stored = isCompany ? record.name : [record.first_name, record.last_name].filter(Boolean).join(' ');
+    const parts = [`Saved ${isCompany ? 'company' : 'contact'} (${String(record.id).slice(0, 8)}).`];
+    if (renamed) parts.push(`The CRM kept the name it had: ${stored}.`);
+    if (missing.length > 0) parts.push(`Not stored: ${missing.join(', ')}.`);
+    setStatus(parts.join(' '));
   } catch (err) {
     setStatus(err.message || 'Network error', true);
   } finally {

@@ -60,15 +60,17 @@ function explainSaveFailure(err, clip) {
     err.message = `This may have been saved. Check in the CRM before saving again. ${err.message}`;
   } else if (refusalMessage(err.code, SAVE_TOOL)) {
     err.message = `${err.message} Nothing was saved.`;
-  } else if (err.code !== 'MCP_ERROR' && err.status === 200 && clip.company && clip.person) {
+  } else if (err.code !== 'MCP_ERROR' && err.status === 200 && ((clip.company && clip.person) || clip.note)) {
     err.message = `Part of this may have been saved. Check before saving again. ${err.message}`;
   }
   return err;
 }
 
 /** Sent fields that the returned records do not hold. */
-function fieldsNotStored(clip, saved, sourceInNote) {
-  const { company, person, source_url } = clip;
+function fieldsNotStored(clip, saved) {
+  const { company, person, source_url, source_kind, note } = clip;
+  const records = [saved.company, saved.person];
+  const held = (key, value) => records.some((r) => r?.custom_fields?.[key] === value);
   const missing = [];
   if (company?.domain && !saved.company.domain_norm) missing.push('company domain');
   if (company?.industry && saved.company.industry !== company.industry) missing.push('company industry');
@@ -78,25 +80,35 @@ function fieldsNotStored(clip, saved, sourceInNote) {
   if (person?.linkedin_url && saved.person.custom_fields?.linkedin_url !== person.linkedin_url) {
     missing.push('contact LinkedIn URL');
   }
-  if (!sourceInNote && ![saved.company, saved.person].some((r) => r?.custom_fields?.source_url === source_url)) {
-    missing.push('page address');
-  }
+  if (!held('source_url', source_url)) missing.push('page address');
+  if (!held('source_kind', source_kind)) missing.push('source type');
+  if (note && !saved.note?.id) missing.push('note');
   return missing;
 }
 
+/** Stored names that differ from the clipped ones. A clip never renames a record. */
+function namesKept({ company, person }, saved) {
+  const kept = [];
+  if (company && saved.company.name !== company.name) kept.push(saved.company.name);
+  if (person) {
+    const { first_name, last_name } = saved.person;
+    const differs =
+      (person.first_name && first_name !== person.first_name) ||
+      (person.last_name && last_name !== person.last_name);
+    if (differs) kept.push([first_name, last_name].filter(Boolean).join(' '));
+  }
+  return kept.filter(Boolean);
+}
+
 /** Turns an `upsertClip` result into the banner text shown after a save. */
-export function describeClipResult({ person, company, notStored, enrichmentSkipped, noteError }) {
+export function describeClipResult({ person, company, notStored, keptNames, enrichmentSkipped }) {
   const lines = [`${[person && `Person ${person.id}`, company && `Company ${company.id}`].filter(Boolean).join(' • ')}.`];
+  if (keptNames.length > 0) lines.push(`The CRM kept the name it had: ${keptNames.join(', ')}.`);
   if (notStored.length > 0) lines.push(`Not stored: ${notStored.join(', ')}.`);
   if (enrichmentSkipped) lines.push('Enrichment did not run.');
-  let title = 'Saved to Archway CRM';
-  if (noteError) {
-    title = outcomeUnknown(noteError) ? 'Record saved, note may not be saved' : 'Record saved, note not saved';
-    lines.push(noteError.message);
-  }
   return {
-    complete: !noteError && !enrichmentSkipped && notStored.length === 0,
-    title,
+    complete: !enrichmentSkipped && notStored.length === 0,
+    title: 'Saved to Archway CRM',
     detail: lines.join(' '),
   };
 }
@@ -246,8 +258,8 @@ export class ArchwayCrmExtensionClient {
   }
 
   /**
-   * Saves a clipped person and company, then the note as an activity. Throws
-   * when the records were not confirmed saved. A save is never retried.
+   * Saves a clipped person, company and note in one call. Throws when the
+   * records were not confirmed saved. A save is never retried.
    */
   async upsertClip(payload) {
     const clip = buildClipperPayload(payload);
@@ -256,38 +268,21 @@ export class ArchwayCrmExtensionClient {
         code: 'INVALID_REQUEST',
       });
     }
-    const { note, ...fields } = clip;
 
     let saved;
     try {
-      saved = await this.callTool(SAVE_TOOL, fields);
+      saved = await this.callTool(SAVE_TOOL, clip);
       if ((clip.person && !saved.person?.id) || (clip.company && !saved.company?.id)) throw badResponse();
     } catch (err) {
       throw explainSaveFailure(err, clip);
     }
 
-    let noteError = null;
-    if (note) {
-      const target = saved.person ? 'person' : 'company';
-      try {
-        await this.logActivity({
-          object_slug: target,
-          record_id: saved[target].id,
-          kind: 'note',
-          summary: `Clipped from ${clip.source_kind}`,
-          body_text: `${note}\nSource: ${clip.source_url}`,
-        });
-      } catch (err) {
-        noteError = err;
-      }
-    }
-
     return {
       person: saved.person ?? null,
       company: saved.company ?? null,
-      notStored: fieldsNotStored(clip, saved, Boolean(note) && !noteError),
-      enrichmentSkipped: clip.auto_enrich && !saved.enrichment,
-      noteError,
+      notStored: fieldsNotStored(clip, saved),
+      keptNames: namesKept(clip, saved),
+      enrichmentSkipped: clip.auto_enrich && !saved.enrichment?.ran,
     };
   }
 
@@ -344,10 +339,6 @@ export class ArchwayCrmExtensionClient {
       body.body_text = cleanBody.slice(0, 16000);
     }
 
-    return this.logActivity(body);
-  }
-
-  async logActivity(body) {
     const logged = await this.callTool(NOTE_TOOL, body);
     if (!logged.activity?.id) throw badResponse();
     return logged;

@@ -65,7 +65,16 @@ describe('chrome-clipper popup', () => {
     const popup = openPopup({
       url: 'https://www.linkedin.com/in/maya-chen',
       title: 'Maya Chen - VP of Buying | LinkedIn',
-      reply: () => toolValue({ company: null, person: { id: ID } }),
+      reply: (args) =>
+        toolValue({
+          company: null,
+          person: {
+            id: ID,
+            first_name: 'Maya',
+            last_name: 'Chen',
+            custom_fields: { source_url: args.source_url, source_kind: args.source_kind },
+          },
+        }),
     });
     popup.$('email').value = 'Maya@Northstar.example';
 
@@ -85,14 +94,42 @@ describe('chrome-clipper popup', () => {
     assert.equal(status, `Saved contact (${ID.slice(0, 8)}).`);
   });
 
-  it('names the company fields the server did not store', async () => {
-    const popup = openPopup({
-      url: 'https://northstar.example/about',
-      title: 'Northstar Roasters',
-      reply: (args) => toolValue({ company: { id: ID, domain_norm: args.company.domain, industry: null }, person: null }),
+  const companyReply = (overrides = {}) => (args) =>
+    toolValue({
+      company: {
+        id: ID,
+        name: args.company.name,
+        domain_norm: args.company.domain,
+        industry: args.company.industry,
+        custom_fields: { source_url: args.source_url, source_kind: args.source_kind },
+        ...overrides,
+      },
+      person: null,
+      note: args.note ? { id: 'act_1' } : null,
     });
+
+  const companyPopup = (reply) => {
+    const popup = openPopup({ url: 'https://northstar.example/about', title: 'Northstar Roasters', reply });
     popup.$('kind').value = 'company';
     popup.$('industry').value = 'Specialty Beverage';
+    popup.$('note').value = '  Met at the roastery.  ';
+    return popup;
+  };
+
+  it('sends the note inside the clip and reports a full save', async () => {
+    const popup = companyPopup(companyReply());
+
+    const status = await popup.save();
+
+    assert.equal(popup.calls.length, 1);
+    assert.equal(popup.calls[0].args.note, 'Met at the roastery.');
+    assert.equal(status, `Saved company (${ID.slice(0, 8)}).`);
+  });
+
+  it('names what an older server did not store, the note included', async () => {
+    const popup = companyPopup((args) =>
+      toolValue({ company: { id: ID, name: args.company.name, domain_norm: args.company.domain, industry: null }, person: null }),
+    );
 
     const status = await popup.save();
 
@@ -101,7 +138,17 @@ describe('chrome-clipper popup', () => {
       domain: 'northstar.example',
       industry: 'Specialty Beverage',
     });
-    assert.match(status, /^Saved company .*Not stored: industry\./);
+    assert.equal(
+      status,
+      `Saved company (${ID.slice(0, 8)}). Not stored: industry, page address, source type, note.`,
+    );
+    assert.equal(popup.calls.length, 1);
+  });
+
+  it('says which name the CRM kept', async () => {
+    const popup = companyPopup(companyReply({ name: 'Northstar Coffee Co' }));
+
+    assert.match(await popup.save(), /^Saved company .*The CRM kept the name it had: Northstar Coffee Co\./);
   });
 
   for (const host of ['www.linkedin.com/company/northstar', 'mail.google.com/mail/u/0', 'x.com/northstar']) {
@@ -111,12 +158,32 @@ describe('chrome-clipper popup', () => {
     });
   }
 
-  it('asks for a first name instead of renaming a contact to a placeholder', async () => {
+  it('asks for a first name or an email before saving a contact', async () => {
     const popup = openPopup({ url: 'https://northstar.example/', reply: () => assert.fail('no request') });
+    popup.$('lastName').value = 'Chen';
+
+    assert.match(await popup.save(), /first name or an email/i);
+    assert.equal(popup.calls.length, 0);
+  });
+
+  it('saves a contact known only by email', async () => {
+    const popup = openPopup({
+      url: 'https://northstar.example/',
+      reply: (args) =>
+        toolValue({
+          company: null,
+          person: {
+            id: ID,
+            first_name: 'Maya',
+            last_name: 'Chen',
+            custom_fields: { source_url: args.source_url, source_kind: args.source_kind },
+          },
+        }),
+    });
     popup.$('email').value = 'maya@northstar.example';
 
-    assert.match(await popup.save(), /first name/i);
-    assert.equal(popup.calls.length, 0);
+    assert.equal(await popup.save(), `Saved contact (${ID.slice(0, 8)}).`);
+    assert.equal(popup.calls[0].args.person.email, 'maya@northstar.example');
   });
 
   for (const [name, reply, expected] of [

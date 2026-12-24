@@ -454,88 +454,90 @@ const FULL_CLIP = {
   auto_enrich: true,
 };
 
+/** What a server that stores only the core columns returns. */
 const bareRecords = () =>
   toolValue({
     company: { id: ID.company, name: 'Acme Robotics', domain_norm: 'acmerobotics.io', industry: null, custom_fields: {} },
-    person: { id: ID.person, custom_fields: {} },
+    person: { id: ID.person, first_name: 'Maya', last_name: 'Patel', custom_fields: {} },
   });
 const loggedActivity = () => toolValue({ activity: { id: 'act_1' } });
+const storedClip = (args, { companyName, personName } = {}) => {
+  const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
+  const [first_name, last_name] = personName ?? [args.person?.first_name, args.person?.last_name];
+  return toolValue({
+    company: args.company && {
+      id: ID.company,
+      name: companyName ?? args.company.name,
+      domain_norm: args.company.domain,
+      industry: args.company.industry,
+      custom_fields: { ...custom_fields, linkedin_url: args.company.linkedin_url },
+    },
+    person: args.person && {
+      id: ID.person,
+      first_name,
+      last_name,
+      custom_fields: { ...custom_fields, linkedin_url: args.person.linkedin_url },
+    },
+    note: args.note ? { id: 'act_1' } : null,
+    enrichment: { ran: false, message: 'Enrichment did not run.' },
+  });
+};
 
 describe('ArchwayCrmExtensionClient saving', () => {
-  it('sends every clip field to crm_clip_upsert and the note to crm_log_activity', async () => {
-    const { client, calls } = mcpClient({ crm_clip_upsert: bareRecords, crm_log_activity: loggedActivity });
+  it('sends every clip field, the note included, in one crm_clip_upsert call', async () => {
+    const { client, calls } = mcpClient({ crm_clip_upsert: storedClip });
 
     await client.upsertClip(FULL_CLIP);
 
-    assert.deepEqual(calls.map((c) => c.tool), ['crm_clip_upsert', 'crm_log_activity']);
-    for (const call of calls) {
-      assert.equal(call.url, 'https://crm.example.com/v1/mcp');
-      assert.equal(call.init.method, 'POST');
-      assert.equal(call.rpc.method, 'tools/call');
-      assert.equal(call.init.headers.Authorization, 'Bearer fake_test_key');
-      assert.equal(call.init.headers['x-archway-org-id'], 'org_acme');
-      assert.equal('Idempotency-Key' in call.init.headers, false);
-    }
-    const { note, ...fields } = FULL_CLIP;
-    assert.deepEqual(calls[0].args, fields);
-    assert.deepEqual(calls[1].args, {
-      object_slug: 'person',
-      record_id: ID.person,
-      kind: 'note',
-      summary: 'Clipped from linkedin_person',
-      body_text: `${note}\nSource: ${FULL_CLIP.source_url}`,
-    });
+    assert.deepEqual(calls.map((c) => c.tool), ['crm_clip_upsert']);
+    const [call] = calls;
+    assert.equal(call.url, 'https://crm.example.com/v1/mcp');
+    assert.equal(call.init.method, 'POST');
+    assert.equal(call.rpc.method, 'tools/call');
+    assert.equal(call.init.headers.Authorization, 'Bearer fake_test_key');
+    assert.equal(call.init.headers['x-archway-org-id'], 'org_acme');
+    assert.equal('Idempotency-Key' in call.init.headers, false);
+    assert.deepEqual(call.args, FULL_CLIP);
   });
 
-  it('names the fields the server did not store and says enrichment did not run', async () => {
-    const { client } = mcpClient({ crm_clip_upsert: bareRecords });
-    const { note, ...clip } = FULL_CLIP;
-
-    const outcome = describeClipResult(await client.upsertClip(clip));
-
-    assert.equal(outcome.complete, false);
-    for (const part of ['company industry', 'company LinkedIn URL', 'contact LinkedIn URL', 'page address']) {
-      assert.match(outcome.detail, new RegExp(`Not stored:.*${part}`));
-    }
-    assert.match(outcome.detail, /Enrichment did not run/);
-  });
-
-  it('reports nothing missing when the returned records hold every field', async () => {
-    const { client } = mcpClient({
-      crm_clip_upsert: (args) =>
-        toolValue({
-          company: {
-            id: ID.company,
-            domain_norm: args.company.domain,
-            industry: args.company.industry,
-            custom_fields: { source_url: args.source_url, linkedin_url: args.company.linkedin_url },
-          },
-          person: { id: ID.person, custom_fields: { linkedin_url: args.person.linkedin_url } },
-          enrichment: { applied: true },
-        }),
-      crm_log_activity: loggedActivity,
-    });
+  it('names what an older server did not store, the note included, and sends nothing else', async () => {
+    const { client, calls } = mcpClient({ crm_clip_upsert: bareRecords, crm_log_activity: loggedActivity });
 
     const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
 
-    assert.equal(outcome.complete, true);
-    assert.doesNotMatch(outcome.detail, /Not stored|did not run/);
+    assert.equal(outcome.complete, false);
+    for (const part of ['company industry', 'company LinkedIn URL', 'contact LinkedIn URL', 'page address', 'source type', 'note']) {
+      assert.match(outcome.detail, new RegExp(`Not stored:.*${part}`));
+    }
+    assert.match(outcome.detail, /Enrichment did not run/);
+    assert.deepEqual(calls.map((c) => c.tool), ['crm_clip_upsert']);
   });
 
-  it('says the record was saved and the note was not when the key cannot log activities', async () => {
+  it('reports a full save when the server stored every field and the note', async () => {
+    const { client } = mcpClient({ crm_clip_upsert: storedClip });
+
+    const outcome = describeClipResult(await client.upsertClip({ ...FULL_CLIP, auto_enrich: false }));
+
+    assert.equal(outcome.complete, true);
+    assert.equal(outcome.title, 'Saved to Archway CRM');
+    assert.doesNotMatch(outcome.detail, /Not stored|did not run|kept/);
+  });
+
+  it('says which names the CRM kept', async () => {
     const { client } = mcpClient({
-      crm_clip_upsert: bareRecords,
-      crm_log_activity: () => toolRefusal('TOOL_NOT_ALLOWED'),
+      crm_clip_upsert: (args) => storedClip(args, { companyName: 'Acme Inc', personName: ['Maya', 'Shah'] }),
     });
 
-    const result = await client.upsertClip(FULL_CLIP);
-    const outcome = describeClipResult(result);
+    const outcome = describeClipResult(await client.upsertClip({ ...FULL_CLIP, auto_enrich: false }));
 
-    assert.equal(result.person.id, ID.person);
-    assert.equal(outcome.complete, false);
-    assert.match(outcome.title, /note not saved/i);
-    assert.match(outcome.detail, /crm_log_activity/);
-    assert.match(outcome.detail, /page address/);
+    assert.match(outcome.detail, /kept the name it had: Acme Inc, Maya Shah\./);
+  });
+
+  it('warns of a partial save when a company with a note fails', async () => {
+    const { client } = mcpClient({ crm_clip_upsert: () => toolRefusal('TOOL_ERROR', 'database unavailable') });
+    const { person, ...companyOnly } = FULL_CLIP;
+
+    await assert.rejects(() => client.upsertClip(companyOnly), /Part of this may have been saved.*database unavailable/s);
   });
 
   for (const [name, reply, code, message] of [
@@ -550,7 +552,7 @@ describe('ArchwayCrmExtensionClient saving', () => {
     ['a paused key', () => mockResponse({ status: 403, json: { ok: false, error: { code: 'AGENT_PAUSED', message: 'Agent is paused' } } }), 'AGENT_PAUSED', /^Agent is paused$/],
   ]) {
     it(`throws after one attempt on ${name}`, async () => {
-      const { client, calls } = mcpClient({ crm_clip_upsert: reply, crm_log_activity: loggedActivity });
+      const { client, calls } = mcpClient({ crm_clip_upsert: reply });
 
       await assert.rejects(
         () => client.upsertClip(FULL_CLIP),
