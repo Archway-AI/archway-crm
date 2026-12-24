@@ -20,7 +20,7 @@ Enter it in the **Tools** field. If your version of the Governance page has no T
 
 ## What a save stores
 
-A contact is matched by email and a company by domain, so a clip with the same email or domain updates the record instead of adding another. A repeat clip keeps the stored names and fills an empty one. It updates the title, industry and page address from the popup. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+A contact is matched by email and a company by domain, so a clip with the same email or domain updates the record instead of adding another. A repeat clip keeps the stored names. It fills in a missing first or last name only when the other one matches, and takes the whole name when none is stored. It updates the title, industry and page address from the popup. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
 
 The popup never fills in the domain from the page, because a page about a company is not always on that company's website. It offers the page's host as a button under the Domain field. Choose it only when the page is on the company's own website.
 

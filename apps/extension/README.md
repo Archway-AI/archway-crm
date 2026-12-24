@@ -36,6 +36,6 @@ Every request to `/v1/mcp` counts against the key's hourly limit, lookups includ
 
 ## What a save stores
 
-A person is matched by email and a company by domain, so saving the same page again updates the record instead of adding another. A repeat clip keeps the stored names and fills an empty one. It updates the title, industry, LinkedIn URLs and page address from the form. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+A person is matched by email and a company by domain, so saving the same page again updates the record instead of adding another. A repeat clip keeps the stored names. It fills in a missing first or last name only when the other one matches, and takes the whole name when none is stored. It updates the title, industry, LinkedIn URLs and page address from the form. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
 
 Enrichment does not run through this path, and the extension says so after a save that asked for it. It also names any field the server did not store.

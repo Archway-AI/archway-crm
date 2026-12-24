@@ -58,16 +58,9 @@ export async function storeClip(
       },
     };
     person = email
-      ? await upsertMatch(repo, actor, 'person', 'primary_email_norm', email, { ...fields, primary_email: email }, (stored) => {
-          const unnamed = blank(stored.last_name) && (blank(stored.first_name) || stored.first_name === NO_NAME);
-          const firstName = first && (unnamed || blank(stored.first_name)) ? first : stored.first_name;
-          // A last name joins a stored first name only when both first names agree.
-          const sameFirst = String(firstName ?? '').toLowerCase() === first.toLowerCase();
-          return {
-            first_name: firstName,
-            last_name: last && blank(stored.last_name) && (unnamed || sameFirst) ? last : stored.last_name,
-          };
-        })
+      ? await upsertMatch(repo, actor, 'person', 'primary_email_norm', email, { ...fields, primary_email: email }, (stored) =>
+          keepPersonName(stored, first, last),
+        )
       : await repo.createRecord(actor, 'person', fields);
   }
 
@@ -84,6 +77,21 @@ export async function storeClip(
     : null;
 
   return { company, person, note };
+}
+
+/**
+ * First and last name are one name. A clip fills a missing part only when the
+ * part both sides have is the same, so two names are never mixed.
+ */
+function keepPersonName(stored: Row, first: string, last: string): Row {
+  const storedFirst = stored.first_name === NO_NAME ? '' : String(stored.first_name ?? '').trim();
+  const storedLast = String(stored.last_name ?? '').trim();
+  const unnamed = !storedFirst && !storedLast;
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  return {
+    first_name: first && !storedFirst && (unnamed || same(last, storedLast)) ? first : stored.first_name,
+    last_name: !storedLast && (unnamed || same(first, storedFirst)) ? last : stored.last_name,
+  };
 }
 
 /**

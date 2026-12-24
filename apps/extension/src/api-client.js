@@ -91,11 +91,10 @@ function namesKept({ company, person }, saved) {
   const kept = [];
   if (company && saved.company.name !== company.name) kept.push(saved.company.name);
   if (person) {
-    const { first_name, last_name } = saved.person;
-    const differs =
-      (person.first_name && first_name !== person.first_name) ||
-      (person.last_name && last_name !== person.last_name);
-    if (differs) kept.push([first_name, last_name].filter(Boolean).join(' '));
+    const differs = ['first_name', 'last_name'].some(
+      (part) => person[part] && saved.person[part]?.toLowerCase() !== person[part].toLowerCase(),
+    );
+    if (differs) kept.push([saved.person.first_name, saved.person.last_name].filter(Boolean).join(' '));
   }
   return kept.filter(Boolean);
 }

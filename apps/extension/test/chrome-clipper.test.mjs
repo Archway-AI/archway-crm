@@ -217,6 +217,31 @@ describe('chrome-clipper popup', () => {
     }
   });
 
+  const storedPerson = (first_name, last_name) => (args) =>
+    toolValue({
+      company: null,
+      person: {
+        id: ID,
+        first_name,
+        last_name,
+        custom_fields: { source_url: args.source_url, source_kind: args.source_kind },
+      },
+    });
+
+  for (const [first, last, message] of [
+    ['Maya', 'Chen', ''],
+    ['Contact', 'Chen', ' The CRM kept the name it had: Contact Chen.'],
+    ['Maya', '', ' The CRM kept the name it had: Maya.'],
+  ]) {
+    it(`says a name was kept only when "${`${first} ${last}`.trim()}" is not the name typed`, async () => {
+      const popup = openPopup({ url: 'https://northstar.example/', reply: storedPerson(first, last) });
+      popup.$('firstName').value = 'maya';
+      popup.$('lastName').value = 'chen';
+
+      assert.equal(await popup.save(), `Saved contact (${ID.slice(0, 8)}).${message}`);
+    });
+  }
+
   it('asks for a first name or an email before saving a contact', async () => {
     const popup = openPopup({ url: 'https://northstar.example/', reply: () => assert.fail('no request') });
     popup.$('lastName').value = 'Chen';

@@ -1958,7 +1958,8 @@ export function EnterpriseAdminPanel({
                   sidebar Ask box.
                 </div>
                 <div className="crm-dim">
-                  A repeat clip of a known company or person keeps the stored name and fills an empty one.
+                  A repeat clip of a known company or person keeps the stored name. It fills in a missing first or last name only
+                  when the other one matches.
                 </div>
                 <div className="crm-dim">
                   Manifest V3 browser permissions: <code className="crm-mono">activeTab</code>,{' '}

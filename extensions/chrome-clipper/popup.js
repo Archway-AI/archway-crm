@@ -185,7 +185,9 @@ els.form.addEventListener('submit', async (e) => {
     if (note && !saved.note?.id) missing.push('note');
     const renamed = isCompany
       ? record.name !== company.name
-      : ['first_name', 'last_name'].some((part) => person[part] && record[part] !== person[part]);
+      : ['first_name', 'last_name'].some(
+          (part) => person[part] && record[part]?.toLowerCase() !== person[part].toLowerCase(),
+        );
     const stored = isCompany ? record.name : [record.first_name, record.last_name].filter(Boolean).join(' ');
     const parts = [`Saved ${isCompany ? 'company' : 'contact'} (${String(record.id).slice(0, 8)}).`];
     if (isCompany && !company.domain) parts.push('No domain was stored.');

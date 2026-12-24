@@ -533,6 +533,17 @@ describe('ArchwayCrmExtensionClient saving', () => {
     assert.match(outcome.detail, /kept the name it had: Acme Inc, Maya Shah\./);
   });
 
+  it('does not call a name kept when only its capitals differ', async () => {
+    const { client } = mcpClient({
+      crm_clip_upsert: (args) =>
+        storedClip(args, { personName: [args.person.first_name.toUpperCase(), args.person.last_name.toUpperCase()] }),
+    });
+
+    const outcome = describeClipResult(await client.upsertClip({ ...FULL_CLIP, auto_enrich: false }));
+
+    assert.doesNotMatch(outcome.detail, /kept/);
+  });
+
   it('warns of a partial save when a company with a note fails', async () => {
     const { client } = mcpClient({ crm_clip_upsert: () => toolRefusal('TOOL_ERROR', 'database unavailable') });
     const { person, ...companyOnly } = FULL_CLIP;

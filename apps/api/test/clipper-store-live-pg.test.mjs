@@ -233,32 +233,41 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
       );
     });
 
-    it(`${caller}: a clip fills empty names without mixing two names`, async () => {
+    it(`${caller}: a clip treats first and last name as one name`, async () => {
       const org = newOrg();
-      const clipPerson = (email, person) =>
-        save(org, { source_url: PAGE, person: { email, ...person }, auto_enrich: false });
-      const names = async (email) => {
-        const res = await admin.query(
-          'SELECT first_name, last_name FROM public.crm_people WHERE org_id = $1 AND primary_email_norm = $2',
-          [org, email],
+      // Stored first and last name, the clip's name, and what is stored afterwards.
+      const table = [
+        ['Maya', 'Patel', { full_name: 'Someone Else' }, 'Maya', 'Patel'],
+        ['Maya', 'Patel', { full_name: 'Maya Chen' }, 'Maya', 'Patel'],
+        ['Maya', 'Patel', { full_name: 'Mia Patel' }, 'Maya', 'Patel'],
+        ['Maya', '', { full_name: 'maya Patel' }, 'Maya', 'Patel'],
+        ['Maya', '', { full_name: 'Mia Patel' }, 'Maya', ''],
+        ['Maya', '', { last_name: 'Patel' }, 'Maya', ''],
+        ['Maya', '', { full_name: 'Maya' }, 'Maya', ''],
+        ['', 'Smith', { full_name: 'Ivy smith' }, 'Ivy', 'Smith'],
+        ['', 'Smith', { full_name: 'Ivy Chen' }, '', 'Smith'],
+        ['', 'Smith', { first_name: 'Ivy' }, '', 'Smith'],
+        ['Contact', 'Patel', { full_name: 'Maya Patel' }, 'Maya', 'Patel'],
+        ['Contact', 'Patel', { full_name: 'Maya Chen' }, 'Contact', 'Patel'],
+        ['Contact', 'Patel', { first_name: 'Maya' }, 'Contact', 'Patel'],
+        ['Contact', '', { full_name: 'Ivy Chen' }, 'Ivy', 'Chen'],
+        ['', '', { full_name: 'Ivy Chen' }, 'Ivy', 'Chen'],
+        [' ', ' ', { full_name: 'Ivy Chen' }, 'Ivy', 'Chen'],
+        ['Contact', '', { last_name: 'Chen' }, 'Contact', 'Chen'],
+        ['Contact', '', {}, 'Contact', ''],
+        ['Ivy', 'Chen', {}, 'Ivy', 'Chen'],
+      ];
+      const results = [];
+      for (const [index, [first, last, person]] of table.entries()) {
+        const email = `row${index}@acme.example`;
+        await admin.query(
+          'INSERT INTO public.crm_people (org_id, first_name, last_name, primary_email_norm) VALUES ($1, $2, $3, $4)',
+          [org, first, last, email],
         );
-        return [res.rows[0].first_name, res.rows[0].last_name];
-      };
-
-      await clipPerson('nameless@acme.example', {});
-      assert.deepEqual(await names('nameless@acme.example'), ['Contact', '']);
-      await clipPerson('nameless@acme.example', { full_name: 'Ivy Chen' });
-      assert.deepEqual(await names('nameless@acme.example'), ['Ivy', 'Chen']);
-      await clipPerson('nameless@acme.example', {});
-      assert.deepEqual(await names('nameless@acme.example'), ['Ivy', 'Chen']);
-
-      await clipPerson('maya@acme.example', { first_name: 'Maya' });
-      await clipPerson('maya@acme.example', { full_name: 'maya Patel' });
-      assert.deepEqual(await names('maya@acme.example'), ['Maya', 'Patel']);
-
-      await clipPerson('bob@acme.example', { first_name: 'Bob' });
-      await clipPerson('bob@acme.example', { full_name: 'Robert Smith' });
-      assert.deepEqual(await names('bob@acme.example'), ['Bob', '']);
+        const out = await save(org, { source_url: PAGE, person: { email, ...person }, auto_enrich: false });
+        results.push([first, last, person, out.person.first_name, out.person.last_name]);
+      }
+      assert.deepEqual(results, table);
     });
 
     it(`${caller}: a repeat clip keeps the custom fields already on the record`, async () => {
