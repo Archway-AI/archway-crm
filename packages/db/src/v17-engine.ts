@@ -428,6 +428,8 @@ export class CrmV17Repository {
 
       assertAnalyticsAllowed(policy, meta, [
         ...(query.group_by ? [query.group_by] : []),
+        ...(query.time_field ? [query.time_field] : []),
+        ...(query.join_object === 'company' ? ['company_id'] : []),
         ...(metric.field ? [metric.field] : []),
         ...collectFilterFields(query.filter_json),
       ]);
@@ -461,7 +463,19 @@ export class CrmV17Repository {
         if (getObjectRule(policy, 'company').hidden_fields.includes(query.join_field)) {
           throw new CrmDomainError(403, 'RBAC_FIELD_FORBIDDEN', `Role policy hides '${query.join_field}' on 'company'`);
         }
-        joinSql = ` LEFT JOIN public.crm_companies j ON j.org_id = r.org_id AND j.id = r.company_id AND j.archived_at IS NULL`;
+        const companyScope = getObjectRule(policy, 'company').row_scope;
+        let joinScopeSql = '';
+        if (companyScope === 'owned') {
+          joinScopeSql = ` AND j.owner_id = ${bind(ctx.actorId)}::text`;
+        } else if (companyScope === 'team') {
+          const actor = `${bind(ctx.actorId)}::text`;
+          joinScopeSql = ` AND (j.owner_id = ${actor} OR j.owner_id IN (
+            SELECT peer.user_id
+            FROM public.crm_team_members me
+            JOIN public.crm_team_members peer ON peer.org_id = me.org_id AND peer.team_id = me.team_id
+            WHERE me.user_id = ${actor}))`;
+        }
+        joinSql = ` LEFT JOIN public.crm_companies j ON j.org_id = r.org_id AND j.id = r.company_id AND j.archived_at IS NULL${joinScopeSql}`;
         joinExpr = `COALESCE(j.${query.join_field}::text, 'Unassigned')`;
       }
 

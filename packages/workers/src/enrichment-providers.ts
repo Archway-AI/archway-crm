@@ -231,6 +231,8 @@ function validateEnrichmentWebhookUrl(rawUrl: string): URL {
   return parsed;
 }
 
+const ALLOWED_ENRICH_ENV_PREFIX = 'CRM_ENRICH_';
+
 function resolveEnvCredentialRef(
   ref: string | null | undefined,
   env: Record<string, string | undefined>,
@@ -238,6 +240,7 @@ function resolveEnvCredentialRef(
   if (!ref || !ref.startsWith('env:')) return undefined;
   const varName = ref.slice(4).trim();
   if (!ENV_VAR_RE.test(varName)) return undefined;
+  if (!varName.startsWith(ALLOWED_ENRICH_ENV_PREFIX)) return undefined;
   const value = env[varName]?.trim();
   return value || undefined;
 }

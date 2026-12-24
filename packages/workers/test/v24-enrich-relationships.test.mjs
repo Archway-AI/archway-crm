@@ -345,13 +345,13 @@ describe('Commercial enrichment providers', () => {
       refresh_after_days: 30,
       provider_order: ['clearbit', 'apollo', 'pdl', 'webhook', 'live_domain', 'deterministic'],
       providers_config: {
-        clearbit: { enabled: true, credential_ref: 'env:CLEARBIT_KEY' },
-        apollo: { enabled: true, credential_ref: 'env:MISSING_APOLLO_KEY' },
-        pdl: { enabled: true, credential_ref: 'env:PDL_KEY' },
+        clearbit: { enabled: true, credential_ref: 'env:CRM_ENRICH_CLEARBIT_KEY' },
+        apollo: { enabled: true, credential_ref: 'env:CRM_ENRICH_MISSING_APOLLO_KEY' },
+        pdl: { enabled: true, credential_ref: 'env:CRM_ENRICH_PDL_KEY' },
         webhook: {
           enabled: true,
           endpoint_url: 'https://169.254.169.254/latest/meta-data',
-          credential_ref: 'env:WEBHOOK_KEY',
+          credential_ref: 'env:CRM_ENRICH_WEBHOOK_KEY',
         },
         live_domain: { enabled: true },
         deterministic: { enabled: true },
@@ -362,9 +362,10 @@ describe('Commercial enrichment providers', () => {
 
     const providers = resolveEnrichmentProvidersFromPolicy(policy, {
       env: {
-        CLEARBIT_KEY: 'cb-live',
-        PDL_KEY: 'pdl-live',
-        WEBHOOK_KEY: 'wh-live',
+        CRM_ENRICH_CLEARBIT_KEY: 'cb-live',
+        CRM_ENRICH_PDL_KEY: 'pdl-live',
+        CRM_ENRICH_WEBHOOK_KEY: 'wh-live',
+        DATABASE_URL: 'postgres://must-never-leak',
       },
     });
     assert.deepEqual(
@@ -372,18 +373,34 @@ describe('Commercial enrichment providers', () => {
       ['clearbit', 'pdl'],
     );
 
+    const exfilBlocked = resolveEnrichmentProvidersFromPolicy(
+      {
+        ...policy,
+        provider_order: ['webhook'],
+        providers_config: {
+          webhook: {
+            enabled: true,
+            endpoint_url: 'https://enrich.example.com/hook',
+            credential_ref: 'env:DATABASE_URL',
+          },
+        },
+      },
+      { env: { DATABASE_URL: 'postgres://must-never-leak' } },
+    );
+    assert.deepEqual(exfilBlocked, []);
+
     const withSafeWebhook = resolveEnrichmentProvidersFromPolicy(
       {
         ...policy,
         provider_order: ['webhook', 'apollo', 'clearbit'],
         providers_config: {
           ...policy.providers_config,
-          apollo: { enabled: true, credential_ref: 'env:APOLLO_KEY' },
-          clearbit: { enabled: false, credential_ref: 'env:CLEARBIT_KEY' },
+          apollo: { enabled: true, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' },
+          clearbit: { enabled: false, credential_ref: 'env:CRM_ENRICH_CLEARBIT_KEY' },
           webhook: { enabled: true, endpoint_url: 'https://enrich.example.com/hook' },
         },
       },
-      { env: { APOLLO_KEY: 'ap-live', CLEARBIT_KEY: 'cb-live' } },
+      { env: { CRM_ENRICH_APOLLO_KEY: 'ap-live', CRM_ENRICH_CLEARBIT_KEY: 'cb-live' } },
     );
     assert.deepEqual(
       withSafeWebhook.map((p) => p.name),
@@ -398,7 +415,7 @@ describe('Commercial enrichment providers', () => {
           webhook: {
             enabled: true,
             endpoint_url: 'https://enrich.example.com/hook',
-            credential_ref: 'env:UNSET_WEBHOOK_TOKEN',
+            credential_ref: 'env:CRM_ENRICH_UNSET_WEBHOOK_TOKEN',
           },
         },
       },
@@ -474,15 +491,15 @@ describe('Commercial enrichment providers', () => {
             refresh_after_days: 30,
             provider_order: ['apollo', 'pdl', 'deterministic'],
             providers_config: {
-              apollo: { enabled: true, credential_ref: 'env:APOLLO_KEY' },
-              pdl: { enabled: true, credential_ref: 'env:PDL_KEY' },
+              apollo: { enabled: true, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' },
+              pdl: { enabled: true, credential_ref: 'env:CRM_ENRICH_PDL_KEY' },
               live_domain: { enabled: false },
             },
             updated_by: 'u1',
             updated_at: '2026-12-24T00:00:00.000Z',
           }),
         },
-        env: { APOLLO_KEY: 'ap-test', PDL_KEY: 'pdl-test' },
+        env: { CRM_ENRICH_APOLLO_KEY: 'ap-test', CRM_ENRICH_PDL_KEY: 'pdl-test' },
         fetchImpl,
       },
       { orgId: 'org_v24', actorId: 'u1', actorKind: 'person', sourceKind: 'api', role: 'admin' },

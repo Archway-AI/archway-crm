@@ -291,6 +291,7 @@ export interface CrmApiConfig {
 
 type ApiVariables = {
   actor: ActorContext;
+  scimScopes?: string[];
 };
 
 export function createCrmApp(cfg: CrmApiConfig) {
@@ -2403,6 +2404,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (scimOrgId && cfg.repo.pool) {
         const verifiedScim = await v24.verifyScimToken(scimOrgId, token).catch(() => null);
         if (verifiedScim) {
+          c.set('scimScopes', verifiedScim.scopes);
           actor = {
             orgId: scimOrgId,
             actorId: `scim:${verifiedScim.id}`,
@@ -2459,6 +2461,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p.startsWith('/v1/agents/principals') ||
         p === '/v1/agents/kill-switch' ||
         p.startsWith('/v1/admin') ||
+        p.startsWith('/v1/scim/') ||
         p === '/v1/config' ||
         p.startsWith('/v1/config/');
       if (isGovernanceAdminPath) {
@@ -5117,7 +5120,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         : Promise.resolve([]),
     ]);
     const hits = filterAndMaskHybridSearchHits(result.hits, policy, actor.actorId, actor.teamIds ?? []);
-    return c.json({ ok: true, ...result, hits, semantic_chunks: semanticChunks });
+    const safeSemanticChunks = semanticChunks.filter((ch) => {
+      if (ch.object_slug === 'workspace_file') return true;
+      const rule = getObjectRule(policy, ch.object_slug);
+      return rule.object_access.read && rule.row_scope === 'all' && rule.hidden_fields.length === 0;
+    });
+    return c.json({ ok: true, ...result, hits, semantic_chunks: safeSemanticChunks });
   });
 
   app.post('/v1/agents/simulate', async (c) => {

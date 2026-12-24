@@ -233,10 +233,11 @@ describe('Slack Block Kit builders & interaction parsing', () => {
 });
 
 describe('Slack secret resolution & dispatch', () => {
-  it('resolves env: references and returns null for vault/connect refs', () => {
-    const env = { SLACK_BOT_TOKEN: 'xoxb-test-token' };
-    assert.equal(resolveSlackSecretRef('env:SLACK_BOT_TOKEN', env), 'xoxb-test-token');
-    assert.equal(resolveSlackSecretRef('env:MISSING_VAR', env), null);
+  it('resolves CRM_SLACK_* env: references and refuses arbitrary process.env keys or vault/connect refs', () => {
+    const env = { CRM_SLACK_BOT_TOKEN: 'xoxb-test-token', DATABASE_URL: 'postgres://secret' };
+    assert.equal(resolveSlackSecretRef('env:CRM_SLACK_BOT_TOKEN', env), 'xoxb-test-token');
+    assert.equal(resolveSlackSecretRef('env:DATABASE_URL', env), null);
+    assert.equal(resolveSlackSecretRef('env:CRM_SLACK_MISSING', env), null);
     assert.equal(resolveSlackSecretRef('vault:slack/bot', env), null);
     assert.equal(resolveSlackSecretRef('connect:slack-prod', env), null);
     assert.equal(resolveSlackSecretRef(null, env), null);
@@ -247,7 +248,7 @@ describe('Slack secret resolution & dispatch', () => {
       org_id: ACTOR.orgId,
       workspace_name: 'Acme Slack',
       team_id: 'T1',
-      bot_credential_ref: 'env:SLACK_BOT_TOKEN',
+      bot_credential_ref: 'env:CRM_SLACK_BOT_TOKEN',
       signing_secret_ref: null,
       webhook_url_ref: null,
       default_channel_id: 'C_DEFAULT',
@@ -262,7 +263,7 @@ describe('Slack secret resolution & dispatch', () => {
 
     const blocks = buildDealAlertSlackBlocks({ headline: 'Alert', body_markdown: 'Body' });
     const simDisabled = await dispatchSlackMessage(
-      { v24: repoDisabled, env: { SLACK_BOT_TOKEN: 'xoxb-secret' } },
+      { v24: repoDisabled, env: { CRM_SLACK_BOT_TOKEN: 'xoxb-secret' } },
       ACTOR,
       { event_kind: 'deal_alert', text: 'Alert', blocks },
     );
@@ -299,7 +300,7 @@ describe('Slack secret resolution & dispatch', () => {
       org_id: ACTOR.orgId,
       workspace_name: 'Acme Slack',
       team_id: 'T1',
-      bot_credential_ref: 'env:SLACK_BOT',
+      bot_credential_ref: 'env:CRM_SLACK_BOT',
       signing_secret_ref: null,
       webhook_url_ref: null,
       default_channel_id: 'C_DEFAULT',
@@ -314,7 +315,7 @@ describe('Slack secret resolution & dispatch', () => {
 
     const blocks = buildApprovalCardSlackBlocks({ id: 'p1', headline: 'Approve', rationale: 'Good deal' });
     const delivery = await dispatchSlackMessage(
-      { v24: repo, fetchImpl, env: { SLACK_BOT: 'xoxb-live' } },
+      { v24: repo, fetchImpl, env: { CRM_SLACK_BOT: 'xoxb-live' } },
       ACTOR,
       { event_kind: 'approval_card', text: 'Approve proposal', blocks, dedupe_key: 'approval:p1' },
     );
@@ -334,7 +335,7 @@ describe('Slack secret resolution & dispatch', () => {
             status: 200,
             headers: { 'content-type': 'application/json' },
           }),
-        env: { SLACK_BOT: 'xoxb-live' },
+        env: { CRM_SLACK_BOT: 'xoxb-live' },
       },
       ACTOR,
       { event_kind: 'approval_card', text: 'Approve proposal', blocks },
@@ -356,7 +357,7 @@ describe('Slack secret resolution & dispatch', () => {
       team_id: 'T1',
       bot_credential_ref: null,
       signing_secret_ref: null,
-      webhook_url_ref: 'env:SLACK_WEBHOOK',
+      webhook_url_ref: 'env:CRM_SLACK_WEBHOOK',
       default_channel_id: 'C_DEFAULT',
       meeting_prep_channel_id: null,
       approvals_channel_id: null,
@@ -370,7 +371,7 @@ describe('Slack secret resolution & dispatch', () => {
     const repo = createFakeSlackRepo(conn);
     const blocks = buildDealAlertSlackBlocks({ headline: 'Won', body_markdown: 'Closed won!' });
     const sent = await dispatchSlackMessage(
-      { v24: repo, fetchImpl, env: { SLACK_WEBHOOK: 'https://hooks.slack.com/services/T00/B00/XXXX' } },
+      { v24: repo, fetchImpl, env: { CRM_SLACK_WEBHOOK: 'https://hooks.slack.com/services/T00/B00/XXXX' } },
       ACTOR,
       { event_kind: 'deal_alert', text: 'Won', blocks },
     );
@@ -379,7 +380,7 @@ describe('Slack secret resolution & dispatch', () => {
     assert.equal(seen[0].url, 'https://hooks.slack.com/services/T00/B00/XXXX');
 
     const blocked = await dispatchSlackMessage(
-      { v24: repo, fetchImpl, env: { SLACK_WEBHOOK: 'https://169.254.169.254/latest/meta-data' } },
+      { v24: repo, fetchImpl, env: { CRM_SLACK_WEBHOOK: 'https://169.254.169.254/latest/meta-data' } },
       ACTOR,
       { event_kind: 'deal_alert', text: 'SSRF attempt', blocks },
     );
@@ -388,7 +389,7 @@ describe('Slack secret resolution & dispatch', () => {
     assert.equal(seen.length, 1);
 
     const insecure = await dispatchSlackMessage(
-      { v24: repo, fetchImpl, env: { SLACK_WEBHOOK: 'http://hooks.slack.com/services/T00/B00/XXXX' } },
+      { v24: repo, fetchImpl, env: { CRM_SLACK_WEBHOOK: 'http://hooks.slack.com/services/T00/B00/XXXX' } },
       ACTOR,
       { event_kind: 'deal_alert', text: 'HTTP attempt', blocks },
     );

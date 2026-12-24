@@ -28,6 +28,7 @@ export interface RunFieldBackfillJobDeps {
   repo: CrmRepository;
   v24: CrmV24Repository;
   aiClient?: CrmAiClient;
+  filterRecord?: (record: Record<string, unknown>) => Record<string, unknown> | null;
 }
 
 export interface RunFieldBackfillJobInput {
@@ -42,6 +43,7 @@ export interface RunFieldBackfillJobInput {
 export interface ApplyFieldBackfillProposalsDeps {
   repo: CrmRepository;
   v24: CrmV24Repository;
+  assertRecordWritable?: (record: Record<string, unknown>) => void;
 }
 
 export interface ApplyFieldBackfillProposalsOptions {
@@ -660,7 +662,10 @@ export async function runFieldBackfillJob(
   input: RunFieldBackfillJobInput,
 ): Promise<FieldBackfillJobRow> {
   const maxRecords = Math.max(1, Math.min(Math.floor(input.max_records ?? 50), 250));
-  const records = await loadTargetRecords(deps.pool, ctx, input.object_slug, maxRecords, input.filter_ast);
+  const rawRecords = await loadTargetRecords(deps.pool, ctx, input.object_slug, maxRecords, input.filter_ast);
+  const records = deps.filterRecord
+    ? rawRecords.map((r) => deps.filterRecord!(r)).filter((r): r is Record<string, unknown> => r !== null)
+    : rawRecords;
 
   const recordIds = records.map((r) => String(r.id)).filter(Boolean);
   const corpusByRecordId = new Map<string, string[]>();
@@ -800,6 +805,7 @@ export async function applyFieldBackfillProposals(
     }
 
     const { record: existing } = await deps.repo.getRecord(ctx, job.object_slug, proposal.record_id);
+    if (deps.assertRecordWritable) deps.assertRecordWritable(existing);
     const patch = buildFieldPatch(job.object_slug, existing, job.field_slug, proposal.proposed_value);
     await deps.repo.updateRecord(ctx, job.object_slug, proposal.record_id, patch, { preloadedExisting: existing });
     updatedProposals.push({ ...proposal, applied: true });

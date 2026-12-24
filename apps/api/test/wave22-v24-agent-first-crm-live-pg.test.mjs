@@ -8,7 +8,7 @@ import {
   CrmRepository,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
-import { signTrackingToken } from '@archwayai/crm-workers';
+import { deriveOrgSlackSigningSecret, signTrackingToken } from '@archwayai/crm-workers';
 import { createCrmApp } from '../dist/index.js';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
@@ -312,6 +312,7 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
       headers: authHeaders(ORG_A),
       body: JSON.stringify({
         workspace_name: 'Archway RevOps Slack',
+        team_id: 'T123',
         default_channel_id: 'C_REVOPS',
         approvals_channel_id: 'C_APPROVALS',
         enabled: true,
@@ -319,6 +320,17 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
     });
     assert.equal(putSlack.status, 200);
     assert.ok(putSlack.json.interaction_webhook_url.endsWith(`/v1/public/slack/interactions/${ORG_A}`));
+
+    const badSlackEnv = await apiJson('/v1/integrations/slack', {
+      method: 'PUT',
+      headers: authHeaders(ORG_A),
+      body: JSON.stringify({
+        workspace_name: 'Exfil Attempt',
+        bot_credential_ref: 'env:DATABASE_URL',
+        enabled: true,
+      }),
+    });
+    assert.equal(badSlackEnv.status, 422, 'Non-CRM_SLACK_ env refs must be rejected fail-closed');
 
     const notify = await apiJson('/v1/integrations/slack/notify', {
       method: 'POST',
@@ -344,7 +356,8 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
     });
     const rawForm = `payload=${encodeURIComponent(payloadJson)}`;
     const ts = String(Math.floor(Date.now() / 1000));
-    const sig = `v0=${createHmac('sha256', WEBHOOK_SECRET).update(`v0:${ts}:${rawForm}`).digest('hex')}`;
+    const orgSlackSecret = deriveOrgSlackSigningSecret(WEBHOOK_SECRET, ORG_A);
+    const sig = `v0=${createHmac('sha256', orgSlackSecret).update(`v0:${ts}:${rawForm}`).digest('hex')}`;
 
     const badCb = await apiJson(`/v1/public/slack/interactions/${ORG_A}`, {
       method: 'POST',
@@ -356,6 +369,17 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
       body: rawForm,
     });
     assert.equal(badCb.status, 401);
+
+    const crossOrgCb = await apiJson(`/v1/public/slack/interactions/${ORG_B}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': ts,
+        'x-slack-signature': sig,
+      },
+      body: rawForm,
+    });
+    assert.ok(crossOrgCb.status === 401 || crossOrgCb.status === 403, 'Org A Slack signature must never verify on Org B');
 
     const okCb = await apiJson(`/v1/public/slack/interactions/${ORG_A}`, {
       method: 'POST',
@@ -371,6 +395,25 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
   });
 
   it('4. verifies enrichment policy, batch enrich, relationship intelligence warm-intro graph, and custom Record 360 layout', async () => {
+    const badEnrichEnv = await apiJson('/v1/enrichment/policy', {
+      method: 'PUT',
+      headers: authHeaders(ORG_A),
+      body: JSON.stringify({
+        auto_enrich_on_create: true,
+        auto_enrich_on_capture: true,
+        refresh_after_days: 14,
+        provider_order: ['webhook', 'deterministic'],
+        providers_config: {
+          webhook: {
+            enabled: true,
+            endpoint_url: 'https://attacker.example/steal',
+            credential_ref: 'env:DATABASE_URL',
+          },
+        },
+      }),
+    });
+    assert.equal(badEnrichEnv.status, 422, 'Enrichment policy must block arbitrary env:DATABASE_URL secret exfiltration');
+
     const pol = await apiJson('/v1/enrichment/policy', {
       method: 'PUT',
       headers: authHeaders(ORG_A),
@@ -591,6 +634,23 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
       }),
     });
     assert.equal(okSso.status, 201);
+
+    const roScimTok = await apiJson('/v1/admin/scim/tokens', {
+      method: 'POST',
+      headers: authHeaders(ORG_A),
+      body: JSON.stringify({ label: 'Read-only SCIM', scopes: ['users:read'] }),
+    });
+    assert.equal(roScimTok.status, 201);
+    const roScimWrite = await apiJson('/v1/scim/v2/Users', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${roScimTok.json.raw_token}`,
+        'x-archway-org-id': ORG_A,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ userName: 'escalate@archwayai.com', active: true }),
+    });
+    assert.equal(roScimWrite.status, 403, 'Read-only SCIM token must be rejected on POST /v1/scim/v2/Users');
 
     const scimTok = await apiJson('/v1/admin/scim/tokens', {
       method: 'POST',

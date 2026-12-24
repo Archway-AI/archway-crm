@@ -121,16 +121,24 @@ function buildRecordUrl(appBaseUrl?: string, objectSlug?: string, recordId?: str
   }
 }
 
+const ALLOWED_SLACK_ENV_PREFIX = 'CRM_SLACK_';
+
 function isSafeSlackWebhookUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    if (!parsed.hostname || isPrivateOrBlockedHost(parsed.hostname)) return false;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'hooks.slack.com' && host !== 'hooks.gov-slack.com') return false;
+    if (isPrivateOrBlockedHost(host)) return false;
     return true;
   } catch {
     return false;
   }
+}
+
+export function deriveOrgSlackSigningSecret(masterSecret: string, orgId: string): string {
+  return createHmac('sha256', masterSecret).update(`archway-crm-slack:${orgId}`).digest('hex');
 }
 
 function resolveTargetChannel(
@@ -451,6 +459,7 @@ export function resolveSlackSecretRef(
   if (trimmed.startsWith('env:')) {
     const varName = trimmed.slice(4).trim();
     if (!ENV_VAR_RE.test(varName)) return null;
+    if (!varName.startsWith(ALLOWED_SLACK_ENV_PREFIX)) return null;
     return asNonEmptyString(env[varName]);
   }
   return null;

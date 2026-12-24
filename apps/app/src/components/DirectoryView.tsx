@@ -1501,7 +1501,7 @@ export function DirectoryView({
         style={{
           ...(col.align === 'right' ? { textAlign: 'right' } : {}),
           ...(widthPx ? { width: `${widthPx}px`, minWidth: `${widthPx}px` } : {}),
-          ...(isPinned ? { position: 'sticky', left: 0, backgroundColor: 'var(--ds-card)', zIndex: 2 } : {}),
+          ...(isPinned ? { position: 'sticky', left: 0, backgroundColor: 'var(--ds-subtle)', zIndex: 2 } : {}),
           position: isPinned ? 'sticky' : 'relative',
         }}
       >

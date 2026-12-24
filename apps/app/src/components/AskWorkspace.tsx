@@ -1370,20 +1370,24 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                 <div
                   className="crm-card"
                   style={{
-                    padding: '2rem 1.5rem',
+                    gridTemplateColumns: 'minmax(0, 1fr)',
+                    justifyItems: 'center',
+                    padding: '1.5rem 1rem',
                     gap: '1.125rem',
-                    alignItems: 'center',
                     textAlign: 'center',
+                    minWidth: 0,
+                    maxWidth: '100%',
+                    overflow: 'hidden',
                   }}
                 >
                   <div className="crm-empty-icon">
                     <Sparkles size={18} aria-hidden="true" style={{ color: 'var(--ds-accent)' }} />
                   </div>
-                  <div style={{ display: 'grid', gap: '0.375rem', maxWidth: '34rem' }}>
-                    <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, letterSpacing: '-0.015em' }}>
+                  <div style={{ display: 'grid', gap: '0.375rem', width: '100%', maxWidth: '34rem', minWidth: 0 }}>
+                    <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
                       Ask across your CRM, transcripts, and relationships
                     </h2>
-                    <p className="crm-muted" style={{ margin: 0, lineHeight: 1.55 }}>
+                    <p className="crm-muted" style={{ margin: 0, lineHeight: 1.55, overflowWrap: 'anywhere' }}>
                       Run live multi-turn analysis with inline sortable tables, SVG charts, schema-evolution proposals,
                       and Action Ledger governed execution.
                     </p>
@@ -1395,6 +1399,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                       gap: '0.5rem',
                       width: '100%',
                       maxWidth: '42rem',
+                      minWidth: 0,
                     }}
                   >
                     {QUICK_PROMPTS.map((prompt) => (
@@ -1405,9 +1410,14 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                         disabled={streamingTurn !== null}
                         onClick={() => void submitQuestion(prompt)}
                         style={{
+                          width: '100%',
+                          maxWidth: '100%',
+                          minWidth: 0,
+                          height: 'auto',
                           justifyContent: 'flex-start',
                           textAlign: 'left',
                           whiteSpace: 'normal',
+                          overflowWrap: 'anywhere',
                           lineHeight: 1.4,
                           padding: '0.625rem 0.75rem',
                           fontWeight: 500,
@@ -1651,11 +1661,10 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                 onSubmit={handleComposerSubmit}
                 className="crm-card"
                 style={{
-                  position: 'sticky',
-                  bottom: '0.75rem',
                   padding: '0.75rem',
                   gap: '0.5rem',
-                  zIndex: 10,
+                  minWidth: 0,
+                  maxWidth: '100%',
                 }}
               >
                 <textarea

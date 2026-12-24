@@ -1,12 +1,19 @@
+import { createHash } from 'node:crypto';
 import type { Hono } from 'hono';
 import {
   applyFieldBackfillJobSchema,
+  applyReadFieldMask,
   askRequestV24Schema,
+  assertFieldWriteAllowed,
+  assertObjectAccess,
   clipperUpsertRequestSchema,
+  collectFilterFields,
   createFieldBackfillJobSchema,
   enrichBatchRequestSchema,
   enrichmentPolicyUpsertSchema,
+  getObjectRule,
   mailboxLimitsUpdateSchema,
+  matchesRowScope,
   recordLayoutUpsertSchema,
   reindexEmbeddingsRequestSchema,
   reportDashboardUpsertSchema,
@@ -18,6 +25,7 @@ import {
   teamUpsertSchema,
   territoryRuleUpsertSchema,
   viewColumnsConfigSchema,
+  type EffectiveRolePolicy,
 } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
@@ -35,6 +43,7 @@ import {
   buildDealAlertSlackBlocks,
   buildMeetingPrepSlackBlocks,
   CRM_CONNECTOR_CATALOG,
+  deriveOrgSlackSigningSecret,
   dispatchSlackMessage,
   embedTexts,
   enrichRecordWaterfall,
@@ -94,11 +103,71 @@ function assertNotReadOnly(actor: ActorContext, action: string): void {
   }
 }
 
+function assertAllowedEnvRefPrefix(
+  ref: string | null | undefined,
+  allowedPrefix: string,
+  fieldLabel: string,
+): void {
+  if (!ref || !ref.startsWith('env:')) return;
+  const varName = ref.slice(4).trim();
+  if (!varName.startsWith(allowedPrefix)) {
+    throw new CrmDomainError(
+      422,
+      'DISALLOWED_SECRET_REF',
+      `${fieldLabel} env references must start with env:${allowedPrefix}`,
+    );
+  }
+}
+
+function assertScimAuthorized(
+  actor: ActorContext,
+  scimScopes: string[] | undefined,
+  requiredScope: 'users:read' | 'users:write' | 'groups:read' | 'groups:write',
+): void {
+  if (actor.agentPrincipal) {
+    throw new CrmDomainError(403, 'AGENT_ADMIN_FORBIDDEN', 'Agent principals cannot access SCIM endpoints');
+  }
+  if (scimScopes) {
+    if (!scimScopes.includes(requiredScope)) {
+      throw new CrmDomainError(403, 'SCIM_SCOPE_FORBIDDEN', `SCIM token lacks required scope '${requiredScope}'`);
+    }
+    return;
+  }
+  if (actor.role !== 'admin') {
+    throw new CrmDomainError(403, 'FORBIDDEN', 'Human admin or scoped SCIM token required');
+  }
+}
+
 export function registerV24Routes(
-  app: Hono<{ Variables: { actor: ActorContext } }>,
+  app: Hono<{ Variables: { actor: ActorContext; scimScopes?: string[] } }>,
   deps: V24RouteDeps,
 ): void {
   const { repo, v17, v23, v24, wave6, workerDeps, aiClient } = deps;
+
+  const resolvePolicy = (actor: ActorContext): Promise<EffectiveRolePolicy> =>
+    v17.getEffectivePolicyForActor(actor);
+
+  const filterSemanticForPolicy = (
+    policy: EffectiveRolePolicy,
+    hits: Awaited<ReturnType<CrmV24Repository['searchSemanticEmbeddings']>>,
+  ) =>
+    hits.filter((h) => {
+      if (h.object_slug === 'workspace_file') return true;
+      const rule = getObjectRule(policy, h.object_slug);
+      return rule.object_access.read && rule.row_scope === 'all' && rule.hidden_fields.length === 0;
+    });
+
+  const filterBackfillJobsForActor = (
+    actor: ActorContext,
+    policy: EffectiveRolePolicy,
+    jobs: Awaited<ReturnType<CrmV24Repository['listFieldBackfillJobs']>>,
+  ) => {
+    const isHumanAdmin = actor.role === 'admin' && !actor.agentPrincipal;
+    return jobs.filter((job) => {
+      if (!isHumanAdmin && job.created_by !== actor.actorId) return false;
+      return getObjectRule(policy, job.object_slug).object_access.read;
+    });
+  };
 
   // =========================================================================
   // 1. MULTI-TURN STREAMING ASK & ACT WORKSPACE + SCHEMA EVOLUTION + BACKFILL
@@ -107,7 +176,7 @@ export function registerV24Routes(
   app.get('/v1/ask/bootstrap', async (c) => {
     const actor = c.get('actor');
     const threadId = c.req.query('thread_id') || undefined;
-    const [threads, backfillJobs, embeddingStats] = await Promise.all([
+    const [threads, rawBackfillJobs, embeddingStats, policy] = await Promise.all([
       v24.listAskThreads(actor, 30),
       v24.listFieldBackfillJobs(actor, 15),
       v24.getEmbeddingStats(actor).catch(() => ({
@@ -116,7 +185,9 @@ export function registerV24Routes(
         models: [],
         last_indexed_at: null,
       })),
+      resolvePolicy(actor),
     ]);
+    const backfillJobs = filterBackfillJobsForActor(actor, policy, rawBackfillJobs);
     const activeThreadId = threadId ?? threads[0]?.id ?? null;
     const activeThread = activeThreadId ? await v24.getAskThreadWithTurns(actor, activeThreadId) : null;
     return c.json({
@@ -151,7 +222,7 @@ export function registerV24Routes(
   const executeAskV24 = async (actor: ActorContext, rawBody: unknown) => {
     const parsed = askRequestV24Schema.parse(rawBody);
     const startedAt = performance.now();
-    const [snapshot, existingThread] = await Promise.all([
+    const [snapshot, existingThread, policy] = await Promise.all([
       deps.buildAskSnapshot(actor, {
         question: parsed.question,
         route_context: parsed.route_context,
@@ -159,14 +230,28 @@ export function registerV24Routes(
         record_id: parsed.record_id,
       }),
       parsed.thread_id ? v24.getAskThreadWithTurns(actor, parsed.thread_id) : Promise.resolve(null),
+      resolvePolicy(actor),
     ]);
     const priorTurns = (existingThread?.turns ?? []).map((t) => ({
       question: t.question,
       answer_markdown: t.answer_markdown,
     }));
 
+    const allowedCompanyIds = new Set(snapshot.companies.map((r) => String(r.id)));
+    const allowedPersonIds = new Set(snapshot.people.map((r) => String(r.id)));
     const result = await runAskV24(
-      { pool: repo.pool, aiClient },
+      {
+        pool: repo.pool,
+        aiClient,
+        filterSemanticHits: (hits) => filterSemanticForPolicy(policy, hits),
+        filterRelationships: (scores) =>
+          scores.filter((s) => {
+            const rule = getObjectRule(policy, s.object_slug);
+            if (!rule.object_access.read) return false;
+            if (rule.row_scope === 'all') return true;
+            return s.object_slug === 'company' ? allowedCompanyIds.has(s.record_id) : allowedPersonIds.has(s.record_id);
+          }),
+      },
       actor,
       {
         question: parsed.question,
@@ -347,14 +432,20 @@ export function registerV24Routes(
   app.get('/v1/agents/backfill-jobs', async (c) => {
     const actor = c.get('actor');
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 25;
-    const jobs = await v24.listFieldBackfillJobs(actor, limit);
+    const [rawJobs, policy] = await Promise.all([v24.listFieldBackfillJobs(actor, limit), resolvePolicy(actor)]);
+    const jobs = filterBackfillJobsForActor(actor, policy, rawJobs);
     return c.json({ ok: true, jobs });
   });
 
   app.get('/v1/agents/backfill-jobs/:id', async (c) => {
     const actor = c.get('actor');
-    const job = await v24.getFieldBackfillJob(actor, c.req.param('id'));
-    if (!job) throw new CrmDomainError(404, 'BACKFILL_JOB_NOT_FOUND', 'Field backfill job not found');
+    const [job, policy] = await Promise.all([
+      v24.getFieldBackfillJob(actor, c.req.param('id')),
+      resolvePolicy(actor),
+    ]);
+    if (!job || filterBackfillJobsForActor(actor, policy, [job]).length === 0) {
+      throw new CrmDomainError(404, 'BACKFILL_JOB_NOT_FOUND', 'Field backfill job not found');
+    }
     return c.json({ ok: true, job });
   });
 
@@ -362,8 +453,26 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'run AI field backfills');
     const parsed = createFieldBackfillJobSchema.parse(await c.req.json().catch(() => ({})));
+    const policy = await resolvePolicy(actor);
+    assertObjectAccess(policy, parsed.object_slug, parsed.mode === 'apply' ? 'update' : 'read');
+    assertFieldWriteAllowed({ [parsed.field_slug]: '' }, policy, parsed.object_slug);
+    const hidden = new Set(getObjectRule(policy, parsed.object_slug).hidden_fields);
+    const filterFields = collectFilterFields(parsed.filter_ast as Parameters<typeof collectFilterFields>[0]);
+    const blockedFilter = filterFields.filter((f) => hidden.has(f));
+    if (blockedFilter.length > 0) {
+      throw new CrmDomainError(403, 'RBAC_FIELD_FORBIDDEN', `Role policy hides filter fields: ${blockedFilter.join(', ')}`);
+    }
     const job = await runFieldBackfillJob(
-      { pool: repo.pool, repo, v24, aiClient },
+      {
+        pool: repo.pool,
+        repo,
+        v24,
+        aiClient,
+        filterRecord: (record) => {
+          if (!matchesRowScope(record, policy, parsed.object_slug, actor.actorId, actor.teamIds ?? [])) return null;
+          return applyReadFieldMask(record, policy, parsed.object_slug);
+        },
+      },
       actor,
       parsed,
     );
@@ -374,8 +483,25 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'apply AI field backfill proposals');
     const parsed = applyFieldBackfillJobSchema.parse(await c.req.json().catch(() => ({})));
+    const [existingJob, policy] = await Promise.all([
+      v24.getFieldBackfillJob(actor, c.req.param('id')),
+      resolvePolicy(actor),
+    ]);
+    if (!existingJob || filterBackfillJobsForActor(actor, policy, [existingJob]).length === 0) {
+      throw new CrmDomainError(404, 'BACKFILL_JOB_NOT_FOUND', 'Field backfill job not found');
+    }
+    assertObjectAccess(policy, existingJob.object_slug, 'update');
+    assertFieldWriteAllowed({ [existingJob.field_slug]: '' }, policy, existingJob.object_slug);
     const job = await applyFieldBackfillProposals(
-      { repo, v24 },
+      {
+        repo,
+        v24,
+        assertRecordWritable: (record) => {
+          if (!matchesRowScope(record, policy, existingJob.object_slug, actor.actorId, actor.teamIds ?? [])) {
+            throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', 'Role policy restricts updating this record');
+          }
+        },
+      },
       actor,
       c.req.param('id'),
       parsed,
@@ -395,7 +521,7 @@ export function registerV24Routes(
 
   app.post('/v1/search/embeddings/reindex', async (c) => {
     const actor = c.get('actor');
-    assertNotReadOnly(actor, 'reindex semantic embeddings');
+    assertHumanAdmin(actor, 'reindex semantic embeddings');
     const parsed = reindexEmbeddingsRequestSchema.parse(await c.req.json().catch(() => ({})));
     const out = await indexOrgSemanticCorpus(repo.pool, actor, {
       sourceKinds: parsed.source_kinds,
@@ -414,12 +540,16 @@ export function registerV24Routes(
     };
     const query = String(body.query ?? '').trim();
     if (!query) throw new CrmDomainError(422, 'INVALID_REQUEST', 'query is required');
-    const embedded = await embedTexts([query]);
-    const hits = await v24.searchSemanticEmbeddings(actor, embedded.vectors[0]!, {
+    const [embedded, policy] = await Promise.all([embedTexts([query]), resolvePolicy(actor)]);
+    if (body.object_slug) {
+      assertObjectAccess(policy, body.object_slug, 'read');
+    }
+    const rawHits = await v24.searchSemanticEmbeddings(actor, embedded.vectors[0]!, {
       sourceKinds: Array.isArray(body.source_kinds) ? body.source_kinds : undefined,
       objectSlug: body.object_slug,
       limit: body.limit ?? 15,
     });
+    const hits = filterSemanticForPolicy(policy, rawHits);
     return c.json({
       ok: true,
       query,
@@ -452,6 +582,9 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertHumanAdmin(actor, 'configure Slack integration');
     const parsed = slackConnectionUpsertSchema.parse(await c.req.json().catch(() => ({})));
+    assertAllowedEnvRefPrefix(parsed.bot_credential_ref, 'CRM_SLACK_', 'bot_credential_ref');
+    assertAllowedEnvRefPrefix(parsed.signing_secret_ref, 'CRM_SLACK_', 'signing_secret_ref');
+    assertAllowedEnvRefPrefix(parsed.webhook_url_ref, 'CRM_SLACK_', 'webhook_url_ref');
     const connection = await v24.upsertSlackConnection(actor, parsed);
     return c.json({
       ok: true,
@@ -478,23 +611,30 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'dispatch Slack notifications');
     const parsed = slackNotifyRequestSchema.parse(await c.req.json().catch(() => ({})));
-    const blocks =
-      parsed.event_kind === 'approval_card' && parsed.proposal_id
-        ? buildApprovalCardSlackBlocks({
-            id: parsed.proposal_id,
-            headline: parsed.headline,
-            rationale: parsed.body_markdown,
-            object_slug: parsed.related_object_slug,
-            record_id: parsed.related_record_id,
-            appBaseUrl: deps.appBaseUrl,
-          })
-        : buildDealAlertSlackBlocks({
-            headline: parsed.headline,
-            body_markdown: parsed.body_markdown,
-            object_slug: parsed.related_object_slug,
-            record_id: parsed.related_record_id,
-            appBaseUrl: deps.appBaseUrl,
-          });
+    let blocks: Record<string, unknown>[];
+    let text = `${parsed.headline} — ${parsed.body_markdown.slice(0, 180)}`;
+    if (parsed.event_kind === 'approval_card' && parsed.proposal_id) {
+      const proposal = await wave6.getAgentProposal(actor, parsed.proposal_id);
+      const authHeadline = String(proposal.headline ?? parsed.headline);
+      const authRationale = String(proposal.rationale ?? parsed.body_markdown);
+      text = `${authHeadline} — ${authRationale.slice(0, 180)}`;
+      blocks = buildApprovalCardSlackBlocks({
+        id: String(proposal.id),
+        headline: authHeadline,
+        rationale: authRationale,
+        object_slug: proposal.object_slug ? String(proposal.object_slug) : parsed.related_object_slug,
+        record_id: proposal.record_id ? String(proposal.record_id) : parsed.related_record_id,
+        appBaseUrl: deps.appBaseUrl,
+      });
+    } else {
+      blocks = buildDealAlertSlackBlocks({
+        headline: parsed.headline,
+        body_markdown: parsed.body_markdown,
+        object_slug: parsed.related_object_slug,
+        record_id: parsed.related_record_id,
+        appBaseUrl: deps.appBaseUrl,
+      });
+    }
 
     const delivery = await dispatchSlackMessage(
       { v24, appBaseUrl: deps.appBaseUrl },
@@ -502,7 +642,7 @@ export function registerV24Routes(
       {
         event_kind: parsed.event_kind,
         channel_id: parsed.channel_id,
-        text: `${parsed.headline} — ${parsed.body_markdown.slice(0, 180)}`,
+        text,
         blocks,
         related_object_slug: parsed.related_object_slug,
         related_record_id: parsed.related_record_id,
@@ -559,13 +699,25 @@ export function registerV24Routes(
       teamIds: [],
     };
     const conn = await v24.getSlackConnection(systemActor);
-    const signingSecret =
-      resolveSlackSecretRef(conn?.signing_secret_ref) ??
-      deps.slackMasterSigningSecret;
+    if (!conn || !conn.enabled) {
+      return c.json({ ok: false, error: { code: 'SLACK_NOT_ENABLED', message: 'Slack integration is not enabled for this org' } }, 403);
+    }
+    let signingSecret: string;
+    if (conn.signing_secret_ref) {
+      const resolved = resolveSlackSecretRef(conn.signing_secret_ref);
+      if (!resolved) {
+        return c.json({ ok: false, error: { code: 'SLACK_SECRET_UNRESOLVED', message: 'Configured Slack signing secret ref could not be resolved' } }, 401);
+      }
+      signingSecret = resolved;
+    } else {
+      signingSecret = deriveOrgSlackSigningSecret(deps.slackMasterSigningSecret, orgId);
+    }
+    const tsHeader = c.req.header('x-slack-request-timestamp');
+    const sigHeader = c.req.header('x-slack-signature');
     const verified = verifySlackSignature({
       rawBody,
-      timestampHeader: c.req.header('x-slack-request-timestamp'),
-      signatureHeader: c.req.header('x-slack-signature'),
+      timestampHeader: tsHeader,
+      signatureHeader: sigHeader,
       signingSecret,
     });
     if (!verified.valid) {
@@ -573,6 +725,16 @@ export function registerV24Routes(
     }
 
     const parsed = parseSlackInteractionPayload(rawBody);
+    if (conn.team_id && parsed.team_id !== conn.team_id) {
+      return c.json({ ok: false, error: { code: 'SLACK_TEAM_MISMATCH', message: 'Slack workspace team_id does not match org configuration' } }, 401);
+    }
+
+    const replayKey = `slack_cb:${createHash('sha256').update(`${tsHeader ?? ''}:${sigHeader ?? ''}`).digest('hex').slice(0, 32)}`;
+    const recentDeliveries = await v24.listSlackDeliveries(systemActor, 50);
+    if (recentDeliveries.some((d) => d.dedupe_key === replayKey)) {
+      return c.json({ ok: true, replace_original: false, text: 'Duplicate Slack interaction ignored.' });
+    }
+
     let decisionResult: Record<string, unknown> | null = null;
     if (parsed.proposal_decision) {
       const decActor: ActorContext = {
@@ -583,6 +745,15 @@ export function registerV24Routes(
         role: 'admin',
         teamIds: [],
       };
+      const existingProposal = await wave6.getAgentProposal(decActor, parsed.proposal_decision.proposal_id);
+      if (String(existingProposal.status) !== 'pending') {
+        return c.json({
+          ok: true,
+          replace_original: false,
+          text: `Proposal ${parsed.proposal_decision.proposal_id.slice(0, 8)} is already ${String(existingProposal.status)}.`,
+          decision: existingProposal,
+        });
+      }
       const decided = await wave6.updateAgentProposalDecision(decActor, parsed.proposal_decision.proposal_id, {
         status: parsed.proposal_decision.decision === 'approved' ? 'approved' : 'declined',
         declineReason: parsed.proposal_decision.decision === 'rejected' ? 'Rejected via Slack' : null,
@@ -595,6 +766,7 @@ export function registerV24Routes(
       event_kind: 'interaction_callback',
       channel_id: parsed.channel_id ?? 'interactive',
       message_ts: parsed.message_ts,
+      dedupe_key: replayKey,
       payload: { interaction: parsed, decision: decisionResult },
       status: 'acked',
     });
@@ -623,6 +795,11 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertHumanAdmin(actor, 'update enrichment waterfall policy');
     const parsed = enrichmentPolicyUpsertSchema.parse(await c.req.json().catch(() => ({})));
+    for (const [slug, cfg] of Object.entries(parsed.providers_config ?? {})) {
+      if (cfg?.credential_ref) {
+        assertAllowedEnvRefPrefix(cfg.credential_ref, 'CRM_ENRICH_', `${slug}.credential_ref`);
+      }
+    }
     const policy = await v24.upsertEnrichmentPolicy(actor, parsed);
     return c.json({ ok: true, policy });
   });
@@ -649,9 +826,33 @@ export function registerV24Routes(
     const actor = c.get('actor');
     const slug = c.req.query('object_slug');
     const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 100;
-    const scores = await v24.listRelationshipScores(actor, {
-      object_slug: slug === 'company' || slug === 'person' ? slug : undefined,
-      limit,
+    const [policy, rawScores] = await Promise.all([
+      resolvePolicy(actor),
+      v24.listRelationshipScores(actor, {
+        object_slug: slug === 'company' || slug === 'person' ? slug : undefined,
+        limit,
+      }),
+    ]);
+    if (slug === 'company' || slug === 'person') {
+      assertObjectAccess(policy, slug, 'read');
+    }
+    const needCompanyScope = getObjectRule(policy, 'company').row_scope !== 'all';
+    const needPersonScope = getObjectRule(policy, 'person').row_scope !== 'all';
+    const [compRows, personRows] = await Promise.all([
+      needCompanyScope ? repo.queryRecords(actor, 'company', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] })) : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+      needPersonScope ? repo.queryRecords(actor, 'person', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] })) : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+    ]);
+    const allowedCompanies = new Set(
+      compRows.rows.filter((r) => matchesRowScope(r, policy, 'company', actor.actorId, actor.teamIds ?? [])).map((r) => String(r.id)),
+    );
+    const allowedPeople = new Set(
+      personRows.rows.filter((r) => matchesRowScope(r, policy, 'person', actor.actorId, actor.teamIds ?? [])).map((r) => String(r.id)),
+    );
+    const scores = rawScores.filter((s) => {
+      const rule = getObjectRule(policy, s.object_slug);
+      if (!rule.object_access.read) return false;
+      if (rule.row_scope === 'all') return true;
+      return s.object_slug === 'company' ? allowedCompanies.has(s.record_id) : allowedPeople.has(s.record_id);
     });
     return c.json({ ok: true, scores });
   });
@@ -659,16 +860,25 @@ export function registerV24Routes(
   app.get('/v1/objects/:slug/records/:id/relationship', async (c) => {
     const actor = c.get('actor');
     const slug = c.req.param('slug');
+    const id = c.req.param('id');
     if (slug !== 'company' && slug !== 'person') {
       return c.json({ ok: true, relationship: null });
     }
-    const relationship = await v24.getRelationshipScore(actor, slug, c.req.param('id'));
+    const policy = await resolvePolicy(actor);
+    assertObjectAccess(policy, slug, 'read');
+    if (getObjectRule(policy, slug).row_scope !== 'all') {
+      const { record } = await repo.getRecord(actor, slug, id);
+      if (!matchesRowScope(record, policy, slug, actor.actorId, actor.teamIds ?? [])) {
+        throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts access to '${slug}' record '${id}'`);
+      }
+    }
+    const relationship = await v24.getRelationshipScore(actor, slug, id);
     return c.json({ ok: true, relationship });
   });
 
   app.post('/v1/intelligence/relationships/recompute', async (c) => {
     const actor = c.get('actor');
-    assertNotReadOnly(actor, 'recompute relationship intelligence');
+    assertHumanAdmin(actor, 'recompute relationship intelligence');
     const out = await recomputeOrgRelationshipScores(repo.pool, v24, actor);
     return c.json({ ok: true, ...out });
   });
@@ -1124,13 +1334,14 @@ export function registerV24Routes(
 
   app.get('/v1/scim/v2/Users', async (c) => {
     const actor = c.get('actor');
+    assertScimAuthorized(actor, c.get('scimScopes'), 'users:read');
     const users = await v24.listScimUsers(actor);
     return c.json(formatScimListResponse(users.map((u) => formatScimUserResource(u, deps.publicBaseUrl))));
   });
 
   app.post('/v1/scim/v2/Users', async (c) => {
     const actor = c.get('actor');
-    if (actor.role !== 'admin') throw new CrmDomainError(403, 'FORBIDDEN', 'Admin or SCIM token required');
+    assertScimAuthorized(actor, c.get('scimScopes'), 'users:write');
     const parsed = scimUserUpsertSchema.parse(await c.req.json().catch(() => ({})));
     const email = parsed.emails?.[0]?.value ?? (parsed.userName.includes('@') ? parsed.userName : `${parsed.userName}@example.local`);
     const displayName =
@@ -1155,7 +1366,7 @@ export function registerV24Routes(
 
   app.patch('/v1/scim/v2/Users/:id', async (c) => {
     const actor = c.get('actor');
-    if (actor.role !== 'admin') throw new CrmDomainError(403, 'FORBIDDEN', 'Admin or SCIM token required');
+    assertScimAuthorized(actor, c.get('scimScopes'), 'users:write');
     const users = await v24.listScimUsers(actor);
     const existing = users.find((u) => u.id === c.req.param('id'));
     if (!existing) throw new CrmDomainError(404, 'SCIM_USER_NOT_FOUND', 'SCIM user not found');
@@ -1186,7 +1397,7 @@ export function registerV24Routes(
 
   app.delete('/v1/scim/v2/Users/:id', async (c) => {
     const actor = c.get('actor');
-    if (actor.role !== 'admin') throw new CrmDomainError(403, 'FORBIDDEN', 'Admin or SCIM token required');
+    assertScimAuthorized(actor, c.get('scimScopes'), 'users:write');
     const ok = await v24.deactivateScimUser(actor, c.req.param('id'));
     if (!ok) throw new CrmDomainError(404, 'SCIM_USER_NOT_FOUND', 'SCIM user not found');
     return new Response(null, { status: 204 });
@@ -1194,6 +1405,7 @@ export function registerV24Routes(
 
   app.get('/v1/scim/v2/Groups', async (c) => {
     const actor = c.get('actor');
+    assertScimAuthorized(actor, c.get('scimScopes'), 'groups:read');
     const teams = await v24.listTeams(actor);
     return c.json(formatScimListResponse(teams.map((t) => formatScimGroupResource(t, deps.publicBaseUrl))));
   });

@@ -368,6 +368,7 @@ export async function recomputeOrgRelationshipScores(
            FROM public.crm_activities
            WHERE org_id = $1
              AND object_slug IN ('person', 'company')
+             AND COALESCE(visibility_level, 'workspace') <> 'private'
              AND occurred_at >= $3::timestamptz
            ORDER BY occurred_at DESC
            LIMIT $4

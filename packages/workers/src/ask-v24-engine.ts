@@ -132,6 +132,8 @@ export interface RunAskV24Deps {
   v24?: CrmV24Repository;
   env?: Record<string, string | undefined>;
   now?: Date;
+  filterSemanticHits?: (hits: SemanticEmbeddingRow[]) => SemanticEmbeddingRow[];
+  filterRelationships?: (scores: RelationshipScoreRow[]) => RelationshipScoreRow[];
 }
 
 export interface RunAskV24Input {
@@ -788,7 +790,8 @@ export async function runAskV24(
         const embedded = await embedTexts([effectiveQuery], { fetchImpl: deps.fetchImpl, env: deps.env });
         const vec = embedded.vectors[0];
         if (vec && vec.length > 0) {
-          semanticHits = await v24.searchSemanticEmbeddings(ctx, vec, { limit: 8, minSimilarity: 0.05 });
+          const rawHits = await v24.searchSemanticEmbeddings(ctx, vec, { limit: 8, minSimilarity: 0.05 });
+          semanticHits = deps.filterSemanticHits ? deps.filterSemanticHits(rawHits) : rawHits;
         }
       } catch {
         semanticHits = [];
@@ -875,7 +878,8 @@ export async function runAskV24(
     if (wantsRelationships) {
       const started = Date.now();
       try {
-        relationshipScores = await v24.listRelationshipScores(ctx, { limit: 25 });
+        const rawScores = await v24.listRelationshipScores(ctx, { limit: 25 });
+        relationshipScores = deps.filterRelationships ? deps.filterRelationships(rawScores) : rawScores;
       } catch {
         relationshipScores = [];
       }
