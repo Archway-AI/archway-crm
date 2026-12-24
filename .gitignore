@@ -13,3 +13,8 @@ pkg/
 .DS_Store
 coverage/
 *.tsbuildinfo
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
