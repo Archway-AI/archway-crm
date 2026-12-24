@@ -86,7 +86,7 @@ function fieldsNotStored(clip, saved, sourceInNote) {
 
 /** Turns an `upsertClip` result into the banner text shown after a save. */
 export function describeClipResult({ person, company, notStored, enrichmentSkipped, noteError }) {
-  const lines = [[person && `Person ${person.id}`, company && `Company ${company.id}`].filter(Boolean).join(' • ')];
+  const lines = [`${[person && `Person ${person.id}`, company && `Company ${company.id}`].filter(Boolean).join(' • ')}.`];
   if (notStored.length > 0) lines.push(`Not stored: ${notStored.join(', ')}.`);
   if (enrichmentSkipped) lines.push('Enrichment did not run.');
   let title = 'Saved to Archway CRM';
