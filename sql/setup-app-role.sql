@@ -83,6 +83,20 @@ DECLARE
     'crm_validation_rules',
     'crm_formula_fields',
     'crm_meeting_preps',
+    'crm_agent_ask_threads',
+    'crm_field_backfill_jobs',
+    'crm_semantic_embeddings',
+    'crm_slack_connections',
+    'crm_slack_deliveries',
+    'crm_enrichment_policies',
+    'crm_relationship_scores',
+    'crm_record_layouts',
+    'crm_report_dashboards',
+    'crm_email_tracking_events',
+    'crm_territory_rules',
+    'crm_sso_providers',
+    'crm_scim_tokens',
+    'crm_scim_users',
     'crm_audit_events',
     'crm_config_revisions'
   ];
@@ -150,6 +164,9 @@ BEGIN
 
   IF to_regprocedure('public.crm_discover_active_orgs(integer)') IS NOT NULL THEN
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_discover_active_orgs(integer) TO %I', app_role);
+  END IF;
+  IF to_regprocedure('public.crm_cosine_similarity(real[],real[])') IS NOT NULL THEN
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_cosine_similarity(real[], real[]) TO %I', app_role);
   END IF;
 
   -- Revoke PUBLIC access on crm_* sequences and grant USAGE, SELECT across all public sequences.

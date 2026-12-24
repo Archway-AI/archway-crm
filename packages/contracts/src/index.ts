@@ -600,3 +600,4 @@ export * from './enterprise.js';
 export * from './rbac.js';
 export * from './rbac-surfaces.js';
 export * from './v23-rules-formulas.js';
+export * from './v24.js';
