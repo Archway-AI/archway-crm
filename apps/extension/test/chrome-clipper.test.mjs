@@ -1,0 +1,143 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+const POPUP_JS = readFileSync(new URL('../../../extensions/chrome-clipper/popup.js', import.meta.url), 'utf8');
+
+function element() {
+  const listeners = {};
+  return {
+    value: '',
+    textContent: '',
+    disabled: false,
+    open: false,
+    style: {},
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+    dispatch: (type) => listeners[type]?.({ preventDefault() {} }),
+  };
+}
+
+function openPopup({ url, title = '', reply }) {
+  const elements = new Map();
+  const $ = (id) => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  const calls = [];
+  $('apiUrl').value = 'https://crm.example.com/';
+  $('apiToken').value = 'fake_test_key';
+  $('kind').value = 'person';
+  vm.runInNewContext(POPUP_JS, {
+    URL,
+    AbortSignal,
+    document: { getElementById: $ },
+    chrome: {
+      storage: { local: { get: (_keys, done) => done({}), set: () => {} } },
+      tabs: { query: (_query, done) => done([{ url, title }]) },
+    },
+    fetch: async (target, init) => {
+      const rpc = JSON.parse(init.body);
+      calls.push({ url: target, headers: init.headers, rpc, args: rpc.params?.arguments });
+      return reply(rpc.params?.arguments);
+    },
+  });
+  return {
+    $,
+    calls,
+    async save() {
+      await $('clipForm').dispatch('submit');
+      return $('status').textContent;
+    },
+  };
+}
+
+const json = (body, status = 200) => ({ ok: status < 300, status, json: async () => body });
+const toolValue = (value) =>
+  json({ jsonrpc: '2.0', id: 1, result: { content: [], structuredContent: value } });
+const toolRefusal = (code) =>
+  json({ jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ code, message: 'refused' }) }] } });
+
+const ID = '00000000-0000-4000-8000-000000000033';
+
+describe('chrome-clipper popup', () => {
+  it('saves a contact with crm_clip_upsert and sends only filled fields', async () => {
+    const popup = openPopup({
+      url: 'https://www.linkedin.com/in/maya-chen',
+      title: 'Maya Chen - VP of Buying | LinkedIn',
+      reply: () => toolValue({ company: null, person: { id: ID } }),
+    });
+    popup.$('email').value = 'Maya@Northstar.example';
+
+    const status = await popup.save();
+
+    assert.equal(popup.calls.length, 1);
+    assert.equal(popup.calls[0].url, 'https://crm.example.com/v1/mcp');
+    assert.equal(popup.calls[0].rpc.method, 'tools/call');
+    assert.equal(popup.calls[0].rpc.params.name, 'crm_clip_upsert');
+    assert.equal('Idempotency-Key' in popup.calls[0].headers, false);
+    assert.deepEqual(JSON.parse(JSON.stringify(popup.calls[0].args)), {
+      source_url: 'https://www.linkedin.com/in/maya-chen',
+      source_kind: 'linkedin_person',
+      person: { first_name: 'Maya', last_name: 'Chen', email: 'maya@northstar.example', title: 'VP of Buying' },
+      auto_enrich: false,
+    });
+    assert.equal(status, `Saved contact (${ID.slice(0, 8)}).`);
+  });
+
+  it('names the company fields the server did not store', async () => {
+    const popup = openPopup({
+      url: 'https://northstar.example/about',
+      title: 'Northstar Roasters',
+      reply: (args) => toolValue({ company: { id: ID, domain_norm: args.company.domain, industry: null }, person: null }),
+    });
+    popup.$('kind').value = 'company';
+    popup.$('industry').value = 'Specialty Beverage';
+
+    const status = await popup.save();
+
+    assert.deepEqual(JSON.parse(JSON.stringify(popup.calls[0].args.company)), {
+      name: 'Northstar Roasters',
+      domain: 'northstar.example',
+      industry: 'Specialty Beverage',
+    });
+    assert.match(status, /^Saved company .*Not stored: industry\./);
+  });
+
+  for (const host of ['www.linkedin.com/company/northstar', 'mail.google.com/mail/u/0', 'x.com/northstar']) {
+    it(`does not take a company domain from ${host}`, () => {
+      const popup = openPopup({ url: `https://${host}`, title: 'Northstar', reply: () => assert.fail('no request') });
+      assert.equal(popup.$('domain').value, '');
+    });
+  }
+
+  it('asks for a first name instead of renaming a contact to a placeholder', async () => {
+    const popup = openPopup({ url: 'https://northstar.example/', reply: () => assert.fail('no request') });
+    popup.$('email').value = 'maya@northstar.example';
+
+    assert.match(await popup.save(), /first name/i);
+    assert.equal(popup.calls.length, 0);
+  });
+
+  for (const [name, reply, expected] of [
+    ['a key that does not name the tool', () => toolRefusal('TOOL_NOT_ALLOWED'), /does not name crm_clip_upsert.*Nothing was saved/s],
+    ['a key in shadow mode', () => toolRefusal('SHADOW_MODE_ONLY'), /shadow mode.*Nothing was saved/s],
+    ['a JSON-RPC error', () => json({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'boom' } }), /boom/],
+    ['a tool error', () => toolRefusal('TOOL_ERROR'), /refused/],
+    ['a reply with no record', () => toolValue({ company: null, person: null }), /may have been saved/],
+    ['a paused key', () => json({ ok: false, error: { code: 'AGENT_PAUSED', message: 'Agent is paused' } }, 403), /Agent is paused/],
+    ['a lost connection', () => { throw new TypeError('fetch failed'); }, /may have been saved/],
+  ]) {
+    it(`never reports a save on ${name}`, async () => {
+      const popup = openPopup({ url: 'https://northstar.example/', reply });
+      popup.$('firstName').value = 'Maya';
+
+      const status = await popup.save();
+
+      assert.match(status, expected);
+      assert.doesNotMatch(status, /^Saved/);
+      assert.equal(popup.calls.length, 1);
+      assert.equal(popup.$('submitBtn').disabled, false);
+    });
+  }
+});

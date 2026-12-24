@@ -22,8 +22,9 @@
       <summary>Connection Settings</summary>
       <div style="margin-top:8px">
         <label>CRM API URL<input id="apiUrl" value="https://api.crm.archwayai.com" /></label>
-        <label>Scoped API Key / Token<input id="apiToken" type="password" placeholder="acrm_ag.<org>.<hex> or Bearer token" /></label>
+        <label>Agent Key<input id="apiToken" type="password" placeholder="acrm_ag.<org>.<hex>" /></label>
         <label>Org ID (optional)<input id="orgId" placeholder="org_archwayai" /></label>
+        <p style="margin:0;font-size:11px;color:#57534e">Use an agent key from Governance that names only <code>crm_clip_upsert</code>. Shadow mode cannot save. Your own sign-in token also works.</p>
       </div>
     </details>
     <form id="clipForm">

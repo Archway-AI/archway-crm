@@ -18,6 +18,63 @@ const els = {
   cfg: document.getElementById('cfg'),
 };
 
+const UNKNOWN_OUTCOME = 'This may have been saved. Check in the CRM before saving again.';
+
+// Hosts that serve many companies' pages, so their domain identifies none of them.
+const SHARED_HOSTS = [
+  'linkedin.com', 'google.com', 'x.com', 'twitter.com', 'facebook.com',
+  'instagram.com', 'youtube.com', 'github.com', 'medium.com', 'substack.com',
+];
+
+let pageUrl = '';
+
+function sourceKind(url) {
+  if (/linkedin\.com\/in\//i.test(url)) return 'linkedin_person';
+  if (/linkedin\.com\/company\//i.test(url)) return 'linkedin_company';
+  if (/^https:\/\/mail\.google\.com\//i.test(url)) return 'gmail_thread';
+  return 'webpage';
+}
+
+function filled(fields) {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
+}
+
+// A save is sent once. /v1/mcp has no idempotency key, so it is never retried.
+async function callTool(apiUrl, headers, name, args) {
+  let res;
+  let reply;
+  try {
+    res = await fetch(`${apiUrl}/v1/mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      signal: AbortSignal.timeout(15000),
+    });
+    reply = await res.json();
+  } catch (err) {
+    if (res && !res.ok && res.status < 500) throw new Error(`Error ${res.status}`);
+    throw new Error(`${UNKNOWN_OUTCOME} ${err.message}`);
+  }
+  if (!res.ok) {
+    const message = reply?.error?.message || `Error ${res.status}`;
+    throw new Error(res.status >= 500 ? `${UNKNOWN_OUTCOME} ${message}` : message);
+  }
+  if (reply.error) throw new Error(reply.error.message || 'MCP request failed');
+  if (reply.result?.isError) {
+    let failure = {};
+    try {
+      failure = JSON.parse(reply.result.content[0].text);
+    } catch {
+      failure = { message: reply.result.content?.[0]?.text };
+    }
+    if (failure.code === 'TOOL_NOT_ALLOWED') throw new Error(`This key does not name ${name}. Nothing was saved.`);
+    if (failure.code === 'SHADOW_MODE_ONLY') throw new Error('This key is in shadow mode, which cannot save. Nothing was saved.');
+    throw new Error(failure.message || `${name} failed`);
+  }
+  if (!reply.result?.structuredContent) throw new Error(UNKNOWN_OUTCOME);
+  return reply.result.structuredContent;
+}
+
 function setStatus(msg, isError = false) {
   els.status.textContent = msg;
   els.status.style.color = isError ? '#b91c1c' : '#0f766e';
@@ -39,6 +96,7 @@ chrome.storage.local.get(['apiUrl', 'apiToken', 'orgId'], (saved) => {
 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   const tab = tabs[0];
   if (!tab || !tab.url) return;
+  pageUrl = tab.url;
   try {
     const url = new URL(tab.url);
     const host = url.hostname.replace(/^www\./, '');
@@ -51,7 +109,8 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       if (rolePart) els.title.value = rolePart.trim();
     } else {
       els.companyName.value = cleanTitle || host;
-      els.domain.value = host;
+      const shared = SHARED_HOSTS.some((h) => url.hostname === h || url.hostname.endsWith(`.${h}`));
+      els.domain.value = shared ? '' : host;
     }
   } catch {}
 });
@@ -63,25 +122,38 @@ els.form.addEventListener('submit', async (e) => {
   const orgId = els.orgId.value.trim();
   if (!apiUrl || !apiToken) {
     els.cfg.open = true;
-    setStatus('Enter your CRM API URL and scoped API key first.', true);
+    setStatus('Enter your CRM API URL and agent key first.', true);
     return;
   }
   chrome.storage.local.set({ apiUrl, apiToken, orgId });
-  const slug = els.kind.value;
-  const payload =
-    slug === 'company'
-      ? {
-          name: els.companyName.value.trim(),
-          domain_norm: els.domain.value.trim().toLowerCase() || undefined,
-          industry: els.industry.value.trim() || undefined,
-          lifecycle_stage: 'prospect',
-        }
-      : {
-          first_name: els.firstName.value.trim() || undefined,
-          last_name: els.lastName.value.trim() || undefined,
-          primary_email_norm: els.email.value.trim().toLowerCase(),
-          title: els.title.value.trim() || undefined,
-        };
+  const isCompany = els.kind.value === 'company';
+  const company = filled({
+    name: els.companyName.value.trim(),
+    domain: els.domain.value.trim().toLowerCase(),
+    industry: els.industry.value.trim(),
+  });
+  const person = filled({
+    first_name: els.firstName.value.trim(),
+    last_name: els.lastName.value.trim(),
+    email: els.email.value.trim().toLowerCase(),
+    title: els.title.value.trim(),
+  });
+  if (isCompany && !company.name) {
+    setStatus('Enter a company name.', true);
+    return;
+  }
+  if (!isCompany && !person.first_name) {
+    // Without one, a match on email would be renamed to a placeholder.
+    setStatus('Enter a first name.', true);
+    return;
+  }
+  const webPage = /^https?:\/\//i.test(pageUrl) && pageUrl.length <= 1000;
+  const args = {
+    source_url: webPage ? pageUrl : 'https://app.crm.archwayai.com/',
+    source_kind: sourceKind(pageUrl),
+    ...(isCompany ? { company } : { person }),
+    auto_enrich: false,
+  };
 
   els.submitBtn.disabled = true;
   setStatus('Saving to Archway CRM...');
@@ -91,17 +163,14 @@ els.form.addEventListener('submit', async (e) => {
       authorization: `Bearer ${apiToken}`,
     };
     if (orgId) headers['x-archway-org-id'] = orgId;
-    const res = await fetch(`${apiUrl}/v1/objects/${slug}/records`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
-    });
-    const json = await res.json();
-    if (!res.ok || !json.ok) {
-      setStatus(json?.error?.message || `Error ${res.status}`, true);
-      return;
-    }
-    setStatus(`Saved ${slug} (${String(json.record?.id || '').slice(0, 8)}).`);
+    const saved = await callTool(apiUrl, headers, 'crm_clip_upsert', args);
+    const record = isCompany ? saved.company : saved.person;
+    if (!record?.id) throw new Error(UNKNOWN_OUTCOME);
+    const missing = [];
+    if (isCompany && company.domain && !record.domain_norm) missing.push('domain');
+    if (isCompany && company.industry && record.industry !== company.industry) missing.push('industry');
+    const note = missing.length > 0 ? ` Not stored: ${missing.join(', ')}.` : '';
+    setStatus(`Saved ${isCompany ? 'company' : 'contact'} (${String(record.id).slice(0, 8)}).${note}`);
   } catch (err) {
     setStatus(err.message || 'Network error', true);
   } finally {
