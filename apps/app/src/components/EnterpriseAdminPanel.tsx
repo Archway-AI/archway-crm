@@ -102,7 +102,7 @@ const CLIPPER_SURFACES = [
     id: 'linkedin_company',
     title: 'LinkedIn Company',
     badge: 'Company',
-    summary: 'Captures account name and website domain.',
+    summary: 'Captures account name, website domain, industry and LinkedIn URL.',
   },
   {
     id: 'gmail_thread',
