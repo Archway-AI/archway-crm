@@ -182,7 +182,7 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
                 id: 'ag_1',
                 slug: 'ops-bot',
                 autonomyRung: 'bounded_autonomous',
-                allowedTools: ['*'],
+                allowedTools: [],
                 maxMutationsPerHour: 100,
                 maxAutoDealCents: 0,
               },

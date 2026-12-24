@@ -2656,7 +2656,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p === '/v1/search/hybrid' ||
         p === '/v1/nl-filter' ||
         p === '/v1/quotes/price-preview' ||
-        p.endsWith('/query');
+        // Exact routes: a caller chooses the last segment of many mutation paths.
+        (c.req.method === 'POST' && (p === '/v1/analytics/query' || /^\/v1\/objects\/[^/]+\/query$/.test(p)));
 
       if (actor.agentPrincipal.autonomyRung === 'shadow_mode' && isMutationMethod && !isReadOnlyPost) {
         return c.json(
@@ -2672,13 +2673,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
         );
       }
 
-      if (!actor.agentPrincipal.allowedTools.includes('*') && isMutationMethod && !isReadOnlyPost) {
+      // REST has no per-tool policy, so agents write through /v1/mcp.
+      if (isMutationMethod && !isReadOnlyPost) {
         return c.json(
           {
             ok: false,
             error: {
               code: 'AGENT_SCOPED_TO_MCP',
-              message: `Tool-restricted agent '${actor.agentPrincipal.slug}' must execute mutations through /v1/mcp`,
+              message: `Agent '${actor.agentPrincipal.slug}' must execute mutations through /v1/mcp`,
               remediation: buildErrorRemediation('AGENT_SCOPED_TO_MCP'),
             },
           },
