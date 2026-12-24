@@ -7,10 +7,10 @@ All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 ### Security: agent principals are default-deny (breaking)
 
 - `allowed_tools` is a list of up to 128 exact tool names. Omitted means none. Entries with `*`, `?`, spaces, or no characters are rejected, and a stored value that fails the same rule grants nothing. MCP matches names exactly.
-- Agent keys can no longer write through REST, whatever their tools, except proposals, simulations, lease claim and release, and handoff runs. This affects `archway-crm ask` and `archway-crm fs put|rm` with an agent key (they read `ARCHWAY_CRM_AGENT_KEY` before `ARCHWAY_CRM_TOKEN`), the write methods of the TypeScript and Python SDKs built with an agent key, the Chrome clipper configured with one, and any script that writes over REST with one. Use `/v1/mcp`, or a person's token.
+- Agent keys can no longer write through REST, whatever their tools, except proposals, simulations, lease claim and release, and handoff runs. This affects `archway-crm ask` and `archway-crm fs put|rm` with an agent key (they read `ARCHWAY_CRM_AGENT_KEY` before `ARCHWAY_CRM_TOKEN`), the write methods of the TypeScript and Python SDKs built with an agent key, both Chrome clippers (`apps/extension` and `extensions/chrome-clipper`) configured with one, the v2.4.0 REST writes (including Ask, backfill, batch enrichment, semantic reindex and Slack) and the read-only `POST /v1/search/semantic`, and any script that writes over REST with one. Use `/v1/mcp`, or a person's token.
 - The REST exemption for query routes now covers only `POST /v1/analytics/query` and `POST /v1/objects/{slug}/query`, not every path ending in `/query`.
 - `crm://agents/status` is closed to every agent principal.
-- Migration `0019` rewrites each stored `*` or prefix wildcard to the tools it matched, empties malformed values, and records the previous value in the audit log. Rewritten agents do not receive tools added later.
+- Migration `0020` rewrites each stored `*` or prefix wildcard to the tools it matched, empties malformed values, and records the previous value in the audit log. Rewritten agents do not receive tools added later.
 - Deploy order: run the migration first, then roll out the new API. In between, the old API cannot create a principal without an explicit tool list. New code against unmigrated rows denies those agents every tool. Running processes can keep a cached tool list for up to 15 seconds after the migration.
 
 ## [2.5.0] - 2026-12-24
