@@ -3,6 +3,8 @@ import type { NextConfig } from 'next';
 const nextConfig: NextConfig = {
   transpilePackages: ['@archwayai/crm-contracts'],
   images: { unoptimized: true },
+  poweredByHeader: false,
+  compress: true,
   async headers() {
     return [
       {

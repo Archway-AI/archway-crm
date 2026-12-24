@@ -356,7 +356,7 @@ describe('Wave 19 Live Postgres 18 FORCE RLS Complete 1-RTT & Compression Pass (
     assert.ok(etag);
     const compressedBuf = Buffer.from(await gzRes.arrayBuffer());
     const decompressed = JSON.parse(gunzipSync(compressedBuf).toString('utf8'));
-    assert.equal(decompressed.info.version, '2.3.5');
+    assert.equal(decompressed.info.version, '2.3.6');
     assert.ok(compressedBuf.length < 15_000, `expected gzipped OpenAPI < 15KB, got ${compressedBuf.length}`);
 
     const notModRes = await app.fetch(

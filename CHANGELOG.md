@@ -2,6 +2,12 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.6] - 2026-12-24
+
+- Collapsed `workspace.listInboxThreads` (including record titles, owners, `triage_state`, and `internal_notes`) from 3 to 4 sequential database round-trips into one 1-RTT CTE JSONB query, and added 1-RTT `workspace.getInboxSupportBootstrap` so `/v1/inbox/bootstrap` drops from 11+ pool checkouts to 4 in one parallel wave.
+- Collapsed all three agent dry-run simulations in `packages/db/src/simulator.ts` (`stage_move`, `quote_issue`, `merge`), bulk capture candidate lookup in `packages/db/src/v22-intelligence-collab.ts`, and `listCadenceRuns` in `packages/workers/src/index.ts` to 1-RTT `withOrgReadQuery`, eliminating every remaining multi-RTT operational `withOrgRead` call across `@archwayai/crm-db`.
+- Added `Server-Timing: app;dur=<ms>` instrumentation on `apps/api`, raised Node HTTP `keepAliveTimeout` to 65 seconds (`headersTimeout` 66 seconds) on `apps/api/src/server.ts` so Cloudflare and Vercel reverse proxies reuse warm sockets, and added Cloudflare edge caching (`Cache-Control: public, max-age=300, s-maxage=300, stale-while-revalidate=600`) for public portal landing and demo routes (`/`, `/llms.txt`, `/{q,apply,book}/demo`) while enforcing `private, no-store` on all live signed customer links.
+
 ## [2.3.5] - 2026-12-23
 
 - Wired server-side bootstrap hydration into `/inbox`, `/catalog`, `/reports`, and `/governance` via `fetchInboxBootstrap`, `fetchCatalogBootstrap`, `fetchReportsBootstrap`, and `fetchGovernanceBootstrap`, eliminating the remaining client mount fetch waterfall so all eight workspace routes issue zero client API calls on mount.

@@ -4,9 +4,9 @@ import {
   type GateViolation,
   type StageGateSpec,
 } from '@archwayai/crm-kernel-wasm';
-import { withOrgRead } from './pool.js';
+import { withOrgRead, withOrgReadQuery } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
-import { loadObjectMeta } from './schema-meta.js';
+import { getCachedObjectMeta, loadObjectMeta } from './schema-meta.js';
 
 export interface LedgerDryRunVerdict {
   verdict: 'auto_approve' | 'require_approval' | 'deny';
@@ -77,43 +77,57 @@ export async function simulateCrmAction(
   const simulatedAt = new Date().toISOString();
 
   if (input.kind === 'stage_move') {
-    const data = await withOrgRead(pool, ctx.orgId, async (client) => {
-      const dealRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_deals WHERE id = $1 AND archived_at IS NULL`,
-        [input.deal_id],
+    const stageMoveRes = await withOrgReadQuery<{
+      payload: {
+        deal: Record<string, unknown> | null;
+        stages: Array<Record<string, unknown>>;
+        link_roles: string[];
+      };
+    }>(
+      pool,
+      ctx.orgId,
+      `WITH d AS (
+         SELECT * FROM public.crm_deals WHERE id = $1 AND archived_at IS NULL LIMIT 1
+       )
+       SELECT jsonb_build_object(
+         'deal', (SELECT row_to_json(d) FROM d LIMIT 1),
+         'stages', COALESCE((
+           SELECT jsonb_agg(row_to_json(st))
+           FROM (
+             SELECT s.slug, s.name, s.probability_bps, s.stage_category, s.stage_gate_json
+             FROM public.crm_pipeline_stages s
+             JOIN public.crm_pipelines p ON p.org_id = s.org_id AND p.id = s.pipeline_id
+             WHERE p.slug = (SELECT pipeline_slug FROM d LIMIT 1)
+           ) st
+         ), '[]'::jsonb),
+         'link_roles', COALESCE((
+           SELECT jsonb_agg(DISTINCT role)
+           FROM public.crm_record_links
+           WHERE source_object_slug = 'deal' AND source_record_id = $1 AND role IS NOT NULL
+         ), '[]'::jsonb)
+       ) AS payload`,
+      [input.deal_id],
+    );
+    const sp = stageMoveRes.rows[0]?.payload;
+    const deal = sp?.deal ?? null;
+    if (!deal) {
+      throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `deal '${input.deal_id}' not found`);
+    }
+    const stages = sp?.stages ?? [];
+    const currentStage = stages.find((s) => String(s.slug) === String(deal.stage_slug)) ?? null;
+    const targetStage = stages.find((s) => String(s.slug) === input.target_stage) ?? null;
+    if (!targetStage) {
+      throw new CrmDomainError(
+        422,
+        'INVALID_STAGE',
+        `Stage '${input.target_stage}' does not exist in pipeline '${String(deal.pipeline_slug)}'`,
       );
-      const deal = dealRes.rows[0];
-      if (!deal) {
-        throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `deal '${input.deal_id}' not found`);
-      }
-
-      const stagesRes = await client.query<Record<string, unknown>>(
-        `SELECT s.slug, s.name, s.probability_bps, s.stage_category, s.stage_gate_json
-         FROM public.crm_pipeline_stages s
-         JOIN public.crm_pipelines p ON p.org_id = s.org_id AND p.id = s.pipeline_id
-         WHERE p.slug = $1`,
-        [String(deal.pipeline_slug)],
-      );
-      const currentStage = stagesRes.rows.find((s) => String(s.slug) === String(deal.stage_slug)) ?? null;
-      const targetStage = stagesRes.rows.find((s) => String(s.slug) === input.target_stage) ?? null;
-      if (!targetStage) {
-        throw new CrmDomainError(
-          422,
-          'INVALID_STAGE',
-          `Stage '${input.target_stage}' does not exist in pipeline '${String(deal.pipeline_slug)}'`,
-        );
-      }
-
-      const meta = await loadObjectMeta(client, 'deal', ctx.orgId);
-      const linkRolesRes = await client.query<{ role: string }>(
-        `SELECT DISTINCT role FROM public.crm_record_links
-         WHERE source_object_slug = 'deal' AND source_record_id = $1 AND role IS NOT NULL`,
-        [input.deal_id],
-      );
-      const linkRoles = linkRolesRes.rows.map((r) => r.role);
-
-      return { deal, currentStage, targetStage, meta, linkRoles };
-    });
+    }
+    let meta = getCachedObjectMeta(ctx.orgId, 'deal');
+    if (meta === undefined) {
+      meta = await withOrgRead(pool, ctx.orgId, (client) => loadObjectMeta(client, 'deal', ctx.orgId));
+    }
+    const data = { deal, currentStage, targetStage, meta, linkRoles: sp?.link_roles ?? [] };
 
     const candidate: Record<string, unknown> = {
       ...data.deal,
@@ -238,36 +252,53 @@ export async function simulateCrmAction(
   }
 
   if (input.kind === 'quote_issue') {
-    const data = await withOrgRead(pool, ctx.orgId, async (client) => {
-      const qRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_quotes WHERE id = $1`,
-        [input.quote_id],
-      );
-      const quote = qRes.rows[0];
-      if (!quote) {
-        throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quote_id}' not found`);
-      }
-      const dRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_deals WHERE id = $1`,
-        [String(quote.deal_id)],
-      );
-      const deal = dRes.rows[0] ?? null;
-      const recipient = (
-        input.recipient_email ??
-        (quote.recipient_email ? String(quote.recipient_email) : '')
-      )
-        .trim()
-        .toLowerCase();
-      let person: Record<string, unknown> | null = null;
-      if (recipient) {
-        const pRes = await client.query<Record<string, unknown>>(
-          `SELECT id, primary_email_norm, consent_state FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
-          [recipient],
-        );
-        person = pRes.rows[0] ?? null;
-      }
-      return { quote, deal, recipient, person };
-    });
+    const overrideRecipient = (input.recipient_email ?? '').trim().toLowerCase() || null;
+    const qSimRes = await withOrgReadQuery<{
+      payload: {
+        quote: Record<string, unknown> | null;
+        deal: Record<string, unknown> | null;
+        person: Record<string, unknown> | null;
+      };
+    }>(
+      pool,
+      ctx.orgId,
+      `WITH q AS (
+         SELECT * FROM public.crm_quotes WHERE id = $1 LIMIT 1
+       ),
+       eff AS (
+         SELECT NULLIF(lower(btrim(COALESCE($2::text, (SELECT recipient_email FROM q LIMIT 1), ''))), '') AS recipient
+       )
+       SELECT jsonb_build_object(
+         'quote', (SELECT row_to_json(q) FROM q LIMIT 1),
+         'deal', (
+           SELECT row_to_json(d) FROM (
+             SELECT * FROM public.crm_deals WHERE id = (SELECT deal_id FROM q LIMIT 1) LIMIT 1
+           ) d
+         ),
+         'person', (
+           SELECT row_to_json(p) FROM (
+             SELECT id, primary_email_norm, consent_state
+             FROM public.crm_people
+             WHERE primary_email_norm = (SELECT recipient FROM eff LIMIT 1)
+               AND archived_at IS NULL
+             LIMIT 1
+           ) p
+         )
+       ) AS payload`,
+      [input.quote_id, overrideRecipient],
+    );
+    const qp = qSimRes.rows[0]?.payload;
+    const quote = qp?.quote ?? null;
+    if (!quote) {
+      throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', `Quote '${input.quote_id}' not found`);
+    }
+    const recipient = (
+      input.recipient_email ??
+      (quote.recipient_email ? String(quote.recipient_email) : '')
+    )
+      .trim()
+      .toLowerCase();
+    const data = { quote, deal: qp?.deal ?? null, recipient, person: qp?.person ?? null };
 
     const violations: GateViolation[] = [];
     const warnings: string[] = [];
@@ -363,48 +394,61 @@ export async function simulateCrmAction(
     throw new CrmDomainError(422, 'INVALID_MERGE', 'winner_id and loser_id must be distinct records');
   }
 
-  const mergeData = await withOrgRead(pool, ctx.orgId, async (client) => {
-    const meta = await loadObjectMeta(client, input.object_slug, ctx.orgId);
-    if (!meta) {
-      throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${input.object_slug}'`);
-    }
-    const loadRec = async (id: string) => {
-      const res =
-        meta.storageTable === 'crm_custom_records'
-          ? await client.query<Record<string, unknown>>(
-              `SELECT * FROM public.crm_custom_records WHERE object_id = $1 AND id = $2 AND archived_at IS NULL`,
-              [meta.objectId, id],
-            )
-          : await client.query<Record<string, unknown>>(
-              `SELECT * FROM public.${meta.storageTable} WHERE id = $1 AND archived_at IS NULL`,
-              [id],
-            );
-      return res.rows[0] ?? null;
-    };
-    const [winner, loser] = await Promise.all([loadRec(input.winner_id), loadRec(input.loser_id)]);
-    if (!winner) throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `winner '${input.winner_id}' not found`);
-    if (!loser) throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `loser '${input.loser_id}' not found`);
+  let mergeMeta = getCachedObjectMeta(ctx.orgId, input.object_slug);
+  if (mergeMeta === undefined) {
+    mergeMeta = await withOrgRead(pool, ctx.orgId, (client) => loadObjectMeta(client, input.object_slug, ctx.orgId));
+  }
+  if (!mergeMeta) {
+    throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${input.object_slug}'`);
+  }
 
-    const countsRes = await client.query<{
-      links_count: number;
-      activities_count: number;
-      tasks_count: number;
-      quotes_count: number;
-    }>(
-      `SELECT
-         (SELECT COUNT(*)::int FROM public.crm_record_links
-          WHERE (source_object_slug = $1 AND source_record_id = $2)
-             OR (target_object_slug = $1 AND target_record_id = $2)) AS links_count,
-         (SELECT COUNT(*)::int FROM public.crm_activities
-          WHERE object_slug = $1 AND record_id = $2) AS activities_count,
-         (SELECT COUNT(*)::int FROM public.crm_tasks
-          WHERE object_slug = $1 AND record_id = $2) AS tasks_count,
-         (SELECT COUNT(*)::int FROM public.crm_quotes
-          WHERE $1 = 'deal' AND deal_id = $2) AS quotes_count`,
-      [input.object_slug, input.loser_id],
-    );
-    return { winner, loser, counts: countsRes.rows[0]! };
-  });
+  const mergeSql =
+    mergeMeta.storageTable === 'crm_custom_records'
+      ? `SELECT jsonb_build_object(
+           'winner', (SELECT row_to_json(w) FROM (SELECT * FROM public.crm_custom_records WHERE object_id = $4 AND id = $2 AND archived_at IS NULL LIMIT 1) w),
+           'loser', (SELECT row_to_json(l) FROM (SELECT * FROM public.crm_custom_records WHERE object_id = $4 AND id = $3 AND archived_at IS NULL LIMIT 1) l),
+           'counts', jsonb_build_object(
+             'links_count', (SELECT COUNT(*)::int FROM public.crm_record_links WHERE (source_object_slug = $1 AND source_record_id = $3) OR (target_object_slug = $1 AND target_record_id = $3)),
+             'activities_count', (SELECT COUNT(*)::int FROM public.crm_activities WHERE object_slug = $1 AND record_id = $3),
+             'tasks_count', (SELECT COUNT(*)::int FROM public.crm_tasks WHERE object_slug = $1 AND record_id = $3),
+             'quotes_count', 0
+           )
+         ) AS payload`
+      : `SELECT jsonb_build_object(
+           'winner', (SELECT row_to_json(w) FROM (SELECT * FROM public.${mergeMeta.storageTable} WHERE id = $2 AND archived_at IS NULL LIMIT 1) w),
+           'loser', (SELECT row_to_json(l) FROM (SELECT * FROM public.${mergeMeta.storageTable} WHERE id = $3 AND archived_at IS NULL LIMIT 1) l),
+           'counts', jsonb_build_object(
+             'links_count', (SELECT COUNT(*)::int FROM public.crm_record_links WHERE (source_object_slug = $1 AND source_record_id = $3) OR (target_object_slug = $1 AND target_record_id = $3)),
+             'activities_count', (SELECT COUNT(*)::int FROM public.crm_activities WHERE object_slug = $1 AND record_id = $3),
+             'tasks_count', (SELECT COUNT(*)::int FROM public.crm_tasks WHERE object_slug = $1 AND record_id = $3),
+             'quotes_count', (SELECT COUNT(*)::int FROM public.crm_quotes WHERE $1 = 'deal' AND deal_id = $3)
+           )
+         ) AS payload`;
+
+  const mergeRes = await withOrgReadQuery<{
+    payload: {
+      winner: Record<string, unknown> | null;
+      loser: Record<string, unknown> | null;
+      counts: { links_count: number; activities_count: number; tasks_count: number; quotes_count: number };
+    };
+  }>(
+    pool,
+    ctx.orgId,
+    mergeSql,
+    mergeMeta.storageTable === 'crm_custom_records'
+      ? [input.object_slug, input.winner_id, input.loser_id, mergeMeta.objectId]
+      : [input.object_slug, input.winner_id, input.loser_id],
+  );
+  const mp = mergeRes.rows[0]?.payload;
+  const winner = mp?.winner ?? null;
+  const loser = mp?.loser ?? null;
+  if (!winner) throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `winner '${input.winner_id}' not found`);
+  if (!loser) throw new CrmDomainError(404, 'RECORD_NOT_FOUND', `loser '${input.loser_id}' not found`);
+  const mergeData = {
+    winner,
+    loser,
+    counts: mp?.counts ?? { links_count: 0, activities_count: 0, tasks_count: 0, quotes_count: 0 },
+  };
 
   const labelOf = (r: Record<string, unknown>) =>
     String(

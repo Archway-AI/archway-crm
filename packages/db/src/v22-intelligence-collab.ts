@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { extractMentionedHandles } from './v20-collab-sequences.js';
 
@@ -712,18 +712,18 @@ export class CrmV22Repository {
       throw invalid('INVALID_CAPTURE_SUGGESTION', 'Pass ids or minConfidence');
     }
     const ids = opts.ids ? [...new Set(opts.ids.map((id) => id.toLowerCase()))] : null;
-    const candidates = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_capture_suggestions
-         WHERE status = 'pending'
-           AND ($1::uuid[] IS NULL OR id = ANY($1::uuid[]))
-           AND ($2::numeric IS NULL OR confidence >= $2::numeric)
-         ORDER BY confidence DESC, created_at DESC, id
-         LIMIT $3`,
-        [ids?.filter((id) => UUID_RE.test(id)) ?? null, opts.minConfidence ?? null, clampLimit(opts.limit ?? ids?.length)],
-      );
-      return res.rows.map((row) => row.id);
-    });
+    const candidatesRes = await withOrgReadQuery<{ id: string }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id FROM public.crm_capture_suggestions
+       WHERE status = 'pending'
+         AND ($1::uuid[] IS NULL OR id = ANY($1::uuid[]))
+         AND ($2::numeric IS NULL OR confidence >= $2::numeric)
+       ORDER BY confidence DESC, created_at DESC, id
+       LIMIT $3`,
+      [ids?.filter((id) => UUID_RE.test(id)) ?? null, opts.minConfidence ?? null, clampLimit(opts.limit ?? ids?.length)],
+    );
+    const candidates = candidatesRes.rows.map((row) => row.id);
 
     const accepted: AcceptCaptureResult[] = [];
     for (const id of candidates) {

@@ -95,11 +95,17 @@ async function main() {
 
   const host = process.env.CRM_API_HOST ?? (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
   const port = Number(process.env.CRM_API_PORT ?? process.env.PORT ?? '4201');
-  serve({ fetch: app.fetch, hostname: host, port }, () => {
+  const server = serve({ fetch: app.fetch, hostname: host, port }, () => {
     console.log(
       `archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider}, shadow=${shadow.enabled ? 'on' : 'off'}, ai=${ai ? `${ai.provider}:${ai.model}` : 'deterministic'})`,
     );
   });
+  // Keep upstream HTTP keep-alive sockets warm past Node's 5s default so Cloudflare
+  // and Vercel reverse proxies reuse connections instead of re-handshaking TLS.
+  if ('keepAliveTimeout' in server) {
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
+  }
 }
 
 main().catch((err) => {

@@ -5,6 +5,7 @@ import {
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
+  withOrgReadQuery,
   withOrgTx,
   type ActorContext,
 } from '@archwayai/crm-db';
@@ -298,16 +299,16 @@ export async function listCadenceRuns(
   deps: CrmWorkerDeps,
   orgId: string,
 ): Promise<Array<Record<string, unknown>>> {
-  return withOrgTx(deps.pool, orgId, async (client) => {
-    const res = await client.query<Record<string, unknown>>(
-      `SELECT r.*, p.primary_email_norm AS person_email, p.first_name, p.last_name
-       FROM public.crm_cadence_runs r
-       JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
-       ORDER BY r.started_at DESC
-       LIMIT 100`,
-    );
-    return res.rows;
-  });
+  const res = await withOrgReadQuery<Record<string, unknown>>(
+    deps.pool,
+    orgId,
+    `SELECT r.*, p.primary_email_norm AS person_email, p.first_name, p.last_name
+     FROM public.crm_cadence_runs r
+     JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+     ORDER BY r.started_at DESC
+     LIMIT 100`,
+  );
+  return res.rows;
 }
 
 export async function advanceRepCadenceStep(

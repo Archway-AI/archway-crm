@@ -1,7 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
+import {
+  computeSequenceMetrics,
+  type SequenceTemplateRow,
+  type SequenceTemplateWithMetrics,
+} from './v20-collab-sequences.js';
 
 export interface WorkingHoursRule {
   days: number[];
@@ -547,173 +552,365 @@ export class CrmWorkspaceRepository {
         actor_kind: string;
         occurred_at: string;
       }>;
+      triage_state: {
+        status: string;
+        assignee_actor_id: string | null;
+        priority: string;
+        snoozed_until: string | null;
+        tags: string[];
+        updated_at: string | null;
+      };
+      internal_notes: Array<{
+        id: string;
+        author_actor_id: string;
+        author_name: string | null;
+        body_text: string;
+        mentions: string[];
+        created_at: string;
+      }>;
+      internal_note_count: number;
     }>
   > {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 100);
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const actRes = await client.query<{
-        id: string;
-        object_slug: string;
-        record_id: string;
-        summary: string;
-        body_text: string | null;
-        actor_id: string;
-        actor_kind: string;
-        occurred_at: string;
-      }>(
-        `SELECT id, object_slug, record_id, summary, body_text, actor_id, actor_kind, occurred_at::text
+    const res = await withOrgReadQuery<{
+      payload: {
+        activities: Array<{
+          id: string;
+          object_slug: string;
+          record_id: string;
+          summary: string;
+          body_text: string | null;
+          actor_id: string;
+          actor_kind: string;
+          occurred_at: string;
+        }>;
+        deals: Array<{ id: string; title: string; owner_id: string | null; primary_email_norm: string | null }>;
+        people: Array<{
+          id: string;
+          first_name: string | null;
+          last_name: string | null;
+          owner_id: string | null;
+          primary_email_norm: string | null;
+        }>;
+        companies: Array<{ id: string; name: string; owner_id: string | null }>;
+        custom_records: Array<{ id: string; object_slug: string; owner_id: string | null }>;
+        states: Array<{
+          thread_key: string;
+          status: string;
+          assignee_actor_id: string | null;
+          priority: string;
+          snoozed_until: string | null;
+          tags_json: string[] | null;
+          updated_at: string | null;
+        }>;
+        notes: Array<{
+          id: string;
+          thread_key: string;
+          author_actor_id: string;
+          author_name: string | null;
+          body_text: string;
+          mentions_json: string[] | null;
+          created_at: string;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `WITH acts AS (
+         SELECT id, object_slug, record_id, summary, body_text, actor_id, actor_kind, occurred_at::text AS occurred_at
          FROM public.crm_activities
          WHERE kind = 'email'
          ORDER BY occurred_at DESC, id DESC
-         LIMIT 250`,
-      );
+         LIMIT 250
+       ),
+       keys AS (
+         SELECT DISTINCT (object_slug || ':' || record_id::text) AS thread_key, object_slug, record_id
+         FROM acts
+       )
+       SELECT jsonb_build_object(
+         'activities', COALESCE((SELECT jsonb_agg(row_to_json(a)) FROM acts a), '[]'::jsonb),
+         'deals', COALESCE((
+           SELECT jsonb_agg(row_to_json(d))
+           FROM (
+             SELECT d.id, d.title, d.owner_id, p.primary_email_norm
+             FROM public.crm_deals d
+             LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
+             WHERE d.id IN (SELECT record_id FROM keys WHERE object_slug = 'deal')
+           ) d
+         ), '[]'::jsonb),
+         'people', COALESCE((
+           SELECT jsonb_agg(row_to_json(p))
+           FROM (
+             SELECT id, first_name, last_name, owner_id, primary_email_norm
+             FROM public.crm_people
+             WHERE id IN (SELECT record_id FROM keys WHERE object_slug = 'person')
+           ) p
+         ), '[]'::jsonb),
+         'companies', COALESCE((
+           SELECT jsonb_agg(row_to_json(c))
+           FROM (
+             SELECT id, name, owner_id
+             FROM public.crm_companies
+             WHERE id IN (SELECT record_id FROM keys WHERE object_slug = 'company')
+           ) c
+         ), '[]'::jsonb),
+         'custom_records', COALESCE((
+           SELECT jsonb_agg(row_to_json(cr))
+           FROM (
+             SELECT r.id, o.slug AS object_slug, r.owner_id
+             FROM public.crm_custom_records r
+             JOIN public.crm_object_definitions o ON o.org_id = r.org_id AND o.id = r.object_id
+             WHERE r.id IN (SELECT record_id FROM keys WHERE object_slug NOT IN ('deal', 'person', 'company'))
+           ) cr
+         ), '[]'::jsonb),
+         'states', COALESCE((
+           SELECT jsonb_agg(row_to_json(s))
+           FROM (
+             SELECT thread_key, status, assignee_actor_id, priority, snoozed_until, tags_json, updated_at
+             FROM public.crm_inbox_thread_states
+             WHERE thread_key IN (SELECT thread_key FROM keys)
+           ) s
+         ), '[]'::jsonb),
+         'notes', COALESCE((
+           SELECT jsonb_agg(row_to_json(n) ORDER BY n.created_at ASC, n.id ASC)
+           FROM (
+             SELECT id, thread_key, author_actor_id, author_name, body_text, mentions_json, created_at
+             FROM public.crm_inbox_thread_notes
+             WHERE thread_key IN (SELECT thread_key FROM keys)
+             ORDER BY created_at DESC, id DESC
+             LIMIT 200
+           ) n
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
 
-      const grouped = new Map<
-        string,
-        {
-          object_slug: string;
-          record_id: string;
-          messages: Array<{
-            id: string;
-            direction: 'inbound' | 'outbound';
-            summary: string;
-            body_text: string | null;
-            actor_id: string;
-            actor_kind: string;
-            occurred_at: string;
-          }>;
-        }
-      >();
-
-      const dealIds = new Set<string>();
-      const personIds = new Set<string>();
-      const companyIds = new Set<string>();
-      const customIds = new Set<string>();
-
-      for (const row of actRes.rows) {
-        const key = `${row.object_slug}:${row.record_id}`;
-        const lowerSummary = row.summary.toLowerCase();
-        const isInbound =
-          lowerSummary.startsWith('inbound') ||
-          lowerSummary.startsWith('received') ||
-          row.actor_kind === 'buyer' ||
-          row.actor_id === 'cloudflare-reply-worker';
-        let entry = grouped.get(key);
-        if (!entry) {
-          entry = { object_slug: row.object_slug, record_id: row.record_id, messages: [] };
-          grouped.set(key, entry);
-          if (row.object_slug === 'deal') dealIds.add(row.record_id);
-          else if (row.object_slug === 'person') personIds.add(row.record_id);
-          else if (row.object_slug === 'company') companyIds.add(row.record_id);
-          else customIds.add(row.record_id);
-        }
-        entry.messages.push({
-          id: row.id,
-          direction: isInbound ? 'inbound' : 'outbound',
-          summary: row.summary,
-          body_text: row.body_text,
-          actor_id: row.actor_id,
-          actor_kind: row.actor_kind,
-          occurred_at: row.occurred_at,
-        });
+    const payload = res.rows[0]?.payload;
+    const activities = payload?.activities ?? [];
+    const grouped = new Map<
+      string,
+      {
+        object_slug: string;
+        record_id: string;
+        messages: Array<{
+          id: string;
+          direction: 'inbound' | 'outbound';
+          summary: string;
+          body_text: string | null;
+          actor_id: string;
+          actor_kind: string;
+          occurred_at: string;
+        }>;
       }
+    >();
 
-      const titles = new Map<string, { title: string; email: string | null }>();
-      const owners = new Map<string, string | null>();
-
-      const [dRes, pRes, cRes, customRes] = await Promise.all([
-        dealIds.size > 0
-          ? client.query<{
-              id: string;
-              title: string;
-              owner_id: string | null;
-              primary_email_norm: string | null;
-            }>(
-              `SELECT d.id, d.title, d.owner_id, p.primary_email_norm
-               FROM public.crm_deals d
-               LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
-               WHERE d.id = ANY($1::uuid[])`,
-              [Array.from(dealIds)],
-            )
-          : Promise.resolve(null),
-        personIds.size > 0
-          ? client.query<{
-              id: string;
-              first_name: string | null;
-              last_name: string | null;
-              owner_id: string | null;
-              primary_email_norm: string | null;
-            }>(
-              `SELECT id, first_name, last_name, owner_id, primary_email_norm
-               FROM public.crm_people
-               WHERE id = ANY($1::uuid[])`,
-              [Array.from(personIds)],
-            )
-          : Promise.resolve(null),
-        companyIds.size > 0
-          ? client.query<{ id: string; name: string; owner_id: string | null }>(
-              `SELECT id, name, owner_id FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
-              [Array.from(companyIds)],
-            )
-          : Promise.resolve(null),
-        customIds.size > 0
-          ? client.query<{ id: string; object_slug: string; owner_id: string | null }>(
-              `SELECT r.id, o.slug AS object_slug, r.owner_id
-               FROM public.crm_custom_records r
-               JOIN public.crm_object_definitions o ON o.org_id = r.org_id AND o.id = r.object_id
-               WHERE r.id = ANY($1::uuid[])`,
-              [Array.from(customIds)],
-            )
-          : Promise.resolve(null),
-      ]);
-
-      if (dRes) {
-        for (const r of dRes.rows) {
-          titles.set(`deal:${r.id}`, { title: r.title, email: r.primary_email_norm });
-          owners.set(`deal:${r.id}`, r.owner_id);
-        }
+    for (const row of activities) {
+      const key = `${row.object_slug}:${row.record_id}`;
+      const lowerSummary = row.summary.toLowerCase();
+      const isInbound =
+        lowerSummary.startsWith('inbound') ||
+        lowerSummary.startsWith('received') ||
+        row.actor_kind === 'buyer' ||
+        row.actor_id === 'cloudflare-reply-worker';
+      let entry = grouped.get(key);
+      if (!entry) {
+        entry = { object_slug: row.object_slug, record_id: row.record_id, messages: [] };
+        grouped.set(key, entry);
       }
-      if (pRes) {
-        for (const r of pRes.rows) {
-          const name = `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim() || r.primary_email_norm || r.id;
-          titles.set(`person:${r.id}`, { title: name, email: r.primary_email_norm });
-          owners.set(`person:${r.id}`, r.owner_id);
-        }
-      }
-      if (cRes) {
-        for (const r of cRes.rows) {
-          titles.set(`company:${r.id}`, { title: r.name, email: null });
-          owners.set(`company:${r.id}`, r.owner_id);
-        }
-      }
-      if (customRes) {
-        for (const r of customRes.rows) {
-          owners.set(`${r.object_slug}:${r.id}`, r.owner_id);
-        }
-      }
-
-      const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
-      const out = Array.from(grouped.entries()).map(([key, g]) => {
-        const latest = g.messages[0]!;
-        const meta = titles.get(key);
-        const extractedEmail = meta?.email ?? emailRegex.exec(latest.summary)?.[0] ?? null;
-        return {
-          thread_key: key,
-          object_slug: g.object_slug,
-          record_id: g.record_id,
-          owner_id: owners.get(key) ?? null,
-          record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
-          contact_email: extractedEmail,
-          latest_direction: latest.direction,
-          latest_subject: latest.summary,
-          latest_occurred_at: latest.occurred_at,
-          message_count: g.messages.length,
-          messages: [...g.messages].reverse(),
-        };
+      entry.messages.push({
+        id: row.id,
+        direction: isInbound ? 'inbound' : 'outbound',
+        summary: row.summary,
+        body_text: row.body_text,
+        actor_id: row.actor_id,
+        actor_kind: row.actor_kind,
+        occurred_at: row.occurred_at,
       });
+    }
 
-      return out.slice(0, limit);
+    const titles = new Map<string, { title: string; email: string | null }>();
+    const owners = new Map<string, string | null>();
+    for (const r of payload?.deals ?? []) {
+      titles.set(`deal:${r.id}`, { title: r.title, email: r.primary_email_norm });
+      owners.set(`deal:${r.id}`, r.owner_id);
+    }
+    for (const r of payload?.people ?? []) {
+      const name = `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim() || r.primary_email_norm || r.id;
+      titles.set(`person:${r.id}`, { title: name, email: r.primary_email_norm });
+      owners.set(`person:${r.id}`, r.owner_id);
+    }
+    for (const r of payload?.companies ?? []) {
+      titles.set(`company:${r.id}`, { title: r.name, email: null });
+      owners.set(`company:${r.id}`, r.owner_id);
+    }
+    for (const r of payload?.custom_records ?? []) {
+      owners.set(`${r.object_slug}:${r.id}`, r.owner_id);
+    }
+
+    const stateByKey = new Map((payload?.states ?? []).map((s) => [s.thread_key, s]));
+    const notesByKey = new Map<
+      string,
+      Array<{
+        id: string;
+        author_actor_id: string;
+        author_name: string | null;
+        body_text: string;
+        mentions: string[];
+        created_at: string;
+      }>
+    >();
+    for (const n of payload?.notes ?? []) {
+      const list = notesByKey.get(n.thread_key) ?? [];
+      list.push({
+        id: n.id,
+        author_actor_id: n.author_actor_id,
+        author_name: n.author_name,
+        body_text: n.body_text,
+        mentions: Array.isArray(n.mentions_json) ? n.mentions_json : [],
+        created_at: new Date(n.created_at).toISOString(),
+      });
+      notesByKey.set(n.thread_key, list);
+    }
+
+    const emailRegex = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+    const out = Array.from(grouped.entries()).map(([key, g]) => {
+      const latest = g.messages[0]!;
+      const meta = titles.get(key);
+      const extractedEmail = meta?.email ?? emailRegex.exec(latest.summary)?.[0] ?? null;
+      const st = stateByKey.get(key);
+      const threadNotes = notesByKey.get(key) ?? [];
+      return {
+        thread_key: key,
+        object_slug: g.object_slug,
+        record_id: g.record_id,
+        owner_id: owners.get(key) ?? null,
+        record_title: meta?.title ?? `${g.object_slug} ${g.record_id.slice(0, 8)}`,
+        contact_email: extractedEmail,
+        latest_direction: latest.direction,
+        latest_subject: latest.summary,
+        latest_occurred_at: latest.occurred_at,
+        message_count: g.messages.length,
+        messages: [...g.messages].reverse(),
+        triage_state: {
+          status: st?.status ?? 'open',
+          assignee_actor_id: st?.assignee_actor_id ?? null,
+          priority: st?.priority ?? 'normal',
+          snoozed_until: st?.snoozed_until ? new Date(st.snoozed_until).toISOString() : null,
+          tags: Array.isArray(st?.tags_json) ? st.tags_json : [],
+          updated_at: st?.updated_at ? new Date(st.updated_at).toISOString() : null,
+        },
+        internal_notes: threadNotes,
+        internal_note_count: threadNotes.length,
+      };
     });
+
+    return out.slice(0, limit);
+  }
+
+  /**
+   * 1-RTT single-connection read for `/v1/inbox/bootstrap` support tables
+   * (email templates, cadence runs, sequence templates with metrics, OAuth bindings,
+   * mailboxes, and calendars), replacing 7 separate queries and pool checkouts.
+   */
+  async getInboxSupportBootstrap(ctx: ActorContext): Promise<{
+    templates: Array<Record<string, unknown>>;
+    cadences: Array<Record<string, unknown>>;
+    sequence_templates: SequenceTemplateWithMetrics[];
+    bindings: Array<Record<string, unknown>>;
+    mailboxes: Array<Record<string, unknown>>;
+    calendars: Array<Record<string, unknown>>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        templates: Array<Record<string, unknown>>;
+        cadences: Array<Record<string, unknown>>;
+        seq_templates: SequenceTemplateRow[];
+        seq_runs: Array<{ cadence_name: string; status: string; count: number }>;
+        bindings: Array<Record<string, unknown>>;
+        mailboxes: Array<Record<string, unknown>>;
+        calendars: Array<Record<string, unknown>>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'templates', COALESCE((
+           SELECT jsonb_agg(row_to_json(t) ORDER BY t.category ASC, t.name ASC)
+           FROM (
+             SELECT id, slug, name, category, subject_template, body_template, variables_json, created_by, created_at, updated_at
+             FROM public.crm_email_templates
+             ORDER BY category ASC, name ASC
+           ) t
+         ), '[]'::jsonb),
+         'cadences', COALESCE((
+           SELECT jsonb_agg(row_to_json(c) ORDER BY c.started_at DESC)
+           FROM (
+             SELECT r.*, p.primary_email_norm AS person_email, p.first_name, p.last_name
+             FROM public.crm_cadence_runs r
+             JOIN public.crm_people p ON p.org_id = r.org_id AND p.id = r.person_id
+             ORDER BY r.started_at DESC
+             LIMIT 100
+           ) c
+         ), '[]'::jsonb),
+         'seq_templates', COALESCE((
+           SELECT jsonb_agg(row_to_json(st.*) ORDER BY st.updated_at DESC, st.id DESC)
+           FROM public.crm_sequence_templates st
+         ), '[]'::jsonb),
+         'seq_runs', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object('cadence_name', r.cadence_slug, 'status', r.status, 'count', r.cnt))
+           FROM (
+             SELECT r.cadence_slug, r.status, count(*)::int AS cnt
+             FROM public.crm_cadence_runs r
+             WHERE EXISTS (
+               SELECT 1 FROM public.crm_sequence_templates t WHERE r.cadence_slug IN (t.slug, t.name)
+             )
+             GROUP BY r.cadence_slug, r.status
+           ) r
+         ), '[]'::jsonb),
+         'bindings', COALESCE((
+           SELECT jsonb_agg(row_to_json(b) ORDER BY b.updated_at DESC)
+           FROM (
+             SELECT id, owner_id, binding_ref, provider, account_email, scopes_json,
+                    token_expires_at::text AS token_expires_at, status, last_refreshed_at::text AS last_refreshed_at,
+                    last_error, created_at::text AS created_at, updated_at::text AS updated_at
+             FROM public.crm_oauth_sealed_bindings
+             ORDER BY updated_at DESC
+           ) b
+         ), '[]'::jsonb),
+         'mailboxes', COALESCE((
+           SELECT jsonb_agg(row_to_json(mb) ORDER BY mb.created_at DESC)
+           FROM (SELECT * FROM public.crm_mailboxes ORDER BY created_at DESC) mb
+         ), '[]'::jsonb),
+         'calendars', COALESCE((
+           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC)
+           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC) cal
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    const p = res.rows[0]?.payload;
+    const seqTemplates = p?.seq_templates ?? [];
+    const seqRuns = p?.seq_runs ?? [];
+    const hydratedSeqTemplates: SequenceTemplateWithMetrics[] = seqTemplates.map((template) => {
+      const matching = seqRuns
+        .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
+        .map((run) => ({ ...run, cadence_name: template.slug }));
+      const metrics = computeSequenceMetrics(matching)[template.slug] ?? {
+        enrolled: 0,
+        active: 0,
+        replied: 0,
+        completed: 0,
+        opted_out: 0,
+        reply_rate_bps: 0,
+      };
+      return { ...template, metrics };
+    });
+    return {
+      templates: p?.templates ?? [],
+      cadences: p?.cadences ?? [],
+      sequence_templates: hydratedSeqTemplates,
+      bindings: p?.bindings ?? [],
+      mailboxes: p?.mailboxes ?? [],
+      calendars: p?.calendars ?? [],
+    };
   }
 
   async uploadDealDocumentBlob(

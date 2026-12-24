@@ -290,6 +290,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     return compressMiddleware(c, next);
   });
+  app.use('*', async (c, next) => {
+    if (c.req.path === '/v1/events/stream') return next();
+    const startedAt = performance.now();
+    await next();
+    const dur = (performance.now() - startedAt).toFixed(1);
+    try {
+      c.res.headers.set('Server-Timing', `app;dur=${dur}`);
+    } catch {
+      // Ignore if downstream returned an immutable Response header map
+    }
+  });
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const wave6 = new CrmWave6Repository(cfg.repo.pool);
@@ -796,47 +807,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         workspace.listInboxThreads(ctx, { limit: opts?.limit }),
         resolveActorPolicy(ctx),
       ]);
-      const visible = filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
-      const keys = visible.map((t) => String(t.thread_key ?? '')).filter(Boolean);
-      const [states, notes] =
-        keys.length > 0
-          ? await Promise.all([
-              v22.getThreadStatesByKeys(ctx, keys).catch(() => []),
-              v22.listThreadNotesByKeys(ctx, keys).catch(() => []),
-            ])
-          : [[], []];
-      const stateByKey = new Map(states.map((s) => [s.thread_key, s]));
-      const notesByKey = new Map<string, typeof notes>();
-      for (const n of notes) {
-        const list = notesByKey.get(n.thread_key) ?? [];
-        list.push(n);
-        notesByKey.set(n.thread_key, list);
-      }
-      let enriched = visible.map((t) => {
-        const key = String(t.thread_key ?? '');
-        const st = stateByKey.get(key);
-        const threadNotes = notesByKey.get(key) ?? [];
-        return {
-          ...t,
-          triage_state: {
-            status: st?.status ?? 'open',
-            assignee_actor_id: st?.assignee_actor_id ?? null,
-            priority: st?.priority ?? 'normal',
-            snoozed_until: st?.snoozed_until ? new Date(st.snoozed_until).toISOString() : null,
-            tags: Array.isArray(st?.tags_json) ? st.tags_json : [],
-            updated_at: st?.updated_at ? new Date(st.updated_at).toISOString() : null,
-          },
-          internal_notes: threadNotes.map((n) => ({
-            id: n.id,
-            author_actor_id: n.author_actor_id,
-            author_name: n.author_name,
-            body_text: n.body_text,
-            mentions: Array.isArray(n.mentions_json) ? n.mentions_json : [],
-            created_at: new Date(n.created_at).toISOString(),
-          })),
-          internal_note_count: threadNotes.length,
-        };
-      });
+      let enriched = filterAndMaskInboxThreads(rawThreads, policy, ctx.actorId, ctx.teamIds ?? []);
       if (opts?.status && opts.status !== 'all') {
         enriched = enriched.filter((t) => t.triage_state.status === opts.status);
       }
@@ -1881,7 +1852,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.5',
+      version: '2.3.6',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -6508,15 +6479,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const policy = await resolveActorPolicy(actor);
     const canReadPeople = getObjectRule(policy, 'person').object_access.read;
     const canReadDeals = getObjectRule(policy, 'deal').object_access.read;
-    const [threads, templates, cadences, integrations, peopleRes, dealsRes, sequenceTemplates] = await Promise.all([
+    const [threads, support, peopleRes, dealsRes] = await Promise.all([
       mcpRuntime.listInboxThreads(actor, { limit: 50 }).catch(() => []),
-      workspace.listEmailTemplates(actor).catch(() => []),
-      listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
-      buildIntegrationsSnapshot(actor).catch(() => null),
+      workspace.getInboxSupportBootstrap(actor).catch(() => null),
       canReadPeople ? cfg.repo.queryRecords(actor, 'person', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
       canReadDeals ? cfg.repo.queryRecords(actor, 'deal', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
-      v20.listSequenceTemplates(actor).catch(() => []),
     ]);
+    const mailboxes = (support?.mailboxes ?? []).map((m) => ({
+      ...m,
+      bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
+    }));
+    const integrations = support
+      ? {
+          ok: true,
+          oauth: oauthBroker.getStatus(),
+          mail_transport: {
+            provider: mailTransport.provider,
+            from: cfg.mailFrom,
+            reply_to_domain: cfg.replyToDomain,
+            cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
+          },
+          portals_base_url: portalsBaseUrl,
+          bindings: support.bindings,
+          mailboxes,
+          calendars: support.calendars,
+        }
+      : null;
     const filterRows = (slug: string, rows: Array<Record<string, unknown>>) =>
       rows
         .filter((row) => matchesRowScope(row, policy, slug, actor.actorId, actor.teamIds ?? []))
@@ -6524,13 +6512,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({
       ok: true,
       threads,
-      templates,
-      cadences,
-      mailboxes: integrations?.mailboxes ?? [],
+      templates: support?.templates ?? [],
+      cadences: support?.cadences ?? [],
+      mailboxes,
       integrations,
       people: filterRows('person', peopleRes.rows),
       deals: filterRows('deal', dealsRes.rows),
-      sequence_templates: sequenceTemplates,
+      sequence_templates: support?.sequence_templates ?? [],
     });
   });
 
