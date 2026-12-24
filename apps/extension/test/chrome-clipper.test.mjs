@@ -145,6 +145,13 @@ describe('chrome-clipper popup', () => {
     assert.equal(popup.calls.length, 1);
   });
 
+  it('warns of a partial save when a clip with a note fails', async () => {
+    const popup = companyPopup(() => toolRefusal('TOOL_ERROR'));
+
+    assert.equal(await popup.save(), 'Part of this may have been saved. Check before saving again. refused');
+    assert.equal(popup.calls.length, 1);
+  });
+
   it('says which name the CRM kept', async () => {
     const popup = companyPopup(companyReply({ name: 'Northstar Coffee Co' }));
 

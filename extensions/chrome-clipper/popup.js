@@ -70,7 +70,9 @@ async function callTool(apiUrl, headers, name, args) {
     }
     if (failure.code === 'TOOL_NOT_ALLOWED') throw new Error(`This key does not name ${name}. Nothing was saved.`);
     if (failure.code === 'SHADOW_MODE_ONLY') throw new Error('This key is in shadow mode, which cannot save. Nothing was saved.');
-    throw new Error(failure.message || `${name} failed`);
+    const message = failure.message || `${name} failed`;
+    // The record and its note are separate writes, so the record can be in.
+    throw new Error(args.note ? `Part of this may have been saved. Check before saving again. ${message}` : message);
   }
   if (!reply.result?.structuredContent) throw new Error(UNKNOWN_OUTCOME);
   return reply.result.structuredContent;
