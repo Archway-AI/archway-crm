@@ -6,7 +6,7 @@ import { applyCrmMigrations, createCrmPool, withOrgTx } from '../dist/index.js';
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 const SQL_DIR = new URL('../../../sql/', import.meta.url);
-const MIGRATION = '0019_default_deny_agent_principals.sql';
+const MIGRATION = '0020_default_deny_agent_principals.sql';
 const ORGS = ['org_legacy_a', 'org_legacy_b'];
 const PASSWORD = 'crm_default_deny_migration_password_2026';
 
@@ -18,6 +18,7 @@ const GET_TOOLS = [
   'crm_get_pipeline_board',
   'crm_get_record',
   'crm_get_record_history',
+  'crm_get_relationships',
   'crm_get_revenue_report',
   'crm_get_today_briefing',
   'crm_get_transcript_webhook_config',
@@ -37,9 +38,15 @@ const LEGACY = {
   empty: '[]',
 };
 
-for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
-  describe(`0019 default-deny backfill as ${migrator}`, { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
-    const scratch = `crm_mig_${migrator === 'superuser' ? 'super' : 'owner'}_${process.pid}_${Date.now()}`;
+const MIGRATORS = [
+  { migrator: 'superuser', tag: 'super' },
+  { migrator: 'table owner with BYPASSRLS', tag: 'bypass', role: 'NOSUPERUSER BYPASSRLS' },
+  { migrator: 'table owner without BYPASSRLS', tag: 'owner', role: 'NOSUPERUSER NOBYPASSRLS' },
+];
+
+for (const { migrator, tag, role } of MIGRATORS) {
+  describe(`0020 default-deny backfill as ${migrator}`, { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
+    const scratch = `crm_mig_${tag}_${process.pid}_${Date.now()}`;
     let serverPool;
     let pool;
     let untouchedBefore;
@@ -71,17 +78,17 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
       serverPool = createCrmPool(ADMIN_URL);
       const url = new URL(ADMIN_URL);
       url.pathname = `/${scratch}`;
-      if (migrator === 'superuser') {
+      if (!role) {
         await serverPool.query(`CREATE DATABASE ${scratch}`);
       } else {
-        await serverPool.query(`CREATE ROLE ${scratch} LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '${PASSWORD}'`);
+        await serverPool.query(`CREATE ROLE ${scratch} LOGIN ${role} PASSWORD '${PASSWORD}'`);
         await serverPool.query(`CREATE DATABASE ${scratch} OWNER ${scratch}`);
         url.username = scratch;
         url.password = PASSWORD;
       }
       pool = createCrmPool(url.toString());
       const earlier = readdirSync(SQL_DIR)
-        .filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < '0019')
+        .filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < '0020')
         .sort();
       for (const file of earlier) await pool.query(readFileSync(new URL(file, SQL_DIR), 'utf8'));
       for (const orgId of ORGS) {
@@ -89,7 +96,7 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
         for (const [slug, stored] of Object.entries(LEGACY)) await insert(orgId, slug, stored);
       }
       untouchedBefore = await snapshot(ORGS[0]);
-      // Run 0019 alone and read the flags before anything else can force row security again.
+      // Run 0020 alone and read the flags before anything else can force row security again.
       await pool.query(readFileSync(new URL(MIGRATION, SQL_DIR), 'utf8'));
       rowSecurityAfterFirstRun = (
         await pool.query(
@@ -113,7 +120,7 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
       for (const orgId of ORGS) {
         const rows = await snapshot(orgId);
         for (const slug of ['star', 'column_default']) {
-          assert.equal(rows[slug].tools.length, 74, slug);
+          assert.equal(rows[slug].tools.length, 90, slug);
           assert.ok(rows[slug].tools.includes('crm_propose_merge'), slug);
           assert.ok(rows[slug].tools.every((t) => /^crm_[a-z0-9_]+$/.test(t)), slug);
         }
@@ -132,7 +139,7 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
         ORGS[0],
         `SELECT p.slug, a.field_changes_json AS changes
          FROM public.crm_audit_events a JOIN public.crm_agent_principals p ON p.id = a.record_id
-         WHERE a.actor_id = 'migration:0019_default_deny_agent_principals' AND a.org_id = $1 ORDER BY p.slug`,
+         WHERE a.actor_id = 'migration:0020_default_deny_agent_principals' AND a.org_id = $1 ORDER BY p.slug`,
         [ORGS[0]],
       );
       assert.deepEqual(

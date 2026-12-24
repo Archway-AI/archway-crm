@@ -78,7 +78,23 @@ DECLARE
     'crm_generate_meeting_prep',
     'crm_issue_quote',
     'crm_advance_deal_stage',
-    'crm_propose_merge'
+    'crm_propose_merge',
+    'crm_ask_v2',
+    'crm_list_ask_threads',
+    'crm_apply_schema_field',
+    'crm_run_field_backfill',
+    'crm_apply_field_backfill',
+    'crm_search_semantic',
+    'crm_reindex_embeddings',
+    'crm_send_slack_notification',
+    'crm_send_meeting_prep_slack',
+    'crm_manage_enrichment_policy',
+    'crm_enrich_batch',
+    'crm_get_relationships',
+    'crm_recompute_relationships',
+    'crm_clip_upsert',
+    'crm_manage_territories',
+    'crm_manage_teams_sso_scim'
   ];
 BEGIN
   IF EXISTS (
@@ -129,7 +145,7 @@ BEGIN
   )
   INSERT INTO public.crm_audit_events
     (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
-  SELECT org_id, 'agent_principal', id, 'update', 'cli', 'sync', 'migration:0019_default_deny_agent_principals',
+  SELECT org_id, 'agent_principal', id, 'update', 'cli', 'sync', 'migration:0020_default_deny_agent_principals',
          jsonb_build_object('allowed_tools', jsonb_build_object('from', stored, 'to', granted))
   FROM rewritten;
 
