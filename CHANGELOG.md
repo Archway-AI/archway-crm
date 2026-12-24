@@ -2,6 +2,17 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [Unreleased]
+
+### Security: agent principals are default-deny (breaking)
+
+- `allowed_tools` is a list of up to 128 exact tool names. Omitted means none. Entries with `*`, `?`, spaces, or no characters are rejected, and a stored value that fails the same rule grants nothing. MCP matches names exactly.
+- Agent keys can no longer write through REST, whatever their tools, except proposals, simulations, lease claim and release, and handoff runs. This affects `archway-crm ask` and `archway-crm fs put|rm` run with `ARCHWAY_CRM_AGENT_KEY`, the Chrome clipper configured with an agent key, and any script that writes over REST with an agent key. Use `/v1/mcp`, or a person's token.
+- The REST exemption for query routes now covers only `POST /v1/analytics/query` and `POST /v1/objects/{slug}/query`, not every path ending in `/query`.
+- `crm://agents/status` is closed to every agent principal.
+- Migration `0019` rewrites each stored `*` or prefix wildcard to the tools it matched, empties malformed values, and records the previous value in the audit log. Rewritten agents do not receive tools added later.
+- Deploy order: run the migration first, then roll out the new API. In between, the old API cannot create a principal without an explicit tool list. New code against unmigrated rows denies those agents every tool. Running processes can keep a cached tool list for up to 15 seconds after the migration.
+
 ## [2.5.0] - 2026-12-24
 
 ### Multi-Pipeline Customization, Visual Stage-Gate Builder, Cross-Pipeline Deal Transfers, and Governed Agent Pipeline Authoring

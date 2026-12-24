@@ -327,7 +327,19 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           tags: ['Agent Governance'],
           security: bearerSecurity,
           summary: 'Mint a scoped agent principal & API key (acrm_ag.<org>.<hex>)',
-          requestBody: jsonBody('Agent principal spec', { type: 'object', required: ['slug', 'display_name'] }),
+          requestBody: jsonBody('Agent principal spec', {
+            type: 'object',
+            required: ['slug', 'display_name'],
+            properties: {
+              allowed_tools: {
+                type: 'array',
+                description: 'Exact MCP tool names the agent may call. Omitted or empty means none.',
+                default: [],
+                maxItems: 128,
+                items: { type: 'string', maxLength: 128, pattern: '^[A-Za-z][A-Za-z0-9_.:-]*$' },
+              },
+            },
+          }),
           responses: okResponse('Created agent principal'),
         },
       },

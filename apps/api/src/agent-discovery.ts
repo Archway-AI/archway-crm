@@ -135,6 +135,7 @@ export function buildLlmsTxt(baseUrl: string): string {
     '',
     '## Authentication',
     '- Header: Authorization: Bearer acrm_ag.<org_id>.<hex> (scoped agent key minted at /governance), Console OIDC JWT, or standalone token.',
+    '- A scoped agent key can call only the MCP tools named in its allowed_tools, and none by default. It writes through POST /v1/mcp; REST writes return 403 AGENT_SCOPED_TO_MCP, except proposals, simulations, leases, and handoff runs.',
     '- Budget headers returned for scoped agents: X-Agent-Slug, X-Agent-Autonomy-Rung, X-Agent-Mutations-Limit, X-Agent-Mutations-Remaining.',
     '- Retry safety: pass Idempotency-Key on POST/PUT/PATCH/DELETE writes (15-minute org-scoped replay cache).',
     '',
