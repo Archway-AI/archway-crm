@@ -340,7 +340,26 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
       assert.deepEqual(people.map((p) => `${p.first_name} ${p.last_name}`), ['First Writer']);
     });
 
-    it(`${caller}: a clip does not undo a rename that commits while it runs`, async () => {
+    it(`${caller}: a clip does not undo a person rename that commits while it runs`, async () => {
+      const org = newOrg();
+      await save(org, FULL);
+      await clipBehind(
+        "UPDATE public.crm_people SET first_name = 'Renamed', last_name = 'By Hand' WHERE org_id = $1",
+        [org],
+        () => save(org, { source_url: PAGE, person: { full_name: 'Maya Patel', email: 'maya@acme.example' }, auto_enrich: false }),
+      );
+      assert.deepEqual((await stored(org)).people.map((p) => `${p.first_name} ${p.last_name}`), ['Renamed By Hand']);
+    });
+
+    it(`${caller}: a clip fills an empty company name`, async () => {
+      const org = newOrg();
+      await save(org, FULL);
+      await admin.query("UPDATE public.crm_companies SET name = '' WHERE org_id = $1", [org]);
+      await save(org, FULL);
+      assert.deepEqual((await stored(org)).companies.map((c) => c.name), ['Acme Robotics']);
+    });
+
+    it(`${caller}: a clip does not undo a company rename that commits while it runs`, async () => {
       const org = newOrg();
       await save(org, FULL);
       await clipBehind(
