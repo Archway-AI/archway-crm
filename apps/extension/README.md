@@ -1,0 +1,40 @@
+# Archway CRM Clipper and Sidebar (Manifest V3)
+
+Clip LinkedIn profiles, company pages, Gmail threads, and web pages into Archway CRM.
+
+## Load locally
+
+1. Run `pnpm --filter @archwayai/crm-extension build`.
+2. Open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select `apps/extension/dist`.
+3. Open the extension, click **Settings**, enter your API URL, and paste your agent key.
+
+## The key
+
+Create an agent principal for the clipper on the **Governance** page (`/governance`) with the autonomy rung **Human Approved** or **Bounded Autonomous**. A key in Shadow Mode cannot save. Name only the tools you use:
+
+| Tool | Used for |
+|---|---|
+| `crm_clip_upsert` | Saving a person and company |
+| `crm_hybrid_search` | Duplicate check and sidebar lookup |
+| `crm_log_activity` | The clip note and the sidebar note logger |
+| `crm_ask_revenue_agent` | The sidebar Ask box. Leave it out if you do not use Ask |
+
+Enter them in the **Tools** field. If your version of the Governance page has no Tools field, create the key with `POST /v1/agents/principals`:
+
+```json
+{
+  "slug": "browser-clipper",
+  "display_name": "Browser clipper",
+  "role": "rep",
+  "autonomy_rung": "human_approved",
+  "allowed_tools": ["crm_clip_upsert", "crm_hybrid_search", "crm_log_activity"]
+}
+```
+
+Your own console sign-in token also works.
+
+## What a save stores
+
+A person is matched by email and a company by domain, so saving the same page again updates the record. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+
+Company industry, LinkedIn URLs, and enrichment are not applied through this path. The page address is kept only inside a logged note. The extension names what was not stored after each save.
