@@ -351,6 +351,29 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
       assert.deepEqual((await stored(org)).people.map((p) => `${p.first_name} ${p.last_name}`), ['Renamed By Hand']);
     });
 
+    it(`${caller}: a clip does not wait for a transaction that only references the matched records`, async () => {
+      const org = newOrg();
+      await save(org, FULL);
+      const client = await admin.connect();
+      let pending;
+      try {
+        // The lock an insert takes on the row its foreign key points at.
+        await client.query('BEGIN');
+        await client.query('SELECT 1 FROM public.crm_companies WHERE org_id = $1 FOR KEY SHARE', [org]);
+        await client.query('SELECT 1 FROM public.crm_people WHERE org_id = $1 FOR KEY SHARE', [org]);
+        pending = save(org, FULL);
+        const finished = await Promise.race([
+          pending.then(() => true),
+          new Promise((done) => setTimeout(done, 5000, false)),
+        ]);
+        assert.ok(finished, 'the clip waited on the referencing transaction');
+      } finally {
+        await client.query('ROLLBACK').catch(() => {});
+        client.release();
+        await pending;
+      }
+    });
+
     it(`${caller}: a clip fills an empty company name`, async () => {
       const org = newOrg();
       await save(org, FULL);
