@@ -1452,10 +1452,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     applySchemaField: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['applySchemaField']>>[1]) => {
       const current = await cfg.repo.getLatestConfig(ctx.orgId);
       if (!current) throw new CrmDomainError(404, 'CONFIG_NOT_FOUND', 'Workspace config pack is not initialized');
-      const pack = structuredClone(current.pack) as Record<string, unknown>;
-      const objects = Array.isArray(pack.objects) ? (pack.objects as Array<Record<string, unknown>>) : [];
-      const targetObj = objects.find((o) => o.slug === input.object_slug);
-      if (!targetObj) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Object '${input.object_slug}' not found`);
+      const pack = structuredClone(current.pack) as { resources?: { objects?: Array<Record<string, unknown>> } };
+      if (!pack.resources) pack.resources = {};
+      const objects = Array.isArray(pack.resources.objects) ? pack.resources.objects : [];
+      pack.resources.objects = objects;
+      let targetObj = objects.find((o) => o.slug === input.object_slug);
+      const stdNames: Record<string, { singular: string; plural: string }> = {
+        company: { singular: 'Company', plural: 'Companies' },
+        person: { singular: 'Person', plural: 'People' },
+        deal: { singular: 'Deal', plural: 'Deals' },
+      };
+      if (!targetObj) {
+        const std = stdNames[input.object_slug];
+        if (!std) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Object '${input.object_slug}' not found`);
+        targetObj = {
+          slug: input.object_slug,
+          singular_name: std.singular,
+          plural_name: std.plural,
+          kind: 'standard',
+          fields: [],
+          validation_rules: [],
+        };
+        objects.push(targetObj);
+      }
       const fields = Array.isArray(targetObj.fields) ? (targetObj.fields as Array<Record<string, unknown>>) : [];
       const exists = fields.some((f) => f.slug === input.field_slug);
       if (!exists) {
@@ -1471,9 +1490,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
         });
         targetObj.fields = fields;
       }
+      delete (pack as Record<string, unknown>).content_sha256;
       const applied = exists
         ? { revision: current.revision, planHash: current.content_sha256, already_exists: true }
-        : { ...(await cfg.repo.applyConfigPack(ctx, pack)), already_exists: false };
+        : { ...(await cfg.repo.applyConfigPack(ctx, pack, { dryRun: false })), already_exists: false };
       let backfill_job = null;
       if (input.run_backfill) {
         backfill_job = await runFieldBackfillJob({ pool: cfg.repo.pool, repo: cfg.repo, v24, aiClient: cfg.ai }, ctx, {
@@ -2194,7 +2214,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.7',
+      version: '2.4.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',

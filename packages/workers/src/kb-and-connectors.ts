@@ -72,7 +72,7 @@ export interface ExternalMcpToolResult {
 const MCP_VERSION = '2026-07-28';
 /** The last revision that opens with a handshake and may use a session. */
 const MCP_HANDSHAKE_VERSION = '2025-11-25';
-const MCP_CLIENT = { name: 'archway-crm', version: '2.3.7' };
+const MCP_CLIENT = { name: 'archway-crm', version: '2.4.0' };
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_BYTES = 1_048_576;

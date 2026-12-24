@@ -91,8 +91,8 @@ describe('Wave 15 Live Postgres 18 FORCE RLS Performance Pass (v2.3.1): InitPlan
        FROM pg_policies
        WHERE schemaname = 'public' AND tablename LIKE 'crm_%' AND policyname = 'tenant_isolation'`,
     );
-    assert.equal(rlsCheck.rows[0].total, 75);
-    assert.equal(rlsCheck.rows[0].initplan_policies, 75);
+    assert.equal(rlsCheck.rows[0].total, 89);
+    assert.equal(rlsCheck.rows[0].initplan_policies, 89);
 
     const idxCheck = await adminPool.query(
       `SELECT indexname FROM pg_indexes
@@ -116,7 +116,7 @@ describe('Wave 15 Live Postgres 18 FORCE RLS Performance Pass (v2.3.1): InitPlan
     const etag = oa1.headers.get('etag');
     assert.ok(etag);
     const oaSpec = await oa1.json();
-    assert.equal(oaSpec.info.version, '2.3.7');
+    assert.equal(oaSpec.info.version, '2.4.0');
     assert.ok(Object.keys(oaSpec.paths).length >= 130);
     assert.ok(oaSpec.paths['/v1/governance/bootstrap']);
 

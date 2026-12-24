@@ -271,11 +271,32 @@ export function registerV24Routes(
     if (!current) {
       throw new CrmDomainError(404, 'CONFIG_NOT_FOUND', 'Workspace config pack is not initialized');
     }
-    const pack = structuredClone(current.pack) as Record<string, unknown>;
-    const objects = Array.isArray(pack.objects) ? (pack.objects as Array<Record<string, unknown>>) : [];
-    const targetObj = objects.find((o) => o.slug === objectSlug);
+    const pack = structuredClone(current.pack) as {
+      resources?: { objects?: Array<Record<string, unknown>> };
+    };
+    if (!pack.resources) pack.resources = {};
+    const objects = Array.isArray(pack.resources.objects) ? pack.resources.objects : [];
+    pack.resources.objects = objects;
+    let targetObj = objects.find((o) => o.slug === objectSlug);
+    const standardNames: Record<string, { singular: string; plural: string }> = {
+      company: { singular: 'Company', plural: 'Companies' },
+      person: { singular: 'Person', plural: 'People' },
+      deal: { singular: 'Deal', plural: 'Deals' },
+    };
     if (!targetObj) {
-      throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Object '${objectSlug}' does not exist in workspace config`);
+      const std = standardNames[objectSlug];
+      if (!std) {
+        throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Object '${objectSlug}' does not exist in workspace config`);
+      }
+      targetObj = {
+        slug: objectSlug,
+        singular_name: std.singular,
+        plural_name: std.plural,
+        kind: 'standard',
+        fields: [],
+        validation_rules: [],
+      };
+      objects.push(targetObj);
     }
     const fields = Array.isArray(targetObj.fields) ? (targetObj.fields as Array<Record<string, unknown>>) : [];
     const alreadyExists = fields.some((f) => f.slug === fieldSlug);
@@ -293,9 +314,10 @@ export function registerV24Routes(
       targetObj.fields = fields;
     }
 
+    delete (pack as Record<string, unknown>).content_sha256;
     const applied = alreadyExists
       ? { revision: current.revision, planHash: current.content_sha256, already_exists: true }
-      : { ...(await repo.applyConfigPack(actor, pack)), already_exists: false };
+      : { ...(await repo.applyConfigPack(actor, pack, { dryRun: false })), already_exists: false };
 
     let backfillJob = null;
     if (body.run_backfill) {
