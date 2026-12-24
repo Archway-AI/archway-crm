@@ -20,6 +20,18 @@ ingress:
         preserve_path_prefix: true
     - match:
         path:
+          prefix: /llms-full.txt
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
+          prefix: /docs
+      component:
+        name: crm-api
+        preserve_path_prefix: true
+    - match:
+        path:
           prefix: /v1
       component:
         name: crm-api
