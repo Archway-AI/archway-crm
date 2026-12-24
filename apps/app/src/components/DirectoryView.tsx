@@ -1,21 +1,31 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  Activity,
   Archive,
+  ArrowUpRight,
   Bookmark,
+  Briefcase,
+  Building2,
+  Calendar,
   CalendarDays,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Code2,
   Columns3,
   Copy,
+  DollarSign,
   Download,
   ExternalLink,
   GitMerge,
+  Globe,
   ListPlus,
+  Mail,
+  PanelRightOpen,
   Pencil,
   Plus,
   Search,
@@ -23,6 +33,7 @@ import {
   Share2,
   Sparkles,
   Table2,
+  Tag,
   Upload,
   UserCheck,
   X,
@@ -50,6 +61,8 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
+import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReasoningCell';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CsvImportDialog } from './CsvImportDialog';
@@ -88,6 +101,230 @@ interface ColumnDef {
   align?: 'left' | 'right';
   locked?: boolean;
   money?: boolean;
+  fieldType?: string;
+}
+
+const AVATAR_PALETTE: ReadonlyArray<{ bg: string; fg: string }> = [
+  { bg: 'color-mix(in srgb, var(--ds-info) 15%, var(--ds-card))', fg: 'var(--ds-info)' },
+  { bg: 'color-mix(in srgb, var(--ds-success) 15%, var(--ds-card))', fg: 'var(--ds-success)' },
+  { bg: 'color-mix(in srgb, #7c3aed 15%, var(--ds-card))', fg: '#7c3aed' },
+  { bg: 'color-mix(in srgb, var(--ds-warning) 16%, var(--ds-card))', fg: 'var(--ds-warning)' },
+  { bg: 'color-mix(in srgb, var(--ds-danger) 14%, var(--ds-card))', fg: 'var(--ds-danger)' },
+  { bg: 'var(--ds-subtle)', fg: 'var(--ds-foreground)' },
+];
+
+const CATEGORICAL_TONES: readonly PastelTone[] = ['blue', 'purple', 'amber', 'emerald', 'rose', 'slate'];
+
+function hashLabel(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function avatarColors(label: string): { bg: string; fg: string } {
+  const key = label.trim().toLowerCase() || 'record';
+  return AVATAR_PALETTE[hashLabel(key) % AVATAR_PALETTE.length]!;
+}
+
+function entityMonogram(label: string): string {
+  const cleaned = label.trim();
+  if (!cleaned) return '??';
+  const tokens = cleaned.split(/[\s·/._-]+/).filter((t) => /[a-z0-9]/i.test(t));
+  if (tokens.length === 0) return cleaned.slice(0, 2).toUpperCase();
+  const first = tokens[0]!.replace(/[^a-z0-9]/gi, '');
+  if (/^[A-Z]{2,3}$/.test(first)) return first.slice(0, 2);
+  if (tokens.length >= 2) {
+    const a = first.charAt(0);
+    const b = tokens[1]!.replace(/[^a-z0-9]/gi, '').charAt(0);
+    if (a && b) return `${a}${b}`.toUpperCase();
+  }
+  return first.slice(0, 2).toUpperCase() || '??';
+}
+
+function formatTeammateName(ownerId: string | null | undefined): string {
+  const raw = String(ownerId ?? '').trim();
+  if (!raw) return 'Unassigned';
+  if (/^[a-z0-9.-]+$/i.test(raw)) {
+    return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+  return formatHumanLabel(raw);
+}
+
+function EntityAvatar({
+  label,
+  round = false,
+  size = 'sm',
+}: {
+  label: string;
+  round?: boolean;
+  size?: 'sm' | 'md';
+}) {
+  const colors = avatarColors(label);
+  return (
+    <span
+      className="crm-brand-avatar"
+      aria-hidden="true"
+      style={{
+        backgroundColor: colors.bg,
+        color: colors.fg,
+        ...(round ? { borderRadius: '999px' } : {}),
+        ...(size === 'md'
+          ? {
+              width: '2.125rem',
+              height: '2.125rem',
+              fontSize: '0.8125rem',
+              borderRadius: round ? '999px' : '8px',
+            }
+          : {}),
+      }}
+    >
+      {entityMonogram(label)}
+    </span>
+  );
+}
+
+function TeammatePill({ ownerId }: { ownerId: string | null | undefined }) {
+  const raw = String(ownerId ?? '').trim();
+  if (!raw) {
+    return <span className="crm-dim">Unassigned</span>;
+  }
+  const name = formatTeammateName(raw);
+  const colors = avatarColors(name);
+  return (
+    <span
+      className="crm-pill"
+      style={{
+        padding: '0.125rem 0.5rem 0.125rem 0.1875rem',
+        backgroundColor: 'var(--ds-subtle)',
+        gap: '0.3125rem',
+      }}
+    >
+      <span
+        aria-hidden="true"
+        style={{
+          width: '1.0625rem',
+          height: '1.0625rem',
+          borderRadius: '999px',
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          fontSize: '0.625rem',
+          fontWeight: 700,
+          backgroundColor: colors.bg,
+          color: colors.fg,
+          flexShrink: 0,
+        }}
+      >
+        {name.slice(0, 1).toUpperCase()}
+      </span>
+      <span style={{ color: 'var(--ds-foreground)', fontWeight: 500 }}>{name}</span>
+    </span>
+  );
+}
+
+function lifecycleTone(stage: string): PastelTone {
+  switch (stage.trim().toLowerCase()) {
+    case 'customer':
+      return 'emerald';
+    case 'prospect':
+      return 'blue';
+    case 'partner':
+      return 'purple';
+    case 'churned':
+      return 'rose';
+    default:
+      return 'slate';
+  }
+}
+
+function dealStageTone(stage: string): PastelTone {
+  switch (stage.trim().toLowerCase()) {
+    case 'closed_won':
+      return 'emerald';
+    case 'negotiation':
+      return 'amber';
+    case 'proposal':
+      return 'blue';
+    case 'sample_review':
+      return 'purple';
+    case 'closed_lost':
+      return 'rose';
+    default:
+      return 'slate';
+  }
+}
+
+function dealStatusTone(status: string): PastelTone {
+  switch (status.trim().toLowerCase()) {
+    case 'won':
+      return 'emerald';
+    case 'open':
+      return 'blue';
+    case 'lost':
+      return 'rose';
+    default:
+      return 'slate';
+  }
+}
+
+function consentTone(consent: string): PastelTone {
+  switch (consent.trim().toLowerCase()) {
+    case 'granted':
+      return 'emerald';
+    case 'withdrawn':
+    case 'revoked':
+    case 'do_not_contact':
+      return 'rose';
+    default:
+      return 'slate';
+  }
+}
+
+function categoricalTone(raw: string): PastelTone {
+  const key = raw.trim().toLowerCase();
+  if (!key || key === '—') return 'slate';
+  if (key.includes('beverage') || key.includes('food')) return 'amber';
+  if (key.includes('retail') || key.includes('commerce') || key.includes('growth')) return 'blue';
+  if (key.includes('hospitality') || key.includes('enterprise')) return 'purple';
+  if (key.includes('active') || key.includes('health') || key.includes('tier 1')) return 'emerald';
+  return CATEGORICAL_TONES[hashLabel(key) % CATEGORICAL_TONES.length]!;
+}
+
+function renderColumnIcon(objectSlug: string, key: string, fieldType?: string): ReactNode {
+  const props = { size: 13, 'aria-hidden': true as const, style: { opacity: 0.72, flexShrink: 0 } };
+  if (key === 'name') {
+    return objectSlug === 'person' ? <UserCheck {...props} /> : <Building2 {...props} />;
+  }
+  if (key === 'title') return <Briefcase {...props} />;
+  if (key === 'domain_norm') return <Globe {...props} />;
+  if (key === 'industry' || key === 'status' || key === 'consent_state') return <Tag {...props} />;
+  if (key === 'arr_cents' || key === 'amount_cents') return <DollarSign {...props} />;
+  if (key === 'stage_slug' || key === 'lifecycle_stage' || key === 'relationship_score') {
+    return <Activity {...props} />;
+  }
+  if (key === 'ai_score') return <Sparkles {...props} />;
+  if (key === 'close_date') return <Calendar {...props} />;
+  if (key === 'primary_email_norm') return <Mail {...props} />;
+  if (key === 'owner_id') return <UserCheck {...props} />;
+  if (key.startsWith('custom:')) {
+    if (fieldType === 'money') return <DollarSign {...props} />;
+    if (fieldType === 'date' || fieldType === 'timestamptz') return <Calendar {...props} />;
+    if (fieldType === 'select') return <Tag {...props} />;
+    if (fieldType === 'email') return <Mail {...props} />;
+    if (fieldType === 'number') return <Activity {...props} />;
+    return <Briefcase {...props} />;
+  }
+  return <Tag {...props} />;
+}
+
+function warmthBarSpec(score: number): { filled: number; tone: 'cold' | 'fading' | 'warm' | 'strong' } {
+  if (score >= 80) return { filled: 4, tone: 'strong' };
+  if (score >= 62) return { filled: 3, tone: 'warm' };
+  if (score >= 42) return { filled: 2, tone: 'fading' };
+  return { filled: 1, tone: 'cold' };
 }
 
 interface EditingCell {
@@ -361,6 +598,7 @@ export function DirectoryView({
       return [
         { key: 'title', label: 'Deal', locked: true },
         { key: 'stage_slug', label: 'Stage' },
+        { key: 'ai_score', label: 'Score' },
         { key: 'status', label: 'Status' },
         { key: 'amount_cents', label: 'Amount', align: 'right' },
         { key: 'close_date', label: 'Close date', align: 'right' },
@@ -370,21 +608,22 @@ export function DirectoryView({
     if (activeSlug === 'company') {
       return [
         { key: 'name', label: 'Company', locked: true },
+        { key: 'ai_score', label: 'Score' },
         { key: 'domain_norm', label: 'Domain' },
         { key: 'industry', label: 'Industry' },
         { key: 'arr_cents', label: 'ARR', align: 'right' },
         { key: 'lifecycle_stage', label: 'Lifecycle' },
-        { key: 'owner_id', label: 'Owner', align: 'right' },
+        { key: 'owner_id', label: 'Connected to', align: 'right' },
       ];
     }
     if (activeSlug === 'person') {
       return [
         { key: 'name', label: 'Person', locked: true },
+        { key: 'relationship_score', label: 'Score' },
         { key: 'title', label: 'Title' },
         { key: 'primary_email_norm', label: 'Email' },
-        { key: 'relationship_score', label: 'Warmth' },
         { key: 'consent_state', label: 'Consent' },
-        { key: 'owner_id', label: 'Owner', align: 'right' },
+        { key: 'owner_id', label: 'Connected to', align: 'right' },
       ];
     }
     return [
@@ -394,6 +633,7 @@ export function DirectoryView({
         label: String(f.label ?? f.slug),
         align: (f.field_type === 'money' ? 'right' : 'left') as 'left' | 'right',
         money: f.field_type === 'money',
+        fieldType: String(f.field_type ?? 'text'),
       })),
       { key: 'owner_id', label: 'Owner', align: 'right' },
     ];
@@ -405,6 +645,7 @@ export function DirectoryView({
   const [colsOpen, setColsOpen] = useState(false);
   const [sortField, setSortField] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
+  const [previewRecordId, setPreviewRecordId] = useState<string | null>(null);
   const [editingCell, setEditingCellState] = useState<EditingCell | null>(null);
   // Handlers read this ref, so a blur that follows Enter or Escape finds the editor already closed.
   const editingRef = useRef<EditingCell | null>(null);
@@ -479,6 +720,12 @@ export function DirectoryView({
         e.preventDefault();
         editBtn.click();
       }
+    } else if ((e.key === 'p' || e.key === 'P') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const recordId = row.dataset.recordId;
+      if (recordId) {
+        e.preventDefault();
+        setPreviewRecordId((cur) => (cur === recordId ? null : recordId));
+      }
     }
   };
 
@@ -498,7 +745,11 @@ export function DirectoryView({
       setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
       setSortField(key);
-      setSortDir(key === 'amount_cents' || key === 'arr_cents' || key === 'relationship_score' ? 'desc' : 'asc');
+      setSortDir(
+        key === 'amount_cents' || key === 'arr_cents' || key === 'relationship_score' || key === 'ai_score'
+          ? 'desc'
+          : 'asc',
+      );
     }
   };
 
@@ -506,6 +757,9 @@ export function DirectoryView({
     if (!sortField) return rows;
     const copy = [...rows];
     const readSortVal = (row: Record<string, unknown>): string | number => {
+      if (sortField === 'ai_score') {
+        return deriveAccountGrade(row, activeSlug).score;
+      }
       if (sortField === 'name' && activeSlug === 'person') {
         return recordDisplayTitle('person', row).toLowerCase();
       }
@@ -532,6 +786,16 @@ export function DirectoryView({
     });
     return copy;
   }, [activeSlug, rows, sortDir, sortField]);
+
+  const previewIndex = useMemo(
+    () => (previewRecordId ? sortedRows.findIndex((r) => String(r.id) === previewRecordId) : -1),
+    [previewRecordId, sortedRows],
+  );
+  const previewRow = previewIndex >= 0 ? sortedRows[previewIndex]! : null;
+  const previewGrade = useMemo(
+    () => (previewRow ? deriveAccountGrade(previewRow, activeSlug) : null),
+    [previewRow, activeSlug],
+  );
 
   const groupFields = useMemo<GroupField[]>(() => {
     const standard = ['owner_id', ...(GROUP_KEYS[activeSlug] ?? [])].map((key) => {
@@ -632,7 +896,19 @@ export function DirectoryView({
 
   useEffect(() => {
     setActionsOpen(false);
+    setPreviewRecordId(null);
   }, [activeSlug]);
+
+  useEffect(() => {
+    if (!previewRecordId) return;
+    const handlePreviewKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPreviewRecordId(null);
+      }
+    };
+    document.addEventListener('keydown', handlePreviewKeyDown);
+    return () => document.removeEventListener('keydown', handlePreviewKeyDown);
+  }, [previewRecordId]);
 
   useEffect(() => {
     if (!actionsOpen) return;
@@ -804,7 +1080,13 @@ export function DirectoryView({
   };
 
   const handleExportCsv = () => {
-    const csvContent = buildFilteredDirectoryCsv(activeSlug, sortedRows, visibleColumns, { bom: true });
+    const exportRows = visibleColumns.some((c) => c.key === 'ai_score')
+      ? sortedRows.map((row) => ({
+          ...row,
+          ai_score: deriveAccountGrade(row, activeSlug).pillLabel,
+        }))
+      : sortedRows;
+    const csvContent = buildFilteredDirectoryCsv(activeSlug, exportRows, visibleColumns, { bom: true });
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -1176,6 +1458,10 @@ export function DirectoryView({
     const id = String(row.id);
     const href = `/records/${activeSlug}/${id}`;
     const isChecked = selectedIds.includes(id);
+    const isPreviewed = previewRecordId === id;
+    const rowHighlightStyle = isPreviewed
+      ? { backgroundColor: 'color-mix(in srgb, var(--ds-brand) 7%, var(--ds-card))' }
+      : undefined;
 
     const pencil = (
       <Pencil
@@ -1185,10 +1471,39 @@ export function DirectoryView({
       />
     );
 
+    const renderQuickPreviewTrigger = (titleLabel: string) => (
+      <button
+        type="button"
+        className="crm-btn crm-btn-ghost crm-btn-sm"
+        aria-label={`Quick preview ${titleLabel}`}
+        aria-pressed={isPreviewed}
+        title="Quick preview (P)"
+        style={{
+          minHeight: '1.5rem',
+          padding: '0.125rem 0.375rem',
+          color: isPreviewed ? 'var(--ds-brand)' : 'var(--ds-dim)',
+          backgroundColor: isPreviewed ? 'color-mix(in srgb, var(--ds-brand) 12%, var(--ds-card))' : undefined,
+          flexShrink: 0,
+        }}
+        onClick={(e) => {
+          e.stopPropagation();
+          setPreviewRecordId((cur) => (cur === id ? null : id));
+        }}
+      >
+        <PanelRightOpen size={13} aria-hidden="true" />
+      </button>
+    );
+
     const renderInlineText = (
       field: string,
       display: string,
-      opts: { type?: 'text' | 'money' | 'date'; initial?: string; isCustomField?: boolean; className?: string } = {},
+      opts: {
+        type?: 'text' | 'money' | 'date';
+        initial?: string;
+        isCustomField?: boolean;
+        className?: string;
+        displayNode?: ReactNode;
+      } = {},
     ) => {
       const isEditing =
         editingCell?.recordId === id && editingCell.field === field;
@@ -1231,7 +1546,7 @@ export function DirectoryView({
             setEditingCell({ recordId: id, field, value: initial, initial, isCustom: opts.isCustomField });
           }}
         >
-          {display}
+          {opts.displayNode ?? display}
           {pencil}
         </button>
       );
@@ -1241,15 +1556,15 @@ export function DirectoryView({
       field: string,
       currentVal: string,
       options: Array<{ value: string; label: string }>,
-      pillClass?: string,
+      badge?: { tone?: PastelTone; pillClass?: string },
     ) => {
       const isEditing = editingCell?.recordId === id && editingCell.field === field;
       if (isEditing) {
         return (
           <select
             aria-label={`Edit ${field}`}
-            className="crm-select"
-            style={{ minHeight: '1.75rem', fontSize: '0.75rem', padding: '0.125rem 1.5rem 0.125rem 0.4375rem' }}
+            className="crm-select crm-select-sm"
+            style={{ minHeight: '1.875rem', paddingRight: '2.125rem' }}
             value={editingCell.value}
             autoFocus
             onChange={(e) => commitInlineEdit(e.target.value)}
@@ -1277,38 +1592,50 @@ export function DirectoryView({
           data-inline-edit
           onClick={() => setEditingCell({ recordId: id, field, value: currentVal, initial: currentVal })}
         >
-          <span className={pillClass ?? 'crm-muted'}>{formatHumanLabel(currentVal)}</span>
+          {badge?.tone ? (
+            <span className="crm-pastel-tag" data-tone={badge.tone}>
+              {formatHumanLabel(currentVal)}
+            </span>
+          ) : (
+            <span className={badge?.pillClass ?? 'crm-muted'}>{formatHumanLabel(currentVal)}</span>
+          )}
           {pencil}
         </button>
       );
     };
 
     if (activeSlug === 'deal') {
+      const dealTitle = String(row.title ?? 'Untitled Deal');
       const stageSlug = String(row.stage_slug ?? '');
       const stageOptions = pipelineStages[String(row.pipeline_slug ?? '')] ?? stageSlugs;
       const status = String(row.status ?? 'open');
       const amountCents = Number(row.amount_cents ?? 0);
+      const ownerId = row.owner_id ? String(row.owner_id) : '';
       return (
-        <tr key={id}>
+        <tr key={id} data-record-id={id} style={rowHighlightStyle}>
           <td>
             <input
               type="checkbox"
-              aria-label={`Select ${String(row.title)}`}
+              aria-label={`Select ${dealTitle}`}
               checked={isChecked}
               onChange={() => toggleSelectRow(id)}
             />
           </td>
           <td>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-                {String(row.title)}
-              </Link>
-              {Boolean(row.is_rotting) && (
-                <span className="crm-pill crm-pill-danger crm-mono" style={{ fontSize: '0.6875rem' }}>
-                  {String(row.days_in_stage)}d
-                </span>
-              )}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                <EntityAvatar label={dealTitle} />
+                <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
+                  {dealTitle}
+                </Link>
+                {Boolean(row.is_rotting) && (
+                  <span className="crm-pastel-tag crm-mono" data-tone="rose" style={{ fontSize: '0.6875rem' }}>
+                    {String(row.days_in_stage)}d
+                  </span>
+                )}
+              </span>
+              {renderQuickPreviewTrigger(dealTitle)}
+            </div>
           </td>
           {isColVisible('stage_slug') && (
             <td>
@@ -1317,18 +1644,35 @@ export function DirectoryView({
                     'stage_slug',
                     stageSlug,
                     stageOptions.map((slug) => ({ value: slug, label: formatHumanLabel(slug) })),
-                    `crm-pill ${stageSlug === 'negotiation' ? 'crm-pill-warn' : ''}`,
+                    { tone: dealStageTone(stageSlug) },
                   )
-                : renderInlineText('stage_slug', formatHumanLabel(stageSlug), { initial: stageSlug })}
+                : renderInlineText('stage_slug', formatHumanLabel(stageSlug), {
+                    initial: stageSlug,
+                    displayNode: (
+                      <span className="crm-pastel-tag" data-tone={dealStageTone(stageSlug)}>
+                        {formatHumanLabel(stageSlug)}
+                      </span>
+                    ),
+                  })}
+            </td>
+          )}
+          {isColVisible('ai_score') && (
+            <td>
+              <AiReasoningCell row={row} objectSlug="deal" recordHref={href} mode="grade" />
             </td>
           )}
           {isColVisible('status') && (
             <td>
-              {renderInlineSelect('status', status, [
-                { value: 'open', label: 'Open' },
-                { value: 'won', label: 'Won' },
-                { value: 'lost', label: 'Lost' },
-              ])}
+              {renderInlineSelect(
+                'status',
+                status,
+                [
+                  { value: 'open', label: 'Open' },
+                  { value: 'won', label: 'Won' },
+                  { value: 'lost', label: 'Lost' },
+                ],
+                { tone: dealStatusTone(status) },
+              )}
             </td>
           )}
           {isColVisible('amount_cents') && (
@@ -1350,8 +1694,11 @@ export function DirectoryView({
             </td>
           )}
           {isColVisible('owner_id') && (
-            <td className="crm-dim" style={{ textAlign: 'right' }}>
-              {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+            <td style={{ textAlign: 'right' }}>
+              {renderInlineText('owner_id', ownerId || '—', {
+                initial: ownerId,
+                displayNode: <TeammatePill ownerId={ownerId} />,
+              })}
             </td>
           )}
         </tr>
@@ -1359,28 +1706,53 @@ export function DirectoryView({
     }
 
     if (activeSlug === 'company') {
+      const companyName = String(row.name ?? 'Untitled Company');
       const lifecycle = String(row.lifecycle_stage ?? 'prospect');
+      const industry = String(row.industry ?? '').trim();
       const arrCents = Number(row.arr_cents ?? 0);
+      const ownerId = row.owner_id ? String(row.owner_id) : '';
       return (
-        <tr key={id}>
+        <tr key={id} data-record-id={id} style={rowHighlightStyle}>
           <td>
             <input
               type="checkbox"
-              aria-label={`Select ${String(row.name)}`}
+              aria-label={`Select ${companyName}`}
               checked={isChecked}
               onChange={() => toggleSelectRow(id)}
             />
           </td>
           <td>
-            <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-              {String(row.name)}
-            </Link>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                <EntityAvatar label={companyName} />
+                <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
+                  {companyName}
+                </Link>
+              </span>
+              {renderQuickPreviewTrigger(companyName)}
+            </div>
           </td>
+          {isColVisible('ai_score') && (
+            <td>
+              <AiReasoningCell row={row} objectSlug="company" recordHref={href} mode="grade" />
+            </td>
+          )}
           {isColVisible('domain_norm') && (
             <td className="crm-mono crm-muted">{String(row.domain_norm ?? '—')}</td>
           )}
           {isColVisible('industry') && (
-            <td>{renderInlineText('industry', String(row.industry ?? '—'))}</td>
+            <td>
+              {renderInlineText('industry', industry || '—', {
+                initial: industry,
+                displayNode: industry ? (
+                  <span className="crm-pastel-tag" data-tone={categoricalTone(industry)}>
+                    {industry}
+                  </span>
+                ) : (
+                  <span className="crm-dim">—</span>
+                ),
+              })}
+            </td>
           )}
           {isColVisible('arr_cents') && (
             <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
@@ -1402,13 +1774,16 @@ export function DirectoryView({
                   { value: 'partner', label: 'Partner' },
                   { value: 'churned', label: 'Churned' },
                 ],
-                `crm-pill ${lifecycle === 'customer' ? 'crm-pill-ok' : ''}`,
+                { tone: lifecycleTone(lifecycle) },
               )}
             </td>
           )}
           {isColVisible('owner_id') && (
-            <td className="crm-dim" style={{ textAlign: 'right' }}>
-              {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+            <td style={{ textAlign: 'right' }}>
+              {renderInlineText('owner_id', ownerId || '—', {
+                initial: ownerId,
+                displayNode: <TeammatePill ownerId={ownerId} />,
+              })}
             </td>
           )}
         </tr>
@@ -1416,23 +1791,35 @@ export function DirectoryView({
     }
 
     if (activeSlug === 'person') {
-      const score = Number(row.relationship_score ?? 0);
+      const personName = recordDisplayTitle('person', row);
       const consent = String(row.consent_state ?? 'unknown');
+      const ownerId = row.owner_id ? String(row.owner_id) : '';
       return (
-        <tr key={id}>
+        <tr key={id} data-record-id={id} style={rowHighlightStyle}>
           <td>
             <input
               type="checkbox"
-              aria-label={`Select ${recordDisplayTitle('person', row)}`}
+              aria-label={`Select ${personName}`}
               checked={isChecked}
               onChange={() => toggleSelectRow(id)}
             />
           </td>
           <td>
-            <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-              {recordDisplayTitle('person', row)}
-            </Link>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                <EntityAvatar label={personName} round />
+                <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
+                  {personName}
+                </Link>
+              </span>
+              {renderQuickPreviewTrigger(personName)}
+            </div>
           </td>
+          {isColVisible('relationship_score') && (
+            <td>
+              <AiReasoningCell row={row} objectSlug="person" recordHref={href} mode="score" />
+            </td>
+          )}
           {isColVisible('title') && (
             <td className="crm-muted">
               {renderInlineText('title', String(row.title ?? '—'))}
@@ -1441,61 +1828,67 @@ export function DirectoryView({
           {isColVisible('primary_email_norm') && (
             <td className="crm-mono">{String(row.primary_email_norm ?? '—')}</td>
           )}
-          {isColVisible('relationship_score') && (
-            <td>
-              <span
-                className={`crm-pill crm-num ${
-                  score >= 70 ? 'crm-pill-ok' : score >= 45 ? 'crm-pill-agent' : ''
-                }`}
-              >
-                {score}/100
-              </span>
-            </td>
-          )}
           {isColVisible('consent_state') && (
             <td>
-              {renderInlineSelect('consent_state', consent, [
-                { value: 'granted', label: 'Granted' },
-                { value: 'unknown', label: 'Unknown' },
-                { value: 'withdrawn', label: 'Withdrawn' },
-              ])}
+              {renderInlineSelect(
+                'consent_state',
+                consent,
+                [
+                  { value: 'granted', label: 'Granted' },
+                  { value: 'unknown', label: 'Unknown' },
+                  { value: 'withdrawn', label: 'Withdrawn' },
+                ],
+                { tone: consentTone(consent) },
+              )}
             </td>
           )}
           {isColVisible('owner_id') && (
-            <td className="crm-dim" style={{ textAlign: 'right' }}>
-              {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+            <td style={{ textAlign: 'right' }}>
+              {renderInlineText('owner_id', ownerId || '—', {
+                initial: ownerId,
+                displayNode: <TeammatePill ownerId={ownerId} />,
+              })}
             </td>
           )}
         </tr>
       );
     }
 
+    const customTitle = recordDisplayTitle(activeSlug, row);
+    const ownerId = row.owner_id ? String(row.owner_id) : '';
     const vals = (row.values_json as Record<string, unknown> | undefined) ?? {};
     return (
-      <tr key={id}>
+      <tr key={id} data-record-id={id} style={rowHighlightStyle}>
         <td>
           <input
             type="checkbox"
-            aria-label={`Select ${recordDisplayTitle(activeSlug, row)}`}
+            aria-label={`Select ${customTitle}`}
             checked={isChecked}
             onChange={() => toggleSelectRow(id)}
           />
         </td>
         <td>
-          <Link href={href} style={{ fontWeight: 600, textDecoration: 'none' }}>
-            {recordDisplayTitle(activeSlug, row)}
-          </Link>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+              <EntityAvatar label={customTitle} />
+              <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
+                {customTitle}
+              </Link>
+            </span>
+            {renderQuickPreviewTrigger(customTitle)}
+          </div>
         </td>
         {customFields.slice(0, 6).map((f) => {
           const fSlug = String(f.slug);
           if (!isColVisible(`custom:${fSlug}`)) return null;
           const v = vals[fSlug];
           const isMoney = f.field_type === 'money';
+          const isSelect = f.field_type === 'select';
           const formatted =
             isMoney && typeof v === 'number'
               ? formatCurrencyCents(v)
               : v !== undefined && v !== null
-                ? f.field_type === 'select'
+                ? isSelect
                   ? formatHumanLabel(String(v))
                   : String(v)
                 : '—';
@@ -1509,13 +1902,22 @@ export function DirectoryView({
                 type: isMoney ? 'money' : f.field_type === 'date' ? 'date' : 'text',
                 initial: isMoney && typeof v === 'number' ? (v / 100).toFixed(2) : v ? String(v) : '',
                 isCustomField: true,
+                displayNode:
+                  isSelect && v !== undefined && v !== null ? (
+                    <span className="crm-pastel-tag" data-tone={categoricalTone(String(v))}>
+                      {formatted}
+                    </span>
+                  ) : undefined,
               })}
             </td>
           );
         })}
         {isColVisible('owner_id') && (
-          <td className="crm-dim" style={{ textAlign: 'right' }}>
-            {renderInlineText('owner_id', String(row.owner_id ?? '—'))}
+          <td style={{ textAlign: 'right' }}>
+            {renderInlineText('owner_id', ownerId || '—', {
+              initial: ownerId,
+              displayNode: <TeammatePill ownerId={ownerId} />,
+            })}
           </td>
         )}
       </tr>
@@ -1532,13 +1934,16 @@ export function DirectoryView({
         style={{
           ...(col.align === 'right' ? { textAlign: 'right' } : {}),
           ...(widthPx ? { width: `${widthPx}px`, minWidth: `${widthPx}px` } : {}),
-          ...(isPinned ? { position: 'sticky', left: 0, backgroundColor: 'var(--ds-subtle)', zIndex: 2 } : {}),
+          ...(isPinned ? { position: 'sticky', left: 0, backgroundColor: 'var(--ds-card)', zIndex: 2 } : {}),
           position: isPinned ? 'sticky' : 'relative',
         }}
       >
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', maxWidth: '100%' }}>
           <button type="button" className="crm-sort-btn" onClick={() => toggleSort(col.key)}>
-            <span>{col.label}</span>
+            <span className="crm-col-head-icon">
+              {renderColumnIcon(activeSlug, col.key, col.fieldType)}
+              <span>{col.label}</span>
+            </span>
             {active && <span className="crm-mono" style={{ fontSize: '0.6875rem' }}>{sortDir === 'asc' ? '▲' : '▼'}</span>}
           </button>
           <span
@@ -1823,49 +2228,82 @@ export function DirectoryView({
             </div>
 
             {activeList && activeListEntries.length > 0 ? (
-              <div className="crm-table-wrap">
+              <div className="crm-table-bleed">
                 <table className="crm-table">
                   <thead>
                     <tr>
-                      <th>{formatHumanLabel(activeListTarget)}</th>
+                      <th>
+                        <span className="crm-col-head-icon">
+                          {renderColumnIcon(activeListTarget, 'name')}
+                          <span>{formatHumanLabel(activeListTarget)}</span>
+                        </span>
+                      </th>
                       {activeListColumns.map((col) => (
                         <th key={col} style={{ color: 'var(--ds-info)' }}>
-                          {col} ✦
+                          <span className="crm-col-head-icon">
+                            <Tag size={13} aria-hidden="true" style={{ opacity: 0.8, flexShrink: 0 }} />
+                            <span>{col} ✦</span>
+                          </span>
                         </th>
                       ))}
-                      <th>Warmth</th>
-                      {activeListTarget === 'company' && <th style={{ textAlign: 'right' }}>ARR</th>}
+                      <th>
+                        <span className="crm-col-head-icon">
+                          <Activity size={13} aria-hidden="true" style={{ opacity: 0.72, flexShrink: 0 }} />
+                          <span>Score</span>
+                        </span>
+                      </th>
+                      {activeListTarget === 'company' && (
+                        <th style={{ textAlign: 'right' }}>
+                          <span className="crm-col-head-icon">
+                            <DollarSign size={13} aria-hidden="true" style={{ opacity: 0.72, flexShrink: 0 }} />
+                            <span>ARR</span>
+                          </span>
+                        </th>
+                      )}
                     </tr>
                   </thead>
                   <tbody>
                     {activeListEntries.map((entry) => (
                       <tr key={entry.record_id}>
                         <td>
-                          <Link
-                            href={`/records/${activeListTarget}/${entry.record_id}`}
-                            style={{ fontWeight: 600, textDecoration: 'none' }}
-                          >
-                            {entry.label}
-                          </Link>
-                          {entry.sublabel && <div className="crm-dim crm-mono">{entry.sublabel}</div>}
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                            <EntityAvatar label={entry.label} round={activeListTarget === 'person'} />
+                            <div style={{ minWidth: 0 }}>
+                              <Link
+                                href={`/records/${activeListTarget}/${entry.record_id}`}
+                                style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}
+                              >
+                                {entry.label}
+                              </Link>
+                              {entry.sublabel && <div className="crm-dim crm-mono">{entry.sublabel}</div>}
+                            </div>
+                          </div>
                         </td>
                         {activeListColumns.map((col) => {
                           const val = entry.values?.[col] ?? '—';
                           return (
                             <td key={col}>
-                              <span className="crm-pill">{val}</span>
+                              <span className="crm-pastel-tag" data-tone={categoricalTone(val)}>
+                                {val}
+                              </span>
                             </td>
                           );
                         })}
                         <td>
                           {entry.warmth !== undefined ? (
-                            <span
-                              className={`crm-pill crm-num ${
-                                entry.warmth >= 70 ? 'crm-pill-ok' : entry.warmth >= 45 ? 'crm-pill-agent' : ''
-                              }`}
-                            >
-                              {entry.warmth}/100
-                            </span>
+                            <AiReasoningCell
+                              row={{
+                                id: entry.record_id,
+                                name: entry.label,
+                                domain_norm: activeListTarget === 'company' ? entry.sublabel : undefined,
+                                primary_email_norm: activeListTarget === 'person' ? entry.sublabel : undefined,
+                                relationship_score: entry.warmth,
+                                arr_cents: entry.arr_cents,
+                              }}
+                              objectSlug="person"
+                              recordHref={`/records/${activeListTarget}/${entry.record_id}`}
+                              mode="score"
+                            />
                           ) : (
                             '—'
                           )}
@@ -2418,7 +2856,7 @@ export function DirectoryView({
               truncated={truncated}
             />
           ) : (
-            <div className="crm-table-wrap">
+            <div className="crm-table-bleed">
               <table
                 className="crm-table"
                 onKeyDown={handleGridKeyDown}
@@ -2499,10 +2937,520 @@ export function DirectoryView({
                       ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
                       : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
                 </span>
-                <span>Click or double-click a cell to edit inline</span>
+                <span>Click a cell to edit inline · Click preview icon or press P for quick drawer</span>
               </div>
             </div>
           )}
+
+          {previewRow && previewGrade && (() => {
+            const pId = String(previewRow.id);
+            const pTitle = recordDisplayTitle(activeSlug, previewRow);
+            const pHref = `/records/${activeSlug}/${pId}`;
+            const pWarmth = warmthBarSpec(previewGrade.score);
+            const pSubtitle =
+              activeSlug === 'company'
+                ? String(previewRow.domain_norm ?? previewRow.industry ?? 'Company account')
+                : activeSlug === 'person'
+                  ? String(previewRow.title ?? previewRow.primary_email_norm ?? 'Contact record')
+                  : activeSlug === 'deal'
+                    ? String(previewRow.company_name ?? formatHumanLabel(String(previewRow.stage_slug ?? 'deal')))
+                    : formatHumanLabel(activeSlug);
+            const hasPrev = previewIndex > 0;
+            const hasNext = previewIndex >= 0 && previewIndex + 1 < sortedRows.length;
+            const customVals = (previewRow.values_json as Record<string, unknown> | undefined) ?? {};
+
+            return (
+              <div
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  zIndex: 58,
+                  backgroundColor: 'var(--crm-scrim)',
+                  display: 'flex',
+                  justifyContent: 'flex-end',
+                }}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setPreviewRecordId(null);
+                }}
+              >
+                <aside
+                  role="dialog"
+                  aria-modal="true"
+                  aria-label={`Quick preview: ${pTitle}`}
+                  style={{
+                    width: 'min(26rem, 92vw)',
+                    height: '100%',
+                    backgroundColor: 'var(--ds-card)',
+                    borderLeft: '1px solid var(--crm-line-control)',
+                    boxShadow: 'var(--ds-shadow-float)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    minWidth: 0,
+                  }}
+                >
+                  {/* Drawer header */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'flex-start',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      padding: '1rem 1.125rem',
+                      borderBottom: '1px solid var(--ds-line)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6875rem', minWidth: 0 }}>
+                      <EntityAvatar label={pTitle} round={activeSlug === 'person'} size="md" />
+                      <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
+                        <h2
+                          style={{
+                            margin: 0,
+                            fontSize: '0.9375rem',
+                            fontWeight: 600,
+                            lineHeight: 1.25,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          {pTitle}
+                        </h2>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
+                          <span className="crm-pastel-tag" data-tone="slate" style={{ fontSize: '0.6875rem' }}>
+                            {formatHumanLabel(activeSlug)}
+                          </span>
+                          <span
+                            className="crm-dim"
+                            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                          >
+                            {pSubtitle}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.125rem', flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-ghost crm-btn-sm"
+                        style={{ minHeight: '1.75rem', padding: '0.125rem 0.25rem' }}
+                        disabled={!hasPrev}
+                        aria-label="Previous record"
+                        title="Previous record"
+                        onClick={() => {
+                          if (hasPrev) setPreviewRecordId(String(sortedRows[previewIndex - 1]!.id));
+                        }}
+                      >
+                        <ChevronLeft size={15} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-ghost crm-btn-sm"
+                        style={{ minHeight: '1.75rem', padding: '0.125rem 0.25rem' }}
+                        disabled={!hasNext}
+                        aria-label="Next record"
+                        title="Next record"
+                        onClick={() => {
+                          if (hasNext) setPreviewRecordId(String(sortedRows[previewIndex + 1]!.id));
+                        }}
+                      >
+                        <ChevronRight size={15} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-ghost crm-btn-sm"
+                        style={{ minHeight: '1.75rem', padding: '0.125rem 0.3125rem' }}
+                        aria-label="Close quick preview"
+                        onClick={() => setPreviewRecordId(null)}
+                      >
+                        <X size={15} aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Quick action strip */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: '0.5rem',
+                      padding: '0.75rem 1.125rem',
+                      borderBottom: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-subtle)',
+                    }}
+                  >
+                    <Link href={pHref} className="crm-btn crm-btn-primary crm-btn-sm" style={{ flex: 1 }}>
+                      <span>Open full Record 360</span>
+                      <ArrowUpRight size={13} aria-hidden="true" />
+                    </Link>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      onClick={() => {
+                        setPreviewRecordId(null);
+                        dispatchRevenueAgentAsk({
+                          question: `Summarize ${pTitle}, key risks, and recommended next step.`,
+                          routeContext: `/directory/${activeSlug}`,
+                          recordObjectSlug: activeSlug,
+                          recordId: pId,
+                          recordTitle: pTitle,
+                        });
+                      }}
+                    >
+                      <Sparkles size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
+                      <span>Ask Revenue Agent</span>
+                    </button>
+                  </div>
+
+                  {/* Scrollable details */}
+                  <div
+                    style={{
+                      flex: 1,
+                      overflowY: 'auto',
+                      padding: '1rem 1.125rem',
+                      display: 'grid',
+                      gap: '1rem',
+                      alignContent: 'start',
+                    }}
+                  >
+                    {/* AI Fit & Reasoning summary */}
+                    <section
+                      aria-label="AI score and reasoning"
+                      style={{
+                        display: 'grid',
+                        gap: '0.625rem',
+                        padding: '0.875rem',
+                        border: '1px solid var(--ds-line)',
+                        borderRadius: 'var(--ds-radius-md)',
+                        backgroundColor: 'var(--ds-subtle)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.375rem',
+                            fontSize: '0.75rem',
+                            fontWeight: 600,
+                            color: 'var(--ds-foreground)',
+                          }}
+                        >
+                          <Sparkles size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
+                          Fit &amp; Momentum
+                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                          <span className="crm-pastel-tag crm-num" data-tone={previewGrade.tone} style={{ fontWeight: 600 }}>
+                            Grade {previewGrade.grade} · {previewGrade.score}/100
+                          </span>
+                          <span className="crm-pastel-tag" data-tone={previewGrade.tone}>
+                            {previewGrade.warmth}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="crm-warmth-track" aria-hidden="true">
+                        {[0, 1, 2, 3].map((idx) => (
+                          <span
+                            key={idx}
+                            className="crm-warmth-seg"
+                            data-tone={idx < pWarmth.filled ? pWarmth.tone : undefined}
+                          />
+                        ))}
+                      </div>
+
+                      <p style={{ margin: 0, fontSize: '0.8125rem', lineHeight: 1.45, color: 'var(--ds-foreground)' }}>
+                        {previewGrade.summary}
+                      </p>
+
+                      <div style={{ display: 'grid', gap: '0.3125rem' }}>
+                        {previewGrade.factors.map((factor) => (
+                          <div
+                            key={factor.label}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '0.5rem',
+                              fontSize: '0.75rem',
+                            }}
+                          >
+                            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                              {factor.label}
+                            </span>
+                            <span className="crm-pastel-tag crm-num" data-tone={factor.tone} style={{ fontSize: '0.6875rem' }}>
+                              {factor.value}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    {/* Key properties */}
+                    <section aria-label="Key record properties" style={{ display: 'grid', gap: '0.625rem' }}>
+                      <h3 style={{ margin: 0, fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>
+                        Key properties
+                      </h3>
+                      <dl className="crm-dl">
+                        {activeSlug === 'company' && (
+                          <>
+                            <dt>Domain</dt>
+                            <dd className="crm-mono">{String(previewRow.domain_norm ?? '—')}</dd>
+                            <dt>Industry</dt>
+                            <dd>
+                              {previewRow.industry ? (
+                                <span className="crm-pastel-tag" data-tone={categoricalTone(String(previewRow.industry))}>
+                                  {String(previewRow.industry)}
+                                </span>
+                              ) : (
+                                '—'
+                              )}
+                            </dd>
+                            <dt>ARR</dt>
+                            <dd className="crm-num" style={{ fontWeight: 600 }}>
+                              {previewRow.arr_cents
+                                ? formatCurrencyCents(Number(previewRow.arr_cents), String(previewRow.currency ?? 'USD'))
+                                : '—'}
+                            </dd>
+                            <dt>Lifecycle</dt>
+                            <dd>
+                              <span
+                                className="crm-pastel-tag"
+                                data-tone={lifecycleTone(String(previewRow.lifecycle_stage ?? 'prospect'))}
+                              >
+                                {formatHumanLabel(String(previewRow.lifecycle_stage ?? 'prospect'))}
+                              </span>
+                            </dd>
+                            <dt>Connected to</dt>
+                            <dd>
+                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                            </dd>
+                            {Boolean(previewRow.created_at) && (
+                              <>
+                                <dt>Tracked since</dt>
+                                <dd className="crm-num crm-muted">{formatShortDate(String(previewRow.created_at))}</dd>
+                              </>
+                            )}
+                          </>
+                        )}
+
+                        {activeSlug === 'person' && (
+                          <>
+                            <dt>Title</dt>
+                            <dd>{String(previewRow.title ?? '—')}</dd>
+                            <dt>Email</dt>
+                            <dd className="crm-mono crm-dl-nowrap">{String(previewRow.primary_email_norm ?? '—')}</dd>
+                            <dt>Warmth</dt>
+                            <dd className="crm-num">
+                              <span className="crm-pastel-tag" data-tone={previewGrade.tone}>
+                                {Number(previewRow.relationship_score ?? previewGrade.score)}/100 · {previewGrade.warmth}
+                              </span>
+                            </dd>
+                            <dt>Consent</dt>
+                            <dd>
+                              <span
+                                className="crm-pastel-tag"
+                                data-tone={consentTone(String(previewRow.consent_state ?? 'unknown'))}
+                              >
+                                {formatHumanLabel(String(previewRow.consent_state ?? 'unknown'))}
+                              </span>
+                            </dd>
+                            <dt>Connected to</dt>
+                            <dd>
+                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                            </dd>
+                            {Boolean(previewRow.last_contacted_at) && (
+                              <>
+                                <dt>Last touch</dt>
+                                <dd className="crm-num crm-muted">
+                                  {formatShortDate(String(previewRow.last_contacted_at))}
+                                </dd>
+                              </>
+                            )}
+                          </>
+                        )}
+
+                        {activeSlug === 'deal' && (
+                          <>
+                            {Boolean(previewRow.company_name) && (
+                              <>
+                                <dt>Account</dt>
+                                <dd>{String(previewRow.company_name)}</dd>
+                              </>
+                            )}
+                            <dt>Stage</dt>
+                            <dd>
+                              <span
+                                className="crm-pastel-tag"
+                                data-tone={dealStageTone(String(previewRow.stage_slug ?? ''))}
+                              >
+                                {formatHumanLabel(String(previewRow.stage_slug ?? ''))}
+                              </span>
+                            </dd>
+                            <dt>Status</dt>
+                            <dd>
+                              <span
+                                className="crm-pastel-tag"
+                                data-tone={dealStatusTone(String(previewRow.status ?? 'open'))}
+                              >
+                                {formatHumanLabel(String(previewRow.status ?? 'open'))}
+                              </span>
+                            </dd>
+                            <dt>Amount</dt>
+                            <dd className="crm-num" style={{ fontWeight: 600 }}>
+                              {formatCurrencyCents(
+                                Number(previewRow.amount_cents ?? 0),
+                                String(previewRow.currency ?? 'USD'),
+                              )}
+                            </dd>
+                            {Boolean(previewRow.probability_bps) && (
+                              <>
+                                <dt>Win prob.</dt>
+                                <dd className="crm-num">
+                                  {Math.round(Number(previewRow.probability_bps) / 100)}%
+                                </dd>
+                              </>
+                            )}
+                            <dt>Close date</dt>
+                            <dd className="crm-num">
+                              {formatShortDate(previewRow.close_date ? String(previewRow.close_date) : null)}
+                            </dd>
+                            {previewRow.days_in_stage !== undefined && previewRow.days_in_stage !== null && (
+                              <>
+                                <dt>Stage age</dt>
+                                <dd className="crm-num">
+                                  <span
+                                    className="crm-pastel-tag"
+                                    data-tone={previewRow.is_rotting ? 'rose' : 'slate'}
+                                  >
+                                    {String(previewRow.days_in_stage)}d{previewRow.is_rotting ? ' · at risk' : ''}
+                                  </span>
+                                </dd>
+                              </>
+                            )}
+                            <dt>Owner</dt>
+                            <dd>
+                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                            </dd>
+                          </>
+                        )}
+
+                        {isCustom && (
+                          <>
+                            {customFields.map((f) => {
+                              const fSlug = String(f.slug);
+                              const v = customVals[fSlug];
+                              const isMoney = f.field_type === 'money';
+                              const isSelect = f.field_type === 'select';
+                              const text =
+                                isMoney && typeof v === 'number'
+                                  ? formatCurrencyCents(v)
+                                  : v !== undefined && v !== null
+                                    ? isSelect
+                                      ? formatHumanLabel(String(v))
+                                      : f.field_type === 'date'
+                                        ? formatShortDate(String(v))
+                                        : String(v)
+                                    : '—';
+                              return (
+                                <div key={fSlug} style={{ display: 'contents' }}>
+                                  <dt>{String(f.label ?? fSlug)}</dt>
+                                  <dd className={isMoney || f.field_type === 'date' ? 'crm-num' : ''}>
+                                    {isSelect && v !== undefined && v !== null ? (
+                                      <span className="crm-pastel-tag" data-tone={categoricalTone(String(v))}>
+                                        {text}
+                                      </span>
+                                    ) : (
+                                      text
+                                    )}
+                                  </dd>
+                                </div>
+                              );
+                            })}
+                            <dt>Owner</dt>
+                            <dd>
+                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                            </dd>
+                          </>
+                        )}
+                      </dl>
+                    </section>
+
+                    {/* Cited sources */}
+                    <section aria-label="Grounded sources" style={{ display: 'grid', gap: '0.5rem' }}>
+                      <h3 style={{ margin: 0, fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>
+                        Grounded sources ({previewGrade.sources.length})
+                      </h3>
+                      <div style={{ display: 'grid', gap: '0.375rem' }}>
+                        {previewGrade.sources.map((src) => (
+                          <div
+                            key={src.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '0.5rem',
+                              padding: '0.4375rem 0.625rem',
+                              border: '1px solid var(--ds-line)',
+                              borderRadius: 'var(--ds-radius-sm)',
+                              backgroundColor: 'var(--ds-card)',
+                              fontSize: '0.75rem',
+                            }}
+                          >
+                            <div style={{ display: 'grid', gap: '0.0625rem', minWidth: 0 }}>
+                              <span style={{ fontWeight: 500, color: 'var(--ds-foreground)' }}>{src.label}</span>
+                              <span
+                                className="crm-dim"
+                                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                              >
+                                {src.meta}
+                              </span>
+                            </div>
+                            {src.href && src.external && (
+                              <a
+                                href={src.href}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="crm-dim"
+                                aria-label={`Open ${src.label}`}
+                                style={{ flexShrink: 0 }}
+                              >
+                                <ExternalLink size={12} aria-hidden="true" />
+                              </a>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  </div>
+
+                  {/* Drawer footer */}
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      padding: '0.625rem 1.125rem',
+                      borderTop: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-subtle)',
+                      fontSize: '0.75rem',
+                      color: 'var(--ds-dim)',
+                    }}
+                  >
+                    <span className="crm-mono">
+                      {previewIndex + 1} / {sortedRows.length} · {pId.slice(0, 8)}
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                      <span className="crm-kbd">Esc</span>
+                      <span>to close</span>
+                    </span>
+                  </div>
+                </aside>
+              </div>
+            );
+          })()}
 
           <CsvImportDialog
             objectSlug={activeSlug}

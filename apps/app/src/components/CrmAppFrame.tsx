@@ -35,6 +35,9 @@ const CreateRecordDialog = dynamic(() => import('./CreateRecordDialog').then((m)
 const RevenueAgentDrawer = dynamic(() => import('./RevenueAgentDrawer').then((m) => m.RevenueAgentDrawer), {
   ssr: false,
 });
+const ContextualAskBar = dynamic(() => import('./ContextualAskBar').then((m) => m.ContextualAskBar), {
+  ssr: false,
+});
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
   { href, ...rest },
@@ -385,7 +388,17 @@ export function CrmAppFrame({
         account={account}
         LinkComponent={FrameLink}
       >
-        <div className="crm-frame-body">{children}</div>
+        <div className="crm-frame-body">
+          {children}
+          {!pathname.startsWith('/ask') && !assistantOpen && (
+            <ContextualAskBar
+              pathname={pathname}
+              recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
+              recordId={effectiveScope?.recordId ?? null}
+              onExecutedAction={handleExecutedAgentAction}
+            />
+          )}
+        </div>
       </AppFrame>
 
       {bellPortalHost &&

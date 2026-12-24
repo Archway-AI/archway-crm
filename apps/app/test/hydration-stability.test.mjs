@@ -224,6 +224,31 @@ describe('React 19 hydration and render-loop guards', () => {
       .map((f) => path.basename(f));
     assert.deepEqual(directEventSourceFiles, []);
   });
+
+  it('enforces polished select controls and valid design tokens across components', () => {
+    const files = readdirSync(COMPONENTS_DIR)
+      .filter((f) => f.endsWith('.tsx'))
+      .map((f) => path.join(COMPONENTS_DIR, f));
+    const violations = [];
+    for (const file of files) {
+      const src = readFileSync(file, 'utf8');
+      const base = path.basename(file);
+      const selectMatches = src.matchAll(/<select\b[^>]*>/gs);
+      for (const m of selectMatches) {
+        if (/\bcrm-input\b/.test(m[0])) {
+          const line = src.slice(0, m.index).split('\n').length;
+          violations.push(`${base}:${line} uses crm-input on <select>; use CrmSelect or crm-select`);
+        }
+      }
+      if (/--ds-border\b/.test(src)) {
+        violations.push(`${base} references undefined --ds-border token; use --ds-line`);
+      }
+      if (/\bcrm-btn-secondary\b/.test(src)) {
+        violations.push(`${base} references crm-btn-secondary; use crm-btn`);
+      }
+    }
+    assert.deepEqual(violations, []);
+  });
 });
 
 describe('shared SSE stream hub', () => {

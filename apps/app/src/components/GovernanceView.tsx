@@ -22,7 +22,14 @@ import {
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
+
+const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'shadow_mode', label: 'Rung 1: Shadow Mode', hint: 'Dry-run recommendations only' },
+  { value: 'human_approved', label: 'Rung 2: Human Approved', hint: 'Queues proposals for human review' },
+  { value: 'bounded_autonomous', label: 'Rung 3: Bounded Autonomous', hint: 'Executes within policy limits' },
+];
 import { GovernancePoliciesPanel } from './GovernancePoliciesPanel';
 import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
 import { WorkerHealthCard } from './WorkerHealthCard';
@@ -696,33 +703,44 @@ export function GovernanceView({
           <span className="crm-dim crm-mono">Scoped key format: acrm_ag.&lt;org&gt;.&lt;hex&gt;</span>
         </div>
 
-        <form onSubmit={handleMintAgent} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
-          <input
-            className="crm-input"
-            required
-            placeholder="slug (e.g. sdr-inbound)"
-            value={agentSlug}
-            onChange={(e) => setAgentSlug(e.target.value)}
-          />
-          <input
-            className="crm-input"
-            required
-            placeholder="Display name (e.g. SDR Inbound Agent)"
-            value={agentName}
-            onChange={(e) => setAgentName(e.target.value)}
-          />
-          <select
-            className="crm-select"
-            value={agentRung}
-            onChange={(e) => setAgentRung(e.target.value as typeof agentRung)}
-          >
-            <option value="shadow_mode">Rung 1: Shadow Mode (Dry-run only)</option>
-            <option value="human_approved">Rung 2: Human Approved</option>
-            <option value="bounded_autonomous">Rung 3: Bounded Autonomous</option>
-          </select>
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-            <KeyRound size={13} /> Mint Scoped Key
-          </button>
+        <form onSubmit={handleMintAgent} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 1fr) minmax(13rem, 1.2fr) minmax(14rem, 1.3fr) auto' }}>
+            <div className="crm-form-field">
+              <label htmlFor="gov-agent-slug" className="crm-form-label">Agent slug</label>
+              <input
+                id="gov-agent-slug"
+                className="crm-input crm-mono"
+                required
+                placeholder="e.g. sdr-inbound"
+                value={agentSlug}
+                onChange={(e) => setAgentSlug(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gov-agent-name" className="crm-form-label">Display name</label>
+              <input
+                id="gov-agent-name"
+                className="crm-input"
+                required
+                placeholder="e.g. SDR Inbound Agent"
+                value={agentName}
+                onChange={(e) => setAgentName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gov-agent-rung" className="crm-form-label">Autonomy rung</label>
+              <CrmSelect
+                id="gov-agent-rung"
+                ariaLabel="Autonomy rung"
+                value={agentRung}
+                options={AUTONOMY_RUNG_OPTIONS}
+                onChange={(val) => setAgentRung(val as typeof agentRung)}
+              />
+            </div>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
+              <KeyRound size={14} /> Mint Scoped Key
+            </button>
+          </div>
         </form>
 
         {mintedKey && (
@@ -893,31 +911,45 @@ export function GovernanceView({
           <span className="crm-dim crm-mono">HMAC-SHA256 · SSRF-guarded HTTPS</span>
         </div>
 
-        <form onSubmit={handleCreateWebhook} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
-          <input
-            className="crm-input"
-            required
-            placeholder="Name (e.g. Zapier Deal Won)"
-            value={whName}
-            onChange={(e) => setWhName(e.target.value)}
-          />
-          <input
-            className="crm-input"
-            type="url"
-            required
-            placeholder="https://hooks.example.com/crm"
-            value={whUrl}
-            onChange={(e) => setWhUrl(e.target.value)}
-          />
-          <input
-            className="crm-input crm-mono"
-            placeholder="Events (* or crm_deal_*)"
-            value={whEvents}
-            onChange={(e) => setWhEvents(e.target.value)}
-          />
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-            Add Subscription
-          </button>
+        <form onSubmit={handleCreateWebhook} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 1fr) minmax(15rem, 1.4fr) minmax(11rem, 1fr) auto' }}>
+            <div className="crm-form-field">
+              <label htmlFor="gov-wh-name" className="crm-form-label">Subscription name</label>
+              <input
+                id="gov-wh-name"
+                className="crm-input"
+                required
+                placeholder="e.g. Zapier Deal Won"
+                value={whName}
+                onChange={(e) => setWhName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gov-wh-url" className="crm-form-label">Endpoint URL</label>
+              <input
+                id="gov-wh-url"
+                className="crm-input"
+                type="url"
+                required
+                placeholder="https://hooks.example.com/crm"
+                value={whUrl}
+                onChange={(e) => setWhUrl(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gov-wh-events" className="crm-form-label">Event filter</label>
+              <input
+                id="gov-wh-events"
+                className="crm-input crm-mono"
+                placeholder="* or crm_deal_*"
+                value={whEvents}
+                onChange={(e) => setWhEvents(e.target.value)}
+              />
+            </div>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
+              Add Subscription
+            </button>
+          </div>
         </form>
 
         {mintedWhSecret && (

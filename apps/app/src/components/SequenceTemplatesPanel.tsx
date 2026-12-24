@@ -49,7 +49,224 @@ interface SequenceTemplate {
 type LoadState = { status: 'loading' } | { status: 'error' } | { status: 'ready'; templates: SequenceTemplate[] };
 
 const MAX_STEPS = 10;
-const VARIABLES = ['{{first_name}}', '{{company_name}}'];
+const VARIABLES = ['{{first_name}}', '{{company_name}}', '{{company}}', '{{title}}'];
+
+const SAMPLE_RECIPIENT = {
+  full_name: 'Maya Chen',
+  first_name: 'Maya',
+  company: 'Northstar Roasters',
+  company_name: 'Northstar Roasters',
+  title: 'VP of Wholesale Buying',
+  email: 'maya@northstarroasters.com',
+} as const;
+
+const TOKEN_PATTERN = /(\{\{\s*(?:first_name|company_name|company|title)\s*\}\})/gi;
+
+function renderInterpolatedText(template: string, emptyFallback: string): ReactNode {
+  if (!template.trim()) {
+    return <span className="crm-dim">{emptyFallback}</span>;
+  }
+  const parts = template.split(TOKEN_PATTERN);
+  return parts.map((part, idx) => {
+    const match = /^\{\{\s*(first_name|company_name|company|title)\s*\}\}$/i.exec(part);
+    if (!match) return <span key={idx}>{part}</span>;
+    const key = match[1]!.toLowerCase() as 'first_name' | 'company_name' | 'company' | 'title';
+    const value = SAMPLE_RECIPIENT[key];
+    return (
+      <span
+        key={idx}
+        title={part}
+        style={{
+          display: 'inline',
+          padding: '0.0625rem 0.3125rem',
+          borderRadius: '4px',
+          backgroundColor: 'color-mix(in srgb, var(--ds-info) 15%, var(--ds-card))',
+          color: 'var(--ds-info)',
+          fontWeight: 600,
+        }}
+      >
+        {value}
+      </span>
+    );
+  });
+}
+
+function formatWaitConnector(delayDays: number): string {
+  const safe = Number.isFinite(delayDays) && delayDays >= 0 ? Math.trunc(delayDays) : 0;
+  if (safe === 0) return 'Wait 0 days · Same day';
+  return `Wait ${safe} ${safe === 1 ? 'day' : 'days'}`;
+}
+
+function SequenceTimelineStepper({
+  steps,
+  activeIndex,
+  onSelect,
+  stepHasError,
+}: {
+  steps: ReadonlyArray<{ delay_days: number; subject: string }>;
+  activeIndex: number;
+  onSelect: (index: number) => void;
+  stepHasError?: (index: number) => boolean;
+}) {
+  return (
+    <div className="crm-seq-timeline" role="tablist" aria-label="Sequence steps">
+      {steps.map((step, idx) => {
+        const isActive = idx === activeIndex;
+        const hasError = stepHasError ? stepHasError(idx) : false;
+        const title = step.subject.trim() || 'Untitled subject';
+        return (
+          <div key={idx}>
+            {idx > 0 && (
+              <div className="crm-seq-wait" aria-hidden="true">
+                <span>⏱ {formatWaitConnector(step.delay_days)}</span>
+              </div>
+            )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className="crm-seq-step-btn"
+              data-active={isActive ? 'true' : undefined}
+              style={hasError ? { borderColor: 'var(--ds-danger)' } : undefined}
+              onClick={() => onSelect(idx)}
+            >
+              <span
+                className="crm-pastel-tag crm-mono"
+                data-tone={hasError ? 'rose' : isActive ? 'blue' : 'slate'}
+                style={{ flexShrink: 0, fontWeight: 600 }}
+              >
+                {idx + 1}
+              </span>
+              <span style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: 1 }}>
+                <span
+                  style={{
+                    fontWeight: isActive ? 600 : 500,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  Step {idx + 1} · {title}
+                </span>
+                <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
+                  {describeDelay(Number.isFinite(step.delay_days) ? step.delay_days : 0, idx === 0)}
+                </span>
+              </span>
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function RecipientPreviewCard({
+  stepNumber,
+  step,
+}: {
+  stepNumber: number;
+  step: SequenceStepDraft;
+}) {
+  const [variant, setVariant] = useState<'A' | 'B'>('A');
+  const hasVariantB = Boolean(step.variant_b_subject?.trim() || step.variant_b_body?.trim());
+  const activeVariant = hasVariantB ? variant : 'A';
+  const subjectText =
+    activeVariant === 'B' && step.variant_b_subject?.trim() ? step.variant_b_subject : step.subject;
+  const bodyText =
+    activeVariant === 'B' && step.variant_b_body?.trim() ? step.variant_b_body : step.body_template;
+
+  return (
+    <div
+      style={{
+        border: '1px solid var(--ds-line)',
+        borderRadius: 'var(--ds-radius-md)',
+        backgroundColor: 'var(--ds-card)',
+        overflow: 'hidden',
+        display: 'grid',
+      }}
+      aria-label={`Recipient preview for Step ${stepNumber}`}
+    >
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '0.5rem',
+          padding: '0.625rem 0.875rem',
+          borderBottom: '1px solid var(--ds-line)',
+          backgroundColor: 'var(--ds-subtle)',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+          <span
+            className="crm-brand-avatar"
+            style={{
+              backgroundColor: 'color-mix(in srgb, var(--ds-info) 16%, var(--ds-card))',
+              color: 'var(--ds-info)',
+            }}
+            aria-hidden="true"
+          >
+            MC
+          </span>
+          <div style={{ display: 'grid', minWidth: 0 }}>
+            <span style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
+              {SAMPLE_RECIPIENT.full_name} · {SAMPLE_RECIPIENT.company}
+            </span>
+            <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
+              {SAMPLE_RECIPIENT.title} · {SAMPLE_RECIPIENT.email}
+            </span>
+          </div>
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
+          <span className="crm-pastel-tag" data-tone="emerald">
+            Recipient Preview
+          </span>
+          {hasVariantB && (
+            <>
+              <button
+                type="button"
+                className="crm-chip-toggle"
+                data-active={activeVariant === 'A' ? 'true' : undefined}
+                onClick={() => setVariant('A')}
+              >
+                Variant A
+              </button>
+              <button
+                type="button"
+                className="crm-chip-toggle"
+                data-active={activeVariant === 'B' ? 'true' : undefined}
+                onClick={() => setVariant('B')}
+              >
+                Variant B
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div style={{ padding: '0.875rem', display: 'grid', gap: '0.625rem', minWidth: 0 }}>
+        <div style={{ display: 'grid', gap: '0.1875rem', paddingBottom: '0.625rem', borderBottom: '1px solid var(--ds-line)' }}>
+          <span className="crm-kpi-label">Subject · Step {stepNumber}</span>
+          <div style={{ fontSize: '0.875rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
+            {renderInterpolatedText(subjectText, 'Enter a subject line to preview...')}
+          </div>
+        </div>
+        <div
+          style={{
+            fontSize: '0.8125rem',
+            lineHeight: 1.6,
+            whiteSpace: 'pre-wrap',
+            overflowWrap: 'anywhere',
+            color: 'var(--ds-foreground)',
+          }}
+        >
+          {renderInterpolatedText(bodyText, 'Write a message body using {{first_name}}, {{company}}, or {{title}} to preview live personalization...')}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export const STARTER_B2B_SEQUENCE_STEPS: ReadonlyArray<SequenceStepDraft & { step_number: number }> = [
   {
@@ -118,11 +335,13 @@ type KeyedStep = SequenceStepDraft & { key: number };
 type BuilderDraft = Omit<SequenceDraft, 'steps'> & { steps: KeyedStep[] };
 
 let nextStepKey = 0;
-const keyed = ({ delay_days, subject, body_template }: SequenceStepDraft): KeyedStep => ({
+const keyed = ({ delay_days, subject, body_template, variant_b_subject, variant_b_body }: SequenceStepDraft): KeyedStep => ({
   key: nextStepKey++,
   delay_days,
   subject,
   body_template,
+  variant_b_subject,
+  variant_b_body,
 });
 const blankDraft = (): BuilderDraft => ({
   name: '',
@@ -215,7 +434,7 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
         <div style={ROW}>
           <button
             type="button"
-            className="crm-btn crm-btn-secondary crm-btn-sm"
+            className="crm-btn crm-btn-sm"
             disabled={loadingStats}
             onClick={() => void loadTrackingStats()}
           >
@@ -339,8 +558,11 @@ function SequenceTemplateItem({
   onDelete: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const [selectedStepIdx, setSelectedStepIdx] = useState(0);
   const stepsId = useId();
   const { metrics, steps_json: steps } = template;
+  const safeIdx = Math.min(selectedStepIdx, Math.max(0, steps.length - 1));
+  const activeStep = steps[safeIdx];
   const stats: Array<[string, string]> = [
     ['Enrolled', String(metrics?.enrolled ?? 0)],
     ['Active', String(metrics?.active ?? 0)],
@@ -398,19 +620,20 @@ function SequenceTemplateItem({
         </button>
       </div>
 
-      <ol id={stepsId} hidden={!expanded} style={{ margin: 0, padding: 0, listStyle: 'none' }}>
-        {steps.map((step) => (
-          <li key={step.step_number} style={{ display: 'grid', gap: '0.25rem', minWidth: 0, padding: '0.625rem 0' }}>
-            <span className="crm-dim">
-              Step {step.step_number} · {describeDelay(step.delay_days, step.step_number === 1)}
-            </span>
-            <strong style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{step.subject}</strong>
-            <span className="crm-muted" style={{ fontSize: '0.8125rem', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-              {step.body_template}
-            </span>
-          </li>
-        ))}
-      </ol>
+      <div id={stepsId} hidden={!expanded}>
+        {steps.length > 0 && activeStep && (
+          <div className="crm-seq-split" style={{ paddingTop: '0.375rem' }}>
+            <SequenceTimelineStepper
+              steps={steps}
+              activeIndex={safeIdx}
+              onSelect={setSelectedStepIdx}
+            />
+            <div style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}>
+              <RecipientPreviewCard key={activeStep.step_number} stepNumber={activeStep.step_number} step={activeStep} />
+            </div>
+          </div>
+        )}
+      </div>
     </li>
   );
 }
@@ -432,6 +655,7 @@ function Labeled({ label, error, children }: { label: string; error?: string; ch
 
 function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; onSaved: (name: string) => void }) {
   const [draft, setDraft] = useState<BuilderDraft>(blankDraft);
+  const [activeStepIdx, setActiveStepIdx] = useState(0);
   const [slugEdited, setSlugEdited] = useState(false);
   const [showErrors, setShowErrors] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -439,6 +663,8 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
 
   const check = validateSequenceDraft(draft, existingSlugs);
   const errors = showErrors ? check.errors : {};
+  const safeActiveIdx = Math.min(activeStepIdx, Math.max(0, draft.steps.length - 1));
+  const activeStep = draft.steps[safeActiveIdx];
 
   const update = (patch: Partial<BuilderDraft>) => setDraft((prev) => ({ ...prev, ...patch }));
   const rename = (name: string) => update({ name, ...(slugEdited ? {} : { slug: slugifySequenceName(name) }) });
@@ -449,14 +675,35 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
     const hasText = draft.steps.some((s) => s.subject.trim() || s.body_template.trim());
     if (hasText && !window.confirm('Replace your current steps with the 3-step preset?')) return;
     update({ steps: STARTER_B2B_SEQUENCE_STEPS.map(keyed) });
+    setActiveStepIdx(0);
     if (!draft.name.trim()) rename('3-Step B2B Follow-Up');
+  };
+
+  const addStep = () => {
+    const nextIdx = draft.steps.length;
+    update({ steps: [...draft.steps, keyed({ delay_days: 3, subject: '', body_template: '' })] });
+    setActiveStepIdx(nextIdx);
+  };
+
+  const removeStep = (key: number) => {
+    update({ steps: draft.steps.filter((s) => s.key !== key) });
+    setActiveStepIdx((idx) => Math.max(0, Math.min(idx, draft.steps.length - 2)));
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setFailure(null);
     setShowErrors(true);
-    if (!check.valid) return;
+    if (!check.valid) {
+      const firstBadStep = draft.steps.findIndex(
+        (_, i) =>
+          Boolean(check.errors[`steps.${i}.delay_days`]) ||
+          Boolean(check.errors[`steps.${i}.subject`]) ||
+          Boolean(check.errors[`steps.${i}.body_template`]),
+      );
+      if (firstBadStep >= 0) setActiveStepIdx(firstBadStep);
+      return;
+    }
     setSaving(true);
     try {
       const name = draft.name.trim();
@@ -469,15 +716,18 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
           description: draft.description.trim() || null,
           stop_on_reply: draft.stop_on_reply,
           stop_on_deal_close: draft.stop_on_deal_close,
-          steps: draft.steps.map(({ delay_days, subject, body_template }, idx) => ({
+          steps: draft.steps.map(({ delay_days, subject, body_template, variant_b_subject, variant_b_body }, idx) => ({
             step_number: idx + 1,
             delay_days,
             subject: subject.trim(),
             body_template: body_template.trim(),
+            ...(variant_b_subject?.trim() ? { variant_b_subject: variant_b_subject.trim() } : {}),
+            ...(variant_b_body?.trim() ? { variant_b_body: variant_b_body.trim() } : {}),
           })),
         }),
       });
       setDraft(blankDraft());
+      setActiveStepIdx(0);
       setSlugEdited(false);
       setShowErrors(false);
       onSaved(name);
@@ -487,6 +737,9 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
       setSaving(false);
     }
   };
+
+  const stepHasError = (idx: number) =>
+    Boolean(errors[`steps.${idx}.delay_days`] || errors[`steps.${idx}.subject`] || errors[`steps.${idx}.body_template`]);
 
   return (
     <form
@@ -547,22 +800,45 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
         </label>
       </div>
 
-      {draft.steps.map((step, idx) => (
-        <StepEditor
-          key={step.key}
-          number={idx + 1}
-          step={step}
-          errors={{
-            delay_days: errors[`steps.${idx}.delay_days`],
-            subject: errors[`steps.${idx}.subject`],
-            body_template: errors[`steps.${idx}.body_template`],
-          }}
-          onChange={(patch) => updateStep(step.key, patch)}
-          onRemove={
-            draft.steps.length > 1 ? () => update({ steps: draft.steps.filter((s) => s.key !== step.key) }) : undefined
-          }
-        />
-      ))}
+      <div className="crm-seq-split">
+        <div style={{ display: 'grid', gap: '0.625rem', alignContent: 'start', minWidth: 0 }}>
+          <SequenceTimelineStepper
+            steps={draft.steps}
+            activeIndex={safeActiveIdx}
+            onSelect={setActiveStepIdx}
+            stepHasError={stepHasError}
+          />
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            style={{ justifySelf: 'start' }}
+            disabled={saving || draft.steps.length >= MAX_STEPS}
+            onClick={addStep}
+          >
+            <Plus size={13} /> Add Step
+          </button>
+        </div>
+
+        <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+          {activeStep && (
+            <>
+              <RecipientPreviewCard key={activeStep.key} stepNumber={safeActiveIdx + 1} step={activeStep} />
+              <StepEditor
+                key={activeStep.key}
+                number={safeActiveIdx + 1}
+                step={activeStep}
+                errors={{
+                  delay_days: errors[`steps.${safeActiveIdx}.delay_days`],
+                  subject: errors[`steps.${safeActiveIdx}.subject`],
+                  body_template: errors[`steps.${safeActiveIdx}.body_template`],
+                }}
+                onChange={(patch) => updateStep(activeStep.key, patch)}
+                onRemove={draft.steps.length > 1 ? () => removeStep(activeStep.key) : undefined}
+              />
+            </>
+          )}
+        </div>
+      </div>
 
       {(failure || errors.steps) && (
         <div className="crm-subtle-banner" role="alert" style={{ borderColor: 'var(--ds-danger)' }}>
@@ -571,14 +847,6 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
       )}
 
       <div style={ROW}>
-        <button
-          type="button"
-          className="crm-btn"
-          disabled={saving || draft.steps.length >= MAX_STEPS}
-          onClick={() => update({ steps: [...draft.steps, keyed({ delay_days: 3, subject: '', body_template: '' })] })}
-        >
-          <Plus size={13} /> Add Step
-        </button>
         <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
           {saving ? 'Saving...' : 'Save Sequence'}
         </button>

@@ -833,14 +833,15 @@ function StageListEditor({
               <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
                 <span className="crm-dim">Category</span>
                 <select
-                  className="crm-select"
+                  className="crm-select crm-select-sm"
                   style={{
                     width: '100%',
                     minWidth: 0,
                     minHeight: '2rem',
                     fontSize: '0.8125rem',
-                    paddingLeft: '0.5rem',
-                    paddingRight: '1.5rem',
+                    paddingLeft: '0.625rem',
+                    paddingRight: '2.125rem',
+                    backgroundPosition: 'right 0.625rem center',
                     backgroundColor: 'var(--ds-card)',
                   }}
                   disabled={disabled}

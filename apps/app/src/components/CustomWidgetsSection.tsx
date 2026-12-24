@@ -4,7 +4,33 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, Plus, Send, Trash2 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
+
+const DIGEST_SCHEDULE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'off', label: 'No scheduled digest' },
+  { value: 'daily', label: 'Daily Slack digest' },
+  { value: 'weekly', label: 'Weekly Slack digest' },
+];
+
+const WIDGET_TYPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'bar', label: 'Bar Chart (SVG)' },
+  { value: 'stacked_bar', label: 'Stacked Bar (Cohort)' },
+  { value: 'line', label: 'Line Chart (Time Series)' },
+  { value: 'area', label: 'Area Chart (Time Series)' },
+  { value: 'funnel', label: 'Conversion Funnel (SVG)' },
+  { value: 'pivot', label: 'Cross-Object Pivot Table' },
+  { value: 'kpi', label: 'KPI Metric Tile' },
+  { value: 'table', label: 'Summary Table' },
+];
+
+const TIME_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
+  { value: '', label: 'No time bucket' },
+  { value: 'day', label: 'By Day' },
+  { value: 'week', label: 'By Week' },
+  { value: 'month', label: 'By Month' },
+  { value: 'quarter', label: 'By Quarter' },
+];
 
 interface ReportWidget {
   slug: string;
@@ -281,7 +307,7 @@ export function CustomWidgetsSection({
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
           <button
             type="button"
-            className="crm-btn crm-btn-secondary crm-btn-sm"
+            className="crm-btn crm-btn-sm"
             disabled={sendingDigest}
             onClick={() => void handleSendDigest()}
           >
@@ -289,7 +315,7 @@ export function CustomWidgetsSection({
           </button>
           <button
             type="button"
-            className="crm-btn crm-btn-secondary crm-btn-sm"
+            className="crm-btn crm-btn-sm"
             onClick={() => setShowDashForm((v) => !v)}
           >
             <Plus size={12} /> New Tab
@@ -326,153 +352,145 @@ export function CustomWidgetsSection({
       )}
 
       {showDashForm && (
-        <form
-          onSubmit={handleCreateDashboard}
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))',
-            gap: '0.5rem',
-            padding: '0.75rem',
-            borderRadius: '0.5rem',
-            backgroundColor: 'var(--ds-subtle)',
-          }}
-        >
-          <input
-            className="crm-input"
-            required
-            placeholder="Dashboard name (e.g. Q1 Board Deck)"
-            value={newDashName}
-            onChange={(e) => setNewDashName(e.target.value)}
-          />
-          <select
-            aria-label="Digest schedule"
-            className="crm-input"
-            value={newDashSchedule}
-            onChange={(e) => setNewDashSchedule(e.target.value as 'off' | 'daily' | 'weekly')}
-          >
-            <option value="off">No scheduled digest</option>
-            <option value="daily">Daily Slack digest</option>
-            <option value="weekly">Weekly Slack digest</option>
-          </select>
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving}>
-            Save Dashboard Tab
-          </button>
+        <form onSubmit={handleCreateDashboard} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(14rem, 1.5fr) minmax(12rem, 1fr) auto' }}>
+            <div className="crm-form-field">
+              <label htmlFor="new-dash-name" className="crm-form-label">Dashboard name</label>
+              <input
+                id="new-dash-name"
+                className="crm-input"
+                required
+                placeholder="e.g. Q1 Board Deck"
+                value={newDashName}
+                onChange={(e) => setNewDashName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="new-dash-schedule" className="crm-form-label">Scheduled digest</label>
+              <CrmSelect
+                id="new-dash-schedule"
+                ariaLabel="Digest schedule"
+                value={newDashSchedule}
+                options={DIGEST_SCHEDULE_OPTIONS}
+                onChange={(val) => setNewDashSchedule(val as 'off' | 'daily' | 'weekly')}
+              />
+            </div>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
+              Save Dashboard Tab
+            </button>
+          </div>
         </form>
       )}
 
       {showBuilder && (
-        <form
-          onSubmit={handleCreateWidget}
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))',
-            gap: '0.5rem',
-            padding: '0.75rem',
-            borderRadius: '0.5rem',
-            backgroundColor: 'var(--ds-subtle)',
-          }}
-        >
-          <input
-            className="crm-input"
-            required
-            placeholder="Widget title (e.g. Deals by Company Industry)"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-          <select
-            aria-label="Widget type"
-            className="crm-input"
-            value={widgetType}
-            onChange={(e) => setWidgetType(e.target.value as ReportWidget['widget_type'])}
-          >
-            <option value="bar">Bar Chart (SVG)</option>
-            <option value="stacked_bar">Stacked Bar (Cohort)</option>
-            <option value="line">Line Chart (Time Series)</option>
-            <option value="area">Area Chart (Time Series)</option>
-            <option value="funnel">Conversion Funnel (SVG)</option>
-            <option value="pivot">Cross-Object Pivot Table</option>
-            <option value="kpi">KPI Metric Tile</option>
-            <option value="table">Summary Table</option>
-          </select>
-          <select
-            aria-label="Object"
-            className="crm-input"
-            value={objectSlug}
-            onChange={(e) => {
-              const nextObj = e.target.value;
-              setObjectSlug(nextObj);
-              setGroupBy((GROUP_OPTIONS[nextObj] ?? ['owner_id'])[0] ?? 'owner_id');
-              if (nextObj === 'company') {
-                setMetric('sum_arr_cents');
-                setJoinField('');
-              } else if (nextObj === 'deal') setMetric('sum_amount_cents');
-              else setMetric('count');
-            }}
-          >
-            {objects.map((o) => (
-              <option key={o.slug} value={o.slug}>
-                {o.plural_name}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Metric"
-            className="crm-input"
-            value={metric}
-            onChange={(e) => setMetric(e.target.value as ReportWidget['metric'])}
-          >
-            <option value="count">Record Count</option>
-            <option value="sum_amount_cents">Sum Deal Value</option>
-            <option value="avg_amount_cents">Avg Deal Value</option>
-            <option value="sum_arr_cents">Sum Company ARR</option>
-            {objectSlug === 'deal' && <option value="win_rate">Win Rate (%)</option>}
-          </select>
-          {widgetType !== 'kpi' && (
-            <>
-              <select
-                aria-label="Time bucket"
+        <form onSubmit={handleCreateWidget} className="crm-form-panel">
+          <div className="crm-form-grid">
+            <div className="crm-form-field">
+              <label htmlFor="widget-title" className="crm-form-label">Widget title</label>
+              <input
+                id="widget-title"
                 className="crm-input"
-                value={timeBucket}
-                onChange={(e) => setTimeBucket(e.target.value as typeof timeBucket)}
-              >
-                <option value="">No time bucket</option>
-                <option value="day">By Day</option>
-                <option value="week">By Week</option>
-                <option value="month">By Month</option>
-                <option value="quarter">By Quarter</option>
-              </select>
-              <select
-                aria-label="Group by field"
-                className="crm-input"
-                value={groupBy}
-                onChange={(e) => setGroupBy(e.target.value)}
-              >
-                {groupChoices.map((g) => (
-                  <option key={g} value={g}>
-                    Group by {formatHumanLabel(g)}
-                  </option>
-                ))}
-              </select>
-              {(objectSlug === 'deal' || objectSlug === 'person') && (
-                <select
-                  aria-label="Cross-object company join"
-                  className="crm-input"
-                  value={joinField}
-                  onChange={(e) => setJoinField(e.target.value as typeof joinField)}
-                >
-                  <option value="">No company join</option>
-                  {JOIN_COMPANY_FIELDS.map((jf) => (
-                    <option key={jf} value={jf}>
-                      Join Company.{formatHumanLabel(jf)}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </>
-          )}
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving}>
-            {saving ? 'Saving...' : 'Save Widget'}
-          </button>
+                required
+                placeholder="e.g. Deals by Company Industry"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="widget-type" className="crm-form-label">Visualization</label>
+              <CrmSelect
+                id="widget-type"
+                ariaLabel="Widget type"
+                value={widgetType}
+                options={WIDGET_TYPE_OPTIONS}
+                onChange={(val) => setWidgetType(val as ReportWidget['widget_type'])}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="widget-object" className="crm-form-label">Object</label>
+              <CrmSelect
+                id="widget-object"
+                ariaLabel="Object"
+                value={objectSlug}
+                options={objects.map((o) => ({ value: o.slug, label: o.plural_name }))}
+                onChange={(nextObj) => {
+                  setObjectSlug(nextObj);
+                  setGroupBy((GROUP_OPTIONS[nextObj] ?? ['owner_id'])[0] ?? 'owner_id');
+                  if (nextObj === 'company') {
+                    setMetric('sum_arr_cents');
+                    setJoinField('');
+                  } else if (nextObj === 'deal') setMetric('sum_amount_cents');
+                  else setMetric('count');
+                }}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="widget-metric" className="crm-form-label">Metric</label>
+              <CrmSelect
+                id="widget-metric"
+                ariaLabel="Metric"
+                value={metric}
+                options={[
+                  { value: 'count', label: 'Record Count' },
+                  { value: 'sum_amount_cents', label: 'Sum Deal Value' },
+                  { value: 'avg_amount_cents', label: 'Avg Deal Value' },
+                  { value: 'sum_arr_cents', label: 'Sum Company ARR' },
+                  ...(objectSlug === 'deal' ? [{ value: 'win_rate', label: 'Win Rate (%)' }] : []),
+                ]}
+                onChange={(val) => setMetric(val as ReportWidget['metric'])}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(11.5rem, 1fr))' }}>
+            {widgetType !== 'kpi' && (
+              <>
+                <div className="crm-form-field">
+                  <label htmlFor="widget-time-bucket" className="crm-form-label">Time bucket</label>
+                  <CrmSelect
+                    id="widget-time-bucket"
+                    ariaLabel="Time bucket"
+                    value={timeBucket}
+                    options={TIME_BUCKET_OPTIONS}
+                    onChange={(val) => setTimeBucket(val as typeof timeBucket)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="widget-group-by" className="crm-form-label">Group by</label>
+                  <CrmSelect
+                    id="widget-group-by"
+                    ariaLabel="Group by field"
+                    value={groupBy}
+                    options={groupChoices.map((g) => ({ value: g, label: formatHumanLabel(g) }))}
+                    onChange={setGroupBy}
+                  />
+                </div>
+                {(objectSlug === 'deal' || objectSlug === 'person') && (
+                  <div className="crm-form-field">
+                    <label htmlFor="widget-join-company" className="crm-form-label">Cross-object join</label>
+                    <CrmSelect
+                      id="widget-join-company"
+                      ariaLabel="Cross-object company join"
+                      value={joinField}
+                      options={[
+                        { value: '', label: 'No company join' },
+                        ...JOIN_COMPANY_FIELDS.map((jf) => ({
+                          value: jf,
+                          label: `Company · ${formatHumanLabel(jf)}`,
+                        })),
+                      ]}
+                      onChange={(val) => setJoinField(val as typeof joinField)}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
+                {saving ? 'Saving...' : 'Save Widget'}
+              </button>
+            </div>
+          </div>
         </form>
       )}
 

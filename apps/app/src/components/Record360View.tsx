@@ -2,7 +2,15 @@
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { ReceiptAuditSection } from '@archwayai/ui/decision';
 import {
   Archive,
@@ -12,6 +20,8 @@ import {
   CalendarPlus,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Circle,
   Copy,
   Download,
@@ -75,6 +85,226 @@ interface RecordContextData {
   relationship?: RelationshipScoreData | null;
   record_layout?: RecordLayoutConfig | null;
   relationshipBreakdown: { score: number; band: string } | null;
+}
+
+const INSPECTOR_STORAGE_KEY = 'archway-crm-inspector-width';
+const INSPECTOR_DEFAULT_WIDTH = 360;
+const INSPECTOR_MIN_WIDTH = 280;
+const INSPECTOR_MAX_WIDTH = 520;
+
+function clampInspectorWidth(width: number): number {
+  return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, Math.round(width)));
+}
+
+function indefiniteArticle(phrase: string): string {
+  return /^[aeiou]/i.test(phrase.trim()) ? 'an' : 'a';
+}
+
+function formatCustomFieldValue(field: Record<string, unknown>, val: unknown): string {
+  if (val === undefined || val === null || val === '') return '—';
+  const fType = String(field.field_type ?? '');
+  if (fType === 'money' && typeof val === 'number') {
+    return formatCurrencyCents(val);
+  }
+  if (fType === 'date') {
+    return formatShortDate(String(val));
+  }
+  if (fType === 'select') {
+    return formatHumanLabel(String(val));
+  }
+  return String(val);
+}
+
+interface DetailPropRow {
+  key: string;
+  label: string;
+  value: ReactNode;
+  valueClass?: string;
+  valueStyle?: CSSProperties;
+  titleAttr?: string;
+}
+
+interface PinnedFact {
+  label: string;
+  value?: string;
+  node?: ReactNode;
+  valueClass?: string;
+  titleAttr?: string;
+}
+
+function buildRecordNarrative({
+  slug,
+  isCustom,
+  title,
+  object,
+  record,
+  related,
+  links,
+  activities,
+  quotes,
+  tasks,
+  relationship,
+  relationshipBreakdown,
+  customFields,
+  customValues,
+}: {
+  slug: string;
+  isCustom: boolean;
+  title: string;
+  object: Record<string, unknown>;
+  record: Record<string, unknown>;
+  related: RecordContextData['related'];
+  links: Array<Record<string, unknown>>;
+  activities: Array<Record<string, unknown>>;
+  quotes: Array<Record<string, unknown>>;
+  tasks: Array<Record<string, unknown>>;
+  relationship: RelationshipScoreData | null | undefined;
+  relationshipBreakdown: { score: number; band: string } | null;
+  customFields: Array<Record<string, unknown>>;
+  customValues: Record<string, unknown>;
+}): string {
+  const latestHeadline = activities[0]?.summary ? String(activities[0].summary).trim() : '';
+
+  if (slug === 'deal') {
+    const stageLabel = formatHumanLabel(String(record.stage_slug ?? 'open'));
+    const status = String(record.status ?? 'open').toLowerCase();
+    const amount = formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD'));
+    const probPct = Math.round(Number(record.probability_bps ?? 0) / 100);
+    const daysRaw = record.days_in_stage;
+    const daysNum =
+      typeof daysRaw === 'number' || (typeof daysRaw === 'string' && daysRaw.trim() !== '')
+        ? Number(daysRaw)
+        : null;
+    const companyName = related.company?.name
+      ? String(related.company.name)
+      : record.company_name
+        ? String(record.company_name)
+        : '';
+    const isRotting = Boolean(record.is_rotting);
+    const committeeCount = related.people.length;
+
+    const statusLead =
+      status === 'won' || String(record.stage_slug ?? '') === 'closed_won'
+        ? 'Closed-won'
+        : status === 'lost' || String(record.stage_slug ?? '') === 'closed_lost'
+          ? 'Closed-lost'
+          : 'Active';
+    const stageDetails = [
+      `${probPct}% probability`,
+      daysNum !== null && Number.isFinite(daysNum) ? `${daysNum}d in stage` : null,
+      isRotting ? 'aging past SLA' : null,
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    const sentence1 = `${statusLead} ${amount} ${companyName ? `opportunity with ${companyName}` : 'opportunity'} in ${stageLabel} (${stageDetails}).`;
+    const committeePart =
+      committeeCount > 0
+        ? `${committeeCount} buying committee ${committeeCount === 1 ? 'stakeholder' : 'stakeholders'} linked`
+        : 'No buying committee stakeholders linked yet';
+    const activityPart = latestHeadline
+      ? `; latest activity: "${latestHeadline}"`
+      : quotes.length > 0
+        ? `; ${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'} on file`
+        : '; no timeline activity logged yet';
+
+    return `${sentence1} ${committeePart}${activityPart}.`;
+  }
+
+  if (slug === 'person') {
+    const personTitle = record.title ? String(record.title).trim() : '';
+    const companyName = related.company?.name ? String(related.company.name).trim() : '';
+    const warmthScore =
+      relationship?.score ??
+      relationshipBreakdown?.score ??
+      (typeof record.relationship_score === 'number' ? record.relationship_score : null);
+    const warmthBand = relationship?.tier ?? relationshipBreakdown?.band ?? null;
+    const openDealsCount = related.deals.filter((d) => String(d.status ?? 'open') === 'open').length;
+
+    let identityPart: string;
+    if (personTitle && companyName) {
+      identityPart = `${title} is ${personTitle} at ${companyName}`;
+    } else if (personTitle) {
+      identityPart = `${title} is ${personTitle}`;
+    } else if (companyName) {
+      identityPart = `${title} is a contact at ${companyName}`;
+    } else {
+      identityPart = `${title} is tracked as a workspace contact`;
+    }
+
+    const warmthClause =
+      warmthScore !== null && Number.isFinite(warmthScore)
+        ? `, with relationship warmth at ${Math.round(warmthScore)}/100${warmthBand ? ` (${formatHumanLabel(warmthBand)})` : ''}`
+        : '';
+    const sentence1 = `${identityPart}${warmthClause}.`;
+
+    const dealsPart =
+      openDealsCount > 0
+        ? `Linked to ${openDealsCount} open ${openDealsCount === 1 ? 'deal' : 'deals'}`
+        : related.deals.length > 0
+          ? `Associated with ${related.deals.length} ${related.deals.length === 1 ? 'deal' : 'deals'}`
+          : 'No open deals linked yet';
+    const activityPart = latestHeadline
+      ? `; latest touchpoint: "${latestHeadline}"`
+      : '; no timeline activity logged yet';
+
+    return `${sentence1} ${dealsPart}${activityPart}.`;
+  }
+
+  if (slug === 'company') {
+    const industry = record.industry ? String(record.industry).trim() : '';
+    const domain = record.domain_norm ? String(record.domain_norm).trim() : '';
+    const arrCents = Number(record.arr_cents ?? 0);
+    const arrStr =
+      Number.isFinite(arrCents) && arrCents > 0
+        ? formatCurrencyCents(arrCents, String(record.currency ?? 'USD'))
+        : '';
+    const lifecycle = formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')).toLowerCase();
+    const peopleCount = related.people.length;
+    const openDealsCount = related.deals.filter((d) => String(d.status ?? 'open') === 'open').length;
+
+    const sentence1 = `${title} is ${indefiniteArticle(lifecycle)} ${lifecycle} account${industry ? ` in ${industry}` : ''}${domain ? ` (${domain})` : ''}${arrStr ? ` with ${arrStr} ARR` : ''}.`;
+    const graphPart = `Tracking ${peopleCount} ${peopleCount === 1 ? 'contact' : 'contacts'} and ${openDealsCount} open ${openDealsCount === 1 ? 'deal' : 'deals'}`;
+    const activityPart = latestHeadline ? `; latest activity: "${latestHeadline}"` : '';
+
+    return `${sentence1} ${graphPart}${activityPart}.`;
+  }
+
+  // Custom objects
+  const objectLabel = String(object.singular_name ?? formatHumanLabel(slug)).toLowerCase();
+  const filledPairs: Array<{ label: string; value: string }> =
+    customFields.length > 0
+      ? customFields
+          .map((f) => {
+            const fSlug = String(f.slug);
+            const raw = customValues[fSlug];
+            const formatted = formatCustomFieldValue(f, raw);
+            return formatted !== '—' ? { label: String(f.label ?? fSlug), value: formatted } : null;
+          })
+          .filter((entry): entry is { label: string; value: string } => entry !== null)
+      : Object.entries(customValues)
+          .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+          .map(([k, v]) => ({ label: formatHumanLabel(k), value: String(v) }));
+
+  const sentence1 =
+    filledPairs.length > 0
+      ? `${title} is ${indefiniteArticle(objectLabel)} ${objectLabel} record (${filledPairs
+          .slice(0, 3)
+          .map((p) => `${p.label}: ${p.value}`)
+          .join(', ')}).`
+      : `${title} is ${indefiniteArticle(objectLabel)} ${objectLabel} record owned by ${String(record.owner_id ?? 'Unassigned')}.`;
+
+  const linksPart =
+    links.length > 0
+      ? `Connected to ${links.length} linked ${links.length === 1 ? 'record' : 'records'}`
+      : isCustom
+        ? 'No linked records yet'
+        : 'Tracked in workspace';
+  const tailPart = latestHeadline
+    ? `; latest activity: "${latestHeadline}"`
+    : `; ${activities.length} timeline ${activities.length === 1 ? 'entry' : 'entries'} and ${tasks.length} ${tasks.length === 1 ? 'task' : 'tasks'}`;
+
+  return `${sentence1} ${linksPart}${tailPart}.`;
 }
 
 export function Record360View({
@@ -143,6 +373,12 @@ export function Record360View({
   const [transferOpen, setTransferOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(INSPECTOR_DEFAULT_WIDTH);
+  const [resizingInspector, setResizingInspector] = useState(false);
+  const [showMoreProps, setShowMoreProps] = useState(false);
+  const inspectorWidthRef = useRef<number>(INSPECTOR_DEFAULT_WIDTH);
+  inspectorWidthRef.current = inspectorWidth;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
   const { object, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
@@ -150,6 +386,104 @@ export function Record360View({
   const isCustom = String(object.kind ?? '') === 'custom';
   const customValues = (record.values_json as Record<string, unknown> | undefined) ?? {};
   const customFields = (object.fields as Array<Record<string, unknown>> | undefined) ?? [];
+
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(INSPECTOR_STORAGE_KEY);
+      if (stored !== null) {
+        const parsed = Number(stored);
+        if (Number.isFinite(parsed)) {
+          setInspectorWidth(clampInspectorWidth(parsed));
+        }
+      }
+    } catch {
+      // Ignore storage errors in restricted browsing contexts
+    }
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const persistInspectorWidth = (width: number) => {
+    try {
+      window.localStorage.setItem(INSPECTOR_STORAGE_KEY, String(width));
+    } catch {
+      // Ignore storage errors in restricted browsing contexts
+    }
+  };
+
+  const handleResizerPointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const startX = e.clientX;
+    const startWidth = inspectorWidthRef.current;
+    let latestWidth = startWidth;
+    setResizingInspector(true);
+
+    const prevUserSelect = document.body.style.userSelect;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const handleMove = (moveEvent: PointerEvent) => {
+      latestWidth = clampInspectorWidth(startWidth + (startX - moveEvent.clientX));
+      inspectorWidthRef.current = latestWidth;
+      setInspectorWidth(latestWidth);
+    };
+
+    const finishDrag = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+      dragCleanupRef.current = null;
+      setResizingInspector(false);
+      persistInspectorWidth(latestWidth);
+    };
+
+    dragCleanupRef.current = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', finishDrag);
+      window.removeEventListener('pointercancel', finishDrag);
+      document.body.style.userSelect = prevUserSelect;
+      document.body.style.cursor = prevCursor;
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+  };
+
+  const handleResizerKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const step = e.shiftKey ? 32 : 16;
+    let nextWidth: number | null = null;
+    if (e.key === 'ArrowLeft') {
+      nextWidth = clampInspectorWidth(inspectorWidthRef.current + step);
+    } else if (e.key === 'ArrowRight') {
+      nextWidth = clampInspectorWidth(inspectorWidthRef.current - step);
+    } else if (e.key === 'Home') {
+      nextWidth = INSPECTOR_MIN_WIDTH;
+    } else if (e.key === 'End') {
+      nextWidth = INSPECTOR_MAX_WIDTH;
+    } else if (e.key === '0' || e.key === 'Enter') {
+      nextWidth = INSPECTOR_DEFAULT_WIDTH;
+    }
+    if (nextWidth === null) return;
+    e.preventDefault();
+    inspectorWidthRef.current = nextWidth;
+    setInspectorWidth(nextWidth);
+    persistInspectorWidth(nextWidth);
+  };
+
+  const handleResizerDoubleClick = () => {
+    inspectorWidthRef.current = INSPECTOR_DEFAULT_WIDTH;
+    setInspectorWidth(INSPECTOR_DEFAULT_WIDTH);
+    persistInspectorWidth(INSPECTOR_DEFAULT_WIDTH);
+  };
 
   useEffect(() => {
     setRecord(initialContext.record);
@@ -562,6 +896,243 @@ export function Record360View({
   const consentRaw = record.consent_state ? String(record.consent_state) : '';
   const consentKey = consentRaw.trim().toLowerCase();
 
+  const narrative = buildRecordNarrative({
+    slug,
+    isCustom,
+    title,
+    object,
+    record,
+    related,
+    links,
+    activities,
+    quotes,
+    tasks,
+    relationship: initialContext.relationship,
+    relationshipBreakdown,
+    customFields,
+    customValues,
+  });
+
+  const customPropRows: DetailPropRow[] = isCustom
+    ? customFields.length > 0
+      ? customFields.map((f) => {
+          const fSlug = String(f.slug);
+          const val = customValues[fSlug];
+          const isNumeric = f.field_type === 'money' || f.field_type === 'number' || f.field_type === 'date';
+          return {
+            key: fSlug,
+            label: String(f.label ?? fSlug),
+            value: formatCustomFieldValue(f, val),
+            valueClass: isNumeric ? 'crm-num' : undefined,
+          };
+        })
+      : Object.entries(customValues).map(([k, v]) => ({
+          key: k,
+          label: formatHumanLabel(k),
+          value: String(v ?? '—'),
+        }))
+    : [];
+
+  const warmthScoreForPinned =
+    initialContext.relationship?.score ??
+    relationshipBreakdown?.score ??
+    (typeof record.relationship_score === 'number' ? record.relationship_score : null);
+  const warmthBandForPinned = initialContext.relationship?.tier ?? relationshipBreakdown?.band ?? null;
+  const warmthPinnedLabel =
+    warmthScoreForPinned !== null && Number.isFinite(warmthScoreForPinned)
+      ? `${Math.round(warmthScoreForPinned)}/100${warmthBandForPinned ? ` · ${formatHumanLabel(warmthBandForPinned)}` : ''}`
+      : '—';
+
+  const pinnedFacts: PinnedFact[] =
+    slug === 'deal'
+      ? [
+          { label: 'Stage', value: formatHumanLabel(String(record.stage_slug ?? '—')) },
+          {
+            label: 'Amount',
+            value: formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD')),
+            valueClass: 'crm-num',
+          },
+          {
+            label: 'Close date',
+            value: formatShortDate(record.close_date ? String(record.close_date) : null),
+            valueClass: 'crm-num',
+          },
+          { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+        ]
+      : slug === 'person'
+        ? [
+            {
+              label: 'Company',
+              node: related.company ? (
+                <Link
+                  href={`/records/company/${String(related.company.id)}`}
+                  style={{ color: 'inherit', textDecoration: 'none' }}
+                >
+                  {String(related.company.name)}
+                </Link>
+              ) : (
+                '—'
+              ),
+            },
+            { label: 'Title', value: String(record.title ?? '—') },
+            { label: 'Warmth', value: warmthPinnedLabel, valueClass: 'crm-num' },
+            {
+              label: 'Email',
+              value: String(record.primary_email_norm ?? '—'),
+              valueClass: 'crm-mono',
+              titleAttr: record.primary_email_norm ? String(record.primary_email_norm) : undefined,
+            },
+          ]
+        : slug === 'company'
+          ? [
+              {
+                label: 'Domain',
+                value: String(record.domain_norm ?? '—'),
+                valueClass: 'crm-mono',
+                titleAttr: record.domain_norm ? String(record.domain_norm) : undefined,
+              },
+              {
+                label: 'ARR',
+                value: record.arr_cents
+                  ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
+                  : '—',
+                valueClass: 'crm-num',
+              },
+              { label: 'Lifecycle', value: formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')) },
+              { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+            ]
+          : [
+              ...customPropRows.slice(0, 3).map((row) => ({
+                label: row.label,
+                node: row.value,
+                valueClass: row.valueClass,
+              })),
+              { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+            ];
+
+  const primaryProps: DetailPropRow[] = [{ key: 'owner', label: 'Owner', value: String(record.owner_id ?? 'Unassigned') }];
+  const secondaryProps: DetailPropRow[] = [];
+
+  if (slug === 'deal') {
+    primaryProps.push(
+      { key: 'stage', label: 'Stage', value: formatHumanLabel(String(record.stage_slug ?? '')) },
+      {
+        key: 'amount',
+        label: 'Amount',
+        value: formatCurrencyCents(Number(record.amount_cents ?? 0), String(record.currency ?? 'USD')),
+        valueClass: 'crm-num',
+      },
+      {
+        key: 'close_date',
+        label: 'Close date',
+        value: formatShortDate(record.close_date ? String(record.close_date) : null),
+        valueClass: 'crm-num',
+      },
+    );
+    secondaryProps.push(
+      { key: 'pipeline', label: 'Pipeline', value: formatHumanLabel(String(record.pipeline_slug ?? '')) },
+      { key: 'status', label: 'Status', value: formatHumanLabel(String(record.status ?? 'open')) },
+      {
+        key: 'probability',
+        label: 'Probability',
+        value: `${Math.round(Number(record.probability_bps ?? 0) / 100)}%`,
+        valueClass: 'crm-num',
+      },
+    );
+    if (record.weighted_cents !== undefined && record.weighted_cents !== null) {
+      secondaryProps.push({
+        key: 'weighted',
+        label: 'Weighted',
+        value: formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? 'USD')),
+        valueClass: 'crm-num',
+      });
+    }
+    if (record.days_in_stage !== undefined && record.days_in_stage !== null) {
+      secondaryProps.push({
+        key: 'days_in_stage',
+        label: 'Days in stage',
+        value: `${String(record.days_in_stage)}d`,
+        valueClass: 'crm-mono',
+      });
+    }
+  } else if (slug === 'company') {
+    primaryProps.push(
+      {
+        key: 'domain',
+        label: 'Domain',
+        value: String(record.domain_norm ?? '—'),
+        valueClass: 'crm-mono crm-dl-nowrap',
+        valueStyle: { fontSize: '0.75rem' },
+        titleAttr: record.domain_norm ? String(record.domain_norm) : undefined,
+      },
+      { key: 'industry', label: 'Industry', value: String(record.industry ?? '—') },
+      {
+        key: 'arr',
+        label: 'ARR',
+        value: record.arr_cents
+          ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
+          : '—',
+        valueClass: 'crm-num',
+      },
+    );
+    secondaryProps.push({
+      key: 'lifecycle',
+      label: 'Lifecycle',
+      value: formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')),
+    });
+    if (record.created_at) {
+      secondaryProps.push({
+        key: 'created_at',
+        label: 'Created',
+        value: formatShortDate(String(record.created_at)),
+        valueClass: 'crm-num',
+      });
+    }
+  } else if (slug === 'person') {
+    primaryProps.push(
+      {
+        key: 'email',
+        label: 'Email',
+        value: String(record.primary_email_norm ?? '—'),
+        valueClass: 'crm-mono crm-dl-nowrap',
+        valueStyle: { fontSize: '0.75rem' },
+        titleAttr: record.primary_email_norm ? String(record.primary_email_norm) : undefined,
+      },
+      { key: 'title', label: 'Title', value: String(record.title ?? '—') },
+      {
+        key: 'last_contact',
+        label: 'Last contact',
+        value: formatRelativeTime(record.last_contacted_at ? String(record.last_contacted_at) : null),
+        valueClass: 'crm-mono',
+      },
+    );
+    secondaryProps.push({
+      key: 'consent',
+      label: 'Consent',
+      value:
+        !consentKey || consentKey === 'unknown' ? (
+          <span className="crm-dim" style={{ fontWeight: 400 }}>
+            Not recorded
+          </span>
+        ) : (
+          formatHumanLabel(consentRaw)
+        ),
+    });
+    if (record.created_at) {
+      secondaryProps.push({
+        key: 'created_at',
+        label: 'Created',
+        value: formatShortDate(String(record.created_at)),
+        valueClass: 'crm-num',
+      });
+    }
+  } else if (isCustom) {
+    primaryProps.push(...customPropRows.slice(0, 3));
+    secondaryProps.push(...customPropRows.slice(3));
+  }
+
+  const hiddenPropsCount = secondaryProps.length + 1;
+
   return (
     <div className="crm-page crm-page-wide">
       {/* Subtle Merged Record Redirect banner */}
@@ -824,343 +1395,138 @@ export function Record360View({
         </div>
       )}
 
-      <div className={`crm-360-grid ${isCustom ? 'crm-360-grid-2col' : ''}`}>
-        {/* Left column: Relationship Health + Properties + Buying Committee / Linked Records */}
-        <aside style={{ display: 'grid', gap: '0.875rem' }}>
-          {(slug === 'company' || slug === 'person') && isSectionVisible('relationship_health') && (
-            <RelationshipHealthCard
-              objectSlug={slug}
-              recordId={recordId}
-              initialScore={initialContext.relationship ?? null}
-              fallbackBreakdown={relationshipBreakdown}
-            />
-          )}
-
-          {isSectionVisible('properties') && (
-          <section className="crm-card">
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
-                {isCustom ? 'Schema fields' : 'Properties'}
-              </h2>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                {isCustom && <span className="crm-dim crm-mono">{slug}</span>}
-                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setEditOpen(true)}>
-                  Edit
-                </button>
-              </div>
-            </div>
-            <dl className="crm-dl">
-              <dt>Owner</dt>
-              <dd>{String(record.owner_id ?? 'Unassigned')}</dd>
-
-              {slug === 'deal' && (
-                <>
-                  <dt>Pipeline</dt>
-                  <dd>{formatHumanLabel(String(record.pipeline_slug ?? ''))}</dd>
-                  <dt>Stage</dt>
-                  <dd>{formatHumanLabel(String(record.stage_slug ?? ''))}</dd>
-                  <dt>Status</dt>
-                  <dd>{formatHumanLabel(String(record.status ?? 'open'))}</dd>
-                  {record.days_in_stage !== undefined && (
-                    <>
-                      <dt>Days in stage</dt>
-                      <dd className="crm-mono">{String(record.days_in_stage)}d</dd>
-                    </>
-                  )}
-                </>
-              )}
-
-              {slug === 'company' && (
-                <>
-                  <dt>Domain</dt>
-                  <dd
-                    className="crm-mono crm-dl-nowrap"
-                    style={{ fontSize: '0.75rem' }}
-                    title={record.domain_norm ? String(record.domain_norm) : undefined}
+      <div
+        className="crm-360-doc-grid"
+        style={{ '--crm-inspector-w': `${inspectorWidth}px` } as CSSProperties}
+      >
+        {/* Left document column (~70%): Narrative Overview + Pinned Strip + Underline Tabs */}
+        <div className="crm-360-doc-main">
+          <section className="crm-doc-summary" aria-label="Record overview">
+            <p
+              style={{
+                margin: 0,
+                fontSize: '0.875rem',
+                lineHeight: 1.55,
+                color: 'var(--ds-muted)',
+              }}
+            >
+              {narrative}
+            </p>
+            <div className="crm-doc-pinned" aria-label="Pinned fields">
+              {pinnedFacts.map((fact) => (
+                <span key={fact.label} className="crm-doc-pinned-item">
+                  <span className="crm-dim">{fact.label}</span>
+                  <span
+                    className={fact.valueClass}
+                    style={{
+                      fontWeight: 500,
+                      color: 'var(--ds-foreground)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      maxWidth: '18rem',
+                    }}
+                    title={fact.titleAttr}
                   >
-                    {String(record.domain_norm ?? '—')}
-                  </dd>
-                  <dt>Industry</dt>
-                  <dd>{String(record.industry ?? '—')}</dd>
-                  <dt>ARR</dt>
-                  <dd className="crm-num">
-                    {record.arr_cents
-                      ? formatCurrencyCents(Number(record.arr_cents), String(record.currency ?? 'USD'))
-                      : '—'}
-                  </dd>
-                  <dt>Lifecycle</dt>
-                  <dd>{formatHumanLabel(String(record.lifecycle_stage ?? 'prospect'))}</dd>
-                </>
-              )}
-
-              {slug === 'person' && (
-                <>
-                  <dt>Email</dt>
-                  <dd
-                    className="crm-mono crm-dl-nowrap"
-                    style={{ fontSize: '0.75rem' }}
-                    title={record.primary_email_norm ? String(record.primary_email_norm) : undefined}
-                  >
-                    {String(record.primary_email_norm ?? '—')}
-                  </dd>
-                  <dt>Title</dt>
-                  <dd>{String(record.title ?? '—')}</dd>
-                  <dt>Consent</dt>
-                  <dd>
-                    {!consentKey || consentKey === 'unknown' ? (
-                      <span className="crm-dim" style={{ fontWeight: 400 }}>Not recorded</span>
-                    ) : (
-                      formatHumanLabel(consentRaw)
-                    )}
-                  </dd>
-                  <dt>Last contact</dt>
-                  <dd className="crm-mono">{formatRelativeTime(record.last_contacted_at ? String(record.last_contacted_at) : null)}</dd>
-                </>
-              )}
-
-              {isCustom &&
-                (customFields.length > 0
-                  ? customFields.map((f) => {
-                      const fSlug = String(f.slug);
-                      const val = customValues[fSlug];
-                      const isNumeric = f.field_type === 'money' || f.field_type === 'number' || f.field_type === 'date';
-                      return (
-                        <div key={fSlug} style={{ display: 'contents' }}>
-                          <dt>{String(f.label ?? fSlug)}</dt>
-                          <dd className={isNumeric ? 'crm-num' : ''}>
-                            {f.field_type === 'money' && typeof val === 'number'
-                              ? formatCurrencyCents(val)
-                              : val !== undefined && val !== null
-                                ? f.field_type === 'select'
-                                  ? formatHumanLabel(String(val))
-                                  : String(val)
-                                : '—'}
-                          </dd>
-                        </div>
-                      );
-                    })
-                  : Object.entries(customValues).map(([k, v]) => (
-                      <div key={k} style={{ display: 'contents' }}>
-                        <dt>{formatHumanLabel(k)}</dt>
-                        <dd>{String(v ?? '—')}</dd>
-                      </div>
-                    )))}
-            </dl>
-            <div className="crm-record-id-footer">
-              <span>Record ID</span>
-              <span className="crm-mono" title={recordId}>
-                {recordId.slice(0, 8)}…{recordId.slice(-6)}
-              </span>
+                    {fact.node ?? fact.value}
+                  </span>
+                </span>
+              ))}
             </div>
           </section>
-          )}
 
-          {related.company && isSectionVisible('company') && (
-            <section className="crm-card">
-              <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Company</h2>
-              <Link
-                href={`/records/company/${String(related.company.id)}`}
-                style={{ fontWeight: 600, fontSize: '0.875rem', textDecoration: 'none' }}
-              >
-                {String(related.company.name)}
-              </Link>
-              <div className="crm-dim crm-mono">
-                {String(related.company.domain_norm ?? 'No domain')} · {String(related.company.industry ?? 'B2B')}
-              </div>
-            </section>
-          )}
-
-          {related.people.length > 0 && isSectionVisible(slug === 'deal' ? 'buying_committee' : 'people') && (
-            <section className="crm-card">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <Users size={14} />
-                  {slug === 'deal' ? 'Buying Committee' : 'People'}
-                </h2>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-mono">{related.people.length}</span>
-                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
-                    + Add
-                  </button>
-                </div>
-              </div>
-              <div style={{ display: 'grid', gap: '0.5rem' }}>
-                {related.people.map((p) => {
-                  const role = p.committee_role ? String(p.committee_role) : '';
-                  const linkId = p.link_id ? String(p.link_id) : '';
-                  const rolePillClass =
-                    role === 'champion'
-                      ? 'crm-pill-ok'
-                      : role === 'blocker'
-                        ? 'crm-pill-danger'
-                        : 'crm-pill-brand';
-                  return (
-                    <div
-                      key={String(p.id)}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '0.5rem',
-                        paddingTop: '0.5rem',
-                        borderTop: '1px solid var(--ds-line)',
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <Link
-                          href={`/records/person/${String(p.id)}`}
-                          style={{ fontWeight: 600, fontSize: '0.8125rem', textDecoration: 'none' }}
-                        >
-                          {recordDisplayTitle('person', p)}
-                        </Link>
-                        <div className="crm-dim">{String(p.title ?? p.primary_email_norm ?? '')}</div>
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', flexShrink: 0 }}>
-                        {Boolean(role) && (
-                          <span className={`crm-pill ${rolePillClass}`}>{formatHumanLabel(role)}</span>
-                        )}
-                        {Boolean(linkId) && (
-                          <button
-                            type="button"
-                            className="crm-btn crm-btn-ghost crm-btn-sm"
-                            style={{ padding: '0.125rem 0.25rem' }}
-                            title="Unlink stakeholder"
-                            aria-label={`Unlink ${recordDisplayTitle('person', p)}`}
-                            onClick={() => handleUnlinkStakeholder(linkId, String(p.id))}
-                          >
-                            <X size={12} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-
-          {related.deals.length > 0 && isSectionVisible('deals') && (
-            <section className="crm-card">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
-                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
-                  + Link
-                </button>
-              </div>
-              {related.deals.map((d) => (
-                <div
-                  key={String(d.id)}
-                  style={{
-                    display: 'flex',
-                    justifyContent: 'space-between',
-                    alignItems: 'center',
-                    gap: '0.5rem',
-                    paddingTop: '0.5rem',
-                    borderTop: '1px solid var(--ds-line)',
-                  }}
+          <section style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
+            <div className="crm-underline-bar">
+              <div className="crm-underline-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'timeline'}
+                  className="crm-underline-tab"
+                  data-active={tab === 'timeline'}
+                  onClick={() => setTab('timeline')}
                 >
-                  <Link href={`/records/deal/${String(d.id)}`} style={{ fontWeight: 500, textDecoration: 'none', fontSize: '0.8125rem' }}>
-                    {String(d.title)}
-                  </Link>
-                  <span className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
-                    {formatCurrencyCents(Number(d.amount_cents ?? 0), String(d.currency ?? 'USD'))}
-                  </span>
-                </div>
-              ))}
-            </section>
-          )}
-
-          {isCustom && links.length > 0 && isSectionVisible('linked_records') && (
-            <section className="crm-card">
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Linked Records</h2>
-                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
-                  + Link
+                  <MessageSquarePlus size={13} />
+                  Timeline ({activities.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'documents'}
+                  className="crm-underline-tab"
+                  data-active={tab === 'documents'}
+                  onClick={() => setTab('documents')}
+                >
+                  <FolderOpen size={13} />
+                  Documents ({documents.length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'tasks'}
+                  className="crm-underline-tab"
+                  data-active={tab === 'tasks'}
+                  onClick={() => setTab('tasks')}
+                >
+                  <CheckCircle2 size={13} />
+                  Tasks ({tasks.length})
+                </button>
+                {slug === 'deal' && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'quotes'}
+                    className="crm-underline-tab"
+                    data-active={tab === 'quotes'}
+                    onClick={() => setTab('quotes')}
+                  >
+                    <FileText size={13} />
+                    Quotes ({quotes.length})
+                  </button>
+                )}
+                {slug === 'deal' && (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === 'deal_room'}
+                    className="crm-underline-tab"
+                    data-active={tab === 'deal_room'}
+                    onClick={() => setTab('deal_room')}
+                  >
+                    <Handshake size={13} />
+                    Deal Room
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === 'history'}
+                  className="crm-underline-tab"
+                  data-active={tab === 'history'}
+                  onClick={() => setTab('history')}
+                >
+                  <History size={13} />
+                  History &amp; Audit ({history.length})
                 </button>
               </div>
-              <div style={{ display: 'grid', gap: '0.5rem' }}>
-                {links.map((l) => {
-                  const isSource = String(l.source_record_id) === recordId;
-                  const peerSlug = String(isSource ? l.target_object_slug : l.source_object_slug);
-                  const peerId = String(isSource ? l.target_record_id : l.source_record_id);
-                  return (
-                    <div
-                      key={String(l.id)}
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
-                        gap: '0.5rem',
-                        paddingTop: '0.5rem',
-                        borderTop: '1px solid var(--ds-line)',
-                      }}
-                    >
-                      <Link href={`/records/${peerSlug}/${peerId}`} style={{ fontSize: '0.8125rem', fontWeight: 500, textDecoration: 'none' }}>
-                        {formatHumanLabel(peerSlug)} · <span className="crm-mono">{peerId.slice(0, 8)}</span>
-                      </Link>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
-                        style={{ padding: '0.125rem 0.25rem' }}
-                        aria-label="Remove link"
-                        onClick={() => handleUnlinkStakeholder(String(l.id), peerId)}
-                      >
-                        <X size={12} />
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-        </aside>
-
-        {/* Center column: Estate Underline Tabs (Timeline, Quotes, Tasks, History & Audit) */}
-        <section style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
-          <div className="crm-underline-bar">
-            <div className="crm-underline-tabs" role="tablist">
-              <button type="button" className="crm-underline-tab" data-active={tab === 'timeline'} onClick={() => setTab('timeline')}>
-                <MessageSquarePlus size={13} />
-                Timeline ({activities.length})
-              </button>
-              {slug === 'deal' && (
-                <button type="button" className="crm-underline-tab" data-active={tab === 'quotes'} onClick={() => setTab('quotes')}>
-                  <FileText size={13} />
-                  Quotes ({quotes.length})
-                </button>
-              )}
-              {slug === 'deal' && (
-                <button type="button" className="crm-underline-tab" data-active={tab === 'deal_room'} onClick={() => setTab('deal_room')}>
-                  <Handshake size={13} />
-                  Deal Room
-                </button>
-              )}
-              <button type="button" className="crm-underline-tab" data-active={tab === 'documents'} onClick={() => setTab('documents')}>
-                <FolderOpen size={13} />
-                Documents ({documents.length})
-              </button>
-              <button type="button" className="crm-underline-tab" data-active={tab === 'tasks'} onClick={() => setTab('tasks')}>
-                <CheckCircle2 size={13} />
-                Tasks ({tasks.length})
-              </button>
-              <button type="button" className="crm-underline-tab" data-active={tab === 'history'} onClick={() => setTab('history')}>
-                <History size={13} />
-                History &amp; Audit ({history.length})
-              </button>
-            </div>
-            {tab === 'timeline' && (
               <button
                 type="button"
                 className="crm-btn crm-btn-sm"
                 style={{ marginBottom: '0.375rem' }}
-                aria-expanded={showComposer}
-                onClick={() => setShowComposer((prev) => !prev)}
+                aria-expanded={tab === 'timeline' && showComposer}
+                onClick={() => {
+                  if (tab !== 'timeline') {
+                    setTab('timeline');
+                    setShowComposer(true);
+                  } else {
+                    setShowComposer((prev) => !prev);
+                  }
+                }}
               >
                 <Mail size={13} />
-                {showComposer ? 'Close email' : 'Email'}
+                {tab === 'timeline' && showComposer ? 'Close email' : 'Email'}
               </button>
-            )}
-          </div>
+            </div>
 
           {tab === 'timeline' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>
@@ -1697,144 +2063,467 @@ export function Record360View({
               </div>
             </div>
           )}
-        </section>
+          </section>
+        </div>
 
-        {/* Right Rail: Account Signals + Meeting Prep + Institutional Memory + Transcript -> CRM */}
-        {!isCustom && (
-          <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
-            {isSectionVisible('estate_signals') && (
-              <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
+        {/* Center interactive vertical resize handle */}
+        <div
+          className="crm-360-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize details panel"
+          aria-valuemin={INSPECTOR_MIN_WIDTH}
+          aria-valuemax={INSPECTOR_MAX_WIDTH}
+          aria-valuenow={inspectorWidth}
+          tabIndex={0}
+          title="Drag to resize details panel (double-click to reset)"
+          data-dragging={resizingInspector ? 'true' : undefined}
+          onPointerDown={handleResizerPointerDown}
+          onKeyDown={handleResizerKeyDown}
+          onDoubleClick={handleResizerDoubleClick}
+        />
+
+        {/* Right Hairline Inspector: flat hairline-separated Details & Intelligence */}
+        <aside className="crm-360-inspector" aria-label="Details and intelligence">
+          {/* 1. Details / Properties */}
+          {isSectionVisible('properties') && (
+            <section className="crm-inspector-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>
+                  {isCustom ? 'Schema fields' : 'Details'}
+                </h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  {isCustom && <span className="crm-dim crm-mono">{slug}</span>}
+                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setEditOpen(true)}>
+                    Edit
+                  </button>
+                </div>
+              </div>
+              <dl className="crm-dl">
+                {primaryProps.map((prop) => (
+                  <div key={prop.key} style={{ display: 'contents' }}>
+                    <dt>{prop.label}</dt>
+                    <dd className={prop.valueClass} style={prop.valueStyle} title={prop.titleAttr}>
+                      {prop.value}
+                    </dd>
+                  </div>
+                ))}
+                {showMoreProps &&
+                  secondaryProps.map((prop) => (
+                    <div key={prop.key} style={{ display: 'contents' }}>
+                      <dt>{prop.label}</dt>
+                      <dd className={prop.valueClass} style={prop.valueStyle} title={prop.titleAttr}>
+                        {prop.value}
+                      </dd>
+                    </div>
+                  ))}
+              </dl>
+              {showMoreProps && (
+                <div className="crm-record-id-footer">
+                  <span>Record ID</span>
+                  <span className="crm-mono" title={recordId}>
+                    {recordId.slice(0, 8)}…{recordId.slice(-6)}
+                  </span>
+                </div>
+              )}
+              {hiddenPropsCount > 0 && (
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-ghost crm-btn-sm"
+                  style={{ justifySelf: 'start', paddingInline: '0.25rem', color: 'var(--ds-muted)' }}
+                  aria-expanded={showMoreProps}
+                  onClick={() => setShowMoreProps((prev) => !prev)}
+                >
+                  {showMoreProps ? (
+                    <>
+                      <ChevronUp size={13} /> Show less
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown size={13} /> See more <span className="crm-dim">({hiddenPropsCount})</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </section>
+          )}
+
+          {/* 2. Relationship Health */}
+          {(slug === 'company' || slug === 'person') && isSectionVisible('relationship_health') && (
+            <div className="crm-inspector-section">
+              <RelationshipHealthCard
+                objectSlug={slug}
+                recordId={recordId}
+                initialScore={initialContext.relationship ?? null}
+                fallbackBreakdown={relationshipBreakdown}
+              />
+            </div>
+          )}
+
+          {/* 3. Related Records: Company / Buying Committee / Related Deals / Linked Records */}
+          {related.company && isSectionVisible('company') && (
+            <section className="crm-inspector-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Company</h2>
+                <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                  + Link
+                </button>
+              </div>
+              <div style={{ display: 'grid', gap: '0.1875rem' }}>
+                <Link
+                  href={`/records/company/${String(related.company.id)}`}
+                  style={{ fontWeight: 600, fontSize: '0.875rem', textDecoration: 'none' }}
+                >
+                  {String(related.company.name)}
+                </Link>
+                <div className="crm-dim crm-mono">
+                  {String(related.company.domain_norm ?? 'No domain')} · {String(related.company.industry ?? 'B2B')}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {(slug === 'deal' || related.people.length > 0) &&
+            isSectionVisible(slug === 'deal' ? 'buying_committee' : 'people') && (
+              <section className="crm-inspector-section">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <h2
+                    style={{
+                      margin: 0,
+                      fontSize: '0.875rem',
+                      fontWeight: 600,
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.375rem',
+                    }}
+                  >
+                    <Users size={14} />
+                    {slug === 'deal' ? 'Buying Committee' : 'People'}
+                  </h2>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                    <span className="crm-dim crm-mono">{related.people.length}</span>
+                    <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                      + Link
+                    </button>
+                  </div>
+                </div>
+                {related.people.length === 0 ? (
+                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                    No stakeholders linked yet.
+                  </p>
+                ) : (
+                  <div style={{ display: 'grid', gap: '0.5rem' }}>
+                    {related.people.map((p, idx) => {
+                      const role = p.committee_role ? String(p.committee_role) : '';
+                      const linkId = p.link_id ? String(p.link_id) : '';
+                      const rolePillClass =
+                        role === 'champion'
+                          ? 'crm-pill-ok'
+                          : role === 'blocker'
+                            ? 'crm-pill-danger'
+                            : 'crm-pill-brand';
+                      return (
+                        <div
+                          key={String(p.id)}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: '0.5rem',
+                            paddingTop: idx > 0 ? '0.5rem' : 0,
+                            borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <Link
+                              href={`/records/person/${String(p.id)}`}
+                              style={{ fontWeight: 600, fontSize: '0.8125rem', textDecoration: 'none' }}
+                            >
+                              {recordDisplayTitle('person', p)}
+                            </Link>
+                            <div className="crm-dim">{String(p.title ?? p.primary_email_norm ?? '')}</div>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', flexShrink: 0 }}>
+                            {Boolean(role) && (
+                              <span className={`crm-pill ${rolePillClass}`}>{formatHumanLabel(role)}</span>
+                            )}
+                            {Boolean(linkId) && (
+                              <button
+                                type="button"
+                                className="crm-btn crm-btn-ghost crm-btn-sm"
+                                style={{ padding: '0.125rem 0.25rem' }}
+                                title="Unlink stakeholder"
+                                aria-label={`Unlink ${recordDisplayTitle('person', p)}`}
+                                onClick={() => handleUnlinkStakeholder(linkId, String(p.id))}
+                              >
+                                <X size={12} />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
             )}
 
-            {isSectionVisible('meeting_prep') && (
+          {related.deals.length > 0 && isSectionVisible('deals') && (
+            <section className="crm-inspector-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <span className="crm-dim crm-mono">{related.deals.length}</span>
+                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                    + Link
+                  </button>
+                </div>
+              </div>
+              <div style={{ display: 'grid', gap: '0.5rem' }}>
+                {related.deals.map((d, idx) => (
+                  <div
+                    key={String(d.id)}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: '0.5rem',
+                      paddingTop: idx > 0 ? '0.5rem' : 0,
+                      borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
+                    }}
+                  >
+                    <Link
+                      href={`/records/deal/${String(d.id)}`}
+                      style={{ fontWeight: 500, textDecoration: 'none', fontSize: '0.8125rem' }}
+                    >
+                      {String(d.title)}
+                    </Link>
+                    <span className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
+                      {formatCurrencyCents(Number(d.amount_cents ?? 0), String(d.currency ?? 'USD'))}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {isCustom && isSectionVisible('linked_records') && (
+            <section className="crm-inspector-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Linked Records</h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <span className="crm-dim crm-mono">{links.length}</span>
+                  <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
+                    + Link
+                  </button>
+                </div>
+              </div>
+              {links.length === 0 ? (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  No linked records yet.
+                </p>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  {links.map((l, idx) => {
+                    const isSource = String(l.source_record_id) === recordId;
+                    const peerSlug = String(isSource ? l.target_object_slug : l.source_object_slug);
+                    const peerId = String(isSource ? l.target_record_id : l.source_record_id);
+                    return (
+                      <div
+                        key={String(l.id)}
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: '0.5rem',
+                          paddingTop: idx > 0 ? '0.5rem' : 0,
+                          borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
+                        }}
+                      >
+                        <Link
+                          href={`/records/${peerSlug}/${peerId}`}
+                          style={{ fontSize: '0.8125rem', fontWeight: 500, textDecoration: 'none' }}
+                        >
+                          {formatHumanLabel(peerSlug)} · <span className="crm-mono">{peerId.slice(0, 8)}</span>
+                        </Link>
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          style={{ padding: '0.125rem 0.25rem' }}
+                          aria-label="Remove link"
+                          onClick={() => handleUnlinkStakeholder(String(l.id), peerId)}
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 4. Account Signals */}
+          {!isCustom && isSectionVisible('estate_signals') && (
+            <div className="crm-inspector-section">
+              <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
+            </div>
+          )}
+
+          {/* 5. Meeting Prep */}
+          {!isCustom && isSectionVisible('meeting_prep') && (
+            <div className="crm-inspector-section">
               <MeetingPrepPanel
                 objectSlug={slug}
                 recordId={recordId}
                 compact={true}
                 initialPreps={initialContext.meetingPreps}
               />
-            )}
+            </div>
+          )}
 
-            {isSectionVisible('institutional_memory') && (
-              <section className="crm-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                    <Brain size={14} /> Institutional Memory
-                  </h2>
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-sm"
-                    disabled={busy}
-                    onClick={handleWaterfallEnrich}
+          {/* 6. Institutional Memory + collapsed Transcript extract disclosure */}
+          {!isCustom && isSectionVisible('institutional_memory') && (
+            <section className="crm-inspector-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2
+                  style={{
+                    margin: 0,
+                    fontSize: '0.875rem',
+                    fontWeight: 600,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.375rem',
+                  }}
+                >
+                  <Brain size={14} /> Institutional Memory
+                </h2>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  disabled={busy}
+                  onClick={handleWaterfallEnrich}
+                >
+                  <Wand2 size={12} /> Enrich
+                </button>
+              </div>
+              {enrichNotice && (
+                <div className="crm-dim" style={{ fontSize: '0.75rem', color: 'var(--ds-success)' }}>
+                  {enrichNotice}
+                </div>
+              )}
+              {memories.length === 0 ? (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  Track objections, pricing concessions, competitors, and AI enrichments so every rep and agent starts informed.
+                </p>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  {memories.slice(0, 6).map((m, idx) => (
+                    <div
+                      key={String(m.id)}
+                      style={{
+                        paddingTop: idx > 0 ? '0.5rem' : 0,
+                        borderTop: idx > 0 ? '1px solid var(--ds-line)' : 'none',
+                        display: 'grid',
+                        gap: '0.25rem',
+                      }}
+                    >
+                      <span className="crm-pill crm-mono" style={{ width: 'fit-content', fontSize: '0.6875rem' }}>
+                        {formatHumanLabel(String(m.category))}
+                      </span>
+                      <span style={{ fontSize: '0.8125rem' }}>{String(m.summary)}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <form
+                onSubmit={handleAddMemory}
+                style={{ display: 'grid', gap: '0.375rem', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}
+              >
+                <input
+                  className="crm-input"
+                  style={{ fontSize: '0.75rem', width: '100%', minWidth: 0 }}
+                  placeholder="e.g. Requires Net-30 + SOC 2..."
+                  value={memSummary}
+                  onChange={(e) => setMemSummary(e.target.value)}
+                />
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <select
+                    className="crm-select"
+                    style={{ fontSize: '0.75rem', flex: 1, minWidth: 0 }}
+                    value={memCategory}
+                    onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
                   >
-                    <Wand2 size={12} /> Enrich
+                    <option value="objection">Objection</option>
+                    <option value="concession">Concession</option>
+                    <option value="competitor">Competitor</option>
+                    <option value="commitment">Commitment</option>
+                    <option value="stakeholder_preference">Preference</option>
+                  </select>
+                  <button
+                    type="submit"
+                    className="crm-btn crm-btn-sm"
+                    style={{ flexShrink: 0 }}
+                    disabled={busy || !memSummary.trim()}
+                  >
+                    <Plus size={12} /> Save
                   </button>
                 </div>
-                {enrichNotice && (
-                  <div className="crm-dim" style={{ fontSize: '0.75rem', color: 'var(--ds-success)' }}>
-                    {enrichNotice}
-                  </div>
-                )}
-                {memories.length === 0 ? (
-                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                    Track objections, pricing concessions, competitors, and AI enrichments so every rep and agent starts informed.
-                  </p>
-                ) : (
-                  <div style={{ display: 'grid', gap: '0.5rem' }}>
-                    {memories.slice(0, 6).map((m) => (
-                      <div
-                        key={String(m.id)}
-                        style={{ paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)', display: 'grid', gap: '0.25rem' }}
-                      >
-                        <span className="crm-pill crm-mono" style={{ width: 'fit-content', fontSize: '0.6875rem' }}>
-                          {formatHumanLabel(String(m.category))}
-                        </span>
-                        <span style={{ fontSize: '0.8125rem' }}>{String(m.summary)}</span>
-                      </div>
-                    ))}
-                  </div>
-                )}
-                <form
-                  onSubmit={handleAddMemory}
-                  style={{ display: 'grid', gap: '0.375rem', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}
-                >
-                  <input
-                    className="crm-input"
-                    style={{ fontSize: '0.75rem', width: '100%', minWidth: 0 }}
-                    placeholder="e.g. Requires Net-30 + SOC 2..."
-                    value={memSummary}
-                    onChange={(e) => setMemSummary(e.target.value)}
-                  />
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                    <select
-                      className="crm-select"
-                      style={{ fontSize: '0.75rem', flex: 1, minWidth: 0 }}
-                      value={memCategory}
-                      onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
-                    >
-                      <option value="objection">Objection</option>
-                      <option value="concession">Concession</option>
-                      <option value="competitor">Competitor</option>
-                      <option value="commitment">Commitment</option>
-                      <option value="stakeholder_preference">Preference</option>
-                    </select>
-                    <button
-                      type="submit"
-                      className="crm-btn crm-btn-sm"
-                      style={{ flexShrink: 0 }}
-                      disabled={busy || !memSummary.trim()}
-                    >
-                      <Plus size={12} /> Save
-                    </button>
-                  </div>
-                </form>
-              </section>
-            )}
+              </form>
+            </section>
+          )}
 
-            {isSectionVisible('transcript_extract') && (
-              <section className="crm-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Transcript → CRM</h2>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                    {transcriptOpen && <span className="crm-dim">Draft updates</span>}
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      aria-expanded={transcriptOpen}
-                      onClick={() => setTranscriptOpen((prev) => !prev)}
-                    >
-                      {transcriptOpen ? 'Hide' : 'Paste notes'}
-                    </button>
-                  </div>
-                </div>
-                {transcriptOpen && (
-                  <form onSubmit={handleIngestTranscript} style={{ display: 'grid', gap: '0.625rem' }}>
-                    <textarea
-                      className="crm-textarea"
-                      style={{ minHeight: '4.75rem', fontSize: '0.8125rem' }}
-                      placeholder="Paste call notes (e.g. 'Buyer ready for $48k Net-30 quote by Friday.')"
-                      value={transcriptText}
-                      onChange={(e) => setTranscriptText(e.target.value)}
-                    />
-                    {proposals.length > 0 && (
-                      <div className="crm-approval-callout" style={{ padding: '0.625rem 0.75rem', fontSize: '0.75rem' }}>
-                        <strong style={{ color: 'var(--ds-warning)' }}>Draft updates queued</strong>
-                        {proposals.map((p, idx) => (
-                          <div key={idx}>
-                            <strong>{p.headline}</strong> — {p.rationale}
-                          </div>
-                        ))}
-                      </div>
+          {!isCustom && isSectionVisible('transcript_extract') && (
+            <section className="crm-inspector-section">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Transcript → CRM</h2>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                  {transcriptOpen && <span className="crm-dim">Draft updates</span>}
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm"
+                    aria-expanded={transcriptOpen}
+                    onClick={() => setTranscriptOpen((prev) => !prev)}
+                  >
+                    {transcriptOpen ? (
+                      <>
+                        <ChevronUp size={13} /> Hide
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown size={13} /> Paste notes
+                      </>
                     )}
-                    <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !transcriptText.trim()}>
-                      Extract &amp; draft updates
-                    </button>
-                  </form>
-                )}
-              </section>
-            )}
-          </aside>
-        )}
+                  </button>
+                </div>
+              </div>
+              {transcriptOpen && (
+                <form onSubmit={handleIngestTranscript} style={{ display: 'grid', gap: '0.625rem' }}>
+                  <textarea
+                    className="crm-textarea"
+                    style={{ minHeight: '4.75rem', fontSize: '0.8125rem' }}
+                    placeholder="Paste call notes (e.g. 'Buyer ready for $48k Net-30 quote by Friday.')"
+                    value={transcriptText}
+                    onChange={(e) => setTranscriptText(e.target.value)}
+                  />
+                  {proposals.length > 0 && (
+                    <div className="crm-approval-callout" style={{ padding: '0.625rem 0.75rem', fontSize: '0.75rem' }}>
+                      <strong style={{ color: 'var(--ds-warning)' }}>Draft updates queued</strong>
+                      {proposals.map((p, idx) => (
+                        <div key={idx}>
+                          <strong>{p.headline}</strong> — {p.rationale}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !transcriptText.trim()}>
+                    Extract &amp; draft updates
+                  </button>
+                </form>
+              )}
+            </section>
+          )}
+        </aside>
       </div>
 
       <EditRecordDialog

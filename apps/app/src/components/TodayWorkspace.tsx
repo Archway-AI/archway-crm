@@ -12,7 +12,7 @@ import {
   type DeclineReasonCode,
   type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, Plus, Radio, Sparkles } from 'lucide-react';
+import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, Plus, Radio, Sparkles, X } from 'lucide-react';
 import {
   formatBookingSlot,
   formatCurrencyCents,
@@ -74,6 +74,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [busyQuoteId, setBusyQuoteId] = useState<string | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+  const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [onboardingCounts, setOnboardingCounts] = useState<{
@@ -128,6 +129,15 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!reviewDrawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setReviewDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [reviewDrawerOpen]);
 
   const stream = useCrmStream({
     enabled: initialData.source === 'live',
@@ -395,6 +405,9 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     inspectHref: `/records/${String(a.object_slug)}/${String(a.record_id)}`,
   }));
 
+  const pendingCaptureCount = initialData.pendingCaptureCount ?? 0;
+  const totalReview = quotes.length + proposals.length + pendingCaptureCount;
+  const actionableReviewCount = quotes.length + proposals.length;
   const pendingDecisionsTotal = quotes.length + proposals.length + rottingDeals.length;
   const pendingDecisionParts = [
     quotes.length > 0 ? `${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'}` : null,
@@ -485,6 +498,35 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           </span>
           <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={stream.clearToast}>
             Dismiss
+          </button>
+        </div>
+      )}
+
+      {totalReview > 0 && (
+        <div className="crm-subtle-banner" role="region" aria-label="For review">
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+            <span className="crm-pastel-tag" data-tone="amber">
+              For review
+            </span>
+            <strong style={{ color: 'var(--ds-foreground)', fontWeight: 600 }}>
+              {totalReview} {totalReview === 1 ? 'item' : 'items'} waiting for review
+            </strong>
+            <span className="crm-dim">
+              {[
+                quotes.length > 0 ? `${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'}` : null,
+                proposals.length > 0 ? `${proposals.length} ${proposals.length === 1 ? 'reply draft' : 'reply drafts'}` : null,
+                pendingCaptureCount > 0 ? `${pendingCaptureCount} ${pendingCaptureCount === 1 ? 'auto-capture' : 'auto-captures'}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="crm-btn crm-btn-primary crm-btn-sm"
+            onClick={() => setReviewDrawerOpen(true)}
+          >
+            Review all in split pane
           </button>
         </div>
       )}
@@ -962,6 +1004,357 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           </section>
         </div>
       </div>
+
+      {reviewDrawerOpen && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 70,
+            backgroundColor: 'var(--crm-scrim)',
+            display: 'flex',
+            justifyContent: 'flex-end',
+          }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setReviewDrawerOpen(false);
+          }}
+        >
+          <aside
+            role="dialog"
+            aria-modal="true"
+            aria-label="For review split pane"
+            style={{
+              width: 'min(34rem, 94vw)',
+              height: '100%',
+              backgroundColor: 'var(--ds-card)',
+              borderLeft: '1px solid var(--crm-line-control)',
+              boxShadow: 'var(--ds-shadow-float)',
+              display: 'flex',
+              flexDirection: 'column',
+              minWidth: 0,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                padding: '1rem 1.25rem',
+                borderBottom: '1px solid var(--ds-line)',
+              }}
+            >
+              <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>For review</h2>
+                <span className="crm-pastel-tag crm-mono" data-tone={totalReview > 0 ? 'amber' : 'emerald'}>
+                  {totalReview} waiting
+                </span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                <span className="crm-kbd">Esc</span>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-ghost crm-btn-sm"
+                  style={{ padding: '0.25rem' }}
+                  aria-label="Close review drawer"
+                  onClick={() => setReviewDrawerOpen(false)}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div
+              style={{
+                flex: 1,
+                overflowY: 'auto',
+                padding: '1rem 1.25rem',
+                display: 'grid',
+                alignContent: 'start',
+                gap: '0.875rem',
+              }}
+            >
+              {errorBanner && (
+                <div className="crm-gate-callout" role="alert">
+                  <span>{errorBanner}</span>
+                </div>
+              )}
+              {statusBanner && (
+                <div
+                  className="crm-subtle-banner"
+                  style={
+                    statusBanner.tone === 'warn'
+                      ? {
+                          borderColor: 'color-mix(in srgb, var(--ds-warning) 28%, transparent)',
+                          backgroundColor: 'var(--ds-warning-soft)',
+                          color: 'var(--ds-warning)',
+                        }
+                      : {
+                          borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+                          backgroundColor: 'var(--ds-success-soft)',
+                          color: 'var(--ds-success)',
+                        }
+                  }
+                >
+                  <span>{statusBanner.text}</span>
+                </div>
+              )}
+
+              {quotes.length === 0 && proposals.length === 0 ? (
+                <div className="crm-empty-card" style={{ padding: '1.5rem 1.25rem' }}>
+                  <div className="crm-empty-icon crm-empty-icon-ok" aria-hidden="true">
+                    <Check size={18} />
+                  </div>
+                  <h3 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>All approvals cleared</h3>
+                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                    {pendingCaptureCount > 0
+                      ? `All quotes and reply drafts are decided. ${pendingCaptureCount} auto-capture ${pendingCaptureCount === 1 ? 'suggestion remains' : 'suggestions remain'} in the queue on Today.`
+                      : 'Every pending quote approval and Reply Agent draft has been reviewed.'}
+                  </p>
+                </div>
+              ) : (
+                <>
+                  {quotes.map((q) => {
+                    const qid = String(q.id);
+                    const amount = formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'));
+                    const isPendingLedger = String(q.status ?? '') === 'pending_approval';
+                    const isBusy = busyQuoteId === qid;
+                    return (
+                      <article key={qid} className="crm-batch-card" aria-label={`Quote v${String(q.version_num)}`}>
+                        <div style={{ padding: '0.75rem 0.875rem', display: 'grid', gap: '0.375rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
+                              <span className="crm-pastel-tag" data-tone="amber">
+                                Quote v{String(q.version_num)}
+                              </span>
+                              <span className="crm-dim">
+                                {isPendingLedger ? 'Action Ledger pending' : 'Approval gate'}
+                              </span>
+                            </div>
+                            <strong className="crm-num" style={{ fontSize: '0.9375rem' }}>
+                              {amount}
+                            </strong>
+                          </div>
+                          <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>
+                            {String(q.deal_title ?? q.title ?? 'Wholesale quote')}
+                          </div>
+                          <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                            Recipient: <strong style={{ color: 'var(--ds-foreground)' }}>{String(q.recipient_email ?? 'buyer')}</strong>
+                            {q.company_name ? ` · ${String(q.company_name)}` : ''} · Stage {formatHumanLabel(String(q.stage_slug ?? 'proposal'))}
+                          </div>
+                          <div
+                            style={{
+                              marginTop: '0.25rem',
+                              padding: '0.5rem 0.625rem',
+                              borderRadius: 'var(--ds-radius-sm)',
+                              backgroundColor: 'var(--ds-subtle)',
+                              fontSize: '0.75rem',
+                              color: 'var(--ds-muted)',
+                            }}
+                          >
+                            {isPendingLedger
+                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}). Approving re-checks warrant and dispatches via transactional email.`
+                              : 'Proposes to Action Ledger, sends via transactional email, and writes an immutable receipt.'}
+                          </div>
+                          {typeof q.approval_url === 'string' && q.approval_url && (
+                            <div>
+                              <a
+                                href={q.approval_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="crm-btn crm-btn-sm"
+                              >
+                                Approve in Action Ledger <ExternalLink size={12} />
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                        <div className="crm-batch-footer">
+                          <Link
+                            href={`/records/deal/${String(q.deal_id)}`}
+                            className="crm-muted"
+                            style={{ fontSize: '0.75rem', textDecoration: 'none', fontWeight: 500 }}
+                            onClick={() => setReviewDrawerOpen(false)}
+                          >
+                            Open Deal →
+                          </Link>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                            <button
+                              type="button"
+                              className="crm-btn crm-btn-ghost crm-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void submitDecline(q)}
+                            >
+                              Dismiss
+                            </button>
+                            <button
+                              type="button"
+                              className="crm-btn crm-btn-primary crm-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void approveQuote(q)}
+                            >
+                              {isBusy ? 'Working...' : 'Approve'}
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+
+                  {proposals.map((prop) => {
+                    const pid = String(prop.id);
+                    const intentLabel = formatHumanLabel(String(prop.intent ?? 'reply'));
+                    const confidencePct = Math.round(Number(prop.confidence_bps ?? 8500) / 100);
+                    const isHighRisk = String(prop.risk ?? '') === 'high';
+                    const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
+                    const isBusy = busyProposalId === pid;
+                    const detailsHref = prop.deal_id
+                      ? `/records/deal/${String(prop.deal_id)}`
+                      : `/records/${String(prop.object_slug ?? 'person')}/${String(prop.record_id)}`;
+                    return (
+                      <article key={pid} className="crm-batch-card" aria-label={String(prop.headline ?? 'Reply Agent draft')}>
+                        <div style={{ padding: '0.75rem 0.875rem', display: 'grid', gap: '0.375rem' }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
+                              <span className="crm-pastel-tag" data-tone="blue">
+                                Reply Agent · {intentLabel}
+                              </span>
+                              <span className="crm-dim crm-mono">{confidencePct}%</span>
+                            </div>
+                            {isHighRisk && (
+                              <span className="crm-pastel-tag" data-tone="amber">
+                                High risk
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>
+                            {String(prop.headline ?? 'Proposed reply')}
+                          </div>
+                          <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                            Recipient:{' '}
+                            <strong style={{ color: 'var(--ds-foreground)' }}>
+                              {String(prop.person_name || prop.person_email || 'Buyer')}
+                            </strong>
+                            {prop.deal_title || prop.company_name
+                              ? ` · ${String(prop.deal_title ?? prop.company_name)}`
+                              : ''}
+                          </div>
+                          {Boolean(prop.rationale) && (
+                            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                              {String(prop.rationale)}
+                            </p>
+                          )}
+                          {draftText && (
+                            <div
+                              style={{
+                                marginTop: '0.25rem',
+                                padding: '0.5rem 0.625rem',
+                                border: '1px solid var(--ds-line)',
+                                borderRadius: 'var(--ds-radius-sm)',
+                                backgroundColor: 'var(--ds-subtle)',
+                                fontSize: '0.75rem',
+                                whiteSpace: 'pre-wrap',
+                                lineHeight: 1.5,
+                              }}
+                            >
+                              {draftText}
+                            </div>
+                          )}
+                          {typeof prop.approval_url === 'string' && prop.approval_url && (
+                            <div>
+                              <a
+                                href={prop.approval_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="crm-btn crm-btn-sm"
+                              >
+                                Approve in Action Ledger <ExternalLink size={12} />
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                        <div className="crm-batch-footer">
+                          <Link
+                            href={detailsHref}
+                            className="crm-muted"
+                            style={{ fontSize: '0.75rem', textDecoration: 'none', fontWeight: 500 }}
+                            onClick={() => setReviewDrawerOpen(false)}
+                          >
+                            Inspect record →
+                          </Link>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                            <button
+                              type="button"
+                              className="crm-btn crm-btn-ghost crm-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void declineProposal(prop)}
+                            >
+                              Dismiss
+                            </button>
+                            <button
+                              type="button"
+                              className="crm-btn crm-btn-primary crm-btn-sm"
+                              disabled={isBusy}
+                              onClick={() => void approveProposal(prop)}
+                            >
+                              {isBusy ? 'Working...' : 'Approve'}
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </>
+              )}
+
+              {pendingCaptureCount > 0 && (
+                <div className="crm-batch-card" aria-label="Pending auto-captures">
+                  <div style={{ padding: '0.75rem 0.875rem', display: 'grid', gap: '0.25rem' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                      <span className="crm-pastel-tag" data-tone="purple">
+                        Auto-Capture Queue
+                      </span>
+                      <span className="crm-dim crm-mono">{pendingCaptureCount} pending</span>
+                    </div>
+                    <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                      New contacts and companies extracted from email &amp; calendar are ready to accept in the Auto-Capture card on Today.
+                    </p>
+                  </div>
+                  {(initialData.pendingCaptures ?? []).slice(0, 3).map((cap) => (
+                    <div key={String(cap.id)} className="crm-batch-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 500, fontSize: '0.8125rem' }}>
+                          {String(cap.full_name ?? cap.email_norm ?? 'Captured contact')}
+                        </div>
+                        <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                          {[cap.job_title, cap.company_name].filter(Boolean).map(String).join(' · ')}
+                        </div>
+                      </div>
+                      <span className="crm-pill crm-mono">
+                        {Math.round(Number(cap.confidence ?? 0.9) * 100)}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="crm-batch-footer" style={{ padding: '0.75rem 1.25rem' }}>
+              <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
+                {actionableReviewCount} {actionableReviewCount === 1 ? 'decision' : 'decisions'} remaining
+                {pendingCaptureCount > 0 ? ` · ${pendingCaptureCount} auto-captures` : ''}
+              </span>
+              <button
+                type="button"
+                className="crm-btn crm-btn-primary crm-btn-sm"
+                onClick={() => setReviewDrawerOpen(false)}
+              >
+                Done
+              </button>
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }
