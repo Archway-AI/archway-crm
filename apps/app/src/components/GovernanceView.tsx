@@ -448,7 +448,7 @@ export function GovernanceView({
       setBanner(
         allowedTools.length > 0
           ? { tone: 'ok', text: 'Scoped agent principal minted. Copy the key below — it is never shown again.' }
-          : { tone: 'warn', text: 'Agent principal minted with no tools, so its key cannot call any. Copy the key below — it is never shown again.' },
+          : { tone: 'warn', text: 'Agent principal minted with no tools, so its key cannot call any MCP tool. REST reads, proposals and leases stay open. Copy the key below — it is never shown again.' },
       );
     } finally {
       setBusy(false);
@@ -591,7 +591,7 @@ export function GovernanceView({
             `  -H "Content-Type: application/json" \\`,
             `  -d '{"compact":true,"limit":25}'`,
             ``,
-            `# 3. Writes go through MCP, and only for tools named in the agent's allowed_tools`,
+            `# 3. Writes go through MCP, and only for tools named in allowed_tools`,
             `curl -X POST ${apiBaseUrl}/v1/mcp \\`,
             `  -H "Authorization: Bearer ${tokenPlaceholder}" \\`,
             `  -H "Content-Type: application/json" \\`,
