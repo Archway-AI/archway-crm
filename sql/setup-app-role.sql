@@ -140,7 +140,13 @@ BEGIN
   END IF;
 
   EXECUTE format('GRANT CONNECT ON DATABASE %I TO %I', current_database(), app_role);
+  EXECUTE format('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC, %I', current_database(), app_role);
   EXECUTE format('GRANT USAGE ON SCHEMA public TO %I', app_role);
+
+  IF has_database_privilege('public', current_database(), 'TEMP')
+     OR has_database_privilege(app_role, current_database(), 'TEMP') THEN
+    RAISE EXCEPTION 'application role % or PUBLIC still holds TEMPORARY privilege on database %', app_role, current_database();
+  END IF;
 
   -- Dynamically grant least-privilege access across all existing public.crm_* tables
   -- (and any explicitly listed known_tables that exist), so setup-app-role.sql is
@@ -163,9 +169,15 @@ BEGIN
   END LOOP;
 
   IF to_regprocedure('public.crm_discover_active_orgs(integer)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_discover_active_orgs(integer) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_discover_active_orgs(integer) TO %I', app_role);
   END IF;
+  IF to_regprocedure('public.crm_reject_immutable_change()') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM PUBLIC';
+    EXECUTE format('REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM %I', app_role);
+  END IF;
   IF to_regprocedure('public.crm_cosine_similarity(real[],real[])') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_cosine_similarity(real[], real[]) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_cosine_similarity(real[], real[]) TO %I', app_role);
   END IF;
 
