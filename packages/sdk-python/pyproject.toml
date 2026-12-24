@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "archway-crm"
+version = "2.3.0"
+description = "Python client for the Archway CRM API"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+authors = [{ name = "Archway AI" }]
+keywords = ["crm", "archway", "mcp"]
+dependencies = []
+
+[tool.setuptools]
+packages = ["archway_crm"]
