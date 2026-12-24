@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, Camera, Download, RefreshCw, Target, TrendingUp } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
@@ -61,13 +61,54 @@ interface AttributionRow {
 
 const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 
-export function ReportsDashboardView() {
+function parseBoardStages(boardObj: Record<string, unknown> | null | undefined): StageSummary[] {
+  if (!boardObj) return [];
+  if (Array.isArray(boardObj.stages)) {
+    return boardObj.stages.map((s: Record<string, unknown>) => ({
+      slug: String(s.slug ?? ''),
+      name: String(s.name ?? s.slug ?? ''),
+      probability_bps: Number(s.probability_bps ?? 0),
+      deal_count: Array.isArray(s.deals) ? s.deals.length : Number(s.deal_count ?? 0),
+      raw_cents: Number(s.raw_cents ?? 0),
+      weighted_cents: Number(s.weighted_cents ?? 0),
+    }));
+  }
+  if (Array.isArray(boardObj.columns)) {
+    return boardObj.columns.map((col: Record<string, unknown>) => {
+      const st = (col.stage ?? {}) as Record<string, unknown>;
+      return {
+        slug: String(st.slug ?? ''),
+        name: String(st.name ?? st.slug ?? ''),
+        probability_bps: Number(col.dealCount ?? (Array.isArray(col.deals) ? col.deals.length : 0)) >= 0
+          ? Number(st.probability_bps ?? 0)
+          : 0,
+        deal_count: Number(col.dealCount ?? (Array.isArray(col.deals) ? col.deals.length : 0)),
+        raw_cents: Number(col.rawCents ?? 0),
+        weighted_cents: Number(col.weightedCents ?? 0),
+      };
+    });
+  }
+  return [];
+}
+
+export function ReportsDashboardView({ initialData = null }: { initialData?: Record<string, unknown> | null }) {
+  const hasInitial = Boolean(initialData?.ok);
+  const initAttr = (initialData?.attribution as { by_channel?: AttributionRow[] } | null | undefined)?.by_channel;
+
   const [quarter, setQuarter] = useState<string>('2026-Q4');
-  const [measures, setMeasures] = useState<RevenueMeasures | null>(null);
-  const [stages, setStages] = useState<StageSummary[]>([]);
-  const [forecast, setForecast] = useState<ForecastData | null>(null);
-  const [attribution, setAttribution] = useState<AttributionRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [measures, setMeasures] = useState<RevenueMeasures | null>(
+    hasInitial && initialData?.measures ? (initialData.measures as RevenueMeasures) : null,
+  );
+  const [stages, setStages] = useState<StageSummary[]>(
+    hasInitial ? parseBoardStages(initialData?.board as Record<string, unknown> | null) : [],
+  );
+  const [forecast, setForecast] = useState<ForecastData | null>(
+    hasInitial && initialData?.forecast ? (initialData.forecast as ForecastData) : null,
+  );
+  const [attribution, setAttribution] = useState<AttributionRow[]>(
+    hasInitial && Array.isArray(initAttr) ? initAttr : [],
+  );
+  const [loading, setLoading] = useState(!hasInitial);
   const [capturing, setCapturing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [widgetBoot, setWidgetBoot] = useState<{
@@ -75,45 +116,34 @@ export function ReportsDashboardView() {
     widgets?: NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialWidgets'];
     results?: NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialResults'];
     objects?: NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialObjects'];
-  }>({ loaded: false });
+  }>(() =>
+    hasInitial
+      ? {
+          loaded: true,
+          widgets: Array.isArray(initialData?.widgets)
+            ? (initialData!.widgets as NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialWidgets'])
+            : null,
+          results:
+            initialData?.widget_results && typeof initialData.widget_results === 'object'
+              ? (initialData.widget_results as NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialResults'])
+              : null,
+          objects: Array.isArray(initialData?.objects)
+            ? (initialData!.objects as NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialObjects'])
+            : null,
+        }
+      : { loaded: false },
+  );
+  const skipInitialLoadRef = useRef(hasInitial);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const parseStages = (boardObj: Record<string, unknown> | null | undefined): StageSummary[] => {
-        if (!boardObj) return [];
-        if (Array.isArray(boardObj.stages)) {
-          return boardObj.stages.map((s: Record<string, unknown>) => ({
-            slug: String(s.slug ?? ''),
-            name: String(s.name ?? s.slug ?? ''),
-            probability_bps: Number(s.probability_bps ?? 0),
-            deal_count: Array.isArray(s.deals) ? s.deals.length : Number(s.deal_count ?? 0),
-            raw_cents: Number(s.raw_cents ?? 0),
-            weighted_cents: Number(s.weighted_cents ?? 0),
-          }));
-        }
-        if (Array.isArray(boardObj.columns)) {
-          return boardObj.columns.map((col: Record<string, unknown>) => {
-            const st = (col.stage ?? {}) as Record<string, unknown>;
-            return {
-              slug: String(st.slug ?? ''),
-              name: String(st.name ?? st.slug ?? ''),
-              probability_bps: Number(st.probability_bps ?? 0),
-              deal_count: Number(col.dealCount ?? (Array.isArray(col.deals) ? col.deals.length : 0)),
-              raw_cents: Number(col.rawCents ?? 0),
-              weighted_cents: Number(col.weightedCents ?? 0),
-            };
-          });
-        }
-        return [];
-      };
-
       const bootRes = await fetch(`/api/crm/reports/bootstrap?quarter=${encodeURIComponent(quarter)}`)
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null);
       if (bootRes?.ok) {
         if (bootRes.measures) setMeasures(bootRes.measures);
-        const parsedStages = parseStages(bootRes.board as Record<string, unknown> | null);
+        const parsedStages = parseBoardStages(bootRes.board as Record<string, unknown> | null);
         if (parsedStages.length > 0) setStages(parsedStages);
         if (bootRes.forecast) setForecast(bootRes.forecast);
         if (Array.isArray(bootRes.attribution?.by_channel)) {
@@ -137,7 +167,7 @@ export function ReportsDashboardView() {
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
-      const parsedStages = parseStages(boardRes as Record<string, unknown> | null);
+      const parsedStages = parseBoardStages(boardRes as Record<string, unknown> | null);
       if (parsedStages.length > 0) setStages(parsedStages);
       if (fcRes?.forecast) setForecast(fcRes.forecast);
       if (Array.isArray(attrRes?.attribution?.by_channel)) {
@@ -149,6 +179,10 @@ export function ReportsDashboardView() {
   }, [quarter]);
 
   useEffect(() => {
+    if (skipInitialLoadRef.current) {
+      skipInitialLoadRef.current = false;
+      return;
+    }
     void loadAll();
   }, [loadAll]);
 

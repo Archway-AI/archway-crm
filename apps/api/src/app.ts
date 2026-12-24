@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Hono } from 'hono';
+import { compress } from 'hono/compress';
 import {
   acceptPublicQuoteSchema,
   applyReadFieldMask,
@@ -277,6 +278,18 @@ type ApiVariables = {
 
 export function createCrmApp(cfg: CrmApiConfig) {
   const app = new Hono<{ Variables: ApiVariables }>();
+  const compressMiddleware = compress();
+  app.use('*', async (c, next) => {
+    const path = c.req.path;
+    if (
+      path === '/v1/events/stream' ||
+      path.endsWith('/pdf') ||
+      path.endsWith('/download')
+    ) {
+      return next();
+    }
+    return compressMiddleware(c, next);
+  });
   const phase2 = new CrmPhase2Repository(cfg.repo.pool, cfg.repo);
   const phase4 = new CrmPhase4Repository(cfg.repo.pool, cfg.repo);
   const wave6 = new CrmWave6Repository(cfg.repo.pool);
@@ -1868,7 +1881,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.4',
+      version: '2.3.5',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -1963,7 +1976,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
       'cache-control': 'public, max-age=300, s-maxage=300',
       etag,
     };
-    if (headers.get('if-none-match') === etag) {
+    const inm = headers.get('if-none-match');
+    const stripWeak = (v: string) => v.trim().replace(/^W\//i, '');
+    const etagMatched = Boolean(
+      inm &&
+        inm
+          .split(',')
+          .some((candidate) => candidate.trim() === '*' || stripWeak(candidate) === stripWeak(etag)),
+    );
+    if (etagMatched) {
       return new Response(null, { status: 304, headers: cacheHeaders });
     }
     return new Response(body, { status: 200, headers: cacheHeaders });
@@ -3856,19 +3877,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
-    const dealId = room.deal?.id ? String(room.deal.id) : null;
-    const quoteId = room.quote?.id ? String(room.quote.id) : null;
-    const [documents, rawMilestones, rawComments, rawSigners] = await Promise.all([
-      dealId ? workspace.listSharedQuoteDocuments(verified.orgId, dealId) : Promise.resolve([]),
-      dealId ? dealRoom.listMilestones(verified.orgId, dealId).catch(() => []) : Promise.resolve([]),
-      dealId ? dealRoom.listComments(verified.orgId, dealId).catch(() => []) : Promise.resolve([]),
-      quoteId ? dealRoom.listQuoteSigners(verified.orgId, quoteId).catch(() => []) : Promise.resolve([]),
-    ]);
     // Strip internal org_id and email addresses before returning to public buyer portals
-    const milestones = rawMilestones.map(({ org_id: _org, ...rest }) => rest);
-    const comments = rawComments.map(({ org_id: _org, author_email: _em, ...rest }) => rest);
-    const signers = rawSigners.map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
-    return c.json({ ok: true, ...room, documents, milestones, comments, signers });
+    const milestones = (room.milestones ?? []).map(({ org_id: _org, ...rest }) => rest);
+    const comments = (room.comments ?? []).map(({ org_id: _org, author_email: _em, ...rest }) => rest);
+    const signers = (room.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
+    return c.json({
+      ok: true,
+      portal: room.portal,
+      quote: room.quote,
+      line_items: room.line_items,
+      deal: room.deal,
+      company: room.company,
+      documents: room.documents ?? [],
+      milestones,
+      comments,
+      signers,
+    });
   });
 
   app.post('/v1/public/quotes/:token/comments', async (c) => {
@@ -6425,54 +6449,57 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const origin = resolveOrigin(c.req.url, c.req.raw.headers);
     const [
-      principals,
-      subscriptions,
-      deliveries,
-      runs,
-      leases,
-      agentRuns,
-      integrations,
+      core,
       workerStatus,
       workspacePolicy,
       userAgentSettings,
-      mcpConnectors,
       deletedItems,
       transcriptConfig,
-      evalRuns,
     ] = await Promise.all([
-      enterprise.listAgentPrincipals(actor).catch(() => []),
-      enterprise.listWebhookSubscriptions(actor).catch(() => []),
-      enterprise.listWebhookDeliveries(actor, { limit: 20 }).catch(() => []),
-      listPlaybookRuns(cfg.repo.pool, actor.orgId, 30).catch(() => []),
-      coordination.listActiveLeases(actor).catch(() => []),
-      coordination.listAgentRuns(actor, { limit: 20 }).catch(() => []),
-      buildIntegrationsSnapshot(actor).catch(() => null),
+      enterprise.getGovernanceCoreBootstrap(actor).catch(() => null),
       mcpRuntime.getWorkerStatus(actor).catch(() => null),
       v23.getWorkspacePolicy(actor).catch(() => null),
       v23.getUserAgentSettings(actor).catch(() => null),
-      v23.listMcpConnectors(actor).catch(() => []),
       v23.listDeletedItems(actor, { limit: 50 }).catch(() => []),
       mcpRuntime.getTranscriptWebhookConfig(actor, origin).catch(() => null),
-      estateEvals.listEvalRuns(actor, { limit: 50 }).catch(() => []),
     ]);
+    const integrations = core
+      ? {
+          ok: true,
+          oauth: oauthBroker.getStatus(),
+          mail_transport: {
+            provider: mailTransport.provider,
+            from: cfg.mailFrom,
+            reply_to_domain: cfg.replyToDomain,
+            cloudflare_bcc_ready: Boolean(cfg.replyToDomain && cfg.replySigningSecret),
+          },
+          portals_base_url: portalsBaseUrl,
+          bindings: core.bindings,
+          mailboxes: core.mailboxes.map((m) => ({
+            ...m,
+            bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
+          })),
+          calendars: core.calendars,
+        }
+      : null;
     return c.json({
       ok: true,
-      principals,
-      subscriptions,
-      deliveries,
-      runs,
-      leases,
-      agent_runs: agentRuns,
+      principals: core?.principals ?? [],
+      subscriptions: core?.subscriptions ?? [],
+      deliveries: core?.deliveries ?? [],
+      runs: core?.runs ?? [],
+      leases: core?.leases ?? [],
+      agent_runs: core?.agent_runs ?? [],
       integrations,
       worker_status: workerStatus ? { ok: true, ...workerStatus } : null,
       governance_policy: workspacePolicy
         ? { ok: true, policy: workspacePolicy, policies: flattenWorkspacePolicy(workspacePolicy) }
         : null,
       agent_settings: userAgentSettings ? { ok: true, settings: formatAgentSettingsForUi(userAgentSettings) } : null,
-      mcp_connectors: { ok: true, connectors: mcpConnectors },
+      mcp_connectors: { ok: true, connectors: core?.mcp_connectors ?? [] },
       deleted_items: { ok: true, items: deletedItems },
       transcript_config: transcriptConfig ? { ok: true, ...transcriptConfig } : null,
-      eval_runs: evalRuns,
+      eval_runs: core?.eval_runs ?? [],
     });
   });
 
@@ -6509,19 +6536,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/catalog/bootstrap', async (c) => {
     const actor = c.get('actor');
-    const [products, priceBooks, fxRates, calendars] = await Promise.all([
-      revenue.listProducts(actor).catch(() => []),
-      revenue.listPriceBooks(actor).catch(() => []),
-      revenue.listFxRates(actor).catch(() => []),
-      workspace.listCalendarConnections(actor).catch(() => []),
-    ]);
-    return c.json({
-      ok: true,
-      products,
-      price_books: priceBooks,
-      fx_rates: fxRates,
-      calendars,
-    });
+    const catalog = await revenue.getCatalogBootstrap(actor);
+    return c.json({ ok: true, ...catalog });
   });
 
   app.get('/v1/reports/bootstrap', async (c) => {

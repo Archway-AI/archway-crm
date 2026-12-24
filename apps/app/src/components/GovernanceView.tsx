@@ -141,17 +141,41 @@ interface IntegrationsSnapshot {
   }>;
 }
 
-export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }: { apiBaseUrl?: string }) {
-  const [principals, setPrincipals] = useState<AgentPrincipalRow[]>([]);
-  const [webhooks, setWebhooks] = useState<WebhookSubRow[]>([]);
-  const [deliveries, setDeliveries] = useState<WebhookDeliveryRow[]>([]);
-  const [playbookRuns, setPlaybookRuns] = useState<PlaybookRunRow[]>([]);
-  const [leases, setLeases] = useState<AgentLeaseRow[]>([]);
-  const [agentRuns, setAgentRuns] = useState<AgentRunRow[]>([]);
-  const [integrations, setIntegrations] = useState<IntegrationsSnapshot | null>(null);
+export function GovernanceView({
+  apiBaseUrl = 'https://api.crm.archwayai.com',
+  initialData = null,
+}: {
+  apiBaseUrl?: string;
+  initialData?: Record<string, unknown> | null;
+}) {
+  const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.principals));
+  const initIntegrations =
+    hasInitial && (initialData?.integrations as IntegrationsSnapshot | null | undefined)?.oauth
+      ? (initialData!.integrations as IntegrationsSnapshot)
+      : null;
+
+  const [principals, setPrincipals] = useState<AgentPrincipalRow[]>(
+    hasInitial ? (initialData!.principals as AgentPrincipalRow[]) : [],
+  );
+  const [webhooks, setWebhooks] = useState<WebhookSubRow[]>(
+    hasInitial && Array.isArray(initialData!.subscriptions) ? (initialData!.subscriptions as WebhookSubRow[]) : [],
+  );
+  const [deliveries, setDeliveries] = useState<WebhookDeliveryRow[]>(
+    hasInitial && Array.isArray(initialData!.deliveries) ? (initialData!.deliveries as WebhookDeliveryRow[]) : [],
+  );
+  const [playbookRuns, setPlaybookRuns] = useState<PlaybookRunRow[]>(
+    hasInitial && Array.isArray(initialData!.runs) ? (initialData!.runs as PlaybookRunRow[]) : [],
+  );
+  const [leases, setLeases] = useState<AgentLeaseRow[]>(
+    hasInitial && Array.isArray(initialData!.leases) ? (initialData!.leases as AgentLeaseRow[]) : [],
+  );
+  const [agentRuns, setAgentRuns] = useState<AgentRunRow[]>(
+    hasInitial && Array.isArray(initialData!.agent_runs) ? (initialData!.agent_runs as AgentRunRow[]) : [],
+  );
+  const [integrations, setIntegrations] = useState<IntegrationsSnapshot | null>(initIntegrations);
   const [bccEmail, setBccEmail] = useState('');
   const [copiedBccId, setCopiedBccId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!hasInitial);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
@@ -175,7 +199,22 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
     deleted_items?: Record<string, unknown> | null;
     transcript_config?: Record<string, unknown> | null;
     eval_runs?: Array<Record<string, unknown>> | null;
-  }>({ loaded: false });
+  }>(() =>
+    hasInitial
+      ? {
+          loaded: true,
+          worker_status: (initialData?.worker_status as Record<string, unknown> | null | undefined) ?? null,
+          governance_policy: (initialData?.governance_policy as Record<string, unknown> | null | undefined) ?? null,
+          agent_settings: (initialData?.agent_settings as Record<string, unknown> | null | undefined) ?? null,
+          mcp_connectors: (initialData?.mcp_connectors as Record<string, unknown> | null | undefined) ?? null,
+          deleted_items: (initialData?.deleted_items as Record<string, unknown> | null | undefined) ?? null,
+          transcript_config: (initialData?.transcript_config as Record<string, unknown> | null | undefined) ?? null,
+          eval_runs: Array.isArray(initialData?.eval_runs)
+            ? (initialData!.eval_runs as Array<Record<string, unknown>>)
+            : null,
+        }
+      : { loaded: false },
+  );
 
   const loadAll = async () => {
     setLoading(true);
@@ -226,7 +265,9 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   };
 
   useEffect(() => {
-    void loadAll();
+    if (!hasInitial) {
+      void loadAll();
+    }
     if (typeof window !== 'undefined') {
       const qs = new URLSearchParams(window.location.search);
       const connected = qs.get('connected');

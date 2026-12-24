@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 const AGENT_AUTH_CACHE_TTL_MS = 15_000;
@@ -700,26 +700,26 @@ export class CrmEnterpriseRepository {
       shadow?: CrmWebhookShadowConfig;
     } = {},
   ): Promise<Record<string, unknown>> {
-    const row = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<{
-        id: string;
-        subscription_id: string;
-        subscription_status: string;
-        target_url: string;
-        event_name: string;
-        payload_json: Record<string, unknown>;
-        attempts: number;
-        max_attempts: number;
-      }>(
-        `SELECT d.id, d.subscription_id, s.status AS subscription_status, s.target_url,
-                d.event_name, d.payload_json, d.attempts, d.max_attempts
-         FROM public.crm_webhook_deliveries d
-         JOIN public.crm_webhook_subscriptions s ON s.id = d.subscription_id
-         WHERE d.id = $1`,
-        [deliveryId],
-      );
-      return res.rows[0] ?? null;
-    });
+    const rowRes = await withOrgReadQuery<{
+      id: string;
+      subscription_id: string;
+      subscription_status: string;
+      target_url: string;
+      event_name: string;
+      payload_json: Record<string, unknown>;
+      attempts: number;
+      max_attempts: number;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT d.id, d.subscription_id, s.status AS subscription_status, s.target_url,
+              d.event_name, d.payload_json, d.attempts, d.max_attempts
+       FROM public.crm_webhook_deliveries d
+       JOIN public.crm_webhook_subscriptions s ON s.id = d.subscription_id
+       WHERE d.id = $1`,
+      [deliveryId],
+    );
+    const row = rowRes.rows[0] ?? null;
 
     if (!row) {
       throw new CrmDomainError(404, 'NOT_FOUND', `Webhook delivery '${deliveryId}' not found`);
@@ -989,6 +989,142 @@ export class CrmEnterpriseRepository {
        ORDER BY created_at DESC`,
     );
     return res.rows.map(hydratePrincipalRow);
+  }
+
+  /**
+   * 1-RTT single-connection read for `/v1/governance/bootstrap`, collapsing 11
+   * separate governance, coordination, eval, and integration table reads into
+   * one JSONB payload so a single page load does not exhaust the Postgres pool.
+   */
+  async getGovernanceCoreBootstrap(ctx: ActorContext): Promise<{
+    principals: Array<Record<string, unknown>>;
+    subscriptions: Array<Record<string, unknown>>;
+    deliveries: Array<Record<string, unknown>>;
+    runs: Array<Record<string, unknown>>;
+    leases: Array<Record<string, unknown>>;
+    agent_runs: Array<Record<string, unknown>>;
+    mcp_connectors: Array<Record<string, unknown>>;
+    eval_runs: Array<Record<string, unknown>>;
+    bindings: Array<Record<string, unknown>>;
+    mailboxes: Array<Record<string, unknown>>;
+    calendars: Array<Record<string, unknown>>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        principals: Array<Record<string, unknown>>;
+        subscriptions: Array<Record<string, unknown>>;
+        deliveries: Array<Record<string, unknown>>;
+        runs: Array<Record<string, unknown>>;
+        leases: Array<Record<string, unknown>>;
+        agent_runs: Array<Record<string, unknown>>;
+        mcp_connectors: Array<Record<string, unknown>>;
+        eval_runs: Array<Record<string, unknown>>;
+        bindings: Array<Record<string, unknown>>;
+        mailboxes: Array<Record<string, unknown>>;
+        calendars: Array<Record<string, unknown>>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'principals', COALESCE((
+           SELECT jsonb_agg(row_to_json(p) ORDER BY p.created_at DESC)
+           FROM (
+             SELECT id, org_id, slug, display_name, role, agent_profile, key_prefix,
+                    autonomy_rung, allowed_tools_json, max_mutations_per_hour, max_auto_deal_cents,
+                    accepted_decisions_count, declined_decisions_count, status, killed_reason,
+                    last_seen_at, created_by, created_at, updated_at
+             FROM public.crm_agent_principals
+             ORDER BY created_at DESC
+           ) p
+         ), '[]'::jsonb),
+         'subscriptions', COALESCE((
+           SELECT jsonb_agg(row_to_json(s) ORDER BY s.created_at DESC)
+           FROM (
+             SELECT id, org_id, name, target_url, event_types_json, status, max_retries, created_by, created_at, updated_at
+             FROM public.crm_webhook_subscriptions
+             ORDER BY created_at DESC
+           ) s
+         ), '[]'::jsonb),
+         'deliveries', COALESCE((
+           SELECT jsonb_agg(row_to_json(d) ORDER BY d.created_at DESC)
+           FROM (
+             SELECT d.id, d.subscription_id, s.name AS subscription_name, s.target_url,
+                    d.event_id, d.event_name, d.status, d.http_status, d.attempts, d.max_attempts,
+                    d.next_retry_at, d.last_error, d.delivered_at, d.created_at
+             FROM public.crm_webhook_deliveries d
+             JOIN public.crm_webhook_subscriptions s ON s.id = d.subscription_id
+             ORDER BY d.created_at DESC
+             LIMIT 20
+           ) d
+         ), '[]'::jsonb),
+         'runs', COALESCE((
+           SELECT jsonb_agg(row_to_json(r) ORDER BY r.started_at DESC)
+           FROM (SELECT * FROM public.crm_playbook_runs ORDER BY started_at DESC LIMIT 30) r
+         ), '[]'::jsonb),
+         'leases', COALESCE((
+           SELECT jsonb_agg(row_to_json(l) ORDER BY l.expires_at ASC)
+           FROM (
+             SELECT id, org_id, object_slug, record_id, holder_agent_slug, purpose, expires_at, created_at, updated_at
+             FROM public.crm_agent_leases
+             WHERE expires_at > now()
+             ORDER BY expires_at ASC
+             LIMIT 100
+           ) l
+         ), '[]'::jsonb),
+         'agent_runs', COALESCE((
+           SELECT jsonb_agg(row_to_json(ar) ORDER BY ar.created_at DESC)
+           FROM (SELECT * FROM public.crm_agent_runs ORDER BY created_at DESC LIMIT 20) ar
+         ), '[]'::jsonb),
+         'mcp_connectors', COALESCE((
+           SELECT jsonb_agg(row_to_json(mc) ORDER BY mc.slug ASC)
+           FROM (SELECT * FROM public.crm_mcp_connectors ORDER BY slug ASC) mc
+         ), '[]'::jsonb),
+         'eval_runs', COALESCE((
+           SELECT jsonb_agg(row_to_json(ev) ORDER BY ev.created_at DESC, ev.id DESC)
+           FROM (
+             SELECT id, org_id, agent_slug, model_label, dataset_name, case_count, accuracy_bps,
+                    opt_out_compliance_bps, stage_gate_violation_count, avg_latency_ms, passed_promotion_gate,
+                    results_json, created_by, created_at
+             FROM public.crm_agent_eval_runs
+             ORDER BY created_at DESC, id DESC
+             LIMIT 50
+           ) ev
+         ), '[]'::jsonb),
+         'bindings', COALESCE((
+           SELECT jsonb_agg(row_to_json(b) ORDER BY b.updated_at DESC)
+           FROM (
+             SELECT id, owner_id, binding_ref, provider, account_email, scopes_json,
+                    token_expires_at::text AS token_expires_at, status, last_refreshed_at::text AS last_refreshed_at,
+                    last_error, created_at::text AS created_at, updated_at::text AS updated_at
+             FROM public.crm_oauth_sealed_bindings
+             ORDER BY updated_at DESC
+           ) b
+         ), '[]'::jsonb),
+         'mailboxes', COALESCE((
+           SELECT jsonb_agg(row_to_json(mb) ORDER BY mb.created_at DESC)
+           FROM (SELECT * FROM public.crm_mailboxes ORDER BY created_at DESC) mb
+         ), '[]'::jsonb),
+         'calendars', COALESCE((
+           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC)
+           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC) cal
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    const p = res.rows[0]?.payload;
+    return {
+      principals: (p?.principals ?? []).map(hydratePrincipalRow),
+      subscriptions: p?.subscriptions ?? [],
+      deliveries: p?.deliveries ?? [],
+      runs: p?.runs ?? [],
+      leases: p?.leases ?? [],
+      agent_runs: p?.agent_runs ?? [],
+      mcp_connectors: p?.mcp_connectors ?? [],
+      eval_runs: p?.eval_runs ?? [],
+      bindings: p?.bindings ?? [],
+      mailboxes: p?.mailboxes ?? [],
+      calendars: p?.calendars ?? [],
+    };
   }
 
   async updateAgentPrincipal(

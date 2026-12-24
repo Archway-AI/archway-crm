@@ -91,13 +91,61 @@ export async function withOrgReadQuery<R extends QueryResultRow = Record<string,
   orgId: string,
   sql: string,
   values?: unknown[],
+  opts: { statementTimeoutMs?: number } = {},
+): Promise<QueryResult<R>> {
+  if (!ORG_ID_RE.test(orgId)) {
+    throw new Error(`Invalid org_id '${orgId}'`);
+  }
+  const timeoutClause =
+    opts.statementTimeoutMs && Number.isInteger(opts.statementTimeoutMs) && opts.statementTimeoutMs > 0
+      ? `; SET LOCAL statement_timeout = ${opts.statementTimeoutMs}`
+      : '';
+  const client = await pool.connect();
+  try {
+    const pBegin = client.query(
+      `BEGIN READ ONLY; SELECT set_config('app.org_id', '${orgId}', true)${timeoutClause}`,
+    );
+    const pQuery = values !== undefined ? client.query<R>(sql, values) : client.query<R>(sql);
+    const pCommit = client.query('COMMIT');
+    const [rBegin, rQuery, rCommit] = await Promise.allSettled([pBegin, pQuery, pCommit]);
+    if (rBegin.status === 'rejected') {
+      await client.query('ROLLBACK').catch(() => {});
+      throw rBegin.reason;
+    }
+    if (rQuery.status === 'rejected') {
+      const txStatus = (client as unknown as { getTransactionStatus?: () => string | null }).getTransactionStatus?.();
+      if (txStatus && txStatus !== 'I') {
+        await client.query('ROLLBACK').catch(() => {});
+      }
+      throw rQuery.reason;
+    }
+    if (rCommit.status === 'rejected') {
+      await client.query('ROLLBACK').catch(() => {});
+      throw rCommit.reason;
+    }
+    return rQuery.value;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Single-statement tenant-scoped read-write query executing BEGIN + set_config +
+ * parameterized statement (for example a writable CTE) + COMMIT in ONE single
+ * pipelined TCP round-trip while preserving Postgres 18 FORCE RLS isolation.
+ */
+export async function withOrgWriteQuery<R extends QueryResultRow = Record<string, unknown>>(
+  pool: Pool,
+  orgId: string,
+  sql: string,
+  values?: unknown[],
 ): Promise<QueryResult<R>> {
   if (!ORG_ID_RE.test(orgId)) {
     throw new Error(`Invalid org_id '${orgId}'`);
   }
   const client = await pool.connect();
   try {
-    const pBegin = client.query(`BEGIN READ ONLY; SELECT set_config('app.org_id', '${orgId}', true)`);
+    const pBegin = client.query(`BEGIN; SELECT set_config('app.org_id', '${orgId}', true)`);
     const pQuery = values !== undefined ? client.query<R>(sql, values) : client.query<R>(sql);
     const pCommit = client.query('COMMIT');
     const [rBegin, rQuery, rCommit] = await Promise.allSettled([pBegin, pQuery, pCommit]);

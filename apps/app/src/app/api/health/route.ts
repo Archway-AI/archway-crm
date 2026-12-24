@@ -4,7 +4,7 @@ export async function GET() {
   return NextResponse.json({
     ok: true,
     service: 'archway-crm-app',
-    version: '2.3.4',
+    version: '2.3.5',
     apiConfigured: Boolean(process.env.CRM_API_URL),
   });
 }

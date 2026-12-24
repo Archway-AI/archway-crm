@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
-import { withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
 function normalizeEmail(raw: unknown): string | null {
@@ -465,23 +465,39 @@ export class CrmPhase2Repository {
     line_items: Array<Record<string, unknown>>;
     deal: Record<string, unknown>;
     company: Record<string, unknown> | null;
+    documents: Array<Record<string, unknown>>;
+    milestones: Array<Record<string, unknown>>;
+    comments: Array<Record<string, unknown>>;
+    signers: Array<Record<string, unknown>>;
   }> {
-    const portal = await this.resolvePortalToken(orgId, tokenSha256, 'quote_room');
-    const quoteId = String(portal.target_record_id ?? '');
-    if (!quoteId) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Portal token is not linked to a quote');
-
-    const roomRes = await withOrgReadQuery<{
+    const roomRes = await withOrgWriteQuery<{
       payload: {
+        portal: Record<string, unknown> | null;
         quote: Record<string, unknown> | null;
         line_items: Array<Record<string, unknown>>;
         deal: Record<string, unknown> | null;
         company: Record<string, unknown> | null;
+        documents: Array<Record<string, unknown>>;
+        milestones: Array<Record<string, unknown>>;
+        comments: Array<Record<string, unknown>>;
+        signers: Array<Record<string, unknown>>;
       };
     }>(
       this.pool,
       orgId,
-      `WITH q AS (
-         SELECT * FROM public.crm_quotes WHERE id = $1 LIMIT 1
+      `WITH portal AS (
+         UPDATE public.crm_portal_tokens
+         SET access_count = access_count + 1, last_accessed_at = now()
+         WHERE token_sha256 = $1
+           AND kind = 'quote_room'
+           AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())
+         RETURNING *
+       ),
+       q AS (
+         SELECT * FROM public.crm_quotes
+         WHERE id = (SELECT target_record_id FROM portal LIMIT 1)
+         LIMIT 1
        ),
        d AS (
          SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, company_id
@@ -490,13 +506,14 @@ export class CrmPhase2Repository {
          LIMIT 1
        )
        SELECT jsonb_build_object(
+         'portal', (SELECT row_to_json(portal) FROM portal LIMIT 1),
          'quote', (SELECT row_to_json(q) FROM q LIMIT 1),
          'line_items', COALESCE((
            SELECT jsonb_agg(row_to_json(li) ORDER BY li.created_at ASC)
            FROM (
              SELECT id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval, created_at
              FROM public.crm_quote_line_items
-             WHERE quote_id = $1
+             WHERE quote_id = (SELECT id FROM q LIMIT 1)
              ORDER BY created_at ASC
            ) li
          ), '[]'::jsonb),
@@ -508,15 +525,62 @@ export class CrmPhase2Repository {
              WHERE id = (SELECT company_id FROM d LIMIT 1)
              LIMIT 1
            ) c
-         )
+         ),
+         'documents', COALESCE((
+           SELECT jsonb_agg(row_to_json(doc) ORDER BY doc.created_at DESC)
+           FROM (
+             SELECT id, title, doc_kind, storage_ref, content_type, byte_size, created_at
+             FROM public.crm_deal_documents
+             WHERE object_slug = 'deal'
+               AND record_id = (SELECT id FROM d LIMIT 1)
+               AND share_with_buyer_portal = true
+             ORDER BY created_at DESC
+           ) doc
+         ), '[]'::jsonb),
+         'milestones', COALESCE((
+           SELECT jsonb_agg(row_to_json(m) ORDER BY m.position ASC, m.id ASC)
+           FROM (
+             SELECT id, org_id, deal_id, title, owner_side, owner_name, due_date::text AS due_date,
+                    status, position, completed_at, created_at, updated_at
+             FROM public.crm_deal_room_milestones
+             WHERE deal_id = (SELECT id FROM d LIMIT 1)
+             ORDER BY position ASC, id ASC
+           ) m
+         ), '[]'::jsonb),
+         'comments', COALESCE((
+           SELECT jsonb_agg(row_to_json(cm) ORDER BY cm.created_at ASC, cm.id ASC)
+           FROM (
+             SELECT *
+             FROM public.crm_deal_room_comments
+             WHERE deal_id = (SELECT id FROM d LIMIT 1)
+             ORDER BY created_at ASC, id ASC
+           ) cm
+         ), '[]'::jsonb),
+         'signers', COALESCE((
+           SELECT jsonb_agg(row_to_json(sg) ORDER BY sg.signing_order ASC, sg.id ASC)
+           FROM (
+             SELECT *
+             FROM public.crm_quote_signers
+             WHERE quote_id = (SELECT id FROM q LIMIT 1)
+             ORDER BY signing_order ASC, id ASC
+           ) sg
+         ), '[]'::jsonb)
        ) AS payload`,
-      [quoteId],
+      [tokenSha256],
     );
-    const rp = roomRes.rows[0]!.payload;
-    if (!rp.quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+    const rp = roomRes.rows[0]?.payload;
+    if (!rp?.portal) {
+      throw new CrmDomainError(404, 'PORTAL_TOKEN_INVALID', 'Portal link is invalid, expired, or revoked');
+    }
+    if (!rp.portal.target_record_id) {
+      throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Portal token is not linked to a quote');
+    }
+    if (!rp.quote) {
+      throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+    }
     const deal = rp.deal!;
     return {
-      portal: { id: portal.id, expires_at: portal.expires_at, config: portal.config_json },
+      portal: { id: rp.portal.id, expires_at: rp.portal.expires_at, config: rp.portal.config_json },
       quote: { ...rp.quote, total_cents: Number(rp.quote.total_cents) },
       line_items: (rp.line_items ?? []).map((li) => ({
         id: li.id,
@@ -530,6 +594,10 @@ export class CrmPhase2Repository {
       })),
       deal: { ...deal, amount_cents: Number(deal.amount_cents) },
       company: rp.company ?? null,
+      documents: rp.documents ?? [],
+      milestones: rp.milestones ?? [],
+      comments: rp.comments ?? [],
+      signers: rp.signers ?? [],
     };
   }
 

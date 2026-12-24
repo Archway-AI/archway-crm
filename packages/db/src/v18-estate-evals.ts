@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, CrmRepository, type ActorContext } from './repository.js';
 
 type Row = Record<string, unknown>;
@@ -431,92 +431,267 @@ export class CrmEstateEvalRepository {
     objectSlug: string,
     recordId: string,
   ): Promise<EstateSignalSummary> {
-    // Validates the object, follows merge redirects, and 404s on unknown or archived records.
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    type SignalsPayload = {
+      found: boolean;
+      deals: Row[];
+      activities: Row[];
+      memories: Row[];
+      attribution_touches: Row[];
+      quotes: Row[];
+      tasks: Row[];
+    };
+
+    const runSignalsCte = async (
+      slug: string,
+      id: string,
+      seedCompanyIds: string[],
+      seedDealIds: string[],
+      seedPersonIds: string[],
+      includeLinkCompanies: boolean,
+      includeLinkDeals: boolean,
+    ): Promise<EstateSignalSummary> => {
+      const res = await withOrgReadQuery<{ payload: SignalsPayload }>(
+        this.pool,
+        ctx.orgId,
+        `WITH
+           links AS (
+             SELECT target_object_slug AS slug, target_record_id AS id FROM public.crm_record_links
+             WHERE source_object_slug = $1 AND source_record_id = $2::uuid AND target_object_slug IN ('company', 'deal')
+             UNION
+             SELECT source_object_slug, source_record_id FROM public.crm_record_links
+             WHERE target_object_slug = $1 AND target_record_id = $2::uuid AND source_object_slug IN ('company', 'deal')
+           ),
+           company_ids AS (
+             SELECT DISTINCT id FROM (
+               SELECT unnest($3::uuid[]) AS id
+               UNION ALL
+               SELECT id FROM links WHERE $6::boolean AND slug = 'company'
+             ) t
+           ),
+           seed_deal_ids AS (
+             SELECT DISTINCT id FROM (
+               SELECT unnest($4::uuid[]) AS id
+               UNION ALL
+               SELECT id FROM links WHERE $7::boolean AND slug = 'deal'
+             ) t
+           ),
+           deals AS (
+             SELECT id, status, amount_cents, currency, close_date::text AS close_date, subscription_contract_id, updated_at
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+               AND (
+                 company_id IN (SELECT id FROM company_ids)
+                 OR id IN (SELECT id FROM seed_deal_ids)
+                 OR ($1 = 'person' AND primary_person_id = $2::uuid)
+               )
+           ),
+           people AS (
+             SELECT id FROM public.crm_people
+             WHERE archived_at IS NULL
+               AND (company_id IN (SELECT id FROM company_ids) OR id = ANY($5::uuid[]))
+           )
+         SELECT jsonb_build_object(
+           'found', true,
+           'deals', COALESCE((SELECT jsonb_agg(row_to_json(d)) FROM deals d), '[]'::jsonb),
+           'activities', COALESCE((
+             SELECT jsonb_agg(row_to_json(a) ORDER BY a.occurred_at DESC, a.id DESC) FROM (
+               SELECT id, kind, summary, body_text, occurred_at FROM public.crm_activities
+               WHERE kind IN ('commerce_order', 'helpdesk_ticket')
+                 AND (
+                   (object_slug = $1 AND record_id = $2::uuid)
+                   OR (object_slug = 'company' AND record_id IN (SELECT id FROM company_ids))
+                   OR (object_slug = 'deal' AND record_id IN (SELECT id FROM deals))
+                   OR (object_slug = 'person' AND record_id IN (SELECT id FROM people))
+                 )
+             ) a
+           ), '[]'::jsonb),
+           'memories', COALESCE((
+             SELECT jsonb_agg(row_to_json(m) ORDER BY m.created_at DESC) FROM (
+               SELECT id, category, summary, created_at FROM public.crm_account_memories
+               WHERE (object_slug = $1 AND record_id = $2::uuid)
+                  OR (object_slug = 'company' AND record_id IN (SELECT id FROM company_ids))
+                  OR (object_slug = 'deal' AND record_id IN (SELECT id FROM deals))
+                  OR (object_slug = 'person' AND record_id IN (SELECT id FROM people))
+             ) m
+           ), '[]'::jsonb),
+           'attribution_touches', COALESCE((
+             SELECT jsonb_agg(row_to_json(t) ORDER BY t.touched_at DESC) FROM (
+               SELECT id, channel, campaign_slug, utm_campaign, touched_at
+               FROM public.crm_deal_attribution_touches
+               WHERE deal_id IN (SELECT id FROM deals)
+             ) t
+           ), '[]'::jsonb),
+           'quotes', COALESCE((
+             SELECT jsonb_agg(row_to_json(q)) FROM (
+               SELECT id, title, total_cents, currency, payment_status, payment_reference, signed_at, updated_at
+               FROM public.crm_quotes
+               WHERE deal_id IN (SELECT id FROM deals) AND payment_status = 'paid'
+             ) q
+           ), '[]'::jsonb),
+           'tasks', COALESCE((
+             SELECT jsonb_agg(row_to_json(tk)) FROM (
+               SELECT id, record_id, title, status, created_at
+               FROM public.crm_tasks
+               WHERE object_slug = 'deal'
+                 AND record_id IN (SELECT id FROM deals)
+                 AND title LIKE 'Renewal Risk (%'
+             ) tk
+           ), '[]'::jsonb)
+         ) AS payload`,
+        [slug, id, seedCompanyIds, seedDealIds, seedPersonIds, includeLinkCompanies, includeLinkDeals],
+      );
+      const p = res.rows[0]?.payload;
+      return aggregateEstateSignals({
+        activities: p?.activities ?? [],
+        deals: p?.deals ?? [],
+        quotes: p?.quotes ?? [],
+        attribution_touches: p?.attribution_touches ?? [],
+        memories: p?.memories ?? [],
+        tasks: p?.tasks ?? [],
+      });
+    };
+
+    // 1-RTT fast path for active built-in records (deal, company, person). Falls back to
+    // getRecord on missing, archived, merged/redirected, or custom-object records.
+    if ((objectSlug === 'deal' || objectSlug === 'company' || objectSlug === 'person') && UUID_RE.test(recordId)) {
+      const seedCte =
+        objectSlug === 'company'
+          ? `SELECT id, id AS company_id, NULL::uuid AS primary_person_id FROM public.crm_companies WHERE id = $2::uuid AND archived_at IS NULL`
+          : objectSlug === 'deal'
+            ? `SELECT id, company_id, primary_person_id FROM public.crm_deals WHERE id = $2::uuid AND archived_at IS NULL`
+            : `SELECT id, company_id, id AS primary_person_id FROM public.crm_people WHERE id = $2::uuid AND archived_at IS NULL`;
+
+      const fastRes = await withOrgReadQuery<{ payload: SignalsPayload }>(
+        this.pool,
+        ctx.orgId,
+        `WITH
+           rec AS (${seedCte}),
+           links AS (
+             SELECT target_object_slug AS slug, target_record_id AS id FROM public.crm_record_links
+             WHERE EXISTS (SELECT 1 FROM rec)
+               AND source_object_slug = $1 AND source_record_id = $2::uuid AND target_object_slug IN ('company', 'deal')
+             UNION
+             SELECT source_object_slug, source_record_id FROM public.crm_record_links
+             WHERE EXISTS (SELECT 1 FROM rec)
+               AND target_object_slug = $1 AND target_record_id = $2::uuid AND source_object_slug IN ('company', 'deal')
+           ),
+           company_ids AS (
+             SELECT DISTINCT company_id AS id FROM rec WHERE company_id IS NOT NULL
+           ),
+           seed_deal_ids AS (
+             SELECT DISTINCT id FROM (
+               SELECT id FROM rec WHERE $1 = 'deal'
+               UNION ALL
+               SELECT id FROM links WHERE $1 = 'person' AND slug = 'deal'
+             ) t
+           ),
+           deals AS (
+             SELECT id, status, amount_cents, currency, close_date::text AS close_date, subscription_contract_id, updated_at
+             FROM public.crm_deals
+             WHERE EXISTS (SELECT 1 FROM rec)
+               AND archived_at IS NULL
+               AND (
+                 company_id IN (SELECT id FROM company_ids)
+                 OR id IN (SELECT id FROM seed_deal_ids)
+                 OR ($1 = 'person' AND primary_person_id = $2::uuid)
+               )
+           ),
+           people AS (
+             SELECT id FROM public.crm_people
+             WHERE EXISTS (SELECT 1 FROM rec)
+               AND archived_at IS NULL
+               AND (
+                 company_id IN (SELECT id FROM company_ids)
+                 OR id IN (SELECT primary_person_id FROM rec WHERE primary_person_id IS NOT NULL)
+               )
+           )
+         SELECT jsonb_build_object(
+           'found', EXISTS (SELECT 1 FROM rec),
+           'deals', COALESCE((SELECT jsonb_agg(row_to_json(d)) FROM deals d), '[]'::jsonb),
+           'activities', COALESCE((
+             SELECT jsonb_agg(row_to_json(a) ORDER BY a.occurred_at DESC, a.id DESC) FROM (
+               SELECT id, kind, summary, body_text, occurred_at FROM public.crm_activities
+               WHERE EXISTS (SELECT 1 FROM rec)
+                 AND kind IN ('commerce_order', 'helpdesk_ticket')
+                 AND (
+                   (object_slug = $1 AND record_id = $2::uuid)
+                   OR (object_slug = 'company' AND record_id IN (SELECT id FROM company_ids))
+                   OR (object_slug = 'deal' AND record_id IN (SELECT id FROM deals))
+                   OR (object_slug = 'person' AND record_id IN (SELECT id FROM people))
+                 )
+             ) a
+           ), '[]'::jsonb),
+           'memories', COALESCE((
+             SELECT jsonb_agg(row_to_json(m) ORDER BY m.created_at DESC) FROM (
+               SELECT id, category, summary, created_at FROM public.crm_account_memories
+               WHERE EXISTS (SELECT 1 FROM rec)
+                 AND (
+                   (object_slug = $1 AND record_id = $2::uuid)
+                   OR (object_slug = 'company' AND record_id IN (SELECT id FROM company_ids))
+                   OR (object_slug = 'deal' AND record_id IN (SELECT id FROM deals))
+                   OR (object_slug = 'person' AND record_id IN (SELECT id FROM people))
+                 )
+             ) m
+           ), '[]'::jsonb),
+           'attribution_touches', COALESCE((
+             SELECT jsonb_agg(row_to_json(t) ORDER BY t.touched_at DESC) FROM (
+               SELECT id, channel, campaign_slug, utm_campaign, touched_at
+               FROM public.crm_deal_attribution_touches
+               WHERE deal_id IN (SELECT id FROM deals)
+             ) t
+           ), '[]'::jsonb),
+           'quotes', COALESCE((
+             SELECT jsonb_agg(row_to_json(q)) FROM (
+               SELECT id, title, total_cents, currency, payment_status, payment_reference, signed_at, updated_at
+               FROM public.crm_quotes
+               WHERE deal_id IN (SELECT id FROM deals) AND payment_status = 'paid'
+             ) q
+           ), '[]'::jsonb),
+           'tasks', COALESCE((
+             SELECT jsonb_agg(row_to_json(tk)) FROM (
+               SELECT id, record_id, title, status, created_at
+               FROM public.crm_tasks
+               WHERE object_slug = 'deal'
+                 AND record_id IN (SELECT id FROM deals)
+                 AND title LIKE 'Renewal Risk (%'
+             ) tk
+           ), '[]'::jsonb)
+         ) AS payload`,
+        [objectSlug, recordId],
+      );
+      const fp = fastRes.rows[0]?.payload;
+      if (fp?.found) {
+        return aggregateEstateSignals({
+          activities: fp.activities ?? [],
+          deals: fp.deals ?? [],
+          quotes: fp.quotes ?? [],
+          attribution_touches: fp.attribution_touches ?? [],
+          memories: fp.memories ?? [],
+          tasks: fp.tasks ?? [],
+        });
+      }
+    }
+
+    // Fallback: validates custom objects, follows merge redirects, and 404s on unknown or archived records.
     const { record } = await new CrmRepository(this.pool).getRecord(ctx, objectSlug, recordId);
     const id = String(record.id);
-
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const linkRes = await client.query<{ slug: string; id: string }>(
-        `SELECT target_object_slug AS slug, target_record_id AS id FROM public.crm_record_links
-         WHERE source_object_slug = $1 AND source_record_id = $2::uuid AND target_object_slug IN ('company', 'deal')
-         UNION
-         SELECT source_object_slug, source_record_id FROM public.crm_record_links
-         WHERE target_object_slug = $1 AND target_record_id = $2::uuid AND source_object_slug IN ('company', 'deal')`,
-        [objectSlug, id],
-      );
-      const linked = (slug: string) => linkRes.rows.filter((row) => row.slug === slug).map((row) => row.id);
-
-      // Built-in objects carry company_id. Custom objects reach a company through record links.
-      const isBuiltIn = objectSlug === 'company' || objectSlug === 'deal' || objectSlug === 'person';
-      const companyIds =
-        objectSlug === 'company' ? [id] : record.company_id ? [String(record.company_id)] : isBuiltIn ? [] : linked('company');
-      const seedDealIds = objectSlug === 'deal' ? [id] : objectSlug === 'company' ? [] : linked('deal');
-      const seedPersonIds = objectSlug === 'person' ? [id] : record.primary_person_id ? [String(record.primary_person_id)] : [];
-
-      const [dealRes, personRes] = await Promise.all([
-        client.query<Row & { id: string }>(
-          `SELECT id, status, amount_cents, currency, close_date::text AS close_date, subscription_contract_id, updated_at
-           FROM public.crm_deals
-           WHERE archived_at IS NULL
-             AND (company_id = ANY($1::uuid[]) OR id = ANY($2::uuid[]) OR primary_person_id = $3::uuid)`,
-          [companyIds, seedDealIds, objectSlug === 'person' ? id : null],
-        ),
-        client.query<{ id: string }>(
-          `SELECT id FROM public.crm_people
-           WHERE archived_at IS NULL AND (company_id = ANY($1::uuid[]) OR id = ANY($2::uuid[]))`,
-          [companyIds, seedPersonIds],
-        ),
-      ]);
-      const dealIds = dealRes.rows.map((row) => row.id);
-      const personIds = personRes.rows.map((row) => row.id);
-
-      const scope = [objectSlug, id, companyIds, dealIds, personIds];
-      const inScope = `((object_slug = $1 AND record_id = $2::uuid)
-          OR (object_slug = 'company' AND record_id = ANY($3::uuid[]))
-          OR (object_slug = 'deal' AND record_id = ANY($4::uuid[]))
-          OR (object_slug = 'person' AND record_id = ANY($5::uuid[])))`;
-
-      const [activityRes, memoryRes, touchRes, quoteRes, taskRes] = await Promise.all([
-        client.query<Row>(
-          `SELECT id, kind, summary, body_text, occurred_at FROM public.crm_activities
-           WHERE kind IN ('commerce_order', 'helpdesk_ticket') AND ${inScope}
-           ORDER BY occurred_at DESC, id DESC`,
-          scope,
-        ),
-        client.query<Row>(
-          `SELECT id, category, summary, created_at FROM public.crm_account_memories
-           WHERE ${inScope}
-           ORDER BY created_at DESC`,
-          scope,
-        ),
-        client.query<Row>(
-          `SELECT id, channel, campaign_slug, utm_campaign, touched_at FROM public.crm_deal_attribution_touches
-           WHERE deal_id = ANY($1::uuid[])
-           ORDER BY touched_at DESC`,
-          [dealIds],
-        ),
-        client.query<Row>(
-          `SELECT id, title, total_cents, currency, payment_status, payment_reference, signed_at, updated_at
-           FROM public.crm_quotes
-           WHERE deal_id = ANY($1::uuid[]) AND payment_status = 'paid'`,
-          [dealIds],
-        ),
-        client.query<Row>(
-          `SELECT id, record_id, title, status, created_at FROM public.crm_tasks
-           WHERE object_slug = 'deal' AND record_id = ANY($1::uuid[]) AND title LIKE 'Renewal Risk (%'`,
-          [dealIds],
-        ),
-      ]);
-
-      return aggregateEstateSignals({
-        activities: activityRes.rows,
-        deals: dealRes.rows,
-        quotes: quoteRes.rows,
-        attribution_touches: touchRes.rows,
-        memories: memoryRes.rows,
-        tasks: taskRes.rows,
-      });
-    });
+    const isBuiltIn = objectSlug === 'company' || objectSlug === 'deal' || objectSlug === 'person';
+    const seedCompanyIds = objectSlug === 'company' ? [id] : record.company_id ? [String(record.company_id)] : [];
+    const seedDealIds = objectSlug === 'deal' ? [id] : [];
+    const seedPersonIds = objectSlug === 'person' ? [id] : record.primary_person_id ? [String(record.primary_person_id)] : [];
+    const includeLinkCompanies = !isBuiltIn && seedCompanyIds.length === 0;
+    const includeLinkDeals = objectSlug !== 'deal' && objectSlug !== 'company';
+    return runSignalsCte(
+      objectSlug,
+      id,
+      seedCompanyIds,
+      seedDealIds,
+      seedPersonIds,
+      includeLinkCompanies,
+      includeLinkDeals,
+    );
   }
 
   /** The verdict is always computed here; callers supply metrics, never `passed_promotion_gate`. */

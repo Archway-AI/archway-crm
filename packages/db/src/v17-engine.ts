@@ -23,7 +23,7 @@ import {
 } from '@archwayai/crm-contracts';
 import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
-import { loadObjectMeta, type LoadedObjectMeta } from './schema-meta.js';
+import { getCachedObjectMeta, loadObjectMeta, type LoadedObjectMeta } from './schema-meta.js';
 
 const RBAC_POLICY_CACHE_TTL_MS = 30_000;
 const RBAC_POLICY_CACHE_MAX_ORGS = 2_000;
@@ -395,18 +395,12 @@ export class CrmV17Repository {
     const metric = METRICS[query.metric];
     const kernel = await initKernel();
 
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      await client.query(`SET LOCAL statement_timeout = ${ANALYTICS_TIMEOUT_MS}`);
-      const meta = await loadObjectMeta(client, query.object_slug, ctx.orgId);
-      if (!meta) {
-        throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${query.object_slug}'`);
-      }
+    const buildAnalyticsSql = (meta: LoadedObjectMeta, policy: EffectiveRolePolicy) => {
       const table = ANALYTICS_TABLES[meta.storageTable];
       if (!table) {
         throw new CrmDomainError(422, 'ANALYTICS_OBJECT_UNSUPPORTED', `Analytics is not available for '${meta.slug}'`);
       }
 
-      const policy = await loadEffectivePolicy(client, ctx);
       assertAnalyticsAllowed(policy, meta, [
         ...(query.group_by ? [query.group_by] : []),
         ...(metric.field ? [metric.field] : []),
@@ -463,34 +457,64 @@ export class CrmV17Repository {
           WHERE me.user_id = ${actor}))`;
       }
 
-      const res = await client.query<{
-        group_key: string | null;
-        value: string | null;
-        record_count: string;
-        currencies: string[];
-      }>(
-        `SELECT ${groupExpr} AS group_key,
+      const sql = `SELECT ${groupExpr} AS group_key,
                 ROUND(COALESCE(${valueExpr}, 0)) AS value,
                 COUNT(*) AS record_count,
                 ${currencyExpr} AS currencies
          ${fromWhere}${rowScopeSql}
          ${query.group_by ? 'GROUP BY 1' : ''}
          ORDER BY 2 DESC, 1 ASC NULLS LAST
-         LIMIT ${bind(query.limit + 1)}::integer`,
-        params,
-      );
-      return {
-        object_slug: meta.slug,
-        metric: query.metric,
-        group_by: query.group_by,
-        rows: res.rows.slice(0, query.limit).map((row) => ({
-          group_key: row.group_key,
-          value: Number(row.value),
-          record_count: Number(row.record_count),
-          currencies: row.currencies,
-        })),
-        truncated: res.rows.length > query.limit,
-      };
+         LIMIT ${bind(query.limit + 1)}::integer`;
+
+      return { sql, params };
+    };
+
+    const formatRows = (
+      meta: LoadedObjectMeta,
+      rows: Array<{ group_key: string | null; value: string | null; record_count: string; currencies: string[] }>,
+    ): AnalyticsResult => ({
+      object_slug: meta.slug,
+      metric: query.metric,
+      group_by: query.group_by,
+      rows: rows.slice(0, query.limit).map((row) => ({
+        group_key: row.group_key,
+        value: Number(row.value),
+        record_count: Number(row.record_count),
+        currencies: row.currencies,
+      })),
+      truncated: rows.length > query.limit,
+    });
+
+    // 1-RTT fast path when object metadata is cached: resolves policy from pool TTL cache
+    // and executes BEGIN READ ONLY + set_config + SET LOCAL statement_timeout + SELECT + COMMIT in 1 RTT.
+    const cachedMeta = getCachedObjectMeta(ctx.orgId, query.object_slug);
+    if (cachedMeta) {
+      const policy = await this.getEffectivePolicyForActor(ctx);
+      const { sql, params } = buildAnalyticsSql(cachedMeta, policy);
+      const res = await withOrgReadQuery<{
+        group_key: string | null;
+        value: string | null;
+        record_count: string;
+        currencies: string[];
+      }>(this.pool, ctx.orgId, sql, params, { statementTimeoutMs: ANALYTICS_TIMEOUT_MS });
+      return formatRows(cachedMeta, res.rows);
+    }
+
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      await client.query(`SET LOCAL statement_timeout = ${ANALYTICS_TIMEOUT_MS}`);
+      const meta = await loadObjectMeta(client, query.object_slug, ctx.orgId);
+      if (!meta) {
+        throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${query.object_slug}'`);
+      }
+      const policy = await loadEffectivePolicy(client, ctx);
+      const { sql, params } = buildAnalyticsSql(meta, policy);
+      const res = await client.query<{
+        group_key: string | null;
+        value: string | null;
+        record_count: string;
+        currencies: string[];
+      }>(sql, params);
+      return formatRows(meta, res.rows);
     });
   }
 }

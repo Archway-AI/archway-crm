@@ -865,6 +865,64 @@ export class CrmRevenueRepository {
     return res.rows.map((r) => ({ ...r, rate_micros: Number(r.rate_micros) }));
   }
 
+  /**
+   * 1-RTT single-connection bootstrap for `/v1/catalog/bootstrap` returning products,
+   * price books, FX rates, and active calendars in one JSONB query.
+   */
+  async getCatalogBootstrap(ctx: ActorContext): Promise<{
+    products: ProductRecord[];
+    price_books: PriceBookRecord[];
+    fx_rates: Array<Record<string, unknown>>;
+    calendars: Array<Record<string, unknown>>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        products: Array<Record<string, unknown>>;
+        price_books: Array<Record<string, unknown>>;
+        fx_rates: Array<Record<string, unknown>>;
+        calendars: Array<Record<string, unknown>>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'products', COALESCE((
+           SELECT jsonb_agg(row_to_json(p) ORDER BY p.sku ASC)
+           FROM (SELECT * FROM public.crm_products WHERE is_active = true ORDER BY sku ASC) p
+         ), '[]'::jsonb),
+         'price_books', COALESCE((
+           SELECT jsonb_agg(row_to_json(pb) ORDER BY pb.is_default DESC, pb.name ASC)
+           FROM (SELECT * FROM public.crm_price_books ORDER BY is_default DESC, name ASC) pb
+         ), '[]'::jsonb),
+         'fx_rates', COALESCE((
+           SELECT jsonb_agg(row_to_json(fx) ORDER BY fx.from_currency ASC, fx.to_currency ASC)
+           FROM (
+             SELECT id, from_currency, to_currency, rate_micros, as_of_date::text AS as_of_date, updated_at
+             FROM public.crm_fx_rates
+             ORDER BY from_currency ASC, to_currency ASC
+           ) fx
+         ), '[]'::jsonb),
+         'calendars', COALESCE((
+           SELECT jsonb_agg(row_to_json(cal) ORDER BY cal.updated_at DESC)
+           FROM (SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC) cal
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    const p = res.rows[0]?.payload;
+    return {
+      products: (p?.products ?? []).map((r) => ({
+        ...r,
+        default_unit_price_cents: Number(r.default_unit_price_cents),
+      })) as ProductRecord[],
+      price_books: (p?.price_books ?? []).map((r) => ({
+        ...r,
+        default_discount_bps: Number(r.default_discount_bps),
+      })) as PriceBookRecord[],
+      fx_rates: (p?.fx_rates ?? []).map((r) => ({ ...r, rate_micros: Number(r.rate_micros) })),
+      calendars: p?.calendars ?? [],
+    };
+  }
+
   async previewQuotePricing(
     ctx: ActorContext,
     input: {

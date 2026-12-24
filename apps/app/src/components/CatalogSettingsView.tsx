@@ -92,13 +92,24 @@ function normalizeSlug(input: string): string {
   return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `pb_${cleaned}`.slice(0, 62);
 }
 
-export function CatalogSettingsView() {
+export function CatalogSettingsView({ initialData = null }: { initialData?: Record<string, unknown> | null }) {
+  const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.products));
+  const initialCalendars =
+    hasInitial && Array.isArray(initialData!.calendars) ? (initialData!.calendars as CalendarRow[]) : [];
+  const firstCal = initialCalendars[0];
+
   const [tab, setTab] = useState<SettingsTab>('products');
-  const [products, setProducts] = useState<ProductRow[]>([]);
-  const [priceBooks, setPriceBooks] = useState<PriceBookRow[]>([]);
-  const [fxRates, setFxRates] = useState<FxRateRow[]>([]);
-  const [calendars, setCalendars] = useState<CalendarRow[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [products, setProducts] = useState<ProductRow[]>(
+    hasInitial ? (initialData!.products as ProductRow[]) : [],
+  );
+  const [priceBooks, setPriceBooks] = useState<PriceBookRow[]>(
+    hasInitial && Array.isArray(initialData!.price_books) ? (initialData!.price_books as PriceBookRow[]) : [],
+  );
+  const [fxRates, setFxRates] = useState<FxRateRow[]>(
+    hasInitial && Array.isArray(initialData!.fx_rates) ? (initialData!.fx_rates as FxRateRow[]) : [],
+  );
+  const [calendars, setCalendars] = useState<CalendarRow[]>(initialCalendars);
+  const [loading, setLoading] = useState(!hasInitial);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -123,15 +134,17 @@ export function CatalogSettingsView() {
   const [fxDecimal, setFxDecimal] = useState('0.9200');
   const [savingFx, setSavingFx] = useState(false);
 
-  const [calProvider, setCalProvider] = useState<'local' | 'google_calendar' | 'm365_calendar' | 'caldav'>('local');
-  const [calEmail, setCalEmail] = useState('');
-  const [calTimezone, setCalTimezone] = useState('America/New_York');
-  const [calDays, setCalDays] = useState<number[]>([1, 2, 3, 4, 5]);
-  const [calStartHour, setCalStartHour] = useState(9);
-  const [calEndHour, setCalEndHour] = useState(17);
-  const [calSlotMinutes, setCalSlotMinutes] = useState(30);
-  const [calBufferMinutes, setCalBufferMinutes] = useState(15);
-  const [calMeetingLink, setCalMeetingLink] = useState('');
+  const [calProvider, setCalProvider] = useState<'local' | 'google_calendar' | 'm365_calendar' | 'caldav'>(
+    firstCal?.provider ?? 'local',
+  );
+  const [calEmail, setCalEmail] = useState(firstCal?.calendar_email ?? '');
+  const [calTimezone, setCalTimezone] = useState(firstCal?.timezone || 'America/New_York');
+  const [calDays, setCalDays] = useState<number[]>(firstCal?.working_hours_json?.days ?? [1, 2, 3, 4, 5]);
+  const [calStartHour, setCalStartHour] = useState(firstCal?.working_hours_json?.startHour ?? 9);
+  const [calEndHour, setCalEndHour] = useState(firstCal?.working_hours_json?.endHour ?? 17);
+  const [calSlotMinutes, setCalSlotMinutes] = useState(firstCal?.working_hours_json?.slotMinutes ?? 30);
+  const [calBufferMinutes, setCalBufferMinutes] = useState(firstCal?.working_hours_json?.bufferMinutes ?? 15);
+  const [calMeetingLink, setCalMeetingLink] = useState(firstCal?.meeting_link_template ?? '');
   const [savingCal, setSavingCal] = useState(false);
 
   const loadAll = useCallback(async () => {
@@ -195,8 +208,9 @@ export function CatalogSettingsView() {
   }, []);
 
   useEffect(() => {
+    if (hasInitial) return;
     void loadAll();
-  }, [loadAll]);
+  }, [hasInitial, loadAll]);
 
   const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();

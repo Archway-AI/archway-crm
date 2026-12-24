@@ -305,22 +305,49 @@ const SAMPLE_VARS: Record<string, string> = {
 };
 
 /** `currentActorId` defaults to the standalone operator, the actor the API proxy uses without Console sign-in. */
-export function InboxWorkspace({ currentActorId = 'operator' }: { currentActorId?: string }) {
+export function InboxWorkspace({
+  currentActorId = 'operator',
+  initialData = null,
+}: {
+  currentActorId?: string;
+  initialData?: Record<string, unknown> | null;
+}) {
+  const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.threads));
+  const initialThreads = hasInitial ? (initialData!.threads as InboxThread[]) : [];
+  const initialTemplates = hasInitial && Array.isArray(initialData!.templates) ? (initialData!.templates as EmailTemplateRow[]) : [];
+  const initialCadences = hasInitial && Array.isArray(initialData!.cadences) ? (initialData!.cadences as CadenceRunRow[]) : [];
+  const initialMailboxes =
+    hasInitial && Array.isArray(initialData!.mailboxes)
+      ? (initialData!.mailboxes as Array<{ id: string; email_address: string; provider: string }>)
+      : [];
+  const initialPeople =
+    hasInitial && Array.isArray(initialData!.people)
+      ? (initialData!.people as Array<{ id: string; first_name?: string; last_name?: string; primary_email_norm?: string }>)
+      : [];
+  const initialDeals =
+    hasInitial && Array.isArray(initialData!.deals)
+      ? (initialData!.deals as Array<{ id: string; title: string }>)
+      : [];
+  const initialSeqTemplates =
+    hasInitial && Array.isArray(initialData!.sequence_templates)
+      ? (initialData!.sequence_templates as SavedSequenceTemplate[]).filter((t) => (t.status ?? 'active') === 'active')
+      : [];
+
   const [tab, setTab] = useState<InboxTab>('threads');
-  const [threads, setThreads] = useState<InboxThread[]>([]);
-  const [templates, setTemplates] = useState<EmailTemplateRow[]>([]);
-  const [cadences, setCadences] = useState<CadenceRunRow[]>([]);
-  const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string }>>([]);
-  const [people, setPeople] = useState<Array<{ id: string; first_name?: string; last_name?: string; primary_email_norm?: string }>>([]);
-  const [deals, setDeals] = useState<Array<{ id: string; title: string }>>([]);
-  const [loading, setLoading] = useState(true);
+  const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
+  const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
+  const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);
+  const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string }>>(initialMailboxes);
+  const [people, setPeople] = useState<Array<{ id: string; first_name?: string; last_name?: string; primary_email_norm?: string }>>(initialPeople);
+  const [deals, setDeals] = useState<Array<{ id: string; title: string }>>(initialDeals);
+  const [loading, setLoading] = useState(!hasInitial);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   /** `null` until someone picks a filter. */
   const [pickedFilter, setPickedFilter] = useState<ThreadFilter | null>(null);
   const [searchText, setSearchText] = useState('');
-  const [selectedThreadKey, setSelectedThreadKey] = useState<string>('');
+  const [selectedThreadKey, setSelectedThreadKey] = useState<string>(initialThreads[0]?.thread_key ?? '');
   const [replyToEmail, setReplyToEmail] = useState('');
   /** Unsent replies by thread, so triaging one thread cannot carry its draft to another buyer. */
   const [replyDrafts, setReplyDrafts] = useState<Record<string, ReplyDraft>>({});
@@ -343,9 +370,9 @@ export function InboxWorkspace({ currentActorId = 'operator' }: { currentActorId
   const [savingTpl, setSavingTpl] = useState(false);
 
   const [seqSlug, setSeqSlug] = useState('post_sample_followup');
-  const [seqMailboxId, setSeqMailboxId] = useState('');
-  const [seqPersonId, setSeqPersonId] = useState('');
-  const [seqDealId, setSeqDealId] = useState('');
+  const [seqMailboxId, setSeqMailboxId] = useState(initialMailboxes[0] ? String(initialMailboxes[0].id) : '');
+  const [seqPersonId, setSeqPersonId] = useState(initialPeople[0] ? String(initialPeople[0].id) : '');
+  const [seqDealId, setSeqDealId] = useState(initialDeals[0] ? String(initialDeals[0].id) : '');
   const [seqSteps, setSeqSteps] = useState<SequenceDraftStep[]>([
     {
       delay_hours: 0,
@@ -361,7 +388,7 @@ export function InboxWorkspace({ currentActorId = 'operator' }: { currentActorId
     },
   ]);
   const [enrollingSeq, setEnrollingSeq] = useState(false);
-  const [savedSequenceTemplates, setSavedSequenceTemplates] = useState<SavedSequenceTemplate[]>([]);
+  const [savedSequenceTemplates, setSavedSequenceTemplates] = useState<SavedSequenceTemplate[]>(initialSeqTemplates);
   const [selectedSequenceSlug, setSelectedSequenceSlug] = useState('');
   const [pendingRun, setPendingRun] = useState<{ id: string; action: CadenceAction } | null>(null);
 
@@ -445,8 +472,9 @@ export function InboxWorkspace({ currentActorId = 'operator' }: { currentActorId
   }, []);
 
   useEffect(() => {
+    if (hasInitial) return;
     void loadAll();
-  }, [loadAll]);
+  }, [hasInitial, loadAll]);
 
   const filterCounts = useMemo(
     () =>

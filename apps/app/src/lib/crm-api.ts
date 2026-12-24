@@ -17,6 +17,12 @@ import {
   getDemoRecordContext,
   getDemoTodayBriefing,
 } from './demo-data';
+import {
+  getPreviewCatalogBootstrap,
+  getPreviewGovernanceBootstrap,
+  getPreviewInboxBootstrap,
+  getPreviewReportsBootstrap,
+} from './preview-bootstraps';
 
 export interface RequestConsoleAuth {
   readonly consoleConfigured: boolean;
@@ -259,6 +265,38 @@ export const fetchEstateSignals = cache(async (slug: string, id: string) => {
       },
     ],
   };
+});
+
+export const fetchInboxBootstrap = cache(async (): Promise<Record<string, unknown> | null> => {
+  const live = await crmServerFetch<Record<string, unknown>>('/v1/inbox/bootstrap');
+  if (live.ok) return live.data;
+  if (process.env.CRM_API_URL) return null;
+  return getPreviewInboxBootstrap();
+});
+
+export const fetchCatalogBootstrap = cache(async (): Promise<Record<string, unknown> | null> => {
+  const live = await crmServerFetch<Record<string, unknown>>('/v1/catalog/bootstrap');
+  if (live.ok) return live.data;
+  if (process.env.CRM_API_URL) return null;
+  return getPreviewCatalogBootstrap();
+});
+
+export const fetchReportsBootstrap = cache(
+  async (quarter = '2026-Q4'): Promise<Record<string, unknown> | null> => {
+    const live = await crmServerFetch<Record<string, unknown>>(
+      `/v1/reports/bootstrap?quarter=${encodeURIComponent(quarter)}`,
+    );
+    if (live.ok) return live.data;
+    if (process.env.CRM_API_URL) return null;
+    return getPreviewReportsBootstrap(quarter);
+  },
+);
+
+export const fetchGovernanceBootstrap = cache(async (): Promise<Record<string, unknown> | null> => {
+  const live = await crmServerFetch<Record<string, unknown>>('/v1/governance/bootstrap');
+  if (live.ok) return live.data;
+  if (process.env.CRM_API_URL) return null;
+  return getPreviewGovernanceBootstrap();
 });
 
 export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort?: unknown) {

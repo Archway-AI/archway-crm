@@ -223,41 +223,53 @@ export class CrmWorkspaceRepository {
     meeting_link_template: string | null;
     slots: FreeBusySlot[];
   }> {
-    const data = await withOrgRead(this.pool, orgId, async (client) => {
-      const calRes = await client.query<{
-        owner_id: string;
-        timezone: string;
-        working_hours_json: WorkingHoursRule;
-        meeting_link_template: string | null;
-      }>(
-        hostOwnerId
-          ? `SELECT owner_id, timezone, working_hours_json, meeting_link_template
-             FROM public.crm_calendar_connections
-             WHERE owner_id = $1 AND status = 'active'
-             ORDER BY updated_at DESC LIMIT 1`
-          : `SELECT owner_id, timezone, working_hours_json, meeting_link_template
-             FROM public.crm_calendar_connections
-             WHERE status = 'active'
-             ORDER BY updated_at DESC LIMIT 1`,
-        hostOwnerId ? [hostOwnerId] : [],
-      );
-      const cal = calRes.rows[0] ?? null;
-      const effectiveHost = cal?.owner_id ?? hostOwnerId ?? 'sales_team';
-
-      const bookingsRes = await client.query<{
-        slot_start_at: string;
-        slot_end_at: string;
-      }>(
-        `SELECT slot_start_at::text, slot_end_at::text
-         FROM public.crm_bookings
-         WHERE host_owner_id = $1
-           AND status <> 'cancelled'
-           AND slot_end_at > now()
-           AND slot_start_at <= now() + interval '30 days'`,
-        [effectiveHost],
-      );
-      return { cal, effectiveHost, bookings: bookingsRes.rows };
-    });
+    const availRes = await withOrgReadQuery<{
+      payload: {
+        cal: {
+          owner_id: string;
+          timezone: string;
+          working_hours_json: WorkingHoursRule;
+          meeting_link_template: string | null;
+        } | null;
+        effectiveHost: string;
+        bookings: Array<{ slot_start_at: string; slot_end_at: string }>;
+      };
+    }>(
+      this.pool,
+      orgId,
+      `WITH cal AS (
+         SELECT owner_id, timezone, working_hours_json, meeting_link_template
+         FROM public.crm_calendar_connections
+         WHERE status = 'active'
+           AND ($1::text IS NULL OR owner_id = $1::text)
+         ORDER BY updated_at DESC
+         LIMIT 1
+       ),
+       eff AS (
+         SELECT COALESCE((SELECT owner_id FROM cal LIMIT 1), $1::text, 'sales_team') AS host
+       )
+       SELECT jsonb_build_object(
+         'cal', (SELECT row_to_json(cal) FROM cal LIMIT 1),
+         'effectiveHost', (SELECT host FROM eff LIMIT 1),
+         'bookings', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'slot_start_at', b.slot_start_at::text,
+             'slot_end_at', b.slot_end_at::text
+           ))
+           FROM public.crm_bookings b
+           WHERE b.host_owner_id = (SELECT host FROM eff LIMIT 1)
+             AND b.status <> 'cancelled'
+             AND b.slot_end_at > now()
+             AND b.slot_start_at <= now() + interval '30 days'
+         ), '[]'::jsonb)
+       ) AS payload`,
+      [hostOwnerId],
+    );
+    const data = availRes.rows[0]?.payload ?? {
+      cal: null,
+      effectiveHost: hostOwnerId ?? 'sales_team',
+      bookings: [],
+    };
 
     const busyIntervals: Array<{ startMs: number; endMs: number }> = data.bookings.map((b) => ({
       startMs: new Date(b.slot_start_at).getTime(),

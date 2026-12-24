@@ -2,6 +2,13 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.5] - 2026-12-23
+
+- Wired server-side bootstrap hydration into `/inbox`, `/catalog`, `/reports`, and `/governance` via `fetchInboxBootstrap`, `fetchCatalogBootstrap`, `fetchReportsBootstrap`, and `fetchGovernanceBootstrap`, eliminating the remaining client mount fetch waterfall so all eight workspace routes issue zero client API calls on mount.
+- Collapsed public Buyer Quote Room loading (`GET /v1/public/quotes/:token`) into a single 1-RTT writable CTE (`withOrgWriteQuery`) spanning portal access increment, quote, line items, deal, company, shared documents, milestones, comments, and signers, cutting database hops from 3 sequential round-trips and 6 connections to 1 round-trip and 1 connection.
+- Collapsed `getEstateSignalsForRecord` (4 round-trips to 1 round-trip fast path for active built-in records with merge-redirect fallback), `getBookingAvailability` (3 to 1), `resolveContactAndOpenDealByEmail` (3 to 1), `getCapturePolicy` (2 to 1), `deliverWebhook` read (2 to 1), and cached `runCustomAnalyticsQuery` (4 to 1 via `withOrgReadQuery` `SET LOCAL statement_timeout`).
+- Collapsed `/v1/catalog/bootstrap` (4 queries to 1) and `/v1/governance/bootstrap` core reads (11 queries to 1 via `getGovernanceCoreBootstrap`) into single-connection JSONB queries, and enabled `hono/compress` gzip HTTP compression on `apps/api` for JSON and text routes while bypassing SSE streams and binary downloads.
+
 ## [2.3.4] - 2026-12-23
 
 - Folded actor-scoped notifications (`notifications` and `unreadNotificationsCount`) into 1-RTT `GET /v1/shell` with 5s per-actor caching, eliminating the mount `/api/crm/notifications` fetch across all seven workspace routes (`NotificationBell` keeps 60s polling and SSE live updates).

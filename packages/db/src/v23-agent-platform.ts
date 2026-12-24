@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { isPrivateOrBlockedHost } from './enterprise.js';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 const V23_CACHE_TTL_MS = 30_000;
@@ -1544,7 +1544,28 @@ export class CrmV23Repository {
   /** The mailbox's own policy, else the org default, else the built-in one. */
   async getCapturePolicy(ctx: ActorContext, mailboxKey: string = DEFAULT_MAILBOX_KEY): Promise<EffectiveCapturePolicy> {
     const key = clean(mailboxKey).toLowerCase() || DEFAULT_MAILBOX_KEY;
-    return withOrgRead(this.pool, ctx.orgId, (client) => this.loadCapturePolicy(client, key));
+    const res = await withOrgReadQuery<Omit<EffectiveCapturePolicy, 'source'>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT mailbox_key, capture_mode, exclusion_categories_json, updated_by, updated_at
+       FROM public.crm_capture_policies
+       WHERE mailbox_key IN ($1, $2)
+       ORDER BY (mailbox_key = $1) DESC
+       LIMIT 1`,
+      [key, DEFAULT_MAILBOX_KEY],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return {
+        mailbox_key: key,
+        capture_mode: 'on_outbound',
+        exclusion_categories_json: structuredClone(DEFAULT_EXCLUSION_CATEGORIES) as ExclusionCategory[],
+        source: 'built_in',
+        updated_by: null,
+        updated_at: null,
+      };
+    }
+    return { ...row, source: row.mailbox_key === DEFAULT_MAILBOX_KEY ? 'org_default' : 'mailbox', mailbox_key: key };
   }
 
   /** The org default needs an admin. A mailbox's own policy can also be changed by the mailbox's owner. */

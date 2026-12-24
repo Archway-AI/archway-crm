@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote' | 'memory';
@@ -808,36 +808,47 @@ export class CrmWave6Repository {
     email: string,
   ): Promise<{ person: Record<string, unknown> | null; deal: Record<string, unknown> | null }> {
     const emailNorm = email.trim().toLowerCase();
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const pRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
-        [emailNorm],
-      );
-      const person = pRes.rows[0] ?? null;
-      if (!person) return { person: null, deal: null };
-
-      const dRes = await client.query<Record<string, unknown>>(
-        `SELECT d.*
+    const res = await withOrgReadQuery<{
+      payload: {
+        person: Record<string, unknown> | null;
+        deal: Record<string, unknown> | null;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `WITH p AS (
+         SELECT * FROM public.crm_people
+         WHERE primary_email_norm = $1 AND archived_at IS NULL
+         LIMIT 1
+       ),
+       d AS (
+         SELECT d.*
          FROM public.crm_deals d
+         JOIN p ON true
          WHERE d.archived_at IS NULL
            AND d.status = 'open'
            AND (
-             d.primary_person_id = $1
-             OR ($2::uuid IS NOT NULL AND d.company_id = $2::uuid)
+             d.primary_person_id = p.id
+             OR (p.company_id IS NOT NULL AND d.company_id = p.company_id)
              OR EXISTS (
                SELECT 1 FROM public.crm_record_links l
                WHERE l.org_id = d.org_id
                  AND (
-                   (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person' AND l.target_record_id = $1)
-                   OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person' AND l.source_record_id = $1)
+                   (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person' AND l.target_record_id = p.id)
+                   OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person' AND l.source_record_id = p.id)
                  )
              )
            )
          ORDER BY d.updated_at DESC
-         LIMIT 1`,
-        [String(person.id), person.company_id ?? null],
-      );
-      return { person, deal: dRes.rows[0] ?? null };
-    });
+         LIMIT 1
+       )
+       SELECT jsonb_build_object(
+         'person', (SELECT row_to_json(p) FROM p LIMIT 1),
+         'deal', (SELECT row_to_json(d) FROM d LIMIT 1)
+       ) AS payload`,
+      [emailNorm],
+    );
+    const out = res.rows[0]?.payload;
+    return { person: out?.person ?? null, deal: out?.deal ?? null };
   }
 }
