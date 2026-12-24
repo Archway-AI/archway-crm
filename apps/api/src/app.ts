@@ -109,6 +109,7 @@ import {
   CrmV21WorkerRepository,
   CrmV22Repository,
   CrmV23Repository,
+  CrmV24Repository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
   extractUserPreferenceCandidates,
@@ -185,13 +186,16 @@ import {
   deriveOrgTranscriptWebhookSecret,
   discoverExternalMcpTools,
   draftInboxCopilotReply,
+  embedTexts,
   enrichRecordWaterfall,
   enrollRepCadence,
   evaluateAiMagicFields,
   evaluateAndRunPlaybooks,
   evaluateCustomPlaybookRules,
+  evaluateTerritoryRules,
   extractMeddpiccSignals,
   generateMeetingPrepBrief,
+  indexSingleContentChunk,
   invokeExternalMcpTool,
   listCadenceRuns,
   listPlaybookRuns,
@@ -201,6 +205,7 @@ import {
   processInboundReplyIntent,
   processProviderTranscript,
   processTranscriptToCrm,
+  resolveEnrichmentProvidersFromPolicy,
   resolveTranscriptTargetDeal,
   resumeRepCadenceRun,
   runChunkedCsvIngest,
@@ -224,6 +229,7 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import { registerV24Routes } from './routes-v24.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
@@ -283,6 +289,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const path = c.req.path;
     if (
       path === '/v1/events/stream' ||
+      path === '/v1/agent/ask/stream' ||
+      path.startsWith('/v1/public/track/') ||
       path.endsWith('/pdf') ||
       path.endsWith('/download')
     ) {
@@ -321,6 +329,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const v21Worker = new CrmV21WorkerRepository(cfg.repo.pool);
   const v22 = new CrmV22Repository(cfg.repo.pool);
   const v23 = new CrmV23Repository(cfg.repo.pool);
+  const v24 = new CrmV24Repository(cfg.repo.pool);
   const kbBridge = new ArchwayKbBridge({
     kbUrl: process.env.ARCHWAY_KB_URL,
     kbToken: process.env.ARCHWAY_KB_TOKEN,
@@ -1288,6 +1297,103 @@ export function createCrmApp(cfg: CrmApiConfig) {
       events.emit(orgId, eventName, props),
   };
 
+  const buildAskSnapshotForActor = async (
+    ctx: ActorContext,
+    input: { question: string; route_context?: string; record_object_slug?: string; record_id?: string },
+  ): Promise<AskRevenueContextSnapshot> => {
+    const question = input.question.trim();
+    const policy = await resolveActorPolicy(ctx);
+    const canReadFocused =
+      Boolean(input.record_object_slug && input.record_id) &&
+      getObjectRule(policy, input.record_object_slug!).object_access.read;
+
+    const [
+      briefingRaw,
+      dealsRes,
+      peopleRes,
+      companiesRes,
+      threads,
+      cadences,
+      forecastRaw,
+      raw360Focused,
+    ] = await Promise.all([
+      cfg.repo.getTodayBriefing(ctx).catch(() => null),
+      cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+      cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+      cfg.repo.queryRecords(ctx, 'company', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
+      mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
+      listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
+      revenue.getQuarterlyForecast(ctx).catch(() => null),
+      canReadFocused
+        ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
+      const rule = getObjectRule(policy, slug);
+      if (!rule.object_access.read) return [];
+      return rows
+        .filter((row) => matchesRowScope(row, policy, slug, ctx.actorId, ctx.teamIds ?? []))
+        .map((row) => applyReadFieldMask(row, policy, slug));
+    };
+
+    const briefing = briefingRaw
+      ? filterAndMaskTodayBriefing(briefingRaw as Parameters<typeof filterAndMaskTodayBriefing>[0], policy, ctx.actorId, ctx.teamIds ?? [])
+      : null;
+
+    let focusedRecord: AskRevenueContextSnapshot['focusedRecord'] = null;
+    if (raw360Focused && input.record_object_slug && input.record_id) {
+      try {
+        const masked360 = filterAndMaskRecordContext(
+          raw360Focused as Parameters<typeof filterAndMaskRecordContext>[0],
+          input.record_object_slug,
+          policy,
+          ctx.actorId,
+          ctx.teamIds ?? [],
+        );
+        const rec = masked360.record as Record<string, unknown>;
+        const title =
+          String(
+            rec.title ??
+              rec.name ??
+              (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || rec.primary_email_norm || input.record_id),
+          );
+        focusedRecord = {
+          object_slug: input.record_object_slug,
+          id: String(rec.id ?? input.record_id),
+          title,
+          record: rec,
+          activities: masked360.activities as Array<Record<string, unknown>>,
+          tasks: masked360.tasks as Array<Record<string, unknown>>,
+          related: masked360.related as Record<string, unknown>,
+        };
+      } catch {
+        focusedRecord = null;
+      }
+    }
+
+    const dealRule = getObjectRule(policy, 'deal');
+    const forecastSummary =
+      dealRule.object_access.read && dealRule.row_scope === 'all' && forecastRaw
+        ? (forecastRaw as unknown as Record<string, unknown>)
+        : null;
+
+    void question;
+    return {
+      deals: filterRowsByPolicy('deal', dealsRes.rows),
+      rottingDeals: (briefing?.rottingDeals ?? []) as Array<Record<string, unknown>>,
+      pendingQuotes: (briefing?.pendingQuotes ?? []) as Array<Record<string, unknown>>,
+      openTasks: (briefing?.openTasks ?? []) as Array<Record<string, unknown>>,
+      people: filterRowsByPolicy('person', peopleRes.rows),
+      companies: filterRowsByPolicy('company', companiesRes.rows),
+      inboxThreads: threads as Array<Record<string, unknown>>,
+      activeCadences: cadences.filter((c) => String(c.status) === 'active' || String(c.status) === 'paused'),
+      recentActivities: (briefing?.recentActivities ?? []) as Array<Record<string, unknown>>,
+      forecastSummary,
+      focusedRecord,
+    };
+  };
+
   const runGroundedAskForActor = async (
     ctx: ActorContext,
     input: { question: string; route_context?: string; record_object_slug?: string; record_id?: string },
@@ -2036,6 +2142,21 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return c.json({ ok: false, error: { code: agentAuth.code, message: agentAuth.message } }, status);
       }
       actor = agentAuth.actor;
+    } else if (token.startsWith('crm_scim_') && c.req.path.startsWith('/v1/scim/v2/')) {
+      const scimOrgId = c.req.header('x-archway-org-id') ?? cfg.auth.defaultOrgId ?? '';
+      if (scimOrgId && cfg.repo.pool) {
+        const verifiedScim = await v24.verifyScimToken(scimOrgId, token).catch(() => null);
+        if (verifiedScim) {
+          actor = {
+            orgId: scimOrgId,
+            actorId: `scim:${verifiedScim.id}`,
+            actorKind: 'sync',
+            sourceKind: 'api',
+            role: 'admin',
+            teamIds: [],
+          };
+        }
+      }
     } else if (cfg.auth.verifyToken) {
       actor = await cfg.auth.verifyToken(token, c.req.raw.headers);
     } else if (cfg.auth.consoleAuth) {
@@ -2494,16 +2615,73 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await phase4.assertRecordQuotaAvailable(actor.orgId, 1);
     const body = (await c.req.json()) as Record<string, unknown>;
     assertFieldWriteAllowed(body, policy, slug);
+    let territoryMatchedSlug: string | null = null;
+    if (
+      cfg.repo.pool &&
+      (slug === 'company' || slug === 'person' || slug === 'deal') &&
+      !body.owner_id &&
+      !body.team_id
+    ) {
+      const tRules = await v24.listTerritoryRules(actor, slug).catch(() => []);
+      if (tRules.length > 0) {
+        const evalOut = evaluateTerritoryRules(tRules, body);
+        if (evalOut.matched_rule) {
+          territoryMatchedSlug = evalOut.matched_rule.slug;
+          if (evalOut.assign_owner_id) body.owner_id = evalOut.assign_owner_id;
+          if (evalOut.assign_team_id) body.team_id = evalOut.assign_team_id;
+          if (evalOut.next_round_robin_cursor !== null) {
+            await v24.advanceTerritoryCursor(actor, evalOut.matched_rule.id, evalOut.next_round_robin_cursor).catch(() => null);
+          }
+        }
+      }
+    }
     const record = await cfg.repo.createRecord(actor, slug, body);
+    if (cfg.repo.pool && (slug === 'company' || slug === 'person' || slug === 'deal')) {
+      const textToEmbed = [
+        String(record.title ?? record.name ?? ''),
+        String(record.industry ?? ''),
+        String(record.domain_norm ?? ''),
+        String(record.primary_email_norm ?? ''),
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      if (textToEmbed.length >= 4) {
+        void indexSingleContentChunk(v24, actor, {
+          source_kind: slug,
+          source_id: String(record.id),
+          object_slug: slug,
+          record_id: String(record.id),
+          text: textToEmbed,
+        }).catch(() => null);
+      }
+      if ((slug === 'company' || slug === 'person') && process.env.CRM_AUTO_ENRICH !== '0') {
+        void (async () => {
+          const enrichPolicy = await v24.getEnrichmentPolicy(actor).catch(() => null);
+          if (!enrichPolicy?.auto_enrich_on_create) return;
+          const commercialProviders = resolveEnrichmentProvidersFromPolicy(enrichPolicy);
+          if (process.env.CRM_LIVE_DOMAIN_ENRICH === '0' && commercialProviders.length === 0) return;
+          const domainOrEmail = String(record.domain_norm ?? record.primary_email_norm ?? '');
+          if (!domainOrEmail) return;
+          await enrichRecordWaterfall(
+            { ...workerDeps, enrichmentProviders: commercialProviders },
+            actor,
+            slug,
+            String(record.id),
+            { apply_fields: true },
+          ).catch(() => null);
+        })();
+      }
+    }
     await events.emit(actor.orgId, 'crm_record_created', {
       object_slug: slug,
       record_id: String(record.id),
       title: String(record.title ?? record.name ?? record.primary_email_norm ?? record.id),
       amount_cents: typeof record.amount_cents === 'number' ? record.amount_cents : undefined,
       stage_slug: typeof record.stage_slug === 'string' ? record.stage_slug : undefined,
+      territory_rule: territoryMatchedSlug ?? undefined,
       occurred_at: new Date().toISOString(),
     });
-    return c.json({ ok: true, record: applyReadFieldMask(record, policy, slug) }, 201);
+    return c.json({ ok: true, record: applyReadFieldMask(record, policy, slug), territory_rule: territoryMatchedSlug }, 201);
   });
 
   app.get('/v1/objects/:slug/records/:id', async (c) => {
@@ -3226,10 +3404,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const slug = c.req.param('slug');
     const id = c.req.param('id');
     const compact = c.req.query('compact') === '1' || c.req.query('compact') === 'true';
-    const [out, allFormulas] = await Promise.all([
+    const [out, allFormulas, relationship, recordLayout] = await Promise.all([
       buildContextPayload(actor, slug, id, compact),
       cfg.repo.pool ? v23.listFormulaFields(actor, slug).catch(() => []) : Promise.resolve([]),
+      cfg.repo.pool && (slug === 'company' || slug === 'person')
+        ? v24.getRelationshipScore(actor, slug, id).catch(() => null)
+        : Promise.resolve(null),
+      cfg.repo.pool ? v24.getRecordLayout(actor, slug).catch(() => null) : Promise.resolve(null),
     ]);
+    const bodyOut = out.body as Record<string, unknown>;
+    if (relationship) bodyOut.relationship = relationship;
+    if (recordLayout) bodyOut.record_layout = recordLayout.layout;
     const formulaDefs = allFormulas.filter((f) => f.enabled);
     if (formulaDefs.length > 0) {
       const b = out.body as Record<string, unknown>;
@@ -4657,16 +4842,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.post('/v1/search/hybrid', async (c) => {
     const actor = c.get('actor');
     const parsed = hybridSearchRequestSchema.parse(await c.req.json());
-    const [result, policy] = await Promise.all([
+    const [result, policy, semanticChunks] = await Promise.all([
       wave6.hybridSearch(actor, {
         query: parsed.query,
         objectSlugs: parsed.object_slugs,
         limit: parsed.limit,
       }),
       resolveActorPolicy(actor),
+      cfg.repo.pool
+        ? embedTexts([parsed.query])
+            .then((emb) =>
+              v24.searchSemanticEmbeddings(actor, emb.vectors[0]!, {
+                limit: Math.min(parsed.limit ?? 15, 15),
+                minSimilarity: 0.15,
+              }),
+            )
+            .catch(() => [])
+        : Promise.resolve([]),
     ]);
     const hits = filterAndMaskHybridSearchHits(result.hits, policy, actor.actorId, actor.teamIds ?? []);
-    return c.json({ ok: true, ...result, hits });
+    return c.json({ ok: true, ...result, hits, semantic_chunks: semanticChunks });
   });
 
   app.post('/v1/agents/simulate', async (c) => {
@@ -6886,6 +7081,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const run = await v23.retryPlaybookRun(actor, c.req.param('id'));
     return c.json({ ok: true, run });
+  });
+
+  registerV24Routes(app, {
+    repo: cfg.repo,
+    v17,
+    v23,
+    v24,
+    wave6,
+    workerDeps,
+    aiClient: cfg.ai,
+    publicBaseUrl: (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, ''),
+    appBaseUrl: (process.env.CRM_APP_PUBLIC_URL ?? 'https://crm.archwayai.com').replace(/\/+$/, ''),
+    trackingSecret: process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret,
+    slackMasterSigningSecret: process.env.CRM_SLACK_SIGNING_SECRET ?? webhookMasterSecret,
+    buildAskSnapshot: buildAskSnapshotForActor,
+    emitEvent: async (orgId, eventType, payload) => {
+      await events.emit(orgId, eventType, payload);
+    },
   });
 
   // =========================================================================

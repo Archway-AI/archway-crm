@@ -1,0 +1,13 @@
+{
+  "name": "@archwayai/crm-extension",
+  "version": "2.4.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "Zero-dependency Manifest V3 Chromium Browser Clipper and Gmail/LinkedIn Record 360 Sidebar for Archway CRM.",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node --check scripts/build.mjs && node --check background.js && node --check popup.js && node --check sidepanel.js && node --check src/extractors.js && node --check src/api-client.js && node --check test/extension.test.mjs",
+    "test": "node scripts/build.mjs && node --test test/extension.test.mjs"
+  }
+}

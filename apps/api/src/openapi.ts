@@ -1241,11 +1241,375 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Retried playbook run'),
         },
       },
+      '/v1/ask/bootstrap': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: '1-RTT bootstrap for the full-screen Ask & Act workspace (threads, active turns, backfill jobs, embedding stats)',
+          responses: okResponse('Ask workspace bootstrap'),
+        },
+      },
+      '/v1/agent/ask/threads': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List actor-scoped multi-turn Ask & Act threads',
+          responses: okResponse('Ask threads'),
+        },
+      },
+      '/v1/agent/ask/threads/{threadId}': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Fetch an Ask & Act thread with all multi-turn messages, tool traces, and rich artifacts',
+          parameters: [{ name: 'threadId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Ask thread turns'),
+        },
+        delete: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Delete an actor-scoped Ask & Act thread',
+          parameters: [{ name: 'threadId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Deleted thread'),
+        },
+      },
+      '/v1/agent/ask/v2': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Multi-turn Ask & Act with dynamic tool calling, inline tables/charts, schema proposals, and governed actions',
+          responses: okResponse('Ask v2 response'),
+        },
+      },
+      '/v1/agent/ask/stream': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'SSE streaming Ask & Act endpoint emitting status, tool_call, delta, artifact, schema_proposal, proposal, and done events',
+          responses: okResponse('SSE stream'),
+        },
+      },
+      '/v1/agent/ask/apply-schema': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Apply a chat-proposed custom field to workspace schema config and optionally launch batch AI backfill',
+          responses: okResponse('Applied schema field'),
+        },
+      },
+      '/v1/agents/backfill-jobs': {
+        get: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'List governed batch AI field backfill jobs',
+          responses: okResponse('Backfill jobs'),
+        },
+      },
+      '/v1/agents/backfill-field': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Run a governed batch AI custom field backfill job across emails, transcripts, and memories',
+          responses: okResponse('Created backfill job'),
+        },
+      },
+      '/v1/agents/backfill-jobs/{id}/apply': {
+        post: {
+          tags: ['AI & Agents'],
+          security: bearerSecurity,
+          summary: 'Apply approved proposals from a batch AI field backfill job',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Applied backfill job'),
+        },
+      },
+      '/v1/search/embeddings/stats': {
+        get: {
+          tags: ['Search'],
+          security: bearerSecurity,
+          summary: 'Inspect dense semantic embedding index coverage and model metadata',
+          responses: okResponse('Embedding stats'),
+        },
+      },
+      '/v1/search/embeddings/reindex': {
+        post: {
+          tags: ['Search'],
+          security: bearerSecurity,
+          summary: 'Reindex org records, emails, transcripts, notes, and workspace files into dense semantic embeddings',
+          responses: okResponse('Reindex summary'),
+        },
+      },
+      '/v1/search/semantic': {
+        post: {
+          tags: ['Search'],
+          security: bearerSecurity,
+          summary: 'Query dense semantic embeddings across CRM conversations and records using SQL cosine similarity',
+          responses: okResponse('Semantic hits'),
+        },
+      },
+      '/v1/integrations/slack': {
+        get: {
+          tags: ['Integrations'],
+          security: bearerSecurity,
+          summary: 'Get Slack connector configuration and recent Block Kit deliveries',
+          responses: okResponse('Slack status'),
+        },
+        put: {
+          tags: ['Integrations'],
+          security: bearerSecurity,
+          summary: 'Configure native Slack bot, channels, and signing secret ref',
+          responses: okResponse('Updated Slack config'),
+        },
+        delete: {
+          tags: ['Integrations'],
+          security: bearerSecurity,
+          summary: 'Disconnect native Slack integration',
+          responses: okResponse('Deleted Slack config'),
+        },
+      },
+      '/v1/integrations/slack/notify': {
+        post: {
+          tags: ['Integrations'],
+          security: bearerSecurity,
+          summary: 'Dispatch a Slack Deal Alert or interactive Action Ledger Approval card',
+          responses: okResponse('Slack delivery'),
+        },
+      },
+      '/v1/integrations/slack/meeting-prep/{prepId}/send': {
+        post: {
+          tags: ['Integrations'],
+          security: bearerSecurity,
+          summary: 'Send a Meeting Prep brief Block Kit message to Slack',
+          parameters: [{ name: 'prepId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Sent Meeting Prep'),
+        },
+      },
+      '/v1/public/slack/interactions/{orgId}': {
+        post: {
+          tags: ['Integrations'],
+          summary: 'HMAC-SHA256 verified Slack interactive Block Kit callback for Action Ledger approvals',
+          parameters: [{ name: 'orgId', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Interaction acknowledged'),
+        },
+      },
+      '/v1/enrichment/policy': {
+        get: {
+          tags: ['Enrichment'],
+          security: bearerSecurity,
+          summary: 'Get always-on enrichment waterfall policy and commercial provider order',
+          responses: okResponse('Enrichment policy'),
+        },
+        put: {
+          tags: ['Enrichment'],
+          security: bearerSecurity,
+          summary: 'Update always-on enrichment policy and Apollo/PDL/Clearbit/Webhook provider waterfall',
+          responses: okResponse('Updated enrichment policy'),
+        },
+      },
+      '/v1/objects/{slug}/enrich-batch': {
+        post: {
+          tags: ['Enrichment'],
+          security: bearerSecurity,
+          summary: 'Run policy-ordered commercial + live web/DNS enrichment across a batch of records',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Batch enrichment results'),
+        },
+      },
+      '/v1/intelligence/relationships': {
+        get: {
+          tags: ['Intelligence'],
+          security: bearerSecurity,
+          summary: 'List computed relationship strength scores and warm-intro team graphs',
+          responses: okResponse('Relationship scores'),
+        },
+      },
+      '/v1/intelligence/relationships/recompute': {
+        post: {
+          tags: ['Intelligence'],
+          security: bearerSecurity,
+          summary: 'Recompute live relationship strength, reply velocity, and warm-intro team graphs across org accounts',
+          responses: okResponse('Recomputed relationships'),
+        },
+      },
+      '/v1/layouts/{objectSlug}': {
+        get: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Get customizable Record 360 layout sections for an object',
+          parameters: [{ name: 'objectSlug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Record layout'),
+        },
+        put: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Save customizable Record 360 layout sections for an object',
+          parameters: [{ name: 'objectSlug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Saved record layout'),
+        },
+      },
+      '/v1/views/{slug}/columns': {
+        put: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Persist spreadsheet column order, widths, pinned state, and joined parent columns on a saved view',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Saved view columns'),
+        },
+      },
+      '/v1/reports/dashboards': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'List multi-tab custom report dashboards and digest schedules',
+          responses: okResponse('Dashboards'),
+        },
+        post: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Create or update a custom report dashboard tab',
+          responses: okResponse('Saved dashboard'),
+        },
+      },
+      '/v1/reports/dashboards/{slug}/send-digest': {
+        post: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Dispatch a report dashboard digest summary to Slack or configured channel',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Digest sent'),
+        },
+      },
+      '/v1/mailboxes/{id}/limits': {
+        patch: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Configure per-mailbox hourly/daily send limits and opt-in open/click tracking',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Updated mailbox limits'),
+        },
+      },
+      '/v1/email-tracking/stats': {
+        get: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Get sequence A/B variant open, click, reply, and bounce engagement statistics',
+          responses: okResponse('Email tracking stats'),
+        },
+      },
+      '/v1/public/track/open/{token}': {
+        get: {
+          tags: ['Mail'],
+          summary: 'HMAC-signed opt-in email open tracking pixel (1x1 transparent GIF)',
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('1x1 GIF'),
+        },
+      },
+      '/v1/public/track/click/{token}': {
+        get: {
+          tags: ['Mail'],
+          summary: 'HMAC-signed SSRF-safe email link click redirect tracker',
+          parameters: [{ name: 'token', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('302 Redirect'),
+        },
+      },
+      '/v1/clipper/upsert': {
+        post: {
+          tags: ['Extension'],
+          security: bearerSecurity,
+          summary: 'Upsert and optionally auto-enrich a LinkedIn, Gmail, or web clip from the browser clipper extension',
+          responses: okResponse('Clipped record'),
+        },
+      },
+      '/v1/connectors/catalog': {
+        get: {
+          tags: ['Integrations'],
+          security: bearerSecurity,
+          summary: 'List prebuilt Stripe, Linear, Slack, Segment, Intercom, and Snowflake connector templates',
+          responses: okResponse('Connector catalog'),
+        },
+      },
+      '/v1/admin/teams': {
+        get: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'List sales teams, hierarchies, managers, and memberships',
+          responses: okResponse('Teams'),
+        },
+        post: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'Create or update a sales team and its members',
+          responses: okResponse('Saved team'),
+        },
+      },
+      '/v1/admin/territories': {
+        get: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'List priority-ordered territory auto-assignment rules',
+          responses: okResponse('Territory rules'),
+        },
+        post: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'Create or update a deterministic territory assignment rule with optional round-robin',
+          responses: okResponse('Saved territory rule'),
+        },
+      },
+      '/v1/admin/sso': {
+        get: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'List configured SAML 2.0 and OIDC SSO providers',
+          responses: okResponse('SSO providers'),
+        },
+        post: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'Create or update a SAML 2.0 or OIDC SSO provider configuration',
+          responses: okResponse('Saved SSO provider'),
+        },
+      },
+      '/v1/admin/scim/tokens': {
+        get: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'List SCIM 2.0 provisioning tokens (hashes only, never raw tokens)',
+          responses: okResponse('SCIM tokens'),
+        },
+        post: {
+          tags: ['Admin'],
+          security: bearerSecurity,
+          summary: 'Mint a new SCIM 2.0 provisioning bearer token',
+          responses: okResponse('Created SCIM token'),
+        },
+      },
+      '/v1/scim/v2/Users': {
+        get: {
+          tags: ['SCIM'],
+          security: bearerSecurity,
+          summary: 'RFC 7644 SCIM 2.0 Users directory listing',
+          responses: okResponse('SCIM ListResponse'),
+        },
+        post: {
+          tags: ['SCIM'],
+          security: bearerSecurity,
+          summary: 'RFC 7644 SCIM 2.0 User provisioning upsert',
+          responses: okResponse('SCIM User'),
+        },
+      },
+      '/v1/scim/v2/Groups': {
+        get: {
+          tags: ['SCIM'],
+          security: bearerSecurity,
+          summary: 'RFC 7644 SCIM 2.0 Groups directory listing mapped to CRM teams',
+          responses: okResponse('SCIM ListResponse'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (74 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (90 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

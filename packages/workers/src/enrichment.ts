@@ -127,7 +127,10 @@ export function inferDeterministicFirmographics(input: {
 }
 
 export async function enrichRecordWaterfall(
-  deps: CrmWorkerDeps & LiveDomainEnrichmentDeps & { enrichmentProvider?: ExternalEnrichmentProvider },
+  deps: CrmWorkerDeps & LiveDomainEnrichmentDeps & {
+    enrichmentProvider?: ExternalEnrichmentProvider;
+    enrichmentProviders?: ExternalEnrichmentProvider[];
+  },
   ctx: ActorContext,
   objectSlug: string,
   recordId: string,
@@ -167,12 +170,16 @@ export async function enrichRecordWaterfall(
     liveSignals: liveFacts,
   });
 
-  if (deps.enrichmentProvider) {
-    const ext = await deps.enrichmentProvider
+  const providersToRun: ExternalEnrichmentProvider[] = [
+    ...(deps.enrichmentProviders ?? []),
+    ...(deps.enrichmentProvider ? [deps.enrichmentProvider] : []),
+  ];
+  for (const provider of providersToRun) {
+    const ext = await provider
       .lookup({ domain: businessDomain, email: rawEmail, name: displayName })
       .catch(() => null);
     if (ext) {
-      sourcesUsed.push(deps.enrichmentProvider.name);
+      sourcesUsed.push(provider.name);
       if (ext.industry) firmographics.industry = ext.industry;
       if (ext.employee_band) firmographics.segment = ext.employee_band;
       if (ext.summary) firmographics.summary = ext.summary;

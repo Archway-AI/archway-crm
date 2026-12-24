@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "Archway CRM Clipper & Sidebar",
+  "short_name": "Archway CRM",
+  "version": "2.4.0",
+  "description": "Clip LinkedIn profiles, companies, Gmail threads, and web pages into Archway CRM with live duplicate lookup and a Record 360 sidebar.",
+  "permissions": [
+    "activeTab",
+    "storage",
+    "sidePanel"
+  ],
+  "host_permissions": [
+    "https://api.crm.archwayai.com/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://localhost/*"
+  ],
+  "action": {
+    "default_title": "Archway CRM Clipper",
+    "default_popup": "popup.html"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  }
+}

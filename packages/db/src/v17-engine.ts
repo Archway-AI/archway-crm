@@ -71,6 +71,7 @@ export type ReportWidgetRow = StoredRow & UpsertReportWidget;
 export interface AnalyticsResultRow {
   /** Null for an ungrouped query, and for records with no value in the grouped field. */
   group_key: string | null;
+  series_key?: string | null;
   value: number;
   record_count: number;
   /** Currencies behind a money value. More than one means the value mixes currencies. */
@@ -81,6 +82,9 @@ export interface AnalyticsResult {
   object_slug: string;
   metric: AnalyticsMetric;
   group_by: string | null;
+  time_bucket?: string | null;
+  join_object?: string | null;
+  join_field?: string | null;
   rows: AnalyticsResultRow[];
   truncated: boolean;
 }
@@ -106,12 +110,22 @@ const ANALYTICS_TABLES: Record<string, { groupColumns: ReadonlySet<string>; mone
   },
 };
 
-const METRICS: Record<AnalyticsMetric, { fn: 'COUNT' | 'SUM' | 'AVG'; field: string | null }> = {
+const METRICS: Record<AnalyticsMetric, { fn: 'COUNT' | 'SUM' | 'AVG' | 'WIN_RATE'; field: string | null }> = {
   count: { fn: 'COUNT', field: null },
   sum_amount_cents: { fn: 'SUM', field: 'amount_cents' },
   avg_amount_cents: { fn: 'AVG', field: 'amount_cents' },
   sum_arr_cents: { fn: 'SUM', field: 'arr_cents' },
+  win_rate: { fn: 'WIN_RATE', field: null },
 };
+
+const TIME_BUCKET_FORMATS: Record<'day' | 'week' | 'month' | 'quarter', { trunc: string; fmt: string }> = {
+  day: { trunc: 'day', fmt: 'YYYY-MM-DD' },
+  week: { trunc: 'week', fmt: 'IYYY-"W"IW' },
+  month: { trunc: 'month', fmt: 'YYYY-MM' },
+  quarter: { trunc: 'quarter', fmt: 'YYYY-"Q"Q' },
+};
+
+const JOINABLE_COMPANY_FIELDS = new Set(['industry', 'lifecycle_stage', 'currency', 'owner_id', 'domain_norm']);
 
 const CUSTOM_FIELD_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const KERNEL_QUERY_RE = /^SELECT .+? (FROM public\.crm_[a-z_]+ r WHERE .+) ORDER BY r\.created_at DESC, r\.id DESC LIMIT \$(\d+)::integer$/s;
@@ -349,14 +363,20 @@ export class CrmV17Repository {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<ReportWidgetRow>(
         `INSERT INTO public.crm_report_widgets
-          (org_id, slug, title, widget_type, object_slug, metric, group_by, filter_json, display_order, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10)
+          (org_id, slug, title, dashboard_slug, widget_type, object_slug, metric, group_by,
+           time_bucket, time_field, join_object, join_field, filter_json, display_order, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb, $14, $15)
          ON CONFLICT (org_id, slug) DO UPDATE SET
            title = EXCLUDED.title,
+           dashboard_slug = EXCLUDED.dashboard_slug,
            widget_type = EXCLUDED.widget_type,
            object_slug = EXCLUDED.object_slug,
            metric = EXCLUDED.metric,
            group_by = EXCLUDED.group_by,
+           time_bucket = EXCLUDED.time_bucket,
+           time_field = EXCLUDED.time_field,
+           join_object = EXCLUDED.join_object,
+           join_field = EXCLUDED.join_field,
            filter_json = EXCLUDED.filter_json,
            display_order = EXCLUDED.display_order,
            updated_at = now()
@@ -365,10 +385,15 @@ export class CrmV17Repository {
           ctx.orgId,
           widget.slug,
           widget.title,
+          widget.dashboard_slug ?? 'overview',
           widget.widget_type,
           widget.object_slug,
           widget.metric,
           widget.group_by,
+          widget.time_bucket ?? null,
+          widget.time_field ?? null,
+          widget.join_object ?? null,
+          widget.join_field ?? null,
           widget.filter_json ? JSON.stringify(widget.filter_json) : null,
           widget.display_order,
           ctx.actorId,
@@ -418,20 +443,65 @@ export class CrmV17Repository {
       const bind = (value: unknown): string => `$${params.push(value)}`;
       const customColumn = `r.${customFieldContainer(meta)}`;
 
-      let groupExpr = 'NULL::text';
-      if (query.group_by) {
+      let joinSql = '';
+      let joinExpr: string | null = null;
+      if (query.join_object === 'company' && query.join_field) {
+        if (meta.storageTable !== 'crm_deals' && meta.storageTable !== 'crm_people') {
+          throw new CrmDomainError(422, 'ANALYTICS_JOIN_UNSUPPORTED', `Cross-object company join is only supported on deals and people`);
+        }
+        if (!JOINABLE_COMPANY_FIELDS.has(query.join_field)) {
+          throw new CrmDomainError(422, 'ANALYTICS_JOIN_FIELD_UNSUPPORTED', `Cannot join company field '${query.join_field}'`);
+        }
+        try {
+          assertObjectAccess(policy, 'company', 'read');
+        } catch (err) {
+          if (err instanceof RbacDeniedError) throw new CrmDomainError(403, err.code, err.message);
+          throw err;
+        }
+        if (getObjectRule(policy, 'company').hidden_fields.includes(query.join_field)) {
+          throw new CrmDomainError(403, 'RBAC_FIELD_FORBIDDEN', `Role policy hides '${query.join_field}' on 'company'`);
+        }
+        joinSql = ` LEFT JOIN public.crm_companies j ON j.org_id = r.org_id AND j.id = r.company_id AND j.archived_at IS NULL`;
+        joinExpr = `COALESCE(j.${query.join_field}::text, 'Unassigned')`;
+      }
+
+      const fromWhereWithJoin = joinSql ? fromWhere.replace(' WHERE ', `${joinSql} WHERE `) : fromWhere;
+
+      let timeExpr: string | null = null;
+      if (query.time_bucket) {
+        const spec = TIME_BUCKET_FORMATS[query.time_bucket];
+        const col = query.time_field === 'close_date' && meta.storageTable === 'crm_deals'
+          ? 'r.close_date'
+          : query.time_field === 'updated_at'
+            ? 'r.updated_at'
+            : 'r.created_at';
+        timeExpr = `to_char(date_trunc('${spec.trunc}', ${col}), '${spec.fmt}')`;
+      }
+
+      let dimExpr: string | null = joinExpr;
+      if (!dimExpr && query.group_by) {
         if (table.groupColumns.has(query.group_by)) {
-          groupExpr = `r.${query.group_by}::text`;
+          dimExpr = `r.${query.group_by}::text`;
         } else if (CUSTOM_FIELD_SLUG_RE.test(query.group_by) && meta.customFieldsBySlug.has(query.group_by)) {
-          groupExpr = `${customColumn} ->> ${bind(query.group_by)}::text`;
+          dimExpr = `${customColumn} ->> ${bind(query.group_by)}::text`;
         } else {
           throw new CrmDomainError(422, 'ANALYTICS_GROUP_BY_UNSUPPORTED', `Cannot group '${meta.slug}' by '${query.group_by}'`);
         }
       }
 
+      const groupExpr = timeExpr ?? dimExpr ?? 'NULL::text';
+      const seriesExpr = timeExpr && dimExpr ? dimExpr : 'NULL::text';
+      const hasGrouping = Boolean(timeExpr || dimExpr);
+      const groupByClause = timeExpr && dimExpr ? 'GROUP BY 1, 2' : hasGrouping ? 'GROUP BY 1' : '';
+
       let valueExpr = 'COUNT(*)';
       let currencyExpr = `'{}'::text[]`;
-      if (metric.field) {
+      if (metric.fn === 'WIN_RATE') {
+        if (meta.storageTable !== 'crm_deals') {
+          throw new CrmDomainError(422, 'ANALYTICS_METRIC_UNSUPPORTED', `Metric 'win_rate' is only available for 'deal'`);
+        }
+        valueExpr = `CASE WHEN COUNT(*) = 0 THEN 0 ELSE (COUNT(*) FILTER (WHERE r.status = 'won'))::numeric * 100 / COUNT(*) END`;
+      } else if (metric.field) {
         const customType = meta.customFieldsBySlug.get(metric.field)?.fieldType;
         if (table.moneyColumn === metric.field) {
           valueExpr = `${metric.fn}(r.${table.moneyColumn})`;
@@ -457,13 +527,16 @@ export class CrmV17Repository {
           WHERE me.user_id = ${actor}))`;
       }
 
+      const orderClause = timeExpr ? 'ORDER BY 1 ASC NULLS LAST, 3 DESC' : 'ORDER BY 3 DESC, 1 ASC NULLS LAST';
+
       const sql = `SELECT ${groupExpr} AS group_key,
+                ${seriesExpr} AS series_key,
                 ROUND(COALESCE(${valueExpr}, 0)) AS value,
                 COUNT(*) AS record_count,
                 ${currencyExpr} AS currencies
-         ${fromWhere}${rowScopeSql}
-         ${query.group_by ? 'GROUP BY 1' : ''}
-         ORDER BY 2 DESC, 1 ASC NULLS LAST
+         ${fromWhereWithJoin}${rowScopeSql}
+         ${groupByClause}
+         ${orderClause}
          LIMIT ${bind(query.limit + 1)}::integer`;
 
       return { sql, params };
@@ -471,13 +544,17 @@ export class CrmV17Repository {
 
     const formatRows = (
       meta: LoadedObjectMeta,
-      rows: Array<{ group_key: string | null; value: string | null; record_count: string; currencies: string[] }>,
+      rows: Array<{ group_key: string | null; series_key?: string | null; value: string | null; record_count: string; currencies: string[] }>,
     ): AnalyticsResult => ({
       object_slug: meta.slug,
       metric: query.metric,
       group_by: query.group_by,
+      time_bucket: query.time_bucket ?? null,
+      join_object: query.join_object ?? null,
+      join_field: query.join_field ?? null,
       rows: rows.slice(0, query.limit).map((row) => ({
         group_key: row.group_key,
+        ...(row.series_key != null ? { series_key: row.series_key } : {}),
         value: Number(row.value),
         record_count: Number(row.record_count),
         currencies: row.currencies,

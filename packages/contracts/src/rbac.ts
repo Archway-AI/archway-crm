@@ -176,15 +176,31 @@ export const upsertPlaybookRuleSchema = z.object({
 // REPORT WIDGETS & CUSTOM ANALYTICS
 // =========================================================================
 
-export const analyticsMetricSchema = z.enum(['count', 'sum_amount_cents', 'avg_amount_cents', 'sum_arr_cents']);
+export const analyticsMetricSchema = z.enum([
+  'count',
+  'sum_amount_cents',
+  'avg_amount_cents',
+  'sum_arr_cents',
+  'win_rate',
+]);
+
+export const analyticsTimeBucketSchema = z.enum(['day', 'week', 'month', 'quarter']);
+export const analyticsTimeFieldSchema = z.enum(['created_at', 'close_date', 'updated_at']);
+export const analyticsJoinObjectSchema = z.enum(['company']);
+export const analyticsJoinFieldSchema = z.enum(['industry', 'lifecycle_stage', 'currency', 'owner_id', 'domain_norm']);
 
 export const upsertReportWidgetSchema = z.object({
   slug: z.string().regex(slugRe),
   title: z.string().min(1).max(160),
-  widget_type: z.enum(['kpi', 'bar', 'funnel', 'table']),
+  dashboard_slug: z.string().regex(/^[a-z][a-z0-9_-]{1,62}$/).default('overview'),
+  widget_type: z.enum(['kpi', 'bar', 'stacked_bar', 'line', 'area', 'funnel', 'table', 'pivot']),
   object_slug: objectSlugSchema,
   metric: analyticsMetricSchema,
   group_by: fieldSlugSchema.nullable().default(null),
+  time_bucket: analyticsTimeBucketSchema.nullable().default(null),
+  time_field: analyticsTimeFieldSchema.nullable().default(null),
+  join_object: analyticsJoinObjectSchema.nullable().default(null),
+  join_field: analyticsJoinFieldSchema.nullable().default(null),
   filter_json: boundedFilterNodeSchema.nullable().default(null),
   display_order: z.number().int().min(0).max(10_000).default(0),
 }).strict();
@@ -193,6 +209,10 @@ export const customAnalyticsQuerySchema = z.object({
   object_slug: objectSlugSchema,
   metric: analyticsMetricSchema,
   group_by: fieldSlugSchema.nullable().default(null),
+  time_bucket: analyticsTimeBucketSchema.nullable().default(null),
+  time_field: analyticsTimeFieldSchema.nullable().default(null),
+  join_object: analyticsJoinObjectSchema.nullable().default(null),
+  join_field: analyticsJoinFieldSchema.nullable().default(null),
   filter_json: boundedFilterNodeSchema.nullable().default(null),
   limit: z.number().int().min(1).max(200).default(50),
 }).strict();

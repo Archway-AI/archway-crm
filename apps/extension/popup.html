@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Archway CRM Clipper</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body class="popup-surface">
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">A</span>
+          <div>
+            <h1 class="brand-title">Archway CRM</h1>
+            <p class="brand-subtitle">Quick Clipper</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="open-sidepanel-btn" type="button" class="btn btn-sm" title="Open Record 360 Sidebar">
+            Sidebar
+          </button>
+          <button id="settings-toggle-btn" type="button" class="btn btn-sm" aria-expanded="false" aria-controls="settings-panel">
+            Settings
+          </button>
+        </div>
+      </header>
+
+      <section id="settings-panel" class="card hidden" aria-label="Connection settings">
+        <div class="card-header">
+          <h2 class="card-title">API Connection</h2>
+          <span class="pill">Local storage</span>
+        </div>
+        <div class="form-grid">
+          <label class="field field-full">
+            <span class="field-label">API Base URL</span>
+            <input id="cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
+          </label>
+          <label class="field field-full">
+            <span class="field-label">Bearer Token</span>
+            <input id="cfg-bearer-token" type="password" class="input" placeholder="Paste API or console token" autocomplete="off" />
+          </label>
+          <label class="field field-full">
+            <span class="field-label">Org ID (optional)</span>
+            <input id="cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
+          </label>
+        </div>
+        <div class="row-between">
+          <span id="settings-status" class="empty-copy"></span>
+          <button id="save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Detected page context">
+        <div class="row-between">
+          <span id="source-kind-pill" class="pill">Detecting page…</span>
+          <button id="refresh-detect-btn" type="button" class="btn btn-sm">Re-scan</button>
+        </div>
+        <div id="source-url-preview" class="url-preview">No active URL</div>
+        <div id="duplicate-banner" class="status-banner" role="status" aria-live="polite">
+          <span class="status-title">Duplicate check</span>
+          <span class="status-detail">Waiting for page context…</span>
+        </div>
+      </section>
+
+      <form id="clipper-form" class="card" novalidate>
+        <div class="card-header">
+          <h2 class="card-title">Person</h2>
+          <span class="pill">Editable</span>
+        </div>
+        <div class="form-grid">
+          <label class="field field-full">
+            <span class="field-label">Full Name</span>
+            <input id="person-full-name" name="person_full_name" type="text" class="input" maxlength="240" placeholder="Jane Doe" />
+          </label>
+          <label class="field">
+            <span class="field-label">Email</span>
+            <input id="person-email" name="person_email" type="email" class="input" maxlength="240" placeholder="jane@acme.com" />
+          </label>
+          <label class="field">
+            <span class="field-label">Title</span>
+            <input id="person-title" name="person_title" type="text" class="input" maxlength="200" placeholder="VP of Engineering" />
+          </label>
+          <label class="field field-full">
+            <span class="field-label">Person LinkedIn URL</span>
+            <input id="person-linkedin" name="person_linkedin" type="url" class="input" maxlength="500" placeholder="https://www.linkedin.com/in/..." />
+          </label>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="card-header">
+          <h2 class="card-title">Company</h2>
+        </div>
+        <div class="form-grid">
+          <label class="field">
+            <span class="field-label">Company Name</span>
+            <input id="company-name" name="company_name" type="text" class="input" maxlength="200" placeholder="Acme Corp" />
+          </label>
+          <label class="field">
+            <span class="field-label">Domain</span>
+            <input id="company-domain" name="company_domain" type="text" class="input" maxlength="200" placeholder="acme.com" />
+          </label>
+          <label class="field">
+            <span class="field-label">Industry</span>
+            <input id="company-industry" name="company_industry" type="text" class="input" maxlength="120" placeholder="Enterprise Software" />
+          </label>
+          <label class="field">
+            <span class="field-label">Company LinkedIn</span>
+            <input id="company-linkedin" name="company_linkedin" type="url" class="input" maxlength="500" placeholder="https://www.linkedin.com/company/..." />
+          </label>
+          <label class="field field-full">
+            <span class="field-label">Note</span>
+            <textarea id="clip-note" name="clip_note" class="textarea" maxlength="4000" placeholder="Context from page or thread…"></textarea>
+          </label>
+        </div>
+
+        <label class="checkbox-row">
+          <input id="auto-enrich" type="checkbox" checked />
+          <span>Auto-enrich record after saving</span>
+        </label>
+
+        <div id="submit-status" class="status-banner hidden" role="status" aria-live="polite"></div>
+
+        <button id="save-clip-btn" type="submit" class="btn btn-primary btn-block">
+          Save &amp; Enrich to Archway CRM
+        </button>
+      </form>
+    </main>
+
+    <script type="module" src="popup.js"></script>
+  </body>
+</html>
