@@ -101,7 +101,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     client_profiles: {
       openclaw: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, discovery: `${origin}/v1/llms.txt` },
       hermes: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, discovery: `${origin}/v1/agent-card.json` },
-      grok_bot: { transport: 'openapi_rest', openapi: `${origin}/v1/openapi.json`, mcp: `${origin}/v1/mcp` },
+      grok_bot: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, openapi: `${origin}/v1/openapi.json` },
       eve: { transport: 'mcp', endpoint: `${origin}/v1/mcp`, human_inbox: `${origin}/v1/agent-proposals` },
       archway_estate: { transport: 'mcp', auth: 'oidc_jwt_v1', manifest: 'console-app.manifest.json' },
     },
@@ -109,7 +109,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
       'Never generate raw SQL; compile filters via crm-kernel Filter AST or /v1/nl-filter.',
       'Run /v1/agents/simulate or crm_simulate_action before high-risk stage moves, quote sends, or merges.',
       'Never self-approve Action Ledger warrants; surface approvalUrl to human operators.',
-      'Pass Idempotency-Key on write retries to prevent duplicate records or quotes.',
+      'Pass Idempotency-Key on REST write retries. /v1/mcp ignores it, so check whether a tool call took effect before you retry it.',
       'Keep cold outbound mail off Lane 2 transactional endpoints.',
     ],
   };
@@ -137,7 +137,7 @@ export function buildLlmsTxt(baseUrl: string): string {
     '- Header: Authorization: Bearer acrm_ag.<org_id>.<hex> (scoped agent key minted at /governance), Console OIDC JWT, or standalone token.',
     '- A scoped agent key can call only the MCP tools named in its allowed_tools, and none by default. It writes through POST /v1/mcp; REST writes return 403 AGENT_SCOPED_TO_MCP, except proposals, simulations, leases, and handoff runs.',
     '- Budget headers returned for scoped agents: X-Agent-Slug, X-Agent-Autonomy-Rung, X-Agent-Mutations-Limit, X-Agent-Mutations-Remaining.',
-    '- Retry safety: pass Idempotency-Key on POST/PUT/PATCH/DELETE writes (15-minute org-scoped replay cache).',
+    '- Retry safety: pass Idempotency-Key on REST POST/PUT/PATCH/DELETE writes (15-minute org-scoped replay cache). POST /v1/mcp ignores it, so check whether a tool call took effect before you retry it.',
     '',
     '## Token-efficient reads',
     '- POST /v1/objects/{slug}/query supports { "compact": true } or { "fields": ["id", "title", "stage_slug", "amount_cents"] }.',

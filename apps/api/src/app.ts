@@ -2665,7 +2665,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             ok: false,
             error: {
               code: 'SHADOW_MODE_ONLY',
-              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate, /v1/agent-proposals, or graduate autonomy_rung`,
+              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate or /v1/agent-proposals. A higher autonomy_rung opens writes through /v1/mcp only, not REST`,
               remediation: buildErrorRemediation('SHADOW_MODE_ONLY'),
             },
           },
