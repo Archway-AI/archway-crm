@@ -11,6 +11,8 @@
       input, select, textarea { padding: 7px 9px; border: 1px solid #d6d3d1; border-radius: 6px; font-size: 13px; background: #fff; color: #1c1917; }
       button { width: 100%; padding: 8px 12px; border: 0; border-radius: 6px; background: #0f766e; color: #fff; font-weight: 600; cursor: pointer; font-size: 13px; }
       button:disabled { opacity: 0.55; cursor: not-allowed; }
+      .offer { margin: -4px 0 8px; font-size: 11px; color: #57534e; }
+      .offer button { width: auto; max-width: 100%; padding: 3px 8px; margin-right: 6px; font-size: 11px; overflow-wrap: anywhere; }
       .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #status { margin-top: 8px; font-size: 12px; min-height: 16px; }
       details { margin-bottom: 10px; border: 1px solid #e7e5e4; border-radius: 6px; padding: 6px 8px; background: #fff; }
@@ -45,7 +47,10 @@
       </div>
       <div id="companyFields" style="display:none">
         <label>Company Name<input id="companyName" placeholder="Northstar Roasters" /></label>
-        <label>Domain<input id="domain" placeholder="northstarroasters.com" /></label>
+        <label>Domain<input id="domain" placeholder="northstarroasters.com" maxlength="200" /></label>
+        <div id="hostOffer" class="offer" hidden>
+          <button type="button" id="useHost"></button><span>Only if this is the company's own website.</span>
+        </div>
         <label>Industry<input id="industry" placeholder="Specialty Beverage" /></label>
       </div>
       <label>Note (optional)<textarea id="note" rows="3" maxlength="4000" placeholder="Why this record matters"></textarea></label>

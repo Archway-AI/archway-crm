@@ -11,6 +11,8 @@ const els = {
   title: document.getElementById('title'),
   companyName: document.getElementById('companyName'),
   domain: document.getElementById('domain'),
+  hostOffer: document.getElementById('hostOffer'),
+  useHost: document.getElementById('useHost'),
   industry: document.getElementById('industry'),
   note: document.getElementById('note'),
   form: document.getElementById('clipForm'),
@@ -20,12 +22,6 @@ const els = {
 };
 
 const UNKNOWN_OUTCOME = 'This may have been saved. Check in the CRM before saving again.';
-
-// Hosts that serve many companies' pages, so their domain identifies none of them.
-const SHARED_HOSTS = [
-  'linkedin.com', 'google.com', 'x.com', 'twitter.com', 'facebook.com',
-  'instagram.com', 'youtube.com', 'github.com', 'medium.com', 'substack.com',
-];
 
 let pageUrl = '';
 
@@ -83,6 +79,19 @@ function setStatus(msg, isError = false) {
   els.status.style.color = isError ? '#b91c1c' : '#0f766e';
 }
 
+// The page may be about a company without being that company's website, so the
+// domain is only filled when the person chooses the host.
+function offerHost(url) {
+  if (!/^https?:$/.test(url.protocol)) return;
+  const host = url.hostname.replace(/^www\./, '');
+  if (!host.includes('.') || host.length > els.domain.maxLength) return;
+  els.useHost.textContent = `Use ${host}`;
+  els.hostOffer.hidden = false;
+  els.useHost.addEventListener('click', () => {
+    els.domain.value = host;
+  });
+}
+
 els.kind.addEventListener('change', () => {
   const isCompany = els.kind.value === 'company';
   els.personFields.style.display = isCompany ? 'none' : 'block';
@@ -102,7 +111,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
   pageUrl = tab.url;
   try {
     const url = new URL(tab.url);
-    const host = url.hostname.replace(/^www\./, '');
+    offerHost(url);
     const cleanTitle = (tab.title || '').replace(/\s*[|\-–—]\s*(LinkedIn|X|Twitter).*$/i, '').trim();
     if (/linkedin\.com\/in\//i.test(tab.url)) {
       const [namePart, rolePart] = cleanTitle.split(/\s+[-–]\s+/);
@@ -111,9 +120,7 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       if (tokens.length > 1) els.lastName.value = tokens.slice(1).join(' ');
       if (rolePart) els.title.value = rolePart.trim();
     } else {
-      els.companyName.value = cleanTitle || host;
-      const shared = SHARED_HOSTS.some((h) => url.hostname === h || url.hostname.endsWith(`.${h}`));
-      els.domain.value = shared ? '' : host;
+      els.companyName.value = cleanTitle || url.hostname.replace(/^www\./, '');
     }
   } catch {}
 });
@@ -181,6 +188,7 @@ els.form.addEventListener('submit', async (e) => {
       : ['first_name', 'last_name'].some((part) => person[part] && record[part] !== person[part]);
     const stored = isCompany ? record.name : [record.first_name, record.last_name].filter(Boolean).join(' ');
     const parts = [`Saved ${isCompany ? 'company' : 'contact'} (${String(record.id).slice(0, 8)}).`];
+    if (isCompany && !company.domain) parts.push('No domain was stored.');
     if (renamed) parts.push(`The CRM kept the name it had: ${stored}.`);
     if (missing.length > 0) parts.push(`Not stored: ${missing.join(', ')}.`);
     setStatus(parts.join(' '));

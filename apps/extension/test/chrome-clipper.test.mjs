@@ -5,9 +5,25 @@ import vm from 'node:vm';
 
 const POPUP_JS = readFileSync(new URL('../../../extensions/chrome-clipper/popup.js', import.meta.url), 'utf8');
 
-function element() {
+const POPUP_HTML = readFileSync(new URL('../../../extensions/chrome-clipper/popup.html', import.meta.url), 'utf8');
+
+// The popup only finds the elements its markup declares, with their starting attributes.
+const MARKUP = new Map(
+  [...POPUP_HTML.matchAll(/<[a-z]+\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [
+    id,
+    {
+      hidden: /\shidden[\s/>]/.test(tag),
+      maxLength: Number(tag.match(/\smaxlength="(\d+)"/)?.[1] ?? -1),
+      // A button without a type submits its form.
+      type: tag.match(/\stype="([^"]+)"/)?.[1] ?? (tag.startsWith('<button') ? 'submit' : 'text'),
+    },
+  ]),
+);
+
+function element(attributes) {
   const listeners = {};
   return {
+    ...attributes,
     value: '',
     textContent: '',
     disabled: false,
@@ -21,7 +37,8 @@ function element() {
 function openPopup({ url, title = '', reply }) {
   const elements = new Map();
   const $ = (id) => {
-    if (!elements.has(id)) elements.set(id, element());
+    if (!MARKUP.has(id)) return null;
+    if (!elements.has(id)) elements.set(id, element(MARKUP.get(id)));
     return elements.get(id);
   };
   const calls = [];
@@ -111,6 +128,7 @@ describe('chrome-clipper popup', () => {
   const companyPopup = (reply) => {
     const popup = openPopup({ url: 'https://northstar.example/about', title: 'Northstar Roasters', reply });
     popup.$('kind').value = 'company';
+    popup.$('useHost').dispatch('click');
     popup.$('industry').value = 'Specialty Beverage';
     popup.$('note').value = '  Met at the roastery.  ';
     return popup;
@@ -158,12 +176,46 @@ describe('chrome-clipper popup', () => {
     assert.match(await popup.save(), /^Saved company .*The CRM kept the name it had: Northstar Coffee Co\./);
   });
 
-  for (const host of ['www.linkedin.com/company/northstar', 'mail.google.com/mail/u/0', 'x.com/northstar']) {
-    it(`does not take a company domain from ${host}`, () => {
-      const popup = openPopup({ url: `https://${host}`, title: 'Northstar', reply: () => assert.fail('no request') });
+  it('leaves the domain empty and offers the page host', () => {
+    const popup = openPopup({ url: 'https://www.directory.example/organization/alpha', reply: () => assert.fail('no request') });
+
+    assert.equal(popup.$('domain').value, '');
+    assert.equal(popup.$('hostOffer').hidden, false);
+    assert.equal(popup.$('useHost').textContent, 'Use directory.example');
+    assert.equal(popup.$('useHost').type, 'button', 'choosing the host must not save the clip');
+
+    popup.$('useHost').dispatch('click');
+    assert.equal(popup.$('domain').value, 'directory.example');
+  });
+
+  const LONG_HOST = `https://${`${'a'.repeat(60)}.`.repeat(4)}example/`;
+
+  for (const url of ['chrome://extensions/', 'ftp://files.example/notes', 'http://localhost:5173/', LONG_HOST]) {
+    it(`offers no host on ${url.slice(0, 40)}`, () => {
+      const popup = openPopup({ url, title: 'Northstar', reply: () => assert.fail('no request') });
+
       assert.equal(popup.$('domain').value, '');
+      assert.equal(popup.$('hostOffer').hidden, true);
     });
   }
+
+  it('sends no domain for companies clipped from one directory site, and says none was stored', async () => {
+    for (const slug of ['alpha-foods', 'beta-banking']) {
+      const popup = openPopup({
+        url: `https://directory.example/organization/${slug}`,
+        title: slug,
+        reply: (args) =>
+          toolValue({
+            company: { id: ID, name: args.company.name, custom_fields: { source_url: args.source_url, source_kind: args.source_kind } },
+            person: null,
+          }),
+      });
+      popup.$('kind').value = 'company';
+
+      assert.equal(await popup.save(), `Saved company (${ID.slice(0, 8)}). No domain was stored.`);
+      assert.deepEqual(JSON.parse(JSON.stringify(popup.calls[0].args.company)), { name: slug });
+    }
+  });
 
   it('asks for a first name or an email before saving a contact', async () => {
     const popup = openPopup({ url: 'https://northstar.example/', reply: () => assert.fail('no request') });
