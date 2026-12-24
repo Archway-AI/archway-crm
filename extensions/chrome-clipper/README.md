@@ -16,7 +16,7 @@ Create an agent principal for the clipper on the **Governance** page (`/governan
 crm_clip_upsert
 ```
 
-Enter it in the **Tools** field. If your version of the Governance page has no Tools field, create the key with `POST /v1/agents/principals` and `"allowed_tools": ["crm_clip_upsert"]`. Your own console sign-in token also works.
+Enter it in the **Tools** field. If your version of the Governance page has no Tools field, create the key with `POST /v1/agents/principals` and `"allowed_tools": ["crm_clip_upsert"]`.
 
 ## What a save stores
 

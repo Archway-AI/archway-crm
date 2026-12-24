@@ -27,11 +27,12 @@ Enter them in the **Tools** field. If your version of the Governance page has no
   "display_name": "Browser clipper",
   "role": "rep",
   "autonomy_rung": "human_approved",
+  "max_mutations_per_hour": 1000,
   "allowed_tools": ["crm_clip_upsert", "crm_hybrid_search", "crm_log_activity"]
 }
 ```
 
-Your own console sign-in token also works.
+Every request to `/v1/mcp` counts against the key's hourly limit, lookups included. The default of 120 runs out quickly with the sidebar open, so set a higher one.
 
 ## What a save stores
 
