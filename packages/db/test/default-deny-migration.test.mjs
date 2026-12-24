@@ -6,7 +6,8 @@ import { applyCrmMigrations, createCrmPool, withOrgTx } from '../dist/index.js';
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 const SQL_DIR = new URL('../../../sql/', import.meta.url);
-const MIGRATION = '0020_default_deny_agent_principals.sql';
+// The number in front of the name may change; the name does not.
+const MIGRATION = readdirSync(SQL_DIR).find((f) => f.endsWith('_default_deny_agent_principals.sql'));
 const ORGS = ['org_legacy_a', 'org_legacy_b'];
 const PASSWORD = 'crm_default_deny_migration_password_2026';
 
@@ -50,7 +51,7 @@ const MIGRATORS = [
 ];
 
 for (const { migrator, tag, role } of MIGRATORS) {
-  describe(`0020 default-deny backfill as ${migrator}`, { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
+  describe(`default-deny backfill as ${migrator}`, { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
     const scratch = `crm_mig_${tag}_${process.pid}_${Date.now()}`;
     let serverPool;
     let pool;
@@ -93,7 +94,7 @@ for (const { migrator, tag, role } of MIGRATORS) {
       }
       pool = createCrmPool(url.toString());
       const earlier = readdirSync(SQL_DIR)
-        .filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < '0020')
+        .filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < MIGRATION)
         .sort();
       for (const file of earlier) await pool.query(readFileSync(new URL(file, SQL_DIR), 'utf8'));
       for (const orgId of ORGS) {
@@ -101,7 +102,7 @@ for (const { migrator, tag, role } of MIGRATORS) {
         for (const [slug, stored] of Object.entries(LEGACY)) await insert(orgId, slug, stored);
       }
       untouchedBefore = await snapshot(ORGS[0]);
-      // Run 0020 alone and read the flags before anything else can force row security again.
+      // Run this migration alone and read the flags before anything else can force row security again.
       await pool.query(readFileSync(new URL(MIGRATION, SQL_DIR), 'utf8'));
       rowSecurityAfterFirstRun = (
         await pool.query(
@@ -125,7 +126,7 @@ for (const { migrator, tag, role } of MIGRATORS) {
       for (const orgId of ORGS) {
         const rows = await snapshot(orgId);
         for (const slug of ['star', 'column_default', 'crowded_star', 'crowded_prefix']) {
-          assert.equal(rows[slug].tools.length, 90, slug);
+          assert.equal(rows[slug].tools.length, 94, slug);
           assert.ok(rows[slug].tools.includes('crm_propose_merge'), slug);
           assert.ok(rows[slug].tools.every((t) => /^crm_[a-z0-9_]+$/.test(t)), slug);
         }
@@ -144,7 +145,7 @@ for (const { migrator, tag, role } of MIGRATORS) {
         ORGS[0],
         `SELECT p.slug, a.field_changes_json AS changes
          FROM public.crm_audit_events a JOIN public.crm_agent_principals p ON p.id = a.record_id
-         WHERE a.actor_id = 'migration:0020_default_deny_agent_principals' AND a.org_id = $1 ORDER BY p.slug`,
+         WHERE a.actor_id = 'migration:default_deny_agent_principals' AND a.org_id = $1 ORDER BY p.slug`,
         [ORGS[0]],
       );
       assert.deepEqual(

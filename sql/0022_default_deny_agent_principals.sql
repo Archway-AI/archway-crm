@@ -94,7 +94,11 @@ DECLARE
     'crm_recompute_relationships',
     'crm_clip_upsert',
     'crm_manage_territories',
-    'crm_manage_teams_sso_scim'
+    'crm_manage_teams_sso_scim',
+    'crm_list_pipelines',
+    'crm_manage_pipeline',
+    'crm_manage_pipeline_stages',
+    'crm_transfer_deal_pipeline'
   ];
 BEGIN
   IF EXISTS (
@@ -147,7 +151,7 @@ BEGIN
   )
   INSERT INTO public.crm_audit_events
     (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
-  SELECT org_id, 'agent_principal', id, 'update', 'cli', 'sync', 'migration:0020_default_deny_agent_principals',
+  SELECT org_id, 'agent_principal', id, 'update', 'cli', 'sync', 'migration:default_deny_agent_principals',
          jsonb_build_object('allowed_tools', jsonb_build_object('from', stored, 'to', granted))
   FROM rewritten;
 

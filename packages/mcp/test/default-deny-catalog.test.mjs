@@ -7,9 +7,11 @@ import { CRM_MCP_TOOLS } from '../dist/index.js';
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 const SQL_DIR = new URL('../../../sql/', import.meta.url);
+// The number in front of the name may change; the name does not.
+const MIGRATION = readdirSync(SQL_DIR).find((f) => f.endsWith('_default_deny_agent_principals.sql'));
 const ORG = 'org_legacy_catalog';
 
-describe('0020 wildcard backfill against the MCP tool catalog', { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
+describe('default-deny wildcard backfill against the MCP tool catalog', { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
   const scratch = `crm_mig_catalog_${process.pid}_${Date.now()}`;
   let serverPool;
   let pool;
@@ -22,7 +24,7 @@ describe('0020 wildcard backfill against the MCP tool catalog', { skip: !ADMIN_U
     url.pathname = `/${scratch}`;
     pool = createCrmPool(url.toString());
     const earlier = readdirSync(SQL_DIR)
-      .filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < '0020')
+      .filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < MIGRATION)
       .sort();
     for (const file of earlier) await pool.query(readFileSync(new URL(file, SQL_DIR), 'utf8'));
     await withOrgTx(pool, ORG, (client) =>
@@ -42,7 +44,7 @@ describe('0020 wildcard backfill against the MCP tool catalog', { skip: !ADMIN_U
     await serverPool?.end();
   });
 
-  // One direction only: 0020 is frozen, so a tool added later must not fail here.
+  // One direction only: the migration is frozen, so a tool added later must not fail here.
   // The db suite pins the count, which catches a missing name.
   it('grants a former "*" row only names in the catalog', async () => {
     const { rows } = await withOrgTx(pool, ORG, (client) =>

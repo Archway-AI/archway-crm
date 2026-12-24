@@ -45,6 +45,14 @@ describe('MCP tool policy for agent principals', () => {
     assert.match((await call(ctx, 'crm_get_today_briefing')).content[0].text, /not permitted/);
   });
 
+  it('refuses each pipeline tool to an agent that does not name it, however close the name', async () => {
+    for (const tool of ['crm_list_pipelines', 'crm_manage_pipeline', 'crm_manage_pipeline_stages', 'crm_transfer_deal_pipeline']) {
+      const others = CRM_MCP_TOOLS.map((t) => t.name).filter((name) => name !== tool);
+      assert.match((await call(agent(others), tool)).content[0].text, /TOOL_NOT_ALLOWED/, tool);
+    }
+    assert.match((await call(agent(['crm_manage_pipeline']), 'crm_manage_pipeline_stages')).content[0].text, /TOOL_NOT_ALLOWED/);
+  });
+
   it('refuses the agent status resource to every agent principal and serves it to a person', async () => {
     const read = (ctx) => rpc(ctx, 'resources/read', { uri: 'crm://agents/status' });
     for (const allowed of [[], ['*'], CRM_MCP_TOOLS.map((t) => t.name)]) {
