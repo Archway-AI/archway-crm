@@ -2,6 +2,11 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.2] - 2026-12-23
+
+- Converted remaining database reads across `revenue`, `v20-collab-sequences`, `v18-estate-evals`, `v18-deal-room`, `coordination`, `oauth-vault`, `phase4`, `workspace`, `search`, and `repository` to 1-RTT pipelined `withOrgReadQuery`, collapsed multi-query `getQuarterlyForecast`, `getMultiTouchAttribution`, `listNotifications`, and `listSequenceTemplates` into single-query JSONB reads, parallelized `getEstateSignals` (11 RTTs down to 4), added a 1-RTT cached-schema fast path to `getRecord`, and added a 5s org cache on `getShellSummary`.
+- Added 30s per-token/org caching to `fetchConsoleFrame` in `apps/app`, expanded `GET /v1/governance/bootstrap` to hydrate all 14 governance sections in 1 HTTP request, and added `GET /v1/inbox/bootstrap`, `GET /v1/catalog/bootstrap`, and `GET /v1/reports/bootstrap` (133 OpenAPI paths) wired into `GovernanceView`, `InboxWorkspace`, `CatalogSettingsView`, and `ReportsDashboardView`.
+
 ## [2.3.1] - 2026-12-23
 
 - Added `sql/0018_v231_perf_indexes_and_rls_initplan.sql` upgrading all 75 Postgres 18 `FORCE RLS` policies to scalar-subquery InitPlan evaluation and adding 15 operational and hybrid-search B-tree/GIN indexes (`crm_tasks`, `crm_deals`, `crm_quotes`, `crm_role_policies`, `crm_activities`, `crm_bulk_jobs`, FTS, and `pg_trgm`).

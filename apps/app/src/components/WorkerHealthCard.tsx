@@ -36,10 +36,18 @@ export function formatWorkerHealthSummary(heartbeat: WorkerHeartbeat | null, now
   };
 }
 
-export function WorkerHealthCard() {
+export function WorkerHealthCard({
+  initialStatus,
+  deferLoad = false,
+}: {
+  initialStatus?: { ok?: boolean; heartbeat?: WorkerHeartbeat | null } | null;
+  deferLoad?: boolean;
+} = {}) {
   /** `undefined` until the first successful load. `null` means no worker has reported. */
-  const [heartbeat, setHeartbeat] = useState<WorkerHeartbeat | null>();
-  const [loading, setLoading] = useState(true);
+  const [heartbeat, setHeartbeat] = useState<WorkerHeartbeat | null | undefined>(() =>
+    initialStatus?.ok ? (initialStatus.heartbeat ?? null) : undefined,
+  );
+  const [loading, setLoading] = useState(!initialStatus?.ok);
   const [failed, setFailed] = useState(false);
   const requestRef = useRef<AbortController | null>(null);
 
@@ -63,9 +71,16 @@ export function WorkerHealthCard() {
   }, []);
 
   useEffect(() => {
+    if (initialStatus?.ok) {
+      setHeartbeat(initialStatus.heartbeat ?? null);
+      setFailed(false);
+      setLoading(false);
+      return;
+    }
+    if (deferLoad) return;
     void load();
     return () => requestRef.current?.abort();
-  }, [load]);
+  }, [load, initialStatus, deferLoad]);
 
   const summary = heartbeat === undefined ? null : formatWorkerHealthSummary(heartbeat);
 

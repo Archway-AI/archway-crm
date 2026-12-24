@@ -89,19 +89,33 @@ export function connectorDraftProblem(draft: { slug: string; endpointUrl: string
   return null;
 }
 
-export function GovernancePoliciesPanel() {
+export function GovernancePoliciesPanel({
+  bootstrap,
+  deferLoad = false,
+}: {
+  bootstrap?: {
+    governance_policy?: JsonObject | null;
+    agent_settings?: JsonObject | null;
+    mcp_connectors?: JsonObject | null;
+    deleted_items?: JsonObject | null;
+  } | null;
+  deferLoad?: boolean;
+} = {}) {
   return (
     <div className="crm-section">
-      <ChannelPolicySection />
-      <AgentAutonomySection />
-      <McpConnectorsSection />
-      <DeletedItemsSection />
+      <ChannelPolicySection initialJson={bootstrap?.governance_policy ?? null} deferLoad={deferLoad} />
+      <AgentAutonomySection initialJson={bootstrap?.agent_settings ?? null} deferLoad={deferLoad} />
+      <McpConnectorsSection initialJson={bootstrap?.mcp_connectors ?? null} deferLoad={deferLoad} />
+      <DeletedItemsSection initialJson={bootstrap?.deleted_items ?? null} deferLoad={deferLoad} />
     </div>
   );
 }
 
-function ChannelPolicySection() {
-  const { data: matrix, setData: setMatrix, loadError, reload } = useCrmLoad('governance/policies', parsePolicyMatrix);
+function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+  const { data: matrix, setData: setMatrix, loadError, reload } = useCrmLoad('governance/policies', parsePolicyMatrix, {
+    initialJson,
+    defer: deferLoad,
+  });
   const { busy, error, notice, run } = useCrmAction();
 
   const save = () =>
@@ -179,8 +193,11 @@ function parseAutonomy(json: JsonObject): AutonomySettings {
   };
 }
 
-function AgentAutonomySection() {
-  const { data: settings, setData, loadError, reload } = useCrmLoad('agent/settings', parseAutonomy);
+function AgentAutonomySection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+  const { data: settings, setData, loadError, reload } = useCrmLoad('agent/settings', parseAutonomy, {
+    initialJson,
+    defer: deferLoad,
+  });
   const { busy, error, notice, run } = useCrmAction();
 
   const change = (label: string, next: AutonomySettings) =>
@@ -246,8 +263,11 @@ function parseConnectors(json: JsonObject): McpConnector[] {
 
 const EMPTY_CONNECTOR = { slug: '', name: '', endpointUrl: '', credentialRef: '' };
 
-function McpConnectorsSection() {
-  const { data: connectors, loadError, reload } = useCrmLoad('connectors/mcp', parseConnectors);
+function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+  const { data: connectors, loadError, reload } = useCrmLoad('connectors/mcp', parseConnectors, {
+    initialJson,
+    defer: deferLoad,
+  });
   const { busy, error, notice, run } = useCrmAction();
   const [draft, setDraft] = useState<typeof EMPTY_CONNECTOR | null>(null);
 
@@ -383,8 +403,11 @@ function parseDeletedItems(json: JsonObject): DeletedItem[] {
     .filter((i) => i.id && i.objectSlug);
 }
 
-function DeletedItemsSection() {
-  const { data: items, loadError, reload } = useCrmLoad('deleted-items', parseDeletedItems);
+function DeletedItemsSection({ initialJson, deferLoad }: { initialJson?: JsonObject | null; deferLoad?: boolean }) {
+  const { data: items, loadError, reload } = useCrmLoad('deleted-items', parseDeletedItems, {
+    initialJson,
+    defer: deferLoad,
+  });
   const { busy, error, notice, run } = useCrmAction();
 
   const restore = (item: DeletedItem) =>

@@ -166,6 +166,16 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const [whUrl, setWhUrl] = useState('');
   const [whEvents, setWhEvents] = useState('*');
   const [mintedWhSecret, setMintedWhSecret] = useState<string | null>(null);
+  const [bootExtra, setBootExtra] = useState<{
+    loaded: boolean;
+    worker_status?: Record<string, unknown> | null;
+    governance_policy?: Record<string, unknown> | null;
+    agent_settings?: Record<string, unknown> | null;
+    mcp_connectors?: Record<string, unknown> | null;
+    deleted_items?: Record<string, unknown> | null;
+    transcript_config?: Record<string, unknown> | null;
+    eval_runs?: Array<Record<string, unknown>> | null;
+  }>({ loaded: false });
 
   const loadAll = async () => {
     setLoading(true);
@@ -181,8 +191,19 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         if (Array.isArray(bootRes.leases)) setLeases(bootRes.leases);
         if (Array.isArray(bootRes.agent_runs)) setAgentRuns(bootRes.agent_runs);
         if (bootRes.integrations?.oauth) setIntegrations(bootRes.integrations as IntegrationsSnapshot);
+        setBootExtra({
+          loaded: true,
+          worker_status: bootRes.worker_status ?? null,
+          governance_policy: bootRes.governance_policy ?? null,
+          agent_settings: bootRes.agent_settings ?? null,
+          mcp_connectors: bootRes.mcp_connectors ?? null,
+          deleted_items: bootRes.deleted_items ?? null,
+          transcript_config: bootRes.transcript_config ?? null,
+          eval_runs: Array.isArray(bootRes.eval_runs) ? bootRes.eval_runs : null,
+        });
         return;
       }
+      setBootExtra({ loaded: true });
       const [pRes, wRes, dRes, pbRes, lRes, rRes, iRes] = await Promise.all([
         fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/webhooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -799,7 +820,12 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         </div>
       </section>
 
-      <AgentEvalBenchPanel agents={principals} onAgentUpdated={() => void loadAll()} />
+      <AgentEvalBenchPanel
+        agents={principals}
+        onAgentUpdated={() => void loadAll()}
+        initialRuns={bootExtra.eval_runs as NonNullable<Parameters<typeof AgentEvalBenchPanel>[0]>['initialRuns']}
+        deferLoad={!bootExtra.loaded}
+      />
 
       <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
@@ -1235,12 +1261,19 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
         </div>
       </section>
 
-      <WorkerHealthCard />
+      <WorkerHealthCard
+        initialStatus={bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']}
+        deferLoad={!bootExtra.loaded}
+      />
 
-      <GovernancePoliciesPanel />
+      <GovernancePoliciesPanel bootstrap={bootExtra.loaded ? bootExtra : null} deferLoad={!bootExtra.loaded} />
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 22rem), 1fr))', gap: '0.875rem' }}>
-        <TranscriptConnectorsPanel apiBaseUrl={apiBaseUrl} />
+        <TranscriptConnectorsPanel
+          apiBaseUrl={apiBaseUrl}
+          initialConfig={bootExtra.transcript_config as NonNullable<Parameters<typeof TranscriptConnectorsPanel>[0]>['initialConfig']}
+          deferLoad={!bootExtra.loaded}
+        />
 
         <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>

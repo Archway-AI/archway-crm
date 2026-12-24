@@ -616,44 +616,44 @@ export class CrmWave6Repository {
   ): Promise<Array<Record<string, unknown>>> {
     const status = opts.status ?? 'pending';
     const limit = Math.min(Math.max(opts.limit ?? 20, 1), 100);
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT p.*,
-                d.title AS deal_title,
-                d.stage_slug AS deal_stage_slug,
-                d.amount_cents::text AS deal_amount_cents,
-                d.currency AS deal_currency,
-                c.name AS company_name,
-                pe.primary_email_norm AS person_email,
-                TRIM(COALESCE(pe.first_name, '') || ' ' || COALESCE(pe.last_name, '')) AS person_name
-         FROM public.crm_agent_proposals p
-         LEFT JOIN public.crm_deals d ON d.org_id = p.org_id AND d.id = p.deal_id
-         LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = d.company_id
-         LEFT JOIN public.crm_people pe ON pe.org_id = p.org_id AND pe.id = p.person_id
-         WHERE ($1 = 'all' OR p.status = $1)
-         ORDER BY p.created_at DESC
-         LIMIT $2`,
-        [status, limit],
-      );
-      return res.rows.map((r) => ({
-        ...r,
-        deal_amount_cents: r.deal_amount_cents !== null && r.deal_amount_cents !== undefined ? Number(r.deal_amount_cents) : null,
-      }));
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT p.*,
+              d.title AS deal_title,
+              d.stage_slug AS deal_stage_slug,
+              d.amount_cents::text AS deal_amount_cents,
+              d.currency AS deal_currency,
+              c.name AS company_name,
+              pe.primary_email_norm AS person_email,
+              TRIM(COALESCE(pe.first_name, '') || ' ' || COALESCE(pe.last_name, '')) AS person_name
+       FROM public.crm_agent_proposals p
+       LEFT JOIN public.crm_deals d ON d.org_id = p.org_id AND d.id = p.deal_id
+       LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = d.company_id
+       LEFT JOIN public.crm_people pe ON pe.org_id = p.org_id AND pe.id = p.person_id
+       WHERE ($1 = 'all' OR p.status = $1)
+       ORDER BY p.created_at DESC
+       LIMIT $2`,
+      [status, limit],
+    );
+    return res.rows.map((r) => ({
+      ...r,
+      deal_amount_cents: r.deal_amount_cents !== null && r.deal_amount_cents !== undefined ? Number(r.deal_amount_cents) : null,
+    }));
   }
 
   async getAgentProposal(ctx: ActorContext, proposalId: string): Promise<Record<string, unknown>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_agent_proposals WHERE id = $1`,
-        [proposalId],
-      );
-      const row = res.rows[0];
-      if (!row) {
-        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
-      }
-      return row;
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_agent_proposals WHERE id = $1`,
+      [proposalId],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+    }
+    return row;
   }
 
   async updateAgentProposalDecision(

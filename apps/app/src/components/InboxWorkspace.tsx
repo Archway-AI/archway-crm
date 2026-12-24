@@ -369,6 +369,32 @@ export function InboxWorkspace({ currentActorId = 'operator' }: { currentActorId
     setLoading(true);
     setErrorMsg(null);
     try {
+      const bootRes = await fetch('/api/crm/inbox/bootstrap')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (bootRes?.ok && Array.isArray(bootRes.threads)) {
+        const loadedThreads: InboxThread[] = bootRes.threads;
+        setThreads(loadedThreads);
+        setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
+        if (Array.isArray(bootRes.templates)) setTemplates(bootRes.templates);
+        if (Array.isArray(bootRes.cadences)) setCadences(bootRes.cadences);
+        if (Array.isArray(bootRes.sequence_templates)) {
+          setSavedSequenceTemplates(
+            (bootRes.sequence_templates as SavedSequenceTemplate[]).filter((t) => (t.status ?? 'active') === 'active'),
+          );
+        }
+        const loadedMailboxes = Array.isArray(bootRes.mailboxes) ? bootRes.mailboxes : [];
+        setMailboxes(loadedMailboxes);
+        if (loadedMailboxes[0]) setSeqMailboxId((id) => id || String(loadedMailboxes[0].id));
+        const loadedPeople = Array.isArray(bootRes.people) ? bootRes.people : [];
+        setPeople(loadedPeople);
+        if (loadedPeople[0]) setSeqPersonId((id) => id || String(loadedPeople[0].id));
+        const loadedDeals = Array.isArray(bootRes.deals) ? bootRes.deals : [];
+        setDeals(loadedDeals);
+        if (loadedDeals[0]) setSeqDealId((id) => id || String(loadedDeals[0].id));
+        return;
+      }
+
       const [tRes, tplRes, cadRes, mbRes, pRes, dRes, seqTplRes] = await Promise.all([
         fetch('/api/crm/inbox/threads').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/email-templates').then((r) => (r.ok ? r.json() : null)).catch(() => null),

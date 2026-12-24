@@ -361,28 +361,34 @@ export class CrmRepository {
     this.pool = pool;
   }
 
+  private readonly shellSummaryCache = new Map<
+    string,
+    { value: { pendingDecisionsCount: number; customObjects: Array<{ slug: string; pluralName: string }> }; expiresAt: number }
+  >();
+
   invalidateOrgCache(orgId: string): void {
     this.metadataCache.delete(orgId);
+    this.shellSummaryCache.delete(orgId);
     invalidateOrgSchemaMeta(orgId);
   }
 
   async getLatestConfig(orgId: string): Promise<{ revision: string; content_sha256: string; pack: CrmConfigPack } | null> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{
-        revision: string;
-        content_sha256: string;
-        snapshot_json: CrmConfigPack;
-      }>(
-        `SELECT revision, content_sha256, snapshot_json
-         FROM public.crm_config_revisions
-         ORDER BY applied_at DESC, id DESC
-         LIMIT 1`,
-      );
-      const row = res.rows[0];
-      return row
-        ? { revision: row.revision, content_sha256: row.content_sha256, pack: row.snapshot_json }
-        : null;
-    });
+    const res = await withOrgReadQuery<{
+      revision: string;
+      content_sha256: string;
+      snapshot_json: CrmConfigPack;
+    }>(
+      this.pool,
+      orgId,
+      `SELECT revision, content_sha256, snapshot_json
+       FROM public.crm_config_revisions
+       ORDER BY applied_at DESC, id DESC
+       LIMIT 1`,
+    );
+    const row = res.rows[0];
+    return row
+      ? { revision: row.revision, content_sha256: row.content_sha256, pack: row.snapshot_json }
+      : null;
   }
 
   async applyConfigPack(
@@ -717,6 +723,27 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
   ): Promise<{ record: Record<string, unknown>; redirectedFrom: string | null }> {
+    const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
+    if (cachedMeta) {
+      const directRes =
+        cachedMeta.kind === 'custom'
+          ? await withOrgReadQuery<Record<string, unknown>>(
+              this.pool,
+              ctx.orgId,
+              `SELECT * FROM public.crm_custom_records WHERE object_id = $1 AND id = $2 AND archived_at IS NULL`,
+              [cachedMeta.objectId, recordId],
+            )
+          : await withOrgReadQuery<Record<string, unknown>>(
+              this.pool,
+              ctx.orgId,
+              `SELECT * FROM public.${cachedMeta.storageTable} WHERE id = $1`,
+              [recordId],
+            );
+      const directRow = directRes.rows[0];
+      if (directRow && !directRow.archived_at) {
+        return { record: hydrateNumericCols(directRow), redirectedFrom: null };
+      }
+    }
     return withOrgRead(this.pool, ctx.orgId, async (client) => {
       return this.getRecordTx(client, ctx, objectSlug, recordId);
     });
@@ -1914,22 +1941,24 @@ export class CrmRepository {
   }
 
   async listViews(ctx: ActorContext, objectSlug?: string): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = objectSlug
-        ? await client.query<Record<string, unknown>>(
-            `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
-             FROM public.crm_views
-             WHERE object_slug = $1
-             ORDER BY name ASC`,
-            [objectSlug],
-          )
-        : await client.query<Record<string, unknown>>(
-            `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
-             FROM public.crm_views
-             ORDER BY object_slug ASC, name ASC`,
-          );
-      return res.rows;
-    });
+    const res = objectSlug
+      ? await withOrgReadQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+           FROM public.crm_views
+           WHERE object_slug = $1
+           ORDER BY name ASC`,
+          [objectSlug],
+        )
+      : await withOrgReadQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+           FROM public.crm_views
+           ORDER BY object_slug ASC, name ASC`,
+        );
+    return res.rows;
   }
 
   async upsertView(
@@ -2006,22 +2035,19 @@ export class CrmRepository {
     const minScoreBps = Math.max(4000, Math.min(10000, opts.minScoreBps ?? 6500));
     const limit = Math.max(1, Math.min(50, opts.limit ?? 25));
 
-    const rows = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const sql =
-        objectSlug === 'company'
-          ? `SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, owner_id, created_at, updated_at
-             FROM public.crm_companies
-             WHERE archived_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 150`
-          : `SELECT id, first_name, last_name, title, primary_email_norm, consent_state, relationship_score, owner_id, company_id, created_at, updated_at
-             FROM public.crm_people
-             WHERE archived_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 150`;
-      const res = await client.query<Record<string, unknown>>(sql);
-      return res.rows;
-    });
+    const sql =
+      objectSlug === 'company'
+        ? `SELECT id, name, domain_norm, industry, arr_cents, currency, lifecycle_stage, owner_id, created_at, updated_at
+           FROM public.crm_companies
+           WHERE archived_at IS NULL
+           ORDER BY updated_at DESC
+           LIMIT 150`
+        : `SELECT id, first_name, last_name, title, primary_email_norm, consent_state, relationship_score, owner_id, company_id, created_at, updated_at
+           FROM public.crm_people
+           WHERE archived_at IS NULL
+           ORDER BY updated_at DESC
+           LIMIT 150`;
+    const rows = (await withOrgReadQuery<Record<string, unknown>>(this.pool, ctx.orgId, sql)).rows;
 
     const compareFields =
       objectSlug === 'company'
@@ -2689,11 +2715,15 @@ export class CrmRepository {
     return result;
   }
 
-  /** Lightweight 1-RTT shell summary for AppFrame sidebar & badge counts (replaces full /v1/today + /v1/metadata in layout.tsx). */
+  /** Lightweight 1-RTT shell summary for AppFrame sidebar & badge counts (5s per-org cache invalidated on config/write changes). */
   async getShellSummary(orgId: string): Promise<{
     pendingDecisionsCount: number;
     customObjects: Array<{ slug: string; pluralName: string }>;
   }> {
+    const cached = this.shellSummaryCache.get(orgId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.value;
+    }
     const res = await withOrgReadQuery<{
       pending_quotes: number;
       rotting_deals: number;
@@ -2722,13 +2752,19 @@ export class CrmRepository {
          ), '[]'::jsonb) AS custom_objects`,
     );
     const row = res.rows[0]!;
-    return {
+    const out = {
       pendingDecisionsCount:
         Number(row.pending_quotes ?? 0) +
         Number(row.pending_proposals ?? 0) +
         Number(row.rotting_deals ?? 0),
       customObjects: row.custom_objects ?? [],
     };
+    if (this.shellSummaryCache.size >= 2_000) {
+      const oldest = this.shellSummaryCache.keys().next().value;
+      if (oldest !== undefined) this.shellSummaryCache.delete(oldest);
+    }
+    this.shellSummaryCache.set(orgId, { value: out, expiresAt: Date.now() + 5_000 });
+    return out;
   }
 
   async getTodayBriefing(ctx: ActorContext): Promise<{

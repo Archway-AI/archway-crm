@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export interface AgentLeaseRecord {
@@ -140,20 +140,20 @@ export class CrmCoordinationRepository {
     ctx: ActorContext,
     opts: { objectSlug?: string; recordId?: string; holderAgentSlug?: string } = {},
   ): Promise<Array<Omit<AgentLeaseRecord, 'lease_token'>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Omit<AgentLeaseRecord, 'lease_token'>>(
-        `SELECT id, org_id, object_slug, record_id, holder_agent_slug, purpose, expires_at, created_at, updated_at
-         FROM public.crm_agent_leases
-         WHERE expires_at > now()
-           AND ($1::text IS NULL OR object_slug = $1)
-           AND ($2::uuid IS NULL OR record_id = $2::uuid)
-           AND ($3::text IS NULL OR holder_agent_slug = $3)
-         ORDER BY expires_at ASC
-         LIMIT 100`,
-        [opts.objectSlug ?? null, opts.recordId ?? null, opts.holderAgentSlug ?? null],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<Omit<AgentLeaseRecord, 'lease_token'>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, org_id, object_slug, record_id, holder_agent_slug, purpose, expires_at, created_at, updated_at
+       FROM public.crm_agent_leases
+       WHERE expires_at > now()
+         AND ($1::text IS NULL OR object_slug = $1)
+         AND ($2::uuid IS NULL OR record_id = $2::uuid)
+         AND ($3::text IS NULL OR holder_agent_slug = $3)
+       ORDER BY expires_at ASC
+       LIMIT 100`,
+      [opts.objectSlug ?? null, opts.recordId ?? null, opts.holderAgentSlug ?? null],
+    );
+    return res.rows;
   }
 
   async logAgentRun(
@@ -208,25 +208,25 @@ export class CrmCoordinationRepository {
     } = {},
   ): Promise<AgentRunRecord[]> {
     const limit = Math.min(Math.max(opts.limit ?? 40, 1), 100);
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<AgentRunRecord>(
-        `SELECT *
-         FROM public.crm_agent_runs
-         WHERE ($1::text IS NULL OR agent_slug = $1)
-           AND ($2::text IS NULL OR handoff_to_agent = $2)
-           AND ($3::text IS NULL OR object_slug = $3)
-           AND ($4::uuid IS NULL OR record_id = $4::uuid)
-         ORDER BY created_at DESC
-         LIMIT $5`,
-        [
-          opts.agentSlug ?? null,
-          opts.handoffToAgent ?? null,
-          opts.objectSlug ?? null,
-          opts.recordId ?? null,
-          limit,
-        ],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<AgentRunRecord>(
+      this.pool,
+      ctx.orgId,
+      `SELECT *
+       FROM public.crm_agent_runs
+       WHERE ($1::text IS NULL OR agent_slug = $1)
+         AND ($2::text IS NULL OR handoff_to_agent = $2)
+         AND ($3::text IS NULL OR object_slug = $3)
+         AND ($4::uuid IS NULL OR record_id = $4::uuid)
+       ORDER BY created_at DESC
+       LIMIT $5`,
+      [
+        opts.agentSlug ?? null,
+        opts.handoffToAgent ?? null,
+        opts.objectSlug ?? null,
+        opts.recordId ?? null,
+        limit,
+      ],
+    );
+    return res.rows;
   }
 }

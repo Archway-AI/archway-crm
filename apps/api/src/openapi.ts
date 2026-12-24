@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '2.3.1',
+      version: '2.3.2',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -1011,8 +1011,32 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Governance'],
           security: bearerSecurity,
-          summary: 'Fetch principals, webhooks, deliveries, playbooks, leases, runs, and integrations in one request',
+          summary: 'Fetch principals, webhooks, deliveries, playbooks, leases, runs, integrations, worker health, policies, connectors, deleted items, transcript config, and eval runs in one request',
           responses: okResponse('Governance bootstrap snapshot'),
+        },
+      },
+      '/v1/inbox/bootstrap': {
+        get: {
+          tags: ['Inbox'],
+          security: bearerSecurity,
+          summary: 'Fetch inbox threads, email templates, cadences, mailboxes, people, deals, and sequence templates in one request',
+          responses: okResponse('Inbox bootstrap snapshot'),
+        },
+      },
+      '/v1/catalog/bootstrap': {
+        get: {
+          tags: ['Catalog'],
+          security: bearerSecurity,
+          summary: 'Fetch products, price books, FX rates, and calendars in one request',
+          responses: okResponse('Catalog bootstrap snapshot'),
+        },
+      },
+      '/v1/reports/bootstrap': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Fetch revenue measures, pipeline board, quarterly forecast, and multi-touch attribution in one request',
+          responses: okResponse('Reports bootstrap snapshot'),
         },
       },
       '/v1/agent/settings': {

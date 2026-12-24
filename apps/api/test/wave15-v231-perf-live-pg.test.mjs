@@ -116,7 +116,7 @@ describe('Wave 15 Live Postgres 18 FORCE RLS Performance Pass (v2.3.1): InitPlan
     const etag = oa1.headers.get('etag');
     assert.ok(etag);
     const oaSpec = await oa1.json();
-    assert.equal(oaSpec.info.version, '2.3.1');
+    assert.equal(oaSpec.info.version, '2.3.2');
     assert.ok(Object.keys(oaSpec.paths).length >= 130);
     assert.ok(oaSpec.paths['/v1/governance/bootstrap']);
 

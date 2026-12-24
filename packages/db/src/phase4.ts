@@ -3,7 +3,7 @@ import {
   parseIncumbentCrmExport,
   type MigrationSource,
 } from '@archwayai/crm-contracts';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
 export interface OrgQuotaPolicy {
@@ -78,41 +78,41 @@ export class CrmPhase4Repository {
       currency: string;
     }>
   > {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{
-        deal_id: string;
-        pipeline_slug: string;
-        stage_slug: string;
-        status: 'open' | 'won' | 'lost';
-        amount_cents: string;
-        probability_bps: number;
-        title: string;
-        currency: string;
-      }>(
-        `SELECT deal_id, pipeline_slug, stage_slug, status, amount_cents::text, probability_bps, title, currency
-         FROM public.crm_pipeline_snapshots
-         WHERE snapshot_date = $1::date
-         ORDER BY deal_id ASC`,
-        [snapshotDate],
-      );
-      return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
-    });
+    const res = await withOrgReadQuery<{
+      deal_id: string;
+      pipeline_slug: string;
+      stage_slug: string;
+      status: 'open' | 'won' | 'lost';
+      amount_cents: string;
+      probability_bps: number;
+      title: string;
+      currency: string;
+    }>(
+      this.pool,
+      orgId,
+      `SELECT deal_id, pipeline_slug, stage_slug, status, amount_cents::text, probability_bps, title, currency
+       FROM public.crm_pipeline_snapshots
+       WHERE snapshot_date = $1::date
+       ORDER BY deal_id ASC`,
+      [snapshotDate],
+    );
+    return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
   }
 
   async exportSnapshotsNdjson(orgId: string, limit = 5000): Promise<string> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT snapshot_date::text, pipeline_slug, deal_id, title, stage_slug, status,
-                amount_cents::text, currency, probability_bps, captured_at
-         FROM public.crm_pipeline_snapshots
-         ORDER BY snapshot_date DESC, deal_id ASC
-         LIMIT $1`,
-        [Math.min(limit, 25000)],
-      );
-      return res.rows
-        .map((r) => JSON.stringify({ ...r, amount_cents: Number(r.amount_cents) }))
-        .join('\n');
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      orgId,
+      `SELECT snapshot_date::text, pipeline_slug, deal_id, title, stage_slug, status,
+              amount_cents::text, currency, probability_bps, captured_at
+       FROM public.crm_pipeline_snapshots
+       ORDER BY snapshot_date DESC, deal_id ASC
+       LIMIT $1`,
+      [Math.min(limit, 25000)],
+    );
+    return res.rows
+      .map((r) => JSON.stringify({ ...r, amount_cents: Number(r.amount_cents) }))
+      .join('\n');
   }
 
   // =========================================================================
@@ -128,21 +128,20 @@ export class CrmPhase4Repository {
       if (cached) this.quotaCache.delete(orgId);
     }
 
-    const policy = await withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<OrgQuotaPolicy>(
-        `SELECT org_id, max_records, max_mailboxes, max_bulk_rows_per_job, api_rpm_limit
-         FROM public.crm_org_quotas WHERE org_id = $1`,
-        [orgId],
-      );
-      if (res.rows[0]) return res.rows[0];
-      return {
-        org_id: orgId,
-        max_records: 100_000,
-        max_mailboxes: 50,
-        max_bulk_rows_per_job: 25_000,
-        api_rpm_limit: 600,
-      };
-    });
+    const res = await withOrgReadQuery<OrgQuotaPolicy>(
+      this.pool,
+      orgId,
+      `SELECT org_id, max_records, max_mailboxes, max_bulk_rows_per_job, api_rpm_limit
+       FROM public.crm_org_quotas WHERE org_id = $1`,
+      [orgId],
+    );
+    const policy: OrgQuotaPolicy = res.rows[0] ?? {
+      org_id: orgId,
+      max_records: 100_000,
+      max_mailboxes: 50,
+      max_bulk_rows_per_job: 25_000,
+      api_rpm_limit: 600,
+    };
 
     if (this.quotaCache.size >= QUOTA_CACHE_MAX_ORGS) {
       const oldest = this.quotaCache.keys().next().value;
@@ -204,17 +203,36 @@ export class CrmPhase4Repository {
   }
 
   async assertRecordQuotaAvailable(orgId: string, incomingCount = 1): Promise<void> {
-    await withOrgRead(this.pool, orgId, async (client) => {
-      await this.assertRecordQuotaTx(client, orgId, incomingCount);
-    });
+    const quota = await this.getOrgQuotas(orgId);
+    const r1 = await withOrgReadQuery<{ cnt: string }>(
+      this.pool,
+      orgId,
+      `SELECT (
+         (SELECT COUNT(*) FROM public.crm_companies WHERE archived_at IS NULL) +
+         (SELECT COUNT(*) FROM public.crm_people WHERE archived_at IS NULL) +
+         (SELECT COUNT(*) FROM public.crm_deals WHERE archived_at IS NULL) +
+         (SELECT COUNT(*) FROM public.crm_custom_records WHERE archived_at IS NULL)
+       )::text AS cnt`,
+    );
+    const total = Number(r1.rows[0]?.cnt ?? 0);
+    if (total + incomingCount > quota.max_records) {
+      throw new CrmDomainError(
+        429,
+        'QUOTA_EXCEEDED',
+        `Organization record quota exceeded (${total + incomingCount}/${quota.max_records})`,
+        { current: total, incoming: incomingCount, limit: quota.max_records },
+      );
+    }
   }
 
   async assertMailboxQuotaAvailable(orgId: string): Promise<void> {
     const quota = await this.getOrgQuotas(orgId);
-    const count = await withOrgRead(this.pool, orgId, async (client) => {
-      const r = await client.query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM public.crm_mailboxes`);
-      return Number(r.rows[0]?.cnt ?? 0);
-    });
+    const r = await withOrgReadQuery<{ cnt: string }>(
+      this.pool,
+      orgId,
+      `SELECT COUNT(*)::text AS cnt FROM public.crm_mailboxes`,
+    );
+    const count = Number(r.rows[0]?.cnt ?? 0);
     if (count >= quota.max_mailboxes) {
       throw new CrmDomainError(
         429,
@@ -225,18 +243,18 @@ export class CrmPhase4Repository {
   }
 
   async exportAuditJsonl(orgId: string, opts: { since?: string; limit?: number } = {}): Promise<string> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT id, org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id,
-                ledger_receipt_id, field_changes_json, occurred_at
-         FROM public.crm_audit_events
-         WHERE ($1::timestamptz IS NULL OR occurred_at >= $1::timestamptz)
-         ORDER BY occurred_at DESC, id DESC
-         LIMIT $2`,
-        [opts.since ?? null, Math.min(opts.limit ?? 2000, 10000)],
-      );
-      return res.rows.map((r) => JSON.stringify(r)).join('\n');
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      orgId,
+      `SELECT id, org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id,
+              ledger_receipt_id, field_changes_json, occurred_at
+       FROM public.crm_audit_events
+       WHERE ($1::timestamptz IS NULL OR occurred_at >= $1::timestamptz)
+       ORDER BY occurred_at DESC, id DESC
+       LIMIT $2`,
+      [opts.since ?? null, Math.min(opts.limit ?? 2000, 10000)],
+    );
+    return res.rows.map((r) => JSON.stringify(r)).join('\n');
   }
 
   // =========================================================================
@@ -543,16 +561,16 @@ export class CrmPhase4Repository {
   }
 
   async listUpcomingBookings(orgId: string): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT id, host_owner_id, guest_email_norm, guest_name, company_name,
-                person_id, company_id, deal_id, slot_start_at, slot_end_at, timezone, status, notes
-         FROM public.crm_bookings
-         WHERE status = 'confirmed'
-         ORDER BY slot_start_at ASC
-         LIMIT 20`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      orgId,
+      `SELECT id, host_owner_id, guest_email_norm, guest_name, company_name,
+              person_id, company_id, deal_id, slot_start_at, slot_end_at, timezone, status, notes
+       FROM public.crm_bookings
+       WHERE status = 'confirmed'
+       ORDER BY slot_start_at ASC
+       LIMIT 20`,
+    );
+    return res.rows;
   }
 }

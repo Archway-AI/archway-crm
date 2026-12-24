@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export function verifySignedWebhookSignature(
@@ -259,16 +259,16 @@ export class CrmRevenueRepository {
   constructor(private readonly pool: Pool) {}
 
   private async loadFxMap(orgId: string): Promise<Map<string, number>> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{ from_currency: string; to_currency: string; rate_micros: string | number }>(
-        `SELECT from_currency, to_currency, rate_micros FROM public.crm_fx_rates`,
-      );
-      const map = new Map<string, number>();
-      for (const r of res.rows) {
-        map.set(`${r.from_currency.toUpperCase()}->${r.to_currency.toUpperCase()}`, Number(r.rate_micros));
-      }
-      return map;
-    });
+    const res = await withOrgReadQuery<{ from_currency: string; to_currency: string; rate_micros: string | number }>(
+      this.pool,
+      orgId,
+      `SELECT from_currency, to_currency, rate_micros FROM public.crm_fx_rates`,
+    );
+    const map = new Map<string, number>();
+    for (const r of res.rows) {
+      map.set(`${r.from_currency.toUpperCase()}->${r.to_currency.toUpperCase()}`, Number(r.rate_micros));
+    }
+    return map;
   }
 
   async upsertRepQuota(
@@ -336,42 +336,64 @@ export class CrmRevenueRepository {
     const baseCurrency = (opts.currency ?? 'USD').toUpperCase();
     const range = fiscalQuarterRange(quarter);
     const isCurrentQuarter = quarter === currentFiscalQuarter();
-    const fxMap = await this.loadFxMap(ctx.orgId);
 
-    const { deals, quotas } = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const dealsRes = await client.query<{
-        id: string;
-        title: string;
-        owner_id: string | null;
-        status: string;
-        stage_slug: string;
-        forecast_category: string;
-        amount_cents: string | number;
-        probability_bps: string | number;
-        currency: string;
-        close_date: string | null;
-        updated_at: string;
-      }>(
-        `SELECT id, title, owner_id, status, stage_slug, forecast_category,
-                amount_cents, probability_bps, currency, close_date::text, updated_at::text
-         FROM public.crm_deals
-         WHERE archived_at IS NULL`,
-      );
-      const quotasRes = await client.query<{
-        id: string;
-        owner_id: string;
-        quota_cents: string | number;
-        currency: string;
-        manager_commit_override_cents: string | number | null;
-        override_note: string | null;
-      }>(
-        `SELECT id, owner_id, quota_cents, currency, manager_commit_override_cents, override_note
-         FROM public.crm_rep_quotas
-         WHERE fiscal_quarter = $1`,
-        [quarter],
-      );
-      return { deals: dealsRes.rows, quotas: quotasRes.rows };
-    });
+    const snapRes = await withOrgReadQuery<{
+      payload: {
+        fx: Array<{ from_currency: string; to_currency: string; rate_micros: string | number }>;
+        deals: Array<{
+          id: string;
+          title: string;
+          owner_id: string | null;
+          status: string;
+          stage_slug: string;
+          forecast_category: string;
+          amount_cents: string | number;
+          probability_bps: string | number;
+          currency: string;
+          close_date: string | null;
+          updated_at: string;
+        }>;
+        quotas: Array<{
+          id: string;
+          owner_id: string;
+          quota_cents: string | number;
+          currency: string;
+          manager_commit_override_cents: string | number | null;
+          override_note: string | null;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'fx', COALESCE((SELECT jsonb_agg(jsonb_build_object('from_currency', from_currency, 'to_currency', to_currency, 'rate_micros', rate_micros)) FROM public.crm_fx_rates), '[]'::jsonb),
+         'deals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', id, 'title', title, 'owner_id', owner_id, 'status', status, 'stage_slug', stage_slug,
+             'forecast_category', forecast_category, 'amount_cents', amount_cents, 'probability_bps', probability_bps,
+             'currency', currency, 'close_date', close_date::text, 'updated_at', updated_at::text
+           ))
+           FROM public.crm_deals
+           WHERE archived_at IS NULL
+         ), '[]'::jsonb),
+         'quotas', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', id, 'owner_id', owner_id, 'quota_cents', quota_cents, 'currency', currency,
+             'manager_commit_override_cents', manager_commit_override_cents, 'override_note', override_note
+           ))
+           FROM public.crm_rep_quotas
+           WHERE fiscal_quarter = $1
+         ), '[]'::jsonb)
+       ) AS payload`,
+      [quarter],
+    );
+    const snap = snapRes.rows[0]!.payload;
+    const fxMap = new Map<string, number>();
+    for (const r of snap.fx ?? []) {
+      fxMap.set(`${r.from_currency.toUpperCase()}->${r.to_currency.toUpperCase()}`, Number(r.rate_micros));
+    }
+    const deals = snap.deals ?? [];
+    const quotas = snap.quotas ?? [];
 
     const missingFxPairs = new Set<string>();
     const totals = {
@@ -563,24 +585,41 @@ export class CrmRevenueRepository {
     opts: { currency?: string } = {},
   ): Promise<Record<string, unknown>> {
     const baseCurrency = (opts.currency ?? 'USD').toUpperCase();
-    const fxMap = await this.loadFxMap(ctx.orgId);
-
-    const rows = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<{
-        deal_id: string;
-        status: string;
-        amount_cents: string | number;
-        currency: string;
-        channel: string;
-        campaign_slug: string | null;
-        weight_bps: number;
-      }>(
-        `SELECT t.deal_id, d.status, d.amount_cents, d.currency, t.channel, t.campaign_slug, t.weight_bps
-         FROM public.crm_deal_attribution_touches t
-         JOIN public.crm_deals d ON d.id = t.deal_id AND d.archived_at IS NULL`,
-      );
-      return res.rows;
-    });
+    const attrRes = await withOrgReadQuery<{
+      payload: {
+        fx: Array<{ from_currency: string; to_currency: string; rate_micros: string | number }>;
+        rows: Array<{
+          deal_id: string;
+          status: string;
+          amount_cents: string | number;
+          currency: string;
+          channel: string;
+          campaign_slug: string | null;
+          weight_bps: number;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'fx', COALESCE((SELECT jsonb_agg(jsonb_build_object('from_currency', from_currency, 'to_currency', to_currency, 'rate_micros', rate_micros)) FROM public.crm_fx_rates), '[]'::jsonb),
+         'rows', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'deal_id', t.deal_id, 'status', d.status, 'amount_cents', d.amount_cents,
+             'currency', d.currency, 'channel', t.channel, 'campaign_slug', t.campaign_slug,
+             'weight_bps', t.weight_bps
+           ))
+           FROM public.crm_deal_attribution_touches t
+           JOIN public.crm_deals d ON d.id = t.deal_id AND d.archived_at IS NULL
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    const attrPayload = attrRes.rows[0]!.payload;
+    const fxMap = new Map<string, number>();
+    for (const r of attrPayload.fx ?? []) {
+      fxMap.set(`${r.from_currency.toUpperCase()}->${r.to_currency.toUpperCase()}`, Number(r.rate_micros));
+    }
+    const rows = attrPayload.rows ?? [];
 
     const byDeal = new Map<string, typeof rows>();
     for (const r of rows) {
@@ -720,15 +759,15 @@ export class CrmRevenueRepository {
   }
 
   async listProducts(ctx: ActorContext): Promise<ProductRecord[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT * FROM public.crm_products WHERE is_active = true ORDER BY sku ASC`,
-      );
-      return res.rows.map((r) => ({
-        ...r,
-        default_unit_price_cents: Number(r.default_unit_price_cents),
-      })) as ProductRecord[];
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_products WHERE is_active = true ORDER BY sku ASC`,
+    );
+    return res.rows.map((r) => ({
+      ...r,
+      default_unit_price_cents: Number(r.default_unit_price_cents),
+    })) as ProductRecord[];
   }
 
   async createPriceBook(
@@ -778,15 +817,15 @@ export class CrmRevenueRepository {
   }
 
   async listPriceBooks(ctx: ActorContext): Promise<PriceBookRecord[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT * FROM public.crm_price_books ORDER BY is_default DESC, name ASC`,
-      );
-      return res.rows.map((r) => ({
-        ...r,
-        default_discount_bps: Number(r.default_discount_bps),
-      })) as PriceBookRecord[];
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_price_books ORDER BY is_default DESC, name ASC`,
+    );
+    return res.rows.map((r) => ({
+      ...r,
+      default_discount_bps: Number(r.default_discount_bps),
+    })) as PriceBookRecord[];
   }
 
   async upsertFxRate(
@@ -816,14 +855,14 @@ export class CrmRevenueRepository {
   }
 
   async listFxRates(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT id, from_currency, to_currency, rate_micros, as_of_date::text, updated_at
-         FROM public.crm_fx_rates
-         ORDER BY from_currency ASC, to_currency ASC`,
-      );
-      return res.rows.map((r) => ({ ...r, rate_micros: Number(r.rate_micros) }));
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, from_currency, to_currency, rate_micros, as_of_date::text, updated_at
+       FROM public.crm_fx_rates
+       ORDER BY from_currency ASC, to_currency ASC`,
+    );
+    return res.rows.map((r) => ({ ...r, rate_micros: Number(r.rate_micros) }));
   }
 
   async previewQuotePricing(

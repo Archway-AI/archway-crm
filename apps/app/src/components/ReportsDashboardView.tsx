@@ -74,6 +74,48 @@ export function ReportsDashboardView() {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
+      const parseStages = (boardObj: Record<string, unknown> | null | undefined): StageSummary[] => {
+        if (!boardObj) return [];
+        if (Array.isArray(boardObj.stages)) {
+          return boardObj.stages.map((s: Record<string, unknown>) => ({
+            slug: String(s.slug ?? ''),
+            name: String(s.name ?? s.slug ?? ''),
+            probability_bps: Number(s.probability_bps ?? 0),
+            deal_count: Array.isArray(s.deals) ? s.deals.length : Number(s.deal_count ?? 0),
+            raw_cents: Number(s.raw_cents ?? 0),
+            weighted_cents: Number(s.weighted_cents ?? 0),
+          }));
+        }
+        if (Array.isArray(boardObj.columns)) {
+          return boardObj.columns.map((col: Record<string, unknown>) => {
+            const st = (col.stage ?? {}) as Record<string, unknown>;
+            return {
+              slug: String(st.slug ?? ''),
+              name: String(st.name ?? st.slug ?? ''),
+              probability_bps: Number(st.probability_bps ?? 0),
+              deal_count: Number(col.dealCount ?? (Array.isArray(col.deals) ? col.deals.length : 0)),
+              raw_cents: Number(col.rawCents ?? 0),
+              weighted_cents: Number(col.weightedCents ?? 0),
+            };
+          });
+        }
+        return [];
+      };
+
+      const bootRes = await fetch(`/api/crm/reports/bootstrap?quarter=${encodeURIComponent(quarter)}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (bootRes?.ok) {
+        if (bootRes.measures) setMeasures(bootRes.measures);
+        const parsedStages = parseStages(bootRes.board as Record<string, unknown> | null);
+        if (parsedStages.length > 0) setStages(parsedStages);
+        if (bootRes.forecast) setForecast(bootRes.forecast);
+        if (Array.isArray(bootRes.attribution?.by_channel)) {
+          setAttribution(bootRes.attribution.by_channel);
+        }
+        return;
+      }
+
       const [revRes, boardRes, fcRes, attrRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -82,18 +124,8 @@ export function ReportsDashboardView() {
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
-      if (Array.isArray(boardRes?.stages)) {
-        setStages(
-          boardRes.stages.map((s: Record<string, unknown>) => ({
-            slug: String(s.slug ?? ''),
-            name: String(s.name ?? s.slug ?? ''),
-            probability_bps: Number(s.probability_bps ?? 0),
-            deal_count: Array.isArray(s.deals) ? s.deals.length : Number(s.deal_count ?? 0),
-            raw_cents: Number(s.raw_cents ?? 0),
-            weighted_cents: Number(s.weighted_cents ?? 0),
-          })),
-        );
-      }
+      const parsedStages = parseStages(boardRes as Record<string, unknown> | null);
+      if (parsedStages.length > 0) setStages(parsedStages);
       if (fcRes?.forecast) setForecast(fcRes.forecast);
       if (Array.isArray(attrRes?.attribution?.by_channel)) {
         setAttribution(attrRes.attribution.by_channel);

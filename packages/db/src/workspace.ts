@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
 
 export interface WorkingHoursRule {
@@ -163,12 +163,12 @@ export class CrmWorkspaceRepository {
   }
 
   async listCalendarConnections(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_calendar_connections ORDER BY updated_at DESC`,
+    );
+    return res.rows;
   }
 
   async getActiveCalendarConnection(
@@ -183,29 +183,29 @@ export class CrmWorkspaceRepository {
     timezone: string;
     meeting_link_template: string | null;
   } | null> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{
-        id: string;
-        owner_id: string;
-        provider: 'google_calendar' | 'm365_calendar' | 'caldav' | 'local';
-        calendar_email: string;
-        connect_binding_ref: string | null;
-        timezone: string;
-        meeting_link_template: string | null;
-      }>(
-        hostOwnerId
-          ? `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
-             FROM public.crm_calendar_connections
-             WHERE owner_id = $1 AND status = 'active'
-             ORDER BY updated_at DESC LIMIT 1`
-          : `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
-             FROM public.crm_calendar_connections
-             WHERE status = 'active'
-             ORDER BY updated_at DESC LIMIT 1`,
-        hostOwnerId ? [hostOwnerId] : [],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<{
+      id: string;
+      owner_id: string;
+      provider: 'google_calendar' | 'm365_calendar' | 'caldav' | 'local';
+      calendar_email: string;
+      connect_binding_ref: string | null;
+      timezone: string;
+      meeting_link_template: string | null;
+    }>(
+      this.pool,
+      orgId,
+      hostOwnerId
+        ? `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
+           FROM public.crm_calendar_connections
+           WHERE owner_id = $1 AND status = 'active'
+           ORDER BY updated_at DESC LIMIT 1`
+        : `SELECT id, owner_id, provider, calendar_email, connect_binding_ref, timezone, meeting_link_template
+           FROM public.crm_calendar_connections
+           WHERE status = 'active'
+           ORDER BY updated_at DESC LIMIT 1`,
+      hostOwnerId ? [hostOwnerId] : undefined,
+    );
+    return res.rows[0] ?? null;
   }
 
   async computeFreeBusySlots(
@@ -346,28 +346,28 @@ export class CrmWorkspaceRepository {
     objectSlug: string,
     recordId: string,
   ): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT * FROM public.crm_deal_documents
-         WHERE object_slug = $1 AND record_id = $2
-         ORDER BY created_at DESC`,
-        [objectSlug, recordId],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_deal_documents
+       WHERE object_slug = $1 AND record_id = $2
+       ORDER BY created_at DESC`,
+      [objectSlug, recordId],
+    );
+    return res.rows;
   }
 
   async listSharedQuoteDocuments(orgId: string, dealId: string): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query(
-        `SELECT id, title, doc_kind, storage_ref, content_type, byte_size, created_at
-         FROM public.crm_deal_documents
-         WHERE object_slug = 'deal' AND record_id = $1 AND share_with_buyer_portal = true
-         ORDER BY created_at DESC`,
-        [dealId],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      orgId,
+      `SELECT id, title, doc_kind, storage_ref, content_type, byte_size, created_at
+       FROM public.crm_deal_documents
+       WHERE object_slug = 'deal' AND record_id = $1 AND share_with_buyer_portal = true
+       ORDER BY created_at DESC`,
+      [dealId],
+    );
+    return res.rows;
   }
 
   async createAccountMemory(
@@ -422,43 +422,43 @@ export class CrmWorkspaceRepository {
     opts: { objectSlug?: string; recordId?: string; category?: string; limit?: number } = {},
   ): Promise<Array<Record<string, unknown>>> {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const clauses: string[] = [];
-      const params: unknown[] = [];
-      if (opts.objectSlug) {
-        params.push(opts.objectSlug);
-        clauses.push(`object_slug = $${params.length}`);
-      }
-      if (opts.recordId) {
-        params.push(opts.recordId);
-        clauses.push(`record_id = $${params.length}`);
-      }
-      if (opts.category) {
-        params.push(opts.category);
-        clauses.push(`category = $${params.length}`);
-      }
-      params.push(limit);
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const res = await client.query(
-        `SELECT * FROM public.crm_account_memories
-         ${where}
-         ORDER BY created_at DESC
-         LIMIT $${params.length}`,
-        params,
-      );
-      return res.rows;
-    });
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts.objectSlug) {
+      params.push(opts.objectSlug);
+      clauses.push(`object_slug = $${params.length}`);
+    }
+    if (opts.recordId) {
+      params.push(opts.recordId);
+      clauses.push(`record_id = $${params.length}`);
+    }
+    if (opts.category) {
+      params.push(opts.category);
+      clauses.push(`category = $${params.length}`);
+    }
+    params.push(limit);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_account_memories
+       ${where}
+       ORDER BY created_at DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return res.rows;
   }
 
   async listEmailTemplates(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT id, slug, name, category, subject_template, body_template, variables_json, created_by, created_at, updated_at
-         FROM public.crm_email_templates
-         ORDER BY category ASC, name ASC`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, slug, name, category, subject_template, body_template, variables_json, created_by, created_at, updated_at
+       FROM public.crm_email_templates
+       ORDER BY category ASC, name ASC`,
+    );
+    return res.rows;
   }
 
   async upsertEmailTemplate(
@@ -758,21 +758,21 @@ export class CrmWorkspaceRepository {
     ctx: ActorContext,
     documentId: string,
   ): Promise<{ filename: string; content_type: string; byte_size: number; sha256_hex: string; content_bytes: Buffer } | null> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<{
-        filename: string;
-        content_type: string;
-        byte_size: number;
-        sha256_hex: string;
-        content_bytes: Buffer;
-      }>(
-        `SELECT filename, content_type, byte_size, sha256_hex, content_bytes
-         FROM public.crm_document_blobs
-         WHERE document_id = $1`,
-        [documentId],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<{
+      filename: string;
+      content_type: string;
+      byte_size: number;
+      sha256_hex: string;
+      content_bytes: Buffer;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT filename, content_type, byte_size, sha256_hex, content_bytes
+       FROM public.crm_document_blobs
+       WHERE document_id = $1`,
+      [documentId],
+    );
+    return res.rows[0] ?? null;
   }
 
   async getSharedDealDocumentBlob(
@@ -780,24 +780,24 @@ export class CrmWorkspaceRepository {
     dealId: string,
     documentId: string,
   ): Promise<{ filename: string; content_type: string; byte_size: number; sha256_hex: string; content_bytes: Buffer } | null> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{
-        filename: string;
-        content_type: string;
-        byte_size: number;
-        sha256_hex: string;
-        content_bytes: Buffer;
-      }>(
-        `SELECT b.filename, b.content_type, b.byte_size, b.sha256_hex, b.content_bytes
-         FROM public.crm_document_blobs b
-         INNER JOIN public.crm_deal_documents d ON d.id = b.document_id
-         WHERE d.object_slug = 'deal'
-           AND d.record_id = $1
-           AND d.id = $2
-           AND d.share_with_buyer_portal = true`,
-        [dealId, documentId],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<{
+      filename: string;
+      content_type: string;
+      byte_size: number;
+      sha256_hex: string;
+      content_bytes: Buffer;
+    }>(
+      this.pool,
+      orgId,
+      `SELECT b.filename, b.content_type, b.byte_size, b.sha256_hex, b.content_bytes
+       FROM public.crm_document_blobs b
+       INNER JOIN public.crm_deal_documents d ON d.id = b.document_id
+       WHERE d.object_slug = 'deal'
+         AND d.record_id = $1
+         AND d.id = $2
+         AND d.share_with_buyer_portal = true`,
+      [dealId, documentId],
+    );
+    return res.rows[0] ?? null;
   }
 }

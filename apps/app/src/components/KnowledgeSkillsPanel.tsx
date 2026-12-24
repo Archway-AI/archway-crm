@@ -46,8 +46,14 @@ export function asId(...values: unknown[]): string {
 }
 
 /** Loads one CRM resource. `parse` must keep the same identity between renders. */
-export function useCrmLoad<T>(path: string, parse: (json: JsonObject) => T) {
-  const [data, setData] = useState<T | null>(null);
+export function useCrmLoad<T>(
+  path: string,
+  parse: (json: JsonObject) => T,
+  opts?: { initialJson?: JsonObject | null; defer?: boolean },
+) {
+  const initialJson = opts?.initialJson ?? null;
+  const defer = opts?.defer === true;
+  const [data, setData] = useState<T | null>(() => (initialJson ? parse(initialJson) : null));
   const [loadError, setLoadError] = useState<string | null>(null);
   const latest = useRef(0);
 
@@ -64,12 +70,18 @@ export function useCrmLoad<T>(path: string, parse: (json: JsonObject) => T) {
   }, [path, parse]);
 
   useEffect(() => {
+    if (initialJson) {
+      setData(parse(initialJson));
+      setLoadError(null);
+      return;
+    }
+    if (defer) return;
     setData(null);
     void reload();
     return () => {
       latest.current += 1;
     };
-  }, [reload]);
+  }, [reload, initialJson, defer, parse]);
 
   return { data, setData, loadError, reload };
 }

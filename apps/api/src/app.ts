@@ -1868,7 +1868,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.1',
+      version: '2.3.2',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -6397,7 +6397,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/governance/bootstrap', async (c) => {
     const actor = c.get('actor');
-    const [principals, subscriptions, deliveries, runs, leases, agentRuns, integrations] = await Promise.all([
+    const origin = resolveOrigin(c.req.url, c.req.raw.headers);
+    const [
+      principals,
+      subscriptions,
+      deliveries,
+      runs,
+      leases,
+      agentRuns,
+      integrations,
+      workerStatus,
+      workspacePolicy,
+      userAgentSettings,
+      mcpConnectors,
+      deletedItems,
+      transcriptConfig,
+      evalRuns,
+    ] = await Promise.all([
       enterprise.listAgentPrincipals(actor).catch(() => []),
       enterprise.listWebhookSubscriptions(actor).catch(() => []),
       enterprise.listWebhookDeliveries(actor, { limit: 20 }).catch(() => []),
@@ -6405,6 +6421,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
       coordination.listActiveLeases(actor).catch(() => []),
       coordination.listAgentRuns(actor, { limit: 20 }).catch(() => []),
       buildIntegrationsSnapshot(actor).catch(() => null),
+      mcpRuntime.getWorkerStatus(actor).catch(() => null),
+      v23.getWorkspacePolicy(actor).catch(() => null),
+      v23.getUserAgentSettings(actor).catch(() => null),
+      v23.listMcpConnectors(actor).catch(() => []),
+      v23.listDeletedItems(actor, { limit: 50 }).catch(() => []),
+      mcpRuntime.getTranscriptWebhookConfig(actor, origin).catch(() => null),
+      estateEvals.listEvalRuns(actor, { limit: 50 }).catch(() => []),
     ]);
     return c.json({
       ok: true,
@@ -6415,6 +6438,94 @@ export function createCrmApp(cfg: CrmApiConfig) {
       leases,
       agent_runs: agentRuns,
       integrations,
+      worker_status: workerStatus ? { ok: true, ...workerStatus } : null,
+      governance_policy: workspacePolicy
+        ? { ok: true, policy: workspacePolicy, policies: flattenWorkspacePolicy(workspacePolicy) }
+        : null,
+      agent_settings: userAgentSettings ? { ok: true, settings: formatAgentSettingsForUi(userAgentSettings) } : null,
+      mcp_connectors: { ok: true, connectors: mcpConnectors },
+      deleted_items: { ok: true, items: deletedItems },
+      transcript_config: transcriptConfig ? { ok: true, ...transcriptConfig } : null,
+      eval_runs: evalRuns,
+    });
+  });
+
+  app.get('/v1/inbox/bootstrap', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    const canReadPeople = getObjectRule(policy, 'person').object_access.read;
+    const canReadDeals = getObjectRule(policy, 'deal').object_access.read;
+    const [threads, templates, cadences, integrations, peopleRes, dealsRes, sequenceTemplates] = await Promise.all([
+      mcpRuntime.listInboxThreads(actor, { limit: 50 }).catch(() => []),
+      workspace.listEmailTemplates(actor).catch(() => []),
+      listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
+      buildIntegrationsSnapshot(actor).catch(() => null),
+      canReadPeople ? cfg.repo.queryRecords(actor, 'person', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
+      canReadDeals ? cfg.repo.queryRecords(actor, 'deal', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
+      v20.listSequenceTemplates(actor).catch(() => []),
+    ]);
+    const filterRows = (slug: string, rows: Array<Record<string, unknown>>) =>
+      rows
+        .filter((row) => matchesRowScope(row, policy, slug, actor.actorId, actor.teamIds ?? []))
+        .map((row) => applyReadFieldMask(row, policy, slug));
+    return c.json({
+      ok: true,
+      threads,
+      templates,
+      cadences,
+      mailboxes: integrations?.mailboxes ?? [],
+      integrations,
+      people: filterRows('person', peopleRes.rows),
+      deals: filterRows('deal', dealsRes.rows),
+      sequence_templates: sequenceTemplates,
+    });
+  });
+
+  app.get('/v1/catalog/bootstrap', async (c) => {
+    const actor = c.get('actor');
+    const [products, priceBooks, fxRates, calendars] = await Promise.all([
+      revenue.listProducts(actor).catch(() => []),
+      revenue.listPriceBooks(actor).catch(() => []),
+      revenue.listFxRates(actor).catch(() => []),
+      workspace.listCalendarConnections(actor).catch(() => []),
+    ]);
+    return c.json({
+      ok: true,
+      products,
+      price_books: priceBooks,
+      fx_rates: fxRates,
+      calendars,
+    });
+  });
+
+  app.get('/v1/reports/bootstrap', async (c) => {
+    const actor = c.get('actor');
+    const quarter = c.req.query('quarter') || undefined;
+    const currency = c.req.query('currency') || undefined;
+    const policy = await resolveActorPolicy(actor);
+    const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
+    const [revRaw, boardRaw, forecastRaw, attrRaw] = await Promise.all([
+      canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
+      cfg.repo.getPipelineBoard(actor).catch(() => null),
+      canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
+    ]);
+    const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
+    const boardFiltered = boardRaw
+      ? filterAndMaskPipelineBoard(boardRaw as unknown as Record<string, unknown>, policy, actor.actorId, actor.teamIds ?? [])
+      : null;
+    const forecastFiltered = forecastRaw
+      ? (filterAndMaskRevenueReport({ forecast: forecastRaw }, policy) as { forecast: unknown }).forecast
+      : null;
+    const attrFiltered = attrRaw
+      ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: unknown }).attribution
+      : null;
+    return c.json({
+      ok: true,
+      measures: (revFiltered as Record<string, unknown> | null)?.measures ?? null,
+      board: boardFiltered,
+      forecast: forecastFiltered,
+      attribution: attrFiltered,
     });
   });
 

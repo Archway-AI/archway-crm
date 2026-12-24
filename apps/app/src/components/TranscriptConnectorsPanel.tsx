@@ -143,11 +143,21 @@ interface DirectWebhookProviderConfig {
 
 export function TranscriptConnectorsPanel({
   apiBaseUrl = 'https://api.crm.archwayai.com',
+  initialConfig,
+  deferLoad = false,
 }: {
   apiBaseUrl?: string;
+  initialConfig?: { ok?: boolean; providers?: DirectWebhookProviderConfig[] } | null;
+  deferLoad?: boolean;
 }) {
   const [preset, setPreset] = useState<TranscriptProviderPreset>(TRANSCRIPT_PROVIDER_PRESETS[0]!);
-  const [directConfig, setDirectConfig] = useState<Record<string, DirectWebhookProviderConfig>>({});
+  const [directConfig, setDirectConfig] = useState<Record<string, DirectWebhookProviderConfig>>(() => {
+    const byProvider: Record<string, DirectWebhookProviderConfig> = {};
+    if (initialConfig?.ok && Array.isArray(initialConfig.providers)) {
+      for (const item of initialConfig.providers) byProvider[item.provider] = item;
+    }
+    return byProvider;
+  });
   const [copied, setCopied] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [dealId, setDealId] = useState('');
@@ -158,6 +168,13 @@ export function TranscriptConnectorsPanel({
   const [result, setResult] = useState<ExtractionResult | null>(null);
 
   useEffect(() => {
+    if (initialConfig?.ok && Array.isArray(initialConfig.providers)) {
+      const byProvider: Record<string, DirectWebhookProviderConfig> = {};
+      for (const item of initialConfig.providers) byProvider[item.provider] = item;
+      setDirectConfig(byProvider);
+      return;
+    }
+    if (deferLoad) return;
     let active = true;
     fetch('/api/crm/webhooks/transcripts/config')
       .then((r) => (r.ok ? r.json() : null))
@@ -171,7 +188,7 @@ export function TranscriptConnectorsPanel({
     return () => {
       active = false;
     };
-  }, []);
+  }, [initialConfig, deferLoad]);
 
   const activeDirect = directConfig[preset.id];
   const webhookUrl = activeDirect?.public_webhook_url ?? `${apiBaseUrl.replace(/\/+$/, '')}${preset.webhookPath}`;

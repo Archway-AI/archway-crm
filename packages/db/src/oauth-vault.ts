@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export interface OAuthStateRow {
@@ -167,31 +167,31 @@ export class CrmOAuthVaultRepository {
   }
 
   async getSealedBindingByRef(orgId: string, bindingRef: string): Promise<SealedOAuthBindingRow | null> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<SealedOAuthBindingRow>(
-        `SELECT id, org_id, owner_id, binding_ref, provider, account_email, scopes_json,
-                key_version, sealed_iv, sealed_tag, sealed_ciphertext,
-                token_expires_at::text, status, last_refreshed_at::text, last_error,
-                created_at::text, updated_at::text
-         FROM public.crm_oauth_sealed_bindings
-         WHERE binding_ref = $1`,
-        [bindingRef],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<SealedOAuthBindingRow>(
+      this.pool,
+      orgId,
+      `SELECT id, org_id, owner_id, binding_ref, provider, account_email, scopes_json,
+              key_version, sealed_iv, sealed_tag, sealed_ciphertext,
+              token_expires_at::text, status, last_refreshed_at::text, last_error,
+              created_at::text, updated_at::text
+       FROM public.crm_oauth_sealed_bindings
+       WHERE binding_ref = $1`,
+      [bindingRef],
+    );
+    return res.rows[0] ?? null;
   }
 
   async listSealedBindings(ctx: ActorContext): Promise<OAuthBindingMetadata[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<OAuthBindingMetadata>(
-        `SELECT id, owner_id, binding_ref, provider, account_email, scopes_json,
-                token_expires_at::text, status, last_refreshed_at::text, last_error,
-                created_at::text, updated_at::text
-         FROM public.crm_oauth_sealed_bindings
-         ORDER BY updated_at DESC`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<OAuthBindingMetadata>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, owner_id, binding_ref, provider, account_email, scopes_json,
+              token_expires_at::text, status, last_refreshed_at::text, last_error,
+              created_at::text, updated_at::text
+       FROM public.crm_oauth_sealed_bindings
+       ORDER BY updated_at DESC`,
+    );
+    return res.rows;
   }
 
   async updateSealedCiphertext(

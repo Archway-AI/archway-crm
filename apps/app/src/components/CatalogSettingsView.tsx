@@ -138,30 +138,53 @@ export function CatalogSettingsView() {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [pRes, pbRes, fxRes, calRes] = await Promise.all([
-        fetch('/api/crm/products').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/price-books').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/fx-rates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/calendars').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-      ]);
-      if (Array.isArray(pRes?.products)) setProducts(pRes.products);
-      if (Array.isArray(pbRes?.price_books)) setPriceBooks(pbRes.price_books);
-      if (Array.isArray(fxRes?.fx_rates)) setFxRates(fxRes.fx_rates);
-      if (Array.isArray(calRes?.calendars)) {
-        setCalendars(calRes.calendars);
-        const first = calRes.calendars[0] as CalendarRow | undefined;
-        if (first && !calEmail) {
-          setCalProvider(first.provider);
-          setCalEmail(first.calendar_email);
-          setCalTimezone(first.timezone || 'America/New_York');
-          if (first.working_hours_json) {
-            setCalDays(first.working_hours_json.days ?? [1, 2, 3, 4, 5]);
-            setCalStartHour(first.working_hours_json.startHour ?? 9);
-            setCalEndHour(first.working_hours_json.endHour ?? 17);
-            setCalSlotMinutes(first.working_hours_json.slotMinutes ?? 30);
-            setCalBufferMinutes(first.working_hours_json.bufferMinutes ?? 15);
-          }
-          setCalMeetingLink(first.meeting_link_template ?? '');
+      const bootRes = await fetch('/api/crm/catalog/bootstrap')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      let loadedProducts: ProductRow[] | null = null;
+      let loadedPriceBooks: PriceBookRow[] | null = null;
+      let loadedFxRates: FxRateRow[] | null = null;
+      let loadedCalendars: CalendarRow[] | null = null;
+
+      if (bootRes?.ok && Array.isArray(bootRes.products)) {
+        loadedProducts = bootRes.products;
+        loadedPriceBooks = Array.isArray(bootRes.price_books) ? bootRes.price_books : [];
+        loadedFxRates = Array.isArray(bootRes.fx_rates) ? bootRes.fx_rates : [];
+        loadedCalendars = Array.isArray(bootRes.calendars) ? bootRes.calendars : [];
+      } else {
+        const [pRes, pbRes, fxRes, calRes] = await Promise.all([
+          fetch('/api/crm/products').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+          fetch('/api/crm/price-books').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+          fetch('/api/crm/fx-rates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+          fetch('/api/crm/calendars').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        ]);
+        if (Array.isArray(pRes?.products)) loadedProducts = pRes.products;
+        if (Array.isArray(pbRes?.price_books)) loadedPriceBooks = pbRes.price_books;
+        if (Array.isArray(fxRes?.fx_rates)) loadedFxRates = fxRes.fx_rates;
+        if (Array.isArray(calRes?.calendars)) loadedCalendars = calRes.calendars;
+      }
+
+      if (loadedProducts) setProducts(loadedProducts);
+      if (loadedPriceBooks) setPriceBooks(loadedPriceBooks);
+      if (loadedFxRates) setFxRates(loadedFxRates);
+      if (loadedCalendars) {
+        setCalendars(loadedCalendars);
+        const first = loadedCalendars[0] as CalendarRow | undefined;
+        if (first) {
+          setCalEmail((currentEmail) => {
+            if (currentEmail) return currentEmail;
+            setCalProvider(first.provider);
+            setCalTimezone(first.timezone || 'America/New_York');
+            if (first.working_hours_json) {
+              setCalDays(first.working_hours_json.days ?? [1, 2, 3, 4, 5]);
+              setCalStartHour(first.working_hours_json.startHour ?? 9);
+              setCalEndHour(first.working_hours_json.endHour ?? 17);
+              setCalSlotMinutes(first.working_hours_json.slotMinutes ?? 30);
+              setCalBufferMinutes(first.working_hours_json.bufferMinutes ?? 15);
+            }
+            setCalMeetingLink(first.meeting_link_template ?? '');
+            return first.calendar_email;
+          });
         }
       }
     } catch (err) {
@@ -169,7 +192,7 @@ export function CatalogSettingsView() {
     } finally {
       setLoading(false);
     }
-  }, [calEmail]);
+  }, []);
 
   useEffect(() => {
     void loadAll();

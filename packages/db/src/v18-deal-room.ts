@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export type MilestoneOwnerSide = 'buyer' | 'seller' | 'joint';
@@ -257,13 +257,13 @@ export class CrmDealRoomRepository {
   // =========================================================================
 
   async listMilestones(orgId: string, dealId: string): Promise<DealRoomMilestoneRow[]> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<DealRoomMilestoneRow>(
-        `SELECT ${MILESTONE_COLUMNS} FROM public.crm_deal_room_milestones WHERE deal_id = $1 ORDER BY position, id`,
-        [dealId],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<DealRoomMilestoneRow>(
+      this.pool,
+      orgId,
+      `SELECT ${MILESTONE_COLUMNS} FROM public.crm_deal_room_milestones WHERE deal_id = $1 ORDER BY position, id`,
+      [dealId],
+    );
+    return res.rows;
   }
 
   async upsertMilestone(
@@ -362,13 +362,13 @@ export class CrmDealRoomRepository {
   // =========================================================================
 
   async listComments(orgId: string, dealId: string): Promise<DealRoomCommentRow[]> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<DealRoomCommentRow>(
-        `SELECT * FROM public.crm_deal_room_comments WHERE deal_id = $1 ORDER BY created_at, id`,
-        [dealId],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<DealRoomCommentRow>(
+      this.pool,
+      orgId,
+      `SELECT * FROM public.crm_deal_room_comments WHERE deal_id = $1 ORDER BY created_at, id`,
+      [dealId],
+    );
+    return res.rows;
   }
 
   /** Writes the comment and its /inbox activity together, so neither can exist without the other. */

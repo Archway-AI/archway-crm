@@ -327,6 +327,10 @@ export function normalizeConsoleFrame(
   };
 }
 
+const CONSOLE_FRAME_CACHE_TTL_MS = 30_000;
+const CONSOLE_FRAME_CACHE_MAX_ENTRIES = 500;
+const consoleFrameCache = new Map<string, { value: FrameConsole | null; expiresAt: number }>();
+
 export async function fetchConsoleFrame(
   cfg: ConsoleSignInConfig,
   accessToken: string,
@@ -335,6 +339,20 @@ export async function fetchConsoleFrame(
 ): Promise<FrameConsole | null> {
   try {
     const origin = new URL(cfg.consoleUrl.replace(/\/+$/, '')).origin;
+    const useCache = !opts.fetch;
+    const cacheKey = useCache
+      ? createHash('sha256')
+          .update(`${origin}|${expectedOrgId ?? ''}|${accessToken}`)
+          .digest('hex')
+      : '';
+    if (useCache) {
+      const hit = consoleFrameCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        return hit.value;
+      }
+      if (hit) consoleFrameCache.delete(cacheKey);
+    }
+
     const fetchFn = opts.fetch ?? fetch;
     const res = await fetchFn(`${origin}/api/apps/v1/frame`, {
       headers: { Accept: 'application/json', Authorization: `Bearer ${accessToken}` },
@@ -342,10 +360,21 @@ export async function fetchConsoleFrame(
     });
     if (!res.ok) return null;
     const body: unknown = await res.json();
-    return normalizeConsoleFrame(body, origin, {
+    const normalized = normalizeConsoleFrame(body, origin, {
       expectedOrgId,
       allowLoopbackHttp: cfg.allowLoopbackHttp,
     });
+    if (useCache && normalized) {
+      if (consoleFrameCache.size >= CONSOLE_FRAME_CACHE_MAX_ENTRIES) {
+        const oldest = consoleFrameCache.keys().next().value;
+        if (oldest !== undefined) consoleFrameCache.delete(oldest);
+      }
+      consoleFrameCache.set(cacheKey, {
+        value: normalized,
+        expiresAt: Date.now() + CONSOLE_FRAME_CACHE_TTL_MS,
+      });
+    }
+    return normalized;
   } catch {
     return null;
   }

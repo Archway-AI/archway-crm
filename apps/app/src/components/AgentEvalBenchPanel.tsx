@@ -121,12 +121,18 @@ function ComparisonStrip({ report }: { report: ComparisonReport }) {
 export function AgentEvalBenchPanel({
   agents: parentAgents,
   onAgentUpdated,
+  initialRuns,
+  deferLoad = false,
 }: {
   agents: AgentPrincipal[];
   onAgentUpdated?: () => void;
+  initialRuns?: EvalRun[] | null;
+  deferLoad?: boolean;
 }) {
-  const [runs, setRuns] = useState<EvalRun[]>([]);
-  const [loadState, setLoadState] = useState<'loading' | 'error' | 'ready'>('loading');
+  const [runs, setRuns] = useState<EvalRun[]>(() => (Array.isArray(initialRuns) ? initialRuns : []));
+  const [loadState, setLoadState] = useState<'loading' | 'error' | 'ready'>(() =>
+    Array.isArray(initialRuns) ? 'ready' : 'loading',
+  );
   const [selectedId, setSelectedId] = useState('');
   const [mode, setMode] = useState<EvalMode>('deterministic');
   const [busy, setBusy] = useState(false);
@@ -152,8 +158,14 @@ export function AgentEvalBenchPanel({
   }, []);
 
   useEffect(() => {
+    if (Array.isArray(initialRuns)) {
+      setRuns(initialRuns);
+      setLoadState('ready');
+      return;
+    }
+    if (deferLoad) return;
     void loadRuns();
-  }, [loadRuns]);
+  }, [loadRuns, initialRuns, deferLoad]);
 
   const selectedBase = agents.find((a) => a.id === selectedId) ?? agents[0];
   const agent = selectedBase ? (updated[selectedBase.id] ?? selectedBase) : undefined;

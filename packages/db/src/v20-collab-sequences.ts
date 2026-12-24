@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export type NotificationKind =
@@ -273,47 +273,47 @@ export class CrmV20Repository {
   constructor(private readonly pool: Pool) {}
 
   async listOpenDealMatchCandidates(orgId: string): Promise<OpenDealMatchCandidateRow[]> {
-    return withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<OpenDealMatchCandidateRow>(
-        `SELECT
-           d.id AS deal_id,
-           d.title AS deal_title,
-           d.stage_slug,
-           d.owner_id,
-           c.domain_norm AS company_domain,
-           COALESCE(
-             array_remove(
-               array_agg(DISTINCT lower(p_all.primary_email_norm))
-                 FILTER (WHERE p_all.primary_email_norm IS NOT NULL),
-               NULL
-             ),
-             '{}'::text[]
-           ) AS participant_emails
-         FROM public.crm_deals d
-         LEFT JOIN public.crm_companies c
-           ON c.org_id = d.org_id AND c.id = d.company_id AND c.archived_at IS NULL
-         LEFT JOIN public.crm_people p_all
-           ON p_all.org_id = d.org_id
-          AND p_all.archived_at IS NULL
-          AND (
-            p_all.id = d.primary_person_id
-            OR (d.company_id IS NOT NULL AND p_all.company_id = d.company_id)
-            OR EXISTS (
-              SELECT 1 FROM public.crm_record_links l
-              WHERE l.org_id = d.org_id
-                AND (
-                  (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person' AND l.target_record_id = p_all.id)
-                  OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person' AND l.source_record_id = p_all.id)
-                )
-            )
+    const res = await withOrgReadQuery<OpenDealMatchCandidateRow>(
+      this.pool,
+      orgId,
+      `SELECT
+         d.id AS deal_id,
+         d.title AS deal_title,
+         d.stage_slug,
+         d.owner_id,
+         c.domain_norm AS company_domain,
+         COALESCE(
+           array_remove(
+             array_agg(DISTINCT lower(p_all.primary_email_norm))
+               FILTER (WHERE p_all.primary_email_norm IS NOT NULL),
+             NULL
+           ),
+           '{}'::text[]
+         ) AS participant_emails
+       FROM public.crm_deals d
+       LEFT JOIN public.crm_companies c
+         ON c.org_id = d.org_id AND c.id = d.company_id AND c.archived_at IS NULL
+       LEFT JOIN public.crm_people p_all
+         ON p_all.org_id = d.org_id
+        AND p_all.archived_at IS NULL
+        AND (
+          p_all.id = d.primary_person_id
+          OR (d.company_id IS NOT NULL AND p_all.company_id = d.company_id)
+          OR EXISTS (
+            SELECT 1 FROM public.crm_record_links l
+            WHERE l.org_id = d.org_id
+              AND (
+                (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person' AND l.target_record_id = p_all.id)
+                OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person' AND l.source_record_id = p_all.id)
+              )
           )
-         WHERE d.status = 'open' AND d.archived_at IS NULL
-         GROUP BY d.id, d.title, d.stage_slug, d.owner_id, c.domain_norm
-         ORDER BY d.updated_at DESC
-         LIMIT 500`,
-      );
-      return res.rows;
-    });
+        )
+       WHERE d.status = 'open' AND d.archived_at IS NULL
+       GROUP BY d.id, d.title, d.stage_slug, d.owner_id, c.domain_norm
+       ORDER BY d.updated_at DESC
+       LIMIT 500`,
+    );
+    return res.rows;
   }
 
   async createNotification(ctx: ActorContext, input: CreateNotificationInput): Promise<NotificationRow> {
@@ -337,22 +337,31 @@ export class CrmV20Repository {
     const keys = recipientKeys(recipient);
     const requested = Math.trunc(Number(opts.limit ?? DEFAULT_LIMIT));
     const limit = Math.min(MAX_LIMIT, Math.max(1, Number.isNaN(requested) ? DEFAULT_LIMIT : requested));
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const list = await client.query<NotificationRow>(
-        `SELECT * FROM public.crm_notifications
-         WHERE ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[]))
-           AND (NOT $2::boolean OR read_at IS NULL)
-         ORDER BY (read_at IS NULL) DESC, created_at DESC, id DESC
-         LIMIT $3`,
-        [keys, opts.unreadOnly ?? false, limit],
-      );
-      const unread = await client.query<{ count: number }>(
-        `SELECT count(*)::int AS count FROM public.crm_notifications
-         WHERE ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[])) AND read_at IS NULL`,
-        [keys],
-      );
-      return { notifications: list.rows, unread_count: unread.rows[0]!.count };
-    });
+    const res = await withOrgReadQuery<{ notifications: NotificationRow[]; unread_count: number }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT
+         COALESCE((
+           SELECT jsonb_agg(row_to_json(n.*) ORDER BY (n.read_at IS NULL) DESC, n.created_at DESC, n.id DESC)
+           FROM (
+             SELECT * FROM public.crm_notifications
+             WHERE ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[]))
+               AND (NOT $2::boolean OR read_at IS NULL)
+             ORDER BY (read_at IS NULL) DESC, created_at DESC, id DESC
+             LIMIT $3
+           ) n
+         ), '[]'::jsonb) AS notifications,
+         (
+           SELECT count(*)::int FROM public.crm_notifications
+           WHERE ($1::text[] IS NULL OR recipient_actor_id = ANY($1::text[])) AND read_at IS NULL
+         ) AS unread_count`,
+      [keys, opts.unreadOnly ?? false, limit],
+    );
+    const row = res.rows[0];
+    return {
+      notifications: row?.notifications ?? [],
+      unread_count: Number(row?.unread_count ?? 0),
+    };
   }
 
   /**
@@ -402,35 +411,47 @@ export class CrmV20Repository {
 
   /** Runs store the enrolled cadence in `cadence_slug`; some callers enroll by name, so both match. */
   async listSequenceTemplates(ctx: ActorContext): Promise<SequenceTemplateWithMetrics[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const templates = await client.query<SequenceTemplateRow>(
-        `SELECT * FROM public.crm_sequence_templates ORDER BY updated_at DESC, id DESC`,
-      );
-      const runs = await client.query<{ cadence_name: string; status: string; count: number }>(
-        `SELECT r.cadence_slug AS cadence_name, r.status, count(*)::int AS count
-         FROM public.crm_cadence_runs r
-         WHERE EXISTS (
-           SELECT 1 FROM public.crm_sequence_templates t WHERE r.cadence_slug IN (t.slug, t.name)
-         )
-         GROUP BY r.cadence_slug, r.status`,
-      );
-      return templates.rows.map((template) => {
-        const matching = runs.rows
-          .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
-          .map((run) => ({ ...run, cadence_name: template.slug }));
-        return { ...template, metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
-      });
+    const res = await withOrgReadQuery<{
+      templates: SequenceTemplateRow[];
+      runs: Array<{ cadence_name: string; status: string; count: number }>;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT
+         COALESCE((
+           SELECT jsonb_agg(row_to_json(t.*) ORDER BY t.updated_at DESC, t.id DESC)
+           FROM public.crm_sequence_templates t
+         ), '[]'::jsonb) AS templates,
+         COALESCE((
+           SELECT jsonb_agg(jsonb_build_object('cadence_name', r.cadence_slug, 'status', r.status, 'count', r.cnt))
+           FROM (
+             SELECT r.cadence_slug, r.status, count(*)::int AS cnt
+             FROM public.crm_cadence_runs r
+             WHERE EXISTS (
+               SELECT 1 FROM public.crm_sequence_templates t WHERE r.cadence_slug IN (t.slug, t.name)
+             )
+             GROUP BY r.cadence_slug, r.status
+           ) r
+         ), '[]'::jsonb) AS runs`,
+    );
+    const templates = res.rows[0]?.templates ?? [];
+    const runs = res.rows[0]?.runs ?? [];
+    return templates.map((template) => {
+      const matching = runs
+        .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
+        .map((run) => ({ ...run, cadence_name: template.slug }));
+      return { ...template, metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
     });
   }
 
   async getSequenceTemplateBySlug(ctx: ActorContext, slug: string): Promise<SequenceTemplateRow | null> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<SequenceTemplateRow>(
-        `SELECT * FROM public.crm_sequence_templates WHERE slug = $1`,
-        [slug],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<SequenceTemplateRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_sequence_templates WHERE slug = $1`,
+      [slug],
+    );
+    return res.rows[0] ?? null;
   }
 
   async upsertSequenceTemplate(ctx: ActorContext, input: UpsertSequenceTemplateInput): Promise<SequenceTemplateRow> {

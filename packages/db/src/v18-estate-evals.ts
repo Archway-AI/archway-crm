@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, CrmRepository, type ActorContext } from './repository.js';
 
 type Row = Record<string, unknown>;
@@ -453,18 +453,20 @@ export class CrmEstateEvalRepository {
       const seedDealIds = objectSlug === 'deal' ? [id] : objectSlug === 'company' ? [] : linked('deal');
       const seedPersonIds = objectSlug === 'person' ? [id] : record.primary_person_id ? [String(record.primary_person_id)] : [];
 
-      const dealRes = await client.query<Row & { id: string }>(
-        `SELECT id, status, amount_cents, currency, close_date::text AS close_date, subscription_contract_id, updated_at
-         FROM public.crm_deals
-         WHERE archived_at IS NULL
-           AND (company_id = ANY($1::uuid[]) OR id = ANY($2::uuid[]) OR primary_person_id = $3::uuid)`,
-        [companyIds, seedDealIds, objectSlug === 'person' ? id : null],
-      );
-      const personRes = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_people
-         WHERE archived_at IS NULL AND (company_id = ANY($1::uuid[]) OR id = ANY($2::uuid[]))`,
-        [companyIds, seedPersonIds],
-      );
+      const [dealRes, personRes] = await Promise.all([
+        client.query<Row & { id: string }>(
+          `SELECT id, status, amount_cents, currency, close_date::text AS close_date, subscription_contract_id, updated_at
+           FROM public.crm_deals
+           WHERE archived_at IS NULL
+             AND (company_id = ANY($1::uuid[]) OR id = ANY($2::uuid[]) OR primary_person_id = $3::uuid)`,
+          [companyIds, seedDealIds, objectSlug === 'person' ? id : null],
+        ),
+        client.query<{ id: string }>(
+          `SELECT id FROM public.crm_people
+           WHERE archived_at IS NULL AND (company_id = ANY($1::uuid[]) OR id = ANY($2::uuid[]))`,
+          [companyIds, seedPersonIds],
+        ),
+      ]);
       const dealIds = dealRes.rows.map((row) => row.id);
       const personIds = personRes.rows.map((row) => row.id);
 
@@ -474,35 +476,37 @@ export class CrmEstateEvalRepository {
           OR (object_slug = 'deal' AND record_id = ANY($4::uuid[]))
           OR (object_slug = 'person' AND record_id = ANY($5::uuid[])))`;
 
-      const activityRes = await client.query<Row>(
-        `SELECT id, kind, summary, body_text, occurred_at FROM public.crm_activities
-         WHERE kind IN ('commerce_order', 'helpdesk_ticket') AND ${inScope}
-         ORDER BY occurred_at DESC, id DESC`,
-        scope,
-      );
-      const memoryRes = await client.query<Row>(
-        `SELECT id, category, summary, created_at FROM public.crm_account_memories
-         WHERE ${inScope}
-         ORDER BY created_at DESC`,
-        scope,
-      );
-      const touchRes = await client.query<Row>(
-        `SELECT id, channel, campaign_slug, utm_campaign, touched_at FROM public.crm_deal_attribution_touches
-         WHERE deal_id = ANY($1::uuid[])
-         ORDER BY touched_at DESC`,
-        [dealIds],
-      );
-      const quoteRes = await client.query<Row>(
-        `SELECT id, title, total_cents, currency, payment_status, payment_reference, signed_at, updated_at
-         FROM public.crm_quotes
-         WHERE deal_id = ANY($1::uuid[]) AND payment_status = 'paid'`,
-        [dealIds],
-      );
-      const taskRes = await client.query<Row>(
-        `SELECT id, record_id, title, status, created_at FROM public.crm_tasks
-         WHERE object_slug = 'deal' AND record_id = ANY($1::uuid[]) AND title LIKE 'Renewal Risk (%'`,
-        [dealIds],
-      );
+      const [activityRes, memoryRes, touchRes, quoteRes, taskRes] = await Promise.all([
+        client.query<Row>(
+          `SELECT id, kind, summary, body_text, occurred_at FROM public.crm_activities
+           WHERE kind IN ('commerce_order', 'helpdesk_ticket') AND ${inScope}
+           ORDER BY occurred_at DESC, id DESC`,
+          scope,
+        ),
+        client.query<Row>(
+          `SELECT id, category, summary, created_at FROM public.crm_account_memories
+           WHERE ${inScope}
+           ORDER BY created_at DESC`,
+          scope,
+        ),
+        client.query<Row>(
+          `SELECT id, channel, campaign_slug, utm_campaign, touched_at FROM public.crm_deal_attribution_touches
+           WHERE deal_id = ANY($1::uuid[])
+           ORDER BY touched_at DESC`,
+          [dealIds],
+        ),
+        client.query<Row>(
+          `SELECT id, title, total_cents, currency, payment_status, payment_reference, signed_at, updated_at
+           FROM public.crm_quotes
+           WHERE deal_id = ANY($1::uuid[]) AND payment_status = 'paid'`,
+          [dealIds],
+        ),
+        client.query<Row>(
+          `SELECT id, record_id, title, status, created_at FROM public.crm_tasks
+           WHERE object_slug = 'deal' AND record_id = ANY($1::uuid[]) AND title LIKE 'Renewal Risk (%'`,
+          [dealIds],
+        ),
+      ]);
 
       return aggregateEstateSignals({
         activities: activityRes.rows,
@@ -552,16 +556,16 @@ export class CrmEstateEvalRepository {
     opts: { agentSlug?: string; limit?: number } = {},
   ): Promise<AgentEvalRunRow[]> {
     const limit = Math.min(Math.max(Math.trunc(opts.limit ?? 50) || 50, 1), 200);
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<AgentEvalRunRow>(
-        `SELECT ${EVAL_RUN_COLUMNS}
-         FROM public.crm_agent_eval_runs
-         WHERE ($1::text IS NULL OR agent_slug = $1::text)
-         ORDER BY created_at DESC, id DESC
-         LIMIT $2`,
-        [opts.agentSlug ?? null, limit],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<AgentEvalRunRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT ${EVAL_RUN_COLUMNS}
+       FROM public.crm_agent_eval_runs
+       WHERE ($1::text IS NULL OR agent_slug = $1::text)
+       ORDER BY created_at DESC, id DESC
+       LIMIT $2`,
+      [opts.agentSlug ?? null, limit],
+    );
+    return res.rows;
   }
 }
