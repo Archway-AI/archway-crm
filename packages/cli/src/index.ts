@@ -50,6 +50,11 @@ function parseArgs(argv: string[]) {
   return { command: positionals[0] ?? 'help', args: positionals.slice(1), flags };
 }
 
+// REST refuses writes from agent keys.
+const canWriteOverRest = (token: string): boolean => token !== '' && !token.startsWith('acrm_ag.');
+const needsPersonToken = (command: string): string =>
+  `${command} needs a person's token, because agent keys (acrm_ag.…) cannot write over REST. Set ARCHWAY_CRM_TOKEN or pass --token.`;
+
 export async function runCli(argv: string[]): Promise<number> {
   const { command, args, flags } = parseArgs(argv);
 
@@ -533,13 +538,10 @@ export async function runCli(argv: string[]): Promise<number> {
         ? flags['api-url']
         : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
     ).replace(/\/+$/, '');
-    const token =
-      typeof flags.token === 'string'
-        ? flags.token
-        : (process.env.ARCHWAY_CRM_AGENT_KEY ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
+    const token = typeof flags.token === 'string' ? flags.token : (process.env.ARCHWAY_CRM_TOKEN ?? '');
     const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
-    if (!token) {
-      console.error('ask requires --token or ARCHWAY_CRM_AGENT_KEY / ARCHWAY_CRM_TOKEN');
+    if (!canWriteOverRest(token)) {
+      console.error(needsPersonToken('ask'));
       return 2;
     }
     const res = await fetch(`${apiUrl}/v1/agent/ask`, {
@@ -568,11 +570,16 @@ export async function runCli(argv: string[]): Promise<number> {
         ? flags['api-url']
         : process.env.CRM_API_URL ?? 'https://api.crm.archwayai.com'
     ).replace(/\/+$/, '');
+    const isWrite = sub === 'put' || sub === 'rm';
     const token =
       typeof flags.token === 'string'
         ? flags.token
-        : (process.env.ARCHWAY_CRM_AGENT_KEY ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
+        : ((isWrite ? undefined : process.env.ARCHWAY_CRM_AGENT_KEY) ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
     const orgId = typeof flags.org === 'string' ? flags.org : process.env.ARCHWAY_CRM_ORG_ID;
+    if (isWrite && !canWriteOverRest(token)) {
+      console.error(needsPersonToken(`fs ${sub}`));
+      return 2;
+    }
     if (!token) {
       console.error('fs requires --token or ARCHWAY_CRM_AGENT_KEY / ARCHWAY_CRM_TOKEN');
       return 2;
