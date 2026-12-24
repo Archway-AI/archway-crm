@@ -33,6 +33,11 @@ import {
   type RecentChatItem,
 } from '@/lib/recent-chats';
 import {
+  hasOpenModalDialog,
+  isTypingTarget,
+  resolveGoShortcut,
+} from '@/lib/power-user';
+import {
   REVENUE_AGENT_ASK_EVENT,
   type RevenueAgentAskDetail,
 } from '@/lib/revenue-agent-events';
@@ -42,12 +47,31 @@ const CommandBar = dynamic(() => import('./CommandBar').then((m) => m.CommandBar
 const CreateRecordDialog = dynamic(() => import('./CreateRecordDialog').then((m) => m.CreateRecordDialog), {
   ssr: false,
 });
+const KeyboardShortcutsDialog = dynamic(
+  () => import('./KeyboardShortcutsDialog').then((m) => m.KeyboardShortcutsDialog),
+  { ssr: false },
+);
 const RevenueAgentDrawer = dynamic(() => import('./RevenueAgentDrawer').then((m) => m.RevenueAgentDrawer), {
   ssr: false,
 });
 const ContextualAskBar = dynamic(() => import('./ContextualAskBar').then((m) => m.ContextualAskBar), {
   ssr: false,
 });
+
+const GO_CHORD_TIMEOUT_MS = 1100;
+
+const CHORD_TOAST_HINTS: readonly { key: string; label: string }[] = [
+  { key: 'T', label: 'Today' },
+  { key: 'P', label: 'Pipeline' },
+  { key: 'C', label: 'Companies' },
+  { key: 'O', label: 'People' },
+  { key: 'D', label: 'Deals' },
+  { key: 'I', label: 'Inbox' },
+  { key: 'R', label: 'Reports' },
+  { key: 'K', label: 'Knowledge' },
+  { key: 'S', label: 'Settings' },
+  { key: 'G', label: 'Governance' },
+];
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
   { href, ...rest },
@@ -130,6 +154,8 @@ export function CrmAppFrame({
   const [cmdOpen, setCmdOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [createSlug, setCreateSlug] = useState<string>('person');
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [goChordActive, setGoChordActive] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [favorites, setFavorites] = useState<FavoriteRecordItem[]>([]);
   const [recentChats, setRecentChats] = useState<RecentChatItem[]>([]);
@@ -139,6 +165,46 @@ export function CrmAppFrame({
     recordId?: string;
     recordTitle?: string;
   } | null>(null);
+  const goChordRef = useRef(false);
+  const goChordTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const shortcutsOpenRef = useRef(false);
+  shortcutsOpenRef.current = shortcutsOpen;
+
+  const defaultCreateSlug = useMemo(() => {
+    if (pathname.startsWith('/pipeline') || pathname.startsWith('/directory/deal')) return 'deal';
+    if (pathname.startsWith('/directory/company')) return 'company';
+    if (pathname.startsWith('/directory/person')) return 'person';
+    const customMatch = pathname.match(/^\/directory\/([a-z0-9_]+)$/);
+    if (customMatch && customMatch[1] && customMatch[1] !== 'lists') return customMatch[1];
+    return 'person';
+  }, [pathname]);
+
+  const openCreateDialog = useCallback((slugToCreate: string) => {
+    setCreateSlug(slugToCreate);
+    setCreateOpen(true);
+  }, []);
+
+  const clearGoChord = useCallback(() => {
+    if (goChordTimerRef.current) {
+      clearTimeout(goChordTimerRef.current);
+      goChordTimerRef.current = null;
+    }
+    goChordRef.current = false;
+    setGoChordActive(false);
+  }, []);
+
+  const armGoChord = useCallback(() => {
+    if (goChordTimerRef.current) {
+      clearTimeout(goChordTimerRef.current);
+    }
+    goChordRef.current = true;
+    setGoChordActive(true);
+    goChordTimerRef.current = setTimeout(() => {
+      goChordTimerRef.current = null;
+      goChordRef.current = false;
+      setGoChordActive(false);
+    }, GO_CHORD_TIMEOUT_MS);
+  }, []);
 
   useEffect(() => {
     const saved = sessionStorage.getItem('archway-crm-mode');
@@ -166,12 +232,79 @@ export function CrmAppFrame({
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        clearGoChord();
+        setShortcutsOpen(false);
         setCmdOpen((open) => !open);
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
+        clearGoChord();
         setAssistantOpen((open) => !open);
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      if (isTypingTarget(e.target)) return;
+
+      if (goChordRef.current) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          clearGoChord();
+          return;
+        }
+        if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta') {
+          return;
+        }
+        if (hasOpenModalDialog()) {
+          clearGoChord();
+          return;
+        }
+        const target = resolveGoShortcut(e.key);
+        clearGoChord();
+        if (target) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          router.push(target.href);
+          return;
+        }
+      }
+
+      const isQuestionKey = e.key === '?' || (e.shiftKey && e.key === '/');
+      if (isQuestionKey) {
+        if (shortcutsOpenRef.current) {
+          e.preventDefault();
+          setShortcutsOpen(false);
+          return;
+        }
+        if (hasOpenModalDialog()) return;
+        e.preventDefault();
+        setShortcutsOpen(true);
+        return;
+      }
+
+      if (hasOpenModalDialog()) return;
+      if (e.shiftKey) return;
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'g') {
+        e.preventDefault();
+        armGoChord();
+        return;
+      }
+      if (lower === 'c' && !pathname.startsWith('/directory') && !pathname.startsWith('/pipeline')) {
+        e.preventDefault();
+        openCreateDialog(defaultCreateSlug);
       }
     };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [armGoChord, clearGoChord, defaultCreateSlug, openCreateDialog, pathname, router]);
+
+  useEffect(() => {
     const onAskAgent = (e: Event) => {
       const detail = (e as CustomEvent<RevenueAgentAskDetail>).detail;
       if (!detail?.question) return;
@@ -187,17 +320,25 @@ export function CrmAppFrame({
       setPendingAskQuestion(detail.question);
       setAssistantOpen(true);
     };
-    window.addEventListener('keydown', onKeyDown);
     window.addEventListener(REVENUE_AGENT_ASK_EVENT, onAskAgent);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener(REVENUE_AGENT_ASK_EVENT, onAskAgent);
     };
   }, []);
 
   useEffect(() => {
     setAskScopeOverride(null);
-  }, [pathname]);
+    clearGoChord();
+  }, [clearGoChord, pathname]);
+
+  useEffect(() => {
+    return () => {
+      if (goChordTimerRef.current) {
+        clearTimeout(goChordTimerRef.current);
+        goChordTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const tools = frameHostRef.current?.querySelector('.aui-frame__tools');
@@ -358,20 +499,6 @@ export function CrmAppFrame({
     [customObjects, favorites, meta.currentId, pendingDecisions, recentChats],
   );
 
-  const defaultCreateSlug = useMemo(() => {
-    if (pathname.startsWith('/pipeline') || pathname.startsWith('/directory/deal')) return 'deal';
-    if (pathname.startsWith('/directory/company')) return 'company';
-    if (pathname.startsWith('/directory/person')) return 'person';
-    const customMatch = pathname.match(/^\/directory\/([a-z0-9_]+)$/);
-    if (customMatch && customMatch[1] && customMatch[1] !== 'lists') return customMatch[1];
-    return 'person';
-  }, [pathname]);
-
-  const openCreateDialog = useCallback((slugToCreate: string) => {
-    setCreateSlug(slugToCreate);
-    setCreateOpen(true);
-  }, []);
-
   const hasContextualPageCreate =
     pathname.startsWith('/pipeline') || pathname.startsWith('/directory') || pathname.startsWith('/records/');
 
@@ -403,6 +530,10 @@ export function CrmAppFrame({
         {
           label: 'Ask Archway (⌘J)',
           onSelect: () => setAssistantOpen(true),
+        },
+        {
+          label: 'Keyboard shortcuts (?)',
+          onSelect: () => setShortcutsOpen(true),
         },
         ...(consoleConfigured && signedIn
           ? [{ label: 'Sign out', onSelect: () => signOutRef.current?.requestSubmit() }]
@@ -515,13 +646,40 @@ export function CrmAppFrame({
         <form ref={signOutRef} method="post" action="/api/auth/sign-out" style={{ display: 'none' }} aria-hidden="true" />
       )}
 
+      {goChordActive ? (
+        <div className="crm-chord-toast" role="status" aria-live="polite">
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.375rem',
+              color: 'var(--ds-foreground)',
+              fontWeight: 500,
+            }}
+          >
+            <span className="crm-kbd">G</span> <span>Go to:</span>
+          </span>
+          {CHORD_TOAST_HINTS.map((hint) => (
+            <span key={hint.key} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+              <span className="crm-kbd">{hint.key}</span>
+              <span>{hint.label}</span>
+            </span>
+          ))}
+        </div>
+      ) : null}
+
       {cmdOpen ? (
         <CommandBar
           open={cmdOpen}
           onClose={() => setCmdOpen(false)}
           customObjects={customObjects}
           onCreate={(slug) => openCreateDialog(slug)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
         />
+      ) : null}
+
+      {shortcutsOpen ? (
+        <KeyboardShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       ) : null}
 
       {createOpen ? (

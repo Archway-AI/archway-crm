@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
@@ -349,6 +350,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     const first = initialBoard.columns.flatMap((c) => c.deals)[0];
     return first ? String(first.id) : null;
   });
+  const [kbdDealId, setKbdDealId] = useState<string | null>(null);
   const [forecastQuarter, setForecastQuarter] = useState<string>(() => {
     const now = new Date();
     const q = Math.floor(now.getUTCMonth() / 3) + 1;
@@ -737,9 +739,117 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     }
   };
 
-  const allDeals = columns.flatMap((c) => c.deals);
+  const allDeals = useMemo(() => columns.flatMap((c) => c.deals), [columns]);
+  const dealIds = useMemo(() => allDeals.map((d) => String(d.id)), [allDeals]);
   const selectedDeal = allDeals.find((d) => String(d.id) === selectedDealId) ?? allDeals[0] ?? null;
   const activeSelectedDealId = selectedDeal ? String(selectedDeal.id) : null;
+  const activeKbdDealId = kbdDealId && dealIds.includes(kbdDealId) ? kbdDealId : null;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (builderOpen || createDealOpen || menuOpen || hasOpenModalDialog()) return;
+
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const targetTag = targetEl?.tagName.toUpperCase() ?? '';
+      const inSplitList = Boolean(targetEl?.closest('.crm-pipeline-split-list'));
+      const bypassListboxGuard =
+        inSplitList && targetTag !== 'INPUT' && targetTag !== 'TEXTAREA' && targetTag !== 'SELECT';
+      if (!bypassListboxGuard && isTypingTarget(e.target)) return;
+
+      const key = e.key;
+      const lower = key.toLowerCase();
+
+      if (key === '1') {
+        if (e.repeat) return;
+        e.preventDefault();
+        setViewMode('board');
+        return;
+      }
+      if (key === '2') {
+        if (e.repeat) return;
+        e.preventDefault();
+        if (activeKbdDealId) setSelectedDealId(activeKbdDealId);
+        setViewMode('list');
+        return;
+      }
+      if (key === '3') {
+        if (e.repeat) return;
+        e.preventDefault();
+        setViewMode('forecast');
+        return;
+      }
+      if (lower === 'c') {
+        if (e.repeat) return;
+        e.preventDefault();
+        setCreateTargetStage(null);
+        setCreateDealOpen(true);
+        return;
+      }
+
+      if (viewMode !== 'board' && viewMode !== 'list') return;
+
+      if (lower === 'j' || lower === 'k') {
+        if (dealIds.length === 0) return;
+        e.preventDefault();
+        const dir = lower === 'j' ? 1 : -1;
+        const currentId = viewMode === 'list' ? (activeKbdDealId ?? activeSelectedDealId) : activeKbdDealId;
+        const currentIdx = currentId ? dealIds.indexOf(currentId) : -1;
+        const nextIdx =
+          currentIdx < 0
+            ? dir > 0
+              ? 0
+              : dealIds.length - 1
+            : Math.max(0, Math.min(dealIds.length - 1, currentIdx + dir));
+        const nextId = dealIds[nextIdx];
+        if (!nextId) return;
+        if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+          document.activeElement.blur();
+        }
+        setKbdDealId(nextId);
+        if (viewMode === 'list') {
+          setSelectedDealId(nextId);
+        }
+        return;
+      }
+
+      if (key === 'Enter') {
+        if (e.repeat) return;
+        const isInteractiveOutsideList =
+          !inSplitList && Boolean(targetEl?.closest('a, button, [role="button"], [role="menuitem"], [role="tab"]'));
+        if (isInteractiveOutsideList) return;
+        const activeId = viewMode === 'list' ? (activeKbdDealId ?? activeSelectedDealId) : activeKbdDealId;
+        if (!activeId) return;
+        e.preventDefault();
+        router.push(`/records/deal/${encodeURIComponent(activeId)}`);
+        return;
+      }
+
+      if (key === 'Escape' && activeKbdDealId) {
+        setKbdDealId(null);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeKbdDealId,
+    activeSelectedDealId,
+    builderOpen,
+    createDealOpen,
+    dealIds,
+    menuOpen,
+    router,
+    viewMode,
+  ]);
+
+  useEffect(() => {
+    if (!activeKbdDealId || (viewMode !== 'board' && viewMode !== 'list')) return;
+    document
+      .querySelector('[data-kbd-active="true"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  }, [activeKbdDealId, viewMode]);
+
   const handleStageChange = (deal: Record<string, unknown>, nextSlug: string) => {
     void moveDealStage(deal, nextSlug);
   };
@@ -829,7 +939,10 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               aria-selected={viewMode === 'list'}
               className="crm-tab"
               data-active={viewMode === 'list'}
-              onClick={() => setViewMode('list')}
+              onClick={() => {
+                if (activeKbdDealId) setSelectedDealId(activeKbdDealId);
+                setViewMode('list');
+              }}
             >
               <List size={13} />
               List
@@ -1330,8 +1443,10 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         key={dealId}
                         className="crm-deal-card"
                         data-highlight={highlight}
+                        data-kbd-active={activeKbdDealId === dealId ? 'true' : undefined}
                         data-dragging={draggingDealId === dealId ? 'true' : undefined}
                         draggable={busyDealId !== dealId}
+                        onClick={() => setKbdDealId(dealId)}
                         onDragStart={(e) => {
                           setDraggingDealId(dealId);
                           e.dataTransfer.effectAllowed = 'move';
@@ -1684,7 +1799,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   aria-selected={isSelected}
                   className="crm-pipeline-split-row"
                   data-selected={isSelected ? 'true' : undefined}
-                  onClick={() => setSelectedDealId(dealId)}
+                  data-kbd-active={activeKbdDealId === dealId ? 'true' : undefined}
+                  onClick={() => {
+                    setSelectedDealId(dealId);
+                    setKbdDealId(dealId);
+                  }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0, flex: 1 }}>
                     <span
@@ -2018,6 +2137,48 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               </section>
             );
           })()}
+        </div>
+      )}
+
+      {allDeals.length > 0 && (viewMode === 'board' || viewMode === 'list') && (
+        <div
+          className="crm-dim"
+          aria-label="Keyboard shortcuts"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            gap: '0.5rem 0.75rem',
+            paddingTop: '0.25rem',
+            fontSize: '0.75rem',
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
+            <span className="crm-kbd-pair">
+              <kbd className="crm-kbd">J</kbd>
+              <kbd className="crm-kbd">K</kbd>
+            </span>
+            <span>move</span>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
+            <kbd className="crm-kbd">Enter</kbd>
+            <span>open</span>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
+            <span className="crm-kbd-pair">
+              <kbd className="crm-kbd">1</kbd>
+              <kbd className="crm-kbd">2</kbd>
+              <kbd className="crm-kbd">3</kbd>
+            </span>
+            <span>view</span>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
+            <kbd className="crm-kbd">C</kbd>
+            <span>new deal</span>
+          </span>
         </div>
       )}
 

@@ -1,9 +1,10 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Plus, Send, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, ChevronLeft, ChevronRight, GripVertical, Plus, RotateCcw, Send, Trash2 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
+import { applyWidgetOrder, readWidgetOrder, reorderKeys, writeWidgetOrder } from '@/lib/power-user';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
 
@@ -134,6 +135,15 @@ export function CustomWidgetsSection({
   const [saving, setSaving] = useState(false);
   const [sendingDigest, setSendingDigest] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [widgetOrder, setWidgetOrder] = useState<string[]>([]);
+  const [draggingSlug, setDraggingSlug] = useState<string | null>(null);
+  const [dropSlug, setDropSlug] = useState<string | null>(null);
+
+  useEffect(() => {
+    setWidgetOrder(readWidgetOrder(activeDashboard));
+    setDraggingSlug(null);
+    setDropSlug(null);
+  }, [activeDashboard]);
 
   const loadWidgets = useCallback(async () => {
     const [wRes, mRes, dRes] = await Promise.all([
@@ -285,7 +295,13 @@ export function CustomWidgetsSection({
   };
 
   const handleDelete = async (slug: string) => {
+    const dashboardSlug = activeDashboard;
     await fetch(`/api/crm/reports/widgets/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+    if (widgetOrder.includes(slug)) {
+      const pruned = widgetOrder.filter((s) => s !== slug);
+      setWidgetOrder(pruned);
+      writeWidgetOrder(dashboardSlug, pruned.length > 0 ? pruned : null);
+    }
     await loadWidgets();
   };
 
@@ -296,7 +312,33 @@ export function CustomWidgetsSection({
   };
 
   const groupChoices = GROUP_OPTIONS[objectSlug] ?? ['owner_id'];
-  const visibleWidgets = widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard);
+  const visibleWidgets = useMemo(
+    () => widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard),
+    [widgets, activeDashboard],
+  );
+  const orderedWidgets = useMemo(
+    () => applyWidgetOrder(visibleWidgets, widgetOrder),
+    [visibleWidgets, widgetOrder],
+  );
+
+  const handleMoveWidget = useCallback(
+    (slug: string, delta: -1 | 1) => {
+      const slugs = orderedWidgets.map((x) => x.slug);
+      const idx = slugs.indexOf(slug);
+      if (idx < 0) return;
+      const targetSlug = slugs[idx + delta];
+      if (!targetSlug) return;
+      const nextOrder = reorderKeys(slugs, slug, targetSlug);
+      setWidgetOrder(nextOrder);
+      writeWidgetOrder(activeDashboard, nextOrder);
+    },
+    [activeDashboard, orderedWidgets],
+  );
+
+  const handleResetOrder = useCallback(() => {
+    setWidgetOrder([]);
+    writeWidgetOrder(activeDashboard, null);
+  }, [activeDashboard]);
 
   return (
     <div className="crm-card" style={{ gap: '0.875rem' }}>
@@ -305,6 +347,15 @@ export function CustomWidgetsSection({
           <BarChart3 size={15} /> Interactive Dashboards &amp; Cross-Object Charts
         </h2>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+          {widgetOrder.length > 0 && (
+            <button
+              type="button"
+              className="crm-btn crm-btn-ghost crm-btn-sm"
+              onClick={handleResetOrder}
+            >
+              <RotateCcw size={12} /> Reset order
+            </button>
+          )}
           <button
             type="button"
             className="crm-btn crm-btn-sm"
@@ -494,56 +545,124 @@ export function CustomWidgetsSection({
         </form>
       )}
 
-      {visibleWidgets.length === 0 ? (
+      {orderedWidgets.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
           No custom widgets on this tab yet. Add an interactive SVG time-series chart, stacked cohort bar, funnel, or cross-object pivot powered by bounded crm-kernel analytics.
         </p>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.75rem' }}>
-          {visibleWidgets.map((w) => {
+          {orderedWidgets.map((w, idx) => {
             const rows = results[w.slug] ?? [];
             return (
               <div
                 key={w.slug}
-                style={{
-                  border: '1px solid var(--ds-line)',
-                  borderRadius: '0.5rem',
-                  padding: '0.75rem',
-                  display: 'grid',
-                  gap: '0.5rem',
-                  minWidth: 0,
+                className="crm-widget-card"
+                draggable
+                data-dragging={draggingSlug === w.slug ? 'true' : undefined}
+                data-drop-target={dropSlug === w.slug ? 'true' : undefined}
+                onDragStart={(e) => {
+                  setDraggingSlug(w.slug);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', w.slug);
+                }}
+                onDragOver={(e) => {
+                  if (!draggingSlug || draggingSlug === w.slug) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropSlug !== w.slug) setDropSlug(w.slug);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropSlug === w.slug) {
+                    setDropSlug(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const sourceSlug = draggingSlug || e.dataTransfer.getData('text/plain');
+                  setDropSlug(null);
+                  setDraggingSlug(null);
+                  if (!sourceSlug || sourceSlug === w.slug) return;
+                  const nextOrder = reorderKeys(
+                    orderedWidgets.map((x) => x.slug),
+                    sourceSlug,
+                    w.slug,
+                  );
+                  setWidgetOrder(nextOrder);
+                  writeWidgetOrder(activeDashboard, nextOrder);
+                }}
+                onDragEnd={() => {
+                  setDraggingSlug(null);
+                  setDropSlug(null);
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                  <div style={{ minWidth: 0 }}>
-                    <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
-                    <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                      {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)} ·{' '}
-                      {w.metric === 'sum_amount_cents'
-                        ? 'Deal value'
-                        : w.metric === 'avg_amount_cents'
-                          ? 'Avg deal value'
-                          : w.metric === 'sum_arr_cents'
-                            ? 'Company ARR'
-                            : w.metric === 'win_rate'
-                              ? 'Win rate'
-                              : 'Count'}
-                      {w.time_bucket ? ` · by ${w.time_bucket}` : ''}
-                      {w.join_field
-                        ? ` · Company ${formatHumanLabel(w.join_field)}`
-                        : w.group_by
-                          ? ` · by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
-                          : ''}
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.375rem', minWidth: 0 }}>
+                    <span
+                      className="crm-widget-drag-handle"
+                      title="Drag to reorder widget"
+                      aria-hidden="true"
+                    >
+                      <GripVertical size={13} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
+                      <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                        {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)} ·{' '}
+                        {w.metric === 'sum_amount_cents'
+                          ? 'Deal value'
+                          : w.metric === 'avg_amount_cents'
+                            ? 'Avg deal value'
+                            : w.metric === 'sum_arr_cents'
+                              ? 'Company ARR'
+                              : w.metric === 'win_rate'
+                                ? 'Win rate'
+                                : 'Count'}
+                        {w.time_bucket ? ` · by ${w.time_bucket}` : ''}
+                        {w.join_field
+                          ? ` · Company ${formatHumanLabel(w.join_field)}`
+                          : w.group_by
+                            ? ` · by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
+                            : ''}
+                      </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    aria-label={`Delete widget ${w.title}`}
-                    className="crm-btn crm-btn-ghost crm-btn-sm"
-                    onClick={() => void handleDelete(w.slug)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.125rem', flexShrink: 0 }}>
+                    {orderedWidgets.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`Move widget ${w.title} left`}
+                          title="Move earlier"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
+                          disabled={idx === 0}
+                          onClick={() => handleMoveWidget(w.slug, -1)}
+                        >
+                          <ChevronLeft size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move widget ${w.title} right`}
+                          title="Move later"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
+                          disabled={idx === orderedWidgets.length - 1}
+                          onClick={() => handleMoveWidget(w.slug, 1)}
+                        >
+                          <ChevronRight size={12} />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Delete widget ${w.title}`}
+                      className="crm-btn crm-btn-ghost crm-btn-sm"
+                      style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
+                      onClick={() => void handleDelete(w.slug)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 </div>
 
                 {rows.length === 0 ? (
