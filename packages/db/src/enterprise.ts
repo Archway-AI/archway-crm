@@ -2,8 +2,49 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
+
+const AGENT_AUTH_CACHE_TTL_MS = 15_000;
+const AGENT_AUTH_CACHE_MAX_KEYS = 2_000;
+const AGENT_LAST_SEEN_THROTTLE_MS = 60_000;
+
+interface CachedAgentAuthEntry {
+  orgId: string;
+  keyHash: string;
+  actor: ActorContext;
+  principal: Record<string, unknown>;
+  expiresAt: number;
+}
+
+const agentAuthCacheByPool = new WeakMap<Pool, Map<string, CachedAgentAuthEntry>>();
+const agentLastSeenByPool = new WeakMap<Pool, Map<string, number>>();
+
+function getAgentAuthCache(pool: Pool): Map<string, CachedAgentAuthEntry> {
+  let map = agentAuthCacheByPool.get(pool);
+  if (!map) {
+    map = new Map();
+    agentAuthCacheByPool.set(pool, map);
+  }
+  return map;
+}
+
+function getAgentLastSeenMap(pool: Pool): Map<string, number> {
+  let map = agentLastSeenByPool.get(pool);
+  if (!map) {
+    map = new Map();
+    agentLastSeenByPool.set(pool, map);
+  }
+  return map;
+}
+
+export function invalidateOrgAgentAuthCache(pool: Pool, orgId: string): void {
+  const cache = agentAuthCacheByPool.get(pool);
+  if (!cache) return;
+  for (const [k, entry] of cache.entries()) {
+    if (entry.orgId === orgId) cache.delete(k);
+  }
+}
 
 export interface CrmWebhookShadowConfig {
   readonly enabled: boolean;
@@ -361,14 +402,14 @@ export class CrmEnterpriseRepository {
   }
 
   async listWebhookSubscriptions(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT id, org_id, name, target_url, event_types_json, status, max_retries, created_by, created_at, updated_at
-         FROM public.crm_webhook_subscriptions
-         ORDER BY created_at DESC`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, org_id, name, target_url, event_types_json, status, max_retries, created_by, created_at, updated_at
+       FROM public.crm_webhook_subscriptions
+       ORDER BY created_at DESC`,
+    );
+    return res.rows;
   }
 
   async updateWebhookSubscription(
@@ -428,19 +469,19 @@ export class CrmEnterpriseRepository {
       shadow?: CrmWebhookShadowConfig;
     } = {},
   ): Promise<{ dispatched: number; delivered: number; retrying: number; deadLettered: number }> {
-    const subs = await withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{
-        id: string;
-        target_url: string;
-        event_types_json: string[];
-        max_retries: number;
-      }>(
-        `SELECT id, target_url, event_types_json, max_retries
-         FROM public.crm_webhook_subscriptions
-         WHERE status = 'active'`,
-      );
-      return res.rows;
-    });
+    const subsRes = await withOrgReadQuery<{
+      id: string;
+      target_url: string;
+      event_types_json: string[];
+      max_retries: number;
+    }>(
+      this.pool,
+      orgId,
+      `SELECT id, target_url, event_types_json, max_retries
+       FROM public.crm_webhook_subscriptions
+       WHERE status = 'active'`,
+    );
+    const subs = subsRes.rows;
 
     const matching = subs.filter((s) =>
       matchesWebhookEvent(Array.isArray(s.event_types_json) ? s.event_types_json : ['*'], event.event_name),
@@ -620,32 +661,32 @@ export class CrmEnterpriseRepository {
     opts: { subscriptionId?: string; status?: string; limit?: number } = {},
   ): Promise<Array<Record<string, unknown>>> {
     const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const clauses: string[] = [];
-      const params: unknown[] = [];
-      if (opts.subscriptionId) {
-        params.push(opts.subscriptionId);
-        clauses.push(`d.subscription_id = $${params.length}`);
-      }
-      if (opts.status) {
-        params.push(opts.status);
-        clauses.push(`d.status = $${params.length}`);
-      }
-      params.push(limit);
-      const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const res = await client.query(
-        `SELECT d.id, d.subscription_id, s.name AS subscription_name, s.target_url,
-                d.event_id, d.event_name, d.status, d.http_status, d.attempts, d.max_attempts,
-                d.next_retry_at, d.last_error, d.delivered_at, d.created_at
-         FROM public.crm_webhook_deliveries d
-         JOIN public.crm_webhook_subscriptions s ON s.id = d.subscription_id
-         ${where}
-         ORDER BY d.created_at DESC
-         LIMIT $${params.length}`,
-        params,
-      );
-      return res.rows;
-    });
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+    if (opts.subscriptionId) {
+      params.push(opts.subscriptionId);
+      clauses.push(`d.subscription_id = $${params.length}`);
+    }
+    if (opts.status) {
+      params.push(opts.status);
+      clauses.push(`d.status = $${params.length}`);
+    }
+    params.push(limit);
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT d.id, d.subscription_id, s.name AS subscription_name, s.target_url,
+              d.event_id, d.event_name, d.status, d.http_status, d.attempts, d.max_attempts,
+              d.next_retry_at, d.last_error, d.delivered_at, d.created_at
+       FROM public.crm_webhook_deliveries d
+       JOIN public.crm_webhook_subscriptions s ON s.id = d.subscription_id
+       ${where}
+       ORDER BY d.created_at DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    return res.rows;
   }
 
   async replayWebhookDelivery(
@@ -937,17 +978,17 @@ export class CrmEnterpriseRepository {
   }
 
   async listAgentPrincipals(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query(
-        `SELECT id, org_id, slug, display_name, role, agent_profile, key_prefix,
-                autonomy_rung, allowed_tools_json, max_mutations_per_hour, max_auto_deal_cents,
-                accepted_decisions_count, declined_decisions_count, status, killed_reason,
-                last_seen_at, created_by, created_at, updated_at
-         FROM public.crm_agent_principals
-         ORDER BY created_at DESC`,
-      );
-      return res.rows.map(hydratePrincipalRow);
-    });
+    const res = await withOrgReadQuery(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, org_id, slug, display_name, role, agent_profile, key_prefix,
+              autonomy_rung, allowed_tools_json, max_mutations_per_hour, max_auto_deal_cents,
+              accepted_decisions_count, declined_decisions_count, status, killed_reason,
+              last_seen_at, created_by, created_at, updated_at
+       FROM public.crm_agent_principals
+       ORDER BY created_at DESC`,
+    );
+    return res.rows.map(hydratePrincipalRow);
   }
 
   async updateAgentPrincipal(
@@ -1015,6 +1056,9 @@ export class CrmEnterpriseRepository {
       );
 
       return hydratePrincipalRow(upd.rows[0]!);
+    }).then((out) => {
+      invalidateOrgAgentAuthCache(this.pool, ctx.orgId);
+      return out;
     });
   }
 
@@ -1043,6 +1087,9 @@ export class CrmEnterpriseRepository {
         killed_slugs: res.rows.map((r) => r.slug),
         reason,
       };
+    }).then((out) => {
+      invalidateOrgAgentAuthCache(this.pool, ctx.orgId);
+      return out;
     });
   }
 
@@ -1055,6 +1102,22 @@ export class CrmEnterpriseRepository {
         [slug],
       );
     });
+    invalidateOrgAgentAuthCache(this.pool, ctx.orgId);
+  }
+
+  private touchAgentLastSeenAsync(orgId: string, principalId: string): void {
+    const lastSeenMap = getAgentLastSeenMap(this.pool);
+    const now = Date.now();
+    const prev = lastSeenMap.get(principalId) ?? 0;
+    if (now - prev < AGENT_LAST_SEEN_THROTTLE_MS) return;
+    if (lastSeenMap.size >= AGENT_AUTH_CACHE_MAX_KEYS) {
+      const oldest = lastSeenMap.keys().next().value;
+      if (oldest !== undefined) lastSeenMap.delete(oldest);
+    }
+    lastSeenMap.set(principalId, now);
+    void withOrgTx(this.pool, orgId, async (client) => {
+      await client.query(`UPDATE public.crm_agent_principals SET last_seen_at = now() WHERE id = $1`, [principalId]);
+    }).catch(() => {});
   }
 
   async authenticateAgentToken(rawToken: string): Promise<
@@ -1066,29 +1129,41 @@ export class CrmEnterpriseRepository {
       return { ok: false, code: 'INVALID_TOKEN', message: 'Malformed agent key' };
     }
     const candidateHash = sha256Hex(rawToken);
-    const row = await withOrgRead(this.pool, orgId, async (client) => {
-      const res = await client.query<{
-        id: string;
-        org_id: string;
-        slug: string;
-        display_name: string;
-        role: 'read_only' | 'rep' | 'admin';
-        key_hash: string;
-        autonomy_rung: 'shadow_mode' | 'human_approved' | 'bounded_autonomous';
-        allowed_tools_json: string[];
-        max_mutations_per_hour: number;
-        max_auto_deal_cents: string | number;
-        status: 'active' | 'paused' | 'killed';
-        killed_reason: string | null;
-      }>(
-        `SELECT id, org_id, slug, display_name, role, key_hash, autonomy_rung,
-                allowed_tools_json, max_mutations_per_hour, max_auto_deal_cents, status, killed_reason
-         FROM public.crm_agent_principals
-         WHERE key_hash = $1`,
-        [candidateHash],
-      );
-      return res.rows[0] ?? null;
-    });
+    const cacheKey = `${orgId}:${candidateHash}`;
+    const cache = getAgentAuthCache(this.pool);
+    const cached = cache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      const a = Buffer.from(cached.keyHash, 'utf8');
+      const b = Buffer.from(candidateHash, 'utf8');
+      if (a.length === b.length && timingSafeEqual(a, b)) {
+        this.touchAgentLastSeenAsync(orgId, String(cached.principal.id));
+        return { ok: true, actor: cached.actor, principal: cached.principal };
+      }
+    }
+
+    const res = await withOrgReadQuery<{
+      id: string;
+      org_id: string;
+      slug: string;
+      display_name: string;
+      role: 'read_only' | 'rep' | 'admin';
+      key_hash: string;
+      autonomy_rung: 'shadow_mode' | 'human_approved' | 'bounded_autonomous';
+      allowed_tools_json: string[];
+      max_mutations_per_hour: number;
+      max_auto_deal_cents: string | number;
+      status: 'active' | 'paused' | 'killed';
+      killed_reason: string | null;
+    }>(
+      this.pool,
+      orgId,
+      `SELECT id, org_id, slug, display_name, role, key_hash, autonomy_rung,
+              allowed_tools_json, max_mutations_per_hour, max_auto_deal_cents, status, killed_reason
+       FROM public.crm_agent_principals
+       WHERE key_hash = $1`,
+      [candidateHash],
+    );
+    const row = res.rows[0] ?? null;
 
     if (!row) {
       return { ok: false, code: 'INVALID_TOKEN', message: 'Unknown agent key' };
@@ -1116,9 +1191,7 @@ export class CrmEnterpriseRepository {
       };
     }
 
-    await withOrgTx(this.pool, orgId, async (client) => {
-      await client.query(`UPDATE public.crm_agent_principals SET last_seen_at = now() WHERE id = $1`, [row.id]);
-    }).catch(() => {});
+    this.touchAgentLastSeenAsync(orgId, row.id);
 
     const allowedTools = Array.isArray(row.allowed_tools_json) ? row.allowed_tools_json.map(String) : ['*'];
     const actor: ActorContext = {
@@ -1137,7 +1210,19 @@ export class CrmEnterpriseRepository {
         maxAutoDealCents: Number(row.max_auto_deal_cents ?? 0),
       },
     };
+    const principal = hydratePrincipalRow(row as unknown as Record<string, unknown>);
+    if (cache.size >= AGENT_AUTH_CACHE_MAX_KEYS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(cacheKey, {
+      orgId,
+      keyHash: row.key_hash,
+      actor,
+      principal,
+      expiresAt: Date.now() + AGENT_AUTH_CACHE_TTL_MS,
+    });
 
-    return { ok: true, actor, principal: hydratePrincipalRow(row as unknown as Record<string, unknown>) };
+    return { ok: true, actor, principal };
   }
 }

@@ -45,6 +45,11 @@ interface TodayData {
   openTasks: Array<Record<string, unknown>>;
   recentActivities: Array<Record<string, unknown>>;
   upcomingBookings?: Array<Record<string, unknown>>;
+  onboardingCounts?: {
+    mailboxCount: number;
+    agentCount: number;
+    evalRunCount: number;
+  };
 }
 
 interface StatusBanner {
@@ -72,10 +77,14 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     mailboxCount: number;
     agentCount: number;
     evalRunCount: number;
-  } | null>(null);
+  } | null>(initialData.onboardingCounts ?? null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    if (initialData.onboardingCounts) {
+      setOnboardingCounts(initialData.onboardingCounts);
+      return;
+    }
     let cancelled = false;
     Promise.all([
       fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -96,7 +105,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [initialData.onboardingCounts]);
 
   useEffect(() => {
     setQuotes(initialData.pendingQuotes);

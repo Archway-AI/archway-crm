@@ -609,61 +609,72 @@ export class CrmWorkspaceRepository {
       const titles = new Map<string, { title: string; email: string | null }>();
       const owners = new Map<string, string | null>();
 
-      if (dealIds.size > 0) {
-        const dRes = await client.query<{
-          id: string;
-          title: string;
-          owner_id: string | null;
-          primary_email_norm: string | null;
-        }>(
-          `SELECT d.id, d.title, d.owner_id, p.primary_email_norm
-           FROM public.crm_deals d
-           LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
-           WHERE d.id = ANY($1::uuid[])`,
-          [Array.from(dealIds)],
-        );
+      const [dRes, pRes, cRes, customRes] = await Promise.all([
+        dealIds.size > 0
+          ? client.query<{
+              id: string;
+              title: string;
+              owner_id: string | null;
+              primary_email_norm: string | null;
+            }>(
+              `SELECT d.id, d.title, d.owner_id, p.primary_email_norm
+               FROM public.crm_deals d
+               LEFT JOIN public.crm_people p ON p.id = d.primary_person_id
+               WHERE d.id = ANY($1::uuid[])`,
+              [Array.from(dealIds)],
+            )
+          : Promise.resolve(null),
+        personIds.size > 0
+          ? client.query<{
+              id: string;
+              first_name: string | null;
+              last_name: string | null;
+              owner_id: string | null;
+              primary_email_norm: string | null;
+            }>(
+              `SELECT id, first_name, last_name, owner_id, primary_email_norm
+               FROM public.crm_people
+               WHERE id = ANY($1::uuid[])`,
+              [Array.from(personIds)],
+            )
+          : Promise.resolve(null),
+        companyIds.size > 0
+          ? client.query<{ id: string; name: string; owner_id: string | null }>(
+              `SELECT id, name, owner_id FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
+              [Array.from(companyIds)],
+            )
+          : Promise.resolve(null),
+        customIds.size > 0
+          ? client.query<{ id: string; object_slug: string; owner_id: string | null }>(
+              `SELECT r.id, o.slug AS object_slug, r.owner_id
+               FROM public.crm_custom_records r
+               JOIN public.crm_object_definitions o ON o.org_id = r.org_id AND o.id = r.object_id
+               WHERE r.id = ANY($1::uuid[])`,
+              [Array.from(customIds)],
+            )
+          : Promise.resolve(null),
+      ]);
+
+      if (dRes) {
         for (const r of dRes.rows) {
           titles.set(`deal:${r.id}`, { title: r.title, email: r.primary_email_norm });
           owners.set(`deal:${r.id}`, r.owner_id);
         }
       }
-      if (personIds.size > 0) {
-        const pRes = await client.query<{
-          id: string;
-          first_name: string | null;
-          last_name: string | null;
-          owner_id: string | null;
-          primary_email_norm: string | null;
-        }>(
-          `SELECT id, first_name, last_name, owner_id, primary_email_norm
-           FROM public.crm_people
-           WHERE id = ANY($1::uuid[])`,
-          [Array.from(personIds)],
-        );
+      if (pRes) {
         for (const r of pRes.rows) {
           const name = `${r.first_name ?? ''} ${r.last_name ?? ''}`.trim() || r.primary_email_norm || r.id;
           titles.set(`person:${r.id}`, { title: name, email: r.primary_email_norm });
           owners.set(`person:${r.id}`, r.owner_id);
         }
       }
-      if (companyIds.size > 0) {
-        const cRes = await client.query<{ id: string; name: string; owner_id: string | null }>(
-          `SELECT id, name, owner_id FROM public.crm_companies WHERE id = ANY($1::uuid[])`,
-          [Array.from(companyIds)],
-        );
+      if (cRes) {
         for (const r of cRes.rows) {
           titles.set(`company:${r.id}`, { title: r.name, email: null });
           owners.set(`company:${r.id}`, r.owner_id);
         }
       }
-      if (customIds.size > 0) {
-        const customRes = await client.query<{ id: string; object_slug: string; owner_id: string | null }>(
-          `SELECT r.id, o.slug AS object_slug, r.owner_id
-           FROM public.crm_custom_records r
-           JOIN public.crm_object_definitions o ON o.org_id = r.org_id AND o.id = r.object_id
-           WHERE r.id = ANY($1::uuid[])`,
-          [Array.from(customIds)],
-        );
+      if (customRes) {
         for (const r of customRes.rows) {
           owners.set(`${r.object_slug}:${r.id}`, r.owner_id);
         }

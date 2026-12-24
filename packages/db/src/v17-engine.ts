@@ -21,9 +21,40 @@ import {
   type UpsertReportWidget,
   type UpsertReportWidgetInput,
 } from '@archwayai/crm-contracts';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { loadObjectMeta, type LoadedObjectMeta } from './schema-meta.js';
+
+const RBAC_POLICY_CACHE_TTL_MS = 30_000;
+const RBAC_POLICY_CACHE_MAX_ORGS = 2_000;
+const rbacPolicyCacheByPool = new WeakMap<Pool, Map<string, { rows: AssignedRolePolicy[]; expiresAt: number }>>();
+const playbookRulesCacheByPool = new WeakMap<Pool, Map<string, { rows: PlaybookRuleRow[]; expiresAt: number }>>();
+
+function getRbacPoolCache(pool: Pool): Map<string, { rows: AssignedRolePolicy[]; expiresAt: number }> {
+  let map = rbacPolicyCacheByPool.get(pool);
+  if (!map) {
+    map = new Map();
+    rbacPolicyCacheByPool.set(pool, map);
+  }
+  return map;
+}
+
+function getPlaybookRulesPoolCache(pool: Pool): Map<string, { rows: PlaybookRuleRow[]; expiresAt: number }> {
+  let map = playbookRulesCacheByPool.get(pool);
+  if (!map) {
+    map = new Map();
+    playbookRulesCacheByPool.set(pool, map);
+  }
+  return map;
+}
+
+export function invalidateOrgRolePoliciesCache(pool: Pool, orgId: string): void {
+  rbacPolicyCacheByPool.get(pool)?.delete(orgId);
+}
+
+export function invalidateOrgPlaybookRulesCache(pool: Pool, orgId: string): void {
+  playbookRulesCacheByPool.get(pool)?.delete(orgId);
+}
 
 interface StoredRow {
   id: string;
@@ -153,16 +184,18 @@ export class CrmV17Repository {
   // =========================================================================
 
   async listRolePolicies(ctx: ActorContext): Promise<RolePolicyRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<RolePolicyRow>(`SELECT * FROM public.crm_role_policies ORDER BY slug`);
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<RolePolicyRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_role_policies ORDER BY slug`,
+    );
+    return res.rows;
   }
 
   async upsertRolePolicy(ctx: ActorContext, input: CustomRolePolicyInput): Promise<RolePolicyRow> {
     assertRuleAdmin(ctx, 'role policies');
     const policy = customRolePolicySchema.parse(input);
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const saved = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<RolePolicyRow>(
         `INSERT INTO public.crm_role_policies
           (org_id, slug, name, description, base_role, rules_json, assigned_actor_ids_json, created_by)
@@ -188,18 +221,45 @@ export class CrmV17Repository {
       );
       return res.rows[0]!;
     });
+    invalidateOrgRolePoliciesCache(this.pool, ctx.orgId);
+    return saved;
   }
 
   async deleteRolePolicy(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
     assertRuleAdmin(ctx, 'role policies');
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const out = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query(`DELETE FROM public.crm_role_policies WHERE slug = $1`, [slug]);
       return { slug, deleted: (res.rowCount ?? 0) > 0 };
     });
+    invalidateOrgRolePoliciesCache(this.pool, ctx.orgId);
+    return out;
   }
 
   async getEffectivePolicyForActor(ctx: ActorContext): Promise<EffectiveRolePolicy> {
-    return withOrgRead(this.pool, ctx.orgId, (client) => loadEffectivePolicy(client, ctx));
+    const cache = getRbacPoolCache(this.pool);
+    const hit = cache.get(ctx.orgId);
+    let orgPolicies: AssignedRolePolicy[];
+    if (hit && hit.expiresAt > Date.now()) {
+      orgPolicies = hit.rows;
+    } else {
+      const res = await withOrgReadQuery<AssignedRolePolicy>(
+        this.pool,
+        ctx.orgId,
+        `SELECT slug, base_role, rules_json, assigned_actor_ids_json
+         FROM public.crm_role_policies
+         ORDER BY slug`,
+      );
+      orgPolicies = res.rows;
+      if (cache.size >= RBAC_POLICY_CACHE_MAX_ORGS) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(ctx.orgId, { rows: orgPolicies, expiresAt: Date.now() + RBAC_POLICY_CACHE_TTL_MS });
+    }
+    const assigned = orgPolicies.filter(
+      (p) => Array.isArray(p.assigned_actor_ids_json) && p.assigned_actor_ids_json.includes(ctx.actorId),
+    );
+    return resolveEffectiveRolePolicy(assigned, ctx.actorId, ctx.role);
   }
 
   // =========================================================================
@@ -207,16 +267,28 @@ export class CrmV17Repository {
   // =========================================================================
 
   async listPlaybookRules(ctx: ActorContext): Promise<PlaybookRuleRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<PlaybookRuleRow>(`SELECT * FROM public.crm_playbook_rules ORDER BY slug`);
-      return res.rows;
-    });
+    const cache = getPlaybookRulesPoolCache(this.pool);
+    const hit = cache.get(ctx.orgId);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.rows;
+    }
+    const res = await withOrgReadQuery<PlaybookRuleRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_playbook_rules ORDER BY slug`,
+    );
+    if (cache.size >= RBAC_POLICY_CACHE_MAX_ORGS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(ctx.orgId, { rows: res.rows, expiresAt: Date.now() + RBAC_POLICY_CACHE_TTL_MS });
+    return res.rows;
   }
 
   async upsertPlaybookRule(ctx: ActorContext, input: UpsertPlaybookRuleInput): Promise<PlaybookRuleRow> {
     assertRuleAdmin(ctx, 'playbook rules');
     const rule = upsertPlaybookRuleSchema.parse(input);
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const saved = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query<PlaybookRuleRow>(
         `INSERT INTO public.crm_playbook_rules
           (org_id, slug, name, trigger_event, object_slug, enabled, filter_json, actions_json, created_by)
@@ -244,14 +316,18 @@ export class CrmV17Repository {
       );
       return res.rows[0]!;
     });
+    invalidateOrgPlaybookRulesCache(this.pool, ctx.orgId);
+    return saved;
   }
 
   async deletePlaybookRule(ctx: ActorContext, slug: string): Promise<{ slug: string; deleted: boolean }> {
     assertRuleAdmin(ctx, 'playbook rules');
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const out = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query(`DELETE FROM public.crm_playbook_rules WHERE slug = $1`, [slug]);
       return { slug, deleted: (res.rowCount ?? 0) > 0 };
     });
+    invalidateOrgPlaybookRulesCache(this.pool, ctx.orgId);
+    return out;
   }
 
   // =========================================================================
@@ -259,12 +335,12 @@ export class CrmV17Repository {
   // =========================================================================
 
   async listReportWidgets(ctx: ActorContext): Promise<ReportWidgetRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<ReportWidgetRow>(
-        `SELECT * FROM public.crm_report_widgets ORDER BY display_order, slug`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<ReportWidgetRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_report_widgets ORDER BY display_order, slug`,
+    );
+    return res.rows;
   }
 
   async upsertReportWidget(ctx: ActorContext, input: UpsertReportWidgetInput): Promise<ReportWidgetRow> {

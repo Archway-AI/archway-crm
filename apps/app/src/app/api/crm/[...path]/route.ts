@@ -2318,6 +2318,64 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, deleted: true });
   }
 
+  if (joined === 'governance/bootstrap' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      principals: [],
+      subscriptions: [],
+      deliveries: [],
+      runs: [
+        {
+          id: '01890000-0000-7000-8000-000000001401',
+          playbook_slug: 'Rotting High Value Deal',
+          trigger_event_name: 'crm_deal_rotting',
+          status: 'completed',
+          actions_executed_json: ['create_task'],
+          started_at: new Date(Date.now() - 3_600_000).toISOString(),
+        },
+      ],
+      leases: [],
+      agent_runs: [],
+      integrations: {
+        oauth: {
+          vault_configured: true,
+          archway_connect_configured: false,
+          providers: {
+            google: { configured: false, redirect_uri: null },
+            microsoft: { configured: false, redirect_uri: null, tenant_id: 'common' },
+          },
+        },
+        mail_transport: {
+          provider: 'sandbox',
+          from: 'quotes@archwayai.com',
+          reply_to_domain: 'inbound.crm.archwayai.com',
+          cloudflare_bcc_ready: true,
+        },
+        bindings: [],
+        mailboxes: [
+          {
+            id: '01890000-0000-7000-8000-000000000901',
+            email_address: 'alice@archwayai.com',
+            provider: 'bcc',
+            privacy_tier: 'metadata_only',
+            status: 'active',
+            bcc_address: 'bcc+org_demo.01890000-0000-7000-8000-000000000901.preview0000000000@inbound.crm.archwayai.com',
+          },
+        ],
+        calendars: [
+          {
+            id: '01890000-0000-7000-8000-000000000902',
+            provider: 'local',
+            calendar_email: 'alice@archwayai.com',
+            timezone: 'America/New_York',
+            status: 'active',
+          },
+        ],
+      },
+    });
+  }
+
   if (joined === 'deleted-items' && req.method === 'GET') {
     return NextResponse.json({
       ok: true,

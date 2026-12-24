@@ -336,6 +336,11 @@ export function getDemoTodayBriefing() {
       pendingDecisionsCount: 2,
       currency: 'USD',
     },
+    onboardingCounts: {
+      mailboxCount: 1,
+      agentCount: 0,
+      evalRunCount: 0,
+    },
     agentProposals: [] as Array<Record<string, unknown>>,
     pendingQuotes: [
       {

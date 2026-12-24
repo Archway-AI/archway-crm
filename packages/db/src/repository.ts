@@ -1391,6 +1391,210 @@ export class CrmRepository {
     });
   }
 
+  private async batchUpsertCustomTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    meta: LoadedObjectMeta,
+    uniqueFieldId: string,
+    uniqueField: string,
+    entries: Array<{ normKey: string; rawKey: string; merged: Record<string, unknown> }>,
+  ): Promise<void> {
+    if (entries.length === 0 || !meta.objectId) return;
+
+    const reqFields = [...meta.customFieldsBySlug.values()].filter((f) => f.isRequired).map((f) => f.slug);
+    if (reqFields.length > 0 || meta.validationRules.length > 0) {
+      const kernel = await initKernel();
+      for (const e of entries) {
+        const candidate = { ...e.merged, [uniqueField]: e.rawKey };
+        const res = kernel.evaluateStageGate(
+          { required_fields: reqFields, required_link_roles: [], rules: meta.validationRules, requires_approval: false },
+          candidate,
+          [],
+        );
+        if (res.violations.length > 0) {
+          throw new CrmDomainError(
+            422,
+            'VALIDATION_OR_STAGE_GATE_FAILED',
+            res.violations.map((v) => v.message).join('; '),
+            { violations: res.violations },
+          );
+        }
+      }
+    }
+
+    const existingRes = await client.query<{ norm_value: string; record_id: string }>(
+      `SELECT norm_value, record_id
+       FROM public.crm_field_unique
+       WHERE object_id = $1 AND field_id = $2 AND norm_value = ANY($3::text[])`,
+      [meta.objectId, uniqueFieldId, entries.map((e) => e.normKey)],
+    );
+    const existingIdByNorm = new Map(existingRes.rows.map((r) => [r.norm_value, r.record_id]));
+
+    const toUpdate: Array<{ id: string; normKey: string; displayName: string | null; values: Record<string, unknown> }> = [];
+    const toInsert: Array<{ normKey: string; displayName: string; ownerId: string; visibility: string; values: Record<string, unknown> }> = [];
+
+    for (const e of entries) {
+      const { display_name, owner_id, team_id: _teamId, visibility_scope, ...rest } = e.merged;
+      const values: Record<string, unknown> = { ...rest, [uniqueField]: e.rawKey };
+      const existingId = existingIdByNorm.get(e.normKey);
+      if (existingId) {
+        toUpdate.push({
+          id: existingId,
+          normKey: e.normKey,
+          displayName: typeof display_name === 'string' && display_name.trim() ? display_name.trim() : null,
+          values,
+        });
+      } else {
+        toInsert.push({
+          normKey: e.normKey,
+          displayName:
+            typeof display_name === 'string' && display_name.trim()
+              ? display_name.trim()
+              : String(e.rawKey),
+          ownerId: typeof owner_id === 'string' && owner_id.trim() ? owner_id.trim() : ctx.actorId,
+          visibility: typeof visibility_scope === 'string' && visibility_scope.trim() ? visibility_scope.trim() : 'org',
+          values,
+        });
+      }
+    }
+
+    const syncedRows: Array<{ id: string; action: 'created' | 'updated'; normKey: string; values: Record<string, unknown> }> = [];
+
+    if (toUpdate.length > 0) {
+      const updRes = await client.query<{ id: string; values_json: Record<string, unknown> }>(
+        `UPDATE public.crm_custom_records AS r
+         SET display_name = COALESCE(u.display_name, r.display_name),
+             values_json = r.values_json || u.values_json,
+             updated_at = now()
+         FROM unnest($1::uuid[], $2::text[], $3::jsonb[]) AS u(id, display_name, values_json)
+         WHERE r.id = u.id AND r.object_id = $4 AND r.archived_at IS NULL
+         RETURNING r.id, r.values_json`,
+        [
+          toUpdate.map((u) => u.id),
+          toUpdate.map((u) => u.displayName),
+          toUpdate.map((u) => JSON.stringify(u.values)),
+          meta.objectId,
+        ],
+      );
+      const updById = new Map(updRes.rows.map((r) => [r.id, r.values_json]));
+      for (const u of toUpdate) {
+        const mergedVals = updById.get(u.id) ?? u.values;
+        syncedRows.push({ id: u.id, action: 'updated', normKey: u.normKey, values: mergedVals });
+      }
+    }
+
+    if (toInsert.length > 0) {
+      const insRes = await client.query<{ id: string; ord: number }>(
+        `WITH src AS (
+           SELECT u.ord, u.display_name, u.owner_id, u.visibility, u.values_json
+           FROM unnest($2::int[], $3::text[], $4::text[], $5::text[], $6::jsonb[])
+             AS u(ord, display_name, owner_id, visibility, values_json)
+         ),
+         ins AS (
+           INSERT INTO public.crm_custom_records (org_id, object_id, display_name, owner_id, visibility_scope, values_json)
+           SELECT $1, $7, src.display_name, src.owner_id, src.visibility, src.values_json
+           FROM src
+           ORDER BY src.ord
+           RETURNING id
+         )
+         SELECT id, row_number() OVER () - 1 AS ord FROM ins`,
+        [
+          ctx.orgId,
+          toInsert.map((_, i) => i),
+          toInsert.map((r) => r.displayName),
+          toInsert.map((r) => r.ownerId),
+          toInsert.map((r) => r.visibility),
+          toInsert.map((r) => JSON.stringify(r.values)),
+          meta.objectId,
+        ],
+      );
+      const insertedUniqueRecIds: string[] = [];
+      const insertedUniqueNorms: string[] = [];
+      for (let i = 0; i < insRes.rows.length; i++) {
+        const id = insRes.rows[i]!.id;
+        const item = toInsert[i]!;
+        insertedUniqueRecIds.push(id);
+        insertedUniqueNorms.push(item.normKey);
+        syncedRows.push({ id, action: 'created', normKey: item.normKey, values: item.values });
+      }
+
+      // Sync primary unique field for inserted rows in one UNNEST
+      await client.query(
+        `INSERT INTO public.crm_field_unique (org_id, object_id, field_id, norm_value, record_id)
+         SELECT $1, $2, $3, u.norm_value, u.record_id
+         FROM unnest($4::text[], $5::uuid[]) AS u(norm_value, record_id)`,
+        [ctx.orgId, meta.objectId, uniqueFieldId, insertedUniqueNorms, insertedUniqueRecIds],
+      );
+    }
+
+    // Bulk sync indexed custom fields for all created/updated rows in 1 UNNEST statement
+    const indexedFields = [...meta.customFieldsBySlug.values()].filter((f) => f.isIndexed);
+    if (indexedFields.length > 0 && syncedRows.length > 0) {
+      const fiFieldIds: string[] = [];
+      const fiRecIds: string[] = [];
+      const fiTexts: (string | null)[] = [];
+      const fiNums: (number | null)[] = [];
+      const fiTs: (string | null)[] = [];
+      const fiBools: (boolean | null)[] = [];
+      const fiUuids: (string | null)[] = [];
+      for (const row of syncedRows) {
+        for (const field of indexedFields) {
+          const raw = row.values[field.slug];
+          fiFieldIds.push(field.id);
+          fiRecIds.push(row.id);
+          if (raw === undefined || raw === null || raw === '') {
+            fiTexts.push(null); fiNums.push(null); fiTs.push(null); fiBools.push(null); fiUuids.push(null);
+          } else if (['number', 'money'].includes(field.fieldType)) {
+            fiTexts.push(null); fiNums.push(Number(raw)); fiTs.push(null); fiBools.push(null); fiUuids.push(null);
+          } else if (['date', 'timestamptz'].includes(field.fieldType)) {
+            fiTexts.push(null); fiNums.push(null); fiTs.push(String(raw)); fiBools.push(null); fiUuids.push(null);
+          } else if (field.fieldType === 'boolean') {
+            fiTexts.push(null); fiNums.push(null); fiTs.push(null); fiBools.push(Boolean(raw)); fiUuids.push(null);
+          } else if (field.fieldType === 'uuid') {
+            fiTexts.push(null); fiNums.push(null); fiTs.push(null); fiBools.push(null); fiUuids.push(String(raw));
+          } else {
+            fiTexts.push(String(raw)); fiNums.push(null); fiTs.push(null); fiBools.push(null); fiUuids.push(null);
+          }
+        }
+      }
+      await client.query(
+        `INSERT INTO public.crm_field_index (org_id, object_id, field_id, record_id, val_text, val_num, val_ts, val_bool, val_uuid)
+         SELECT $1, $2, u.field_id, u.record_id, u.val_text, u.val_num, u.val_ts, u.val_bool, u.val_uuid
+         FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::numeric[], $7::timestamptz[], $8::boolean[], $9::uuid[])
+           AS u(field_id, record_id, val_text, val_num, val_ts, val_bool, val_uuid)
+         ON CONFLICT (org_id, object_id, field_id, record_id)
+         DO UPDATE SET
+           val_text = EXCLUDED.val_text,
+           val_num  = EXCLUDED.val_num,
+           val_ts   = EXCLUDED.val_ts,
+           val_bool = EXCLUDED.val_bool,
+           val_uuid = EXCLUDED.val_uuid`,
+        [ctx.orgId, meta.objectId, fiFieldIds, fiRecIds, fiTexts, fiNums, fiTs, fiBools, fiUuids],
+      );
+    }
+
+    // Bulk audit append in 1 UNNEST statement
+    if (syncedRows.length > 0) {
+      await client.query(
+        `INSERT INTO public.crm_audit_events
+          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+         SELECT $1, $2, u.id, u.action, $6, $7, $8, $9, u.changes
+         FROM unnest($3::uuid[], $4::text[], $5::jsonb[]) AS u(id, action, changes)`,
+        [
+          ctx.orgId,
+          meta.slug,
+          syncedRows.map((r) => r.id),
+          syncedRows.map((r) => (r.action === 'created' ? 'record.created' : 'record.updated')),
+          syncedRows.map((r) => JSON.stringify({ [uniqueField]: r.normKey })),
+          ctx.sourceKind,
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.ledgerReceiptId ?? null,
+        ],
+      );
+    }
+  }
+
   /**
    * Duplicate-safe Batch Upsert (fixes HubSpot's intra-batch DUPLICATE_ID 400 failure):
    * deterministically coalesces duplicate normalized keys in order within one transaction.
@@ -2235,19 +2439,90 @@ export class CrmRepository {
           }
         }
       } else {
-        for (let i = 0; i < rows.length; i++) {
-          const row = rows[i]!;
-          const sp = `bulk_row_${i}`;
-          try {
-            await client.query(`SAVEPOINT ${sp}`);
-            const key = String(row[uniqueField] ?? '');
-            await this.upsertByUniqueFieldTx(client, { ...ctx, sourceKind: 'bulk' }, objectSlug, uniqueField, key, row);
-            await client.query(`RELEASE SAVEPOINT ${sp}`);
-            processed++;
-          } catch (err) {
-            await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
-            failed++;
-            errors.push({ rowIndex: i, message: err instanceof Error ? err.message : String(err) });
+        const customMeta = await loadObjectMeta(client, objectSlug, ctx.orgId);
+        const uniqueFieldMeta =
+          customMeta?.kind === 'custom' ? customMeta.customFieldsBySlug.get(uniqueField) : undefined;
+        const extraUniqueFields =
+          customMeta?.kind === 'custom'
+            ? [...customMeta.customFieldsBySlug.values()].filter((f) => f.isUnique && f.slug !== uniqueField)
+            : [];
+
+        if (customMeta?.kind === 'custom' && customMeta.objectId && uniqueFieldMeta?.isUnique && extraUniqueFields.length === 0) {
+          const validMap = new Map<string, { rawKey: string; merged: Record<string, unknown>; rowCount: number }>();
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i]!;
+            const rawKey = typeof row[uniqueField] === 'string' ? row[uniqueField].trim() : String(row[uniqueField] ?? '').trim();
+            if (!rawKey) {
+              failed++;
+              errors.push({ rowIndex: i, message: `Invalid ${uniqueField} ''` });
+              continue;
+            }
+            const normKey = rawKey.toLowerCase();
+            const prev = validMap.get(normKey);
+            validMap.set(normKey, {
+              rawKey,
+              merged: prev ? { ...prev.merged, ...row } : { ...row },
+              rowCount: (prev?.rowCount ?? 0) + 1,
+            });
+          }
+
+          const allEntries = [...validMap.entries()].map(([normKey, v]) => ({ normKey, ...v }));
+          const CHUNK_SIZE = 500;
+          for (let off = 0; off < allEntries.length; off += CHUNK_SIZE) {
+            const chunk = allEntries.slice(off, off + CHUNK_SIZE);
+            const sp = `bulk_custom_chunk_${off}`;
+            try {
+              await client.query(`SAVEPOINT ${sp}`);
+              await this.batchUpsertCustomTx(
+                client,
+                { ...ctx, sourceKind: 'bulk' },
+                customMeta,
+                uniqueFieldMeta.id,
+                uniqueField,
+                chunk.map((c) => ({ normKey: c.normKey, rawKey: c.rawKey, merged: c.merged })),
+              );
+              await client.query(`RELEASE SAVEPOINT ${sp}`);
+              processed += chunk.reduce((acc, c) => acc + c.rowCount, 0);
+            } catch {
+              await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+              for (let j = 0; j < chunk.length; j++) {
+                const entry = chunk[j]!;
+                const rsp = `bulk_custom_row_${off + j}`;
+                try {
+                  await client.query(`SAVEPOINT ${rsp}`);
+                  await this.upsertByUniqueFieldTx(
+                    client,
+                    { ...ctx, sourceKind: 'bulk' },
+                    objectSlug,
+                    uniqueField,
+                    entry.rawKey,
+                    entry.merged,
+                  );
+                  await client.query(`RELEASE SAVEPOINT ${rsp}`);
+                  processed += entry.rowCount;
+                } catch (err) {
+                  await client.query(`ROLLBACK TO SAVEPOINT ${rsp}`);
+                  failed += entry.rowCount;
+                  errors.push({ rowIndex: off + j, message: err instanceof Error ? err.message : String(err) });
+                }
+              }
+            }
+          }
+        } else {
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i]!;
+            const sp = `bulk_row_${i}`;
+            try {
+              await client.query(`SAVEPOINT ${sp}`);
+              const key = String(row[uniqueField] ?? '');
+              await this.upsertByUniqueFieldTx(client, { ...ctx, sourceKind: 'bulk' }, objectSlug, uniqueField, key, row);
+              await client.query(`RELEASE SAVEPOINT ${sp}`);
+              processed++;
+            } catch (err) {
+              await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+              failed++;
+              errors.push({ rowIndex: i, message: err instanceof Error ? err.message : String(err) });
+            }
           }
         }
       }
@@ -2474,6 +2749,11 @@ export class CrmRepository {
     openTasks: Array<Record<string, unknown>>;
     recentActivities: Array<Record<string, unknown>>;
     upcomingBookings: Array<Record<string, unknown>>;
+    onboardingCounts: {
+      mailboxCount: number;
+      agentCount: number;
+      evalRunCount: number;
+    };
   }> {
     const res = await withOrgReadQuery<{
       payload: {
@@ -2483,6 +2763,11 @@ export class CrmRepository {
         openTasks: Array<Record<string, unknown>>;
         recentActivities: Array<Record<string, unknown>>;
         upcomingBookings: Array<Record<string, unknown>>;
+        onboardingCounts?: {
+          mailboxCount: number;
+          agentCount: number;
+          evalRunCount: number;
+        };
       };
     }>(
       this.pool,
@@ -2575,7 +2860,12 @@ export class CrmRepository {
                ORDER BY ap.created_at DESC
                LIMIT 20
              ) t
-           ), '[]'::jsonb)
+           ), '[]'::jsonb),
+           'onboardingCounts', jsonb_build_object(
+             'mailboxCount', (SELECT COUNT(*)::int FROM public.crm_mailboxes),
+             'agentCount', (SELECT COUNT(*)::int FROM public.crm_agent_principals),
+             'evalRunCount', (SELECT COUNT(*)::int FROM public.crm_agent_eval_runs WHERE passed_promotion_gate = true)
+           )
          ) AS payload`,
       );
 
@@ -2621,6 +2911,11 @@ export class CrmRepository {
         openTasks: p.openTasks,
         recentActivities: p.recentActivities,
         upcomingBookings: p.upcomingBookings,
+        onboardingCounts: {
+          mailboxCount: Number(p.onboardingCounts?.mailboxCount ?? 0),
+          agentCount: Number(p.onboardingCounts?.agentCount ?? 0),
+          evalRunCount: Number(p.onboardingCounts?.evalRunCount ?? 0),
+        },
       };
   }
 

@@ -2,6 +2,13 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.1] - 2026-12-23
+
+- Added `sql/0018_v231_perf_indexes_and_rls_initplan.sql` upgrading all 75 Postgres 18 `FORCE RLS` policies to scalar-subquery InitPlan evaluation and adding 15 operational and hybrid-search B-tree/GIN indexes (`crm_tasks`, `crm_deals`, `crm_quotes`, `crm_role_policies`, `crm_activities`, `crm_bulk_jobs`, FTS, and `pg_trgm`).
+- Converted single-statement DB reads across `v17`, `v21`, `v22`, `v23`, `enterprise`, and `search` repositories to 1-RTT pipelined `withOrgReadQuery`, parallelized `listInboxThreads` record lookups, and added pool-scoped TTL caches with immediate write invalidation for RBAC policies, playbook rules, workspace policies, validation rules, formula fields, and agent token auth (with non-blocking 60s-throttled `last_seen_at` writes).
+- Fixed `hybridSearch` to filter through all GIN FTS and `pg_trgm` indexes with semantic term expansion and zero-hit fallback, and added 500-row `UNNEST` batching for custom-object bulk imports.
+- Cached imported JWKS `KeyObject` instances in `@archwayai/crm-contracts`, cached serialized discovery documents (`/v1/openapi.json`, `/v1/agent-card.json`, `/v1/llms.txt`, `/v1/llms-full.txt`) with `ETag` + `public, max-age=300, s-maxage=300`, parallelized `PATCH`, `/context`, `/v1/agent/ask`, and Next.js `RootLayout` fetches, folded `onboardingCounts` into `/v1/today`, and added `GET /v1/governance/bootstrap` (130 OpenAPI paths).
+
 ## [2.3.0] - 2026-12-23
 
 ### Agent-First Platform Release: Dual-Mode `archway-kb` & Skills Virtual Filesystem, Per-User Cross-Chat Memory, Three-Channel Governance Policies, Soft Delete Restore, Capture Policies & Exclusion Quarantine, Outbound MCP Connectors, Cross-Record Validation & Formula Engine, Durable Held Playbooks, Autonomous Meeting Prep, Python SDK, and `/v1/llms-full.txt`

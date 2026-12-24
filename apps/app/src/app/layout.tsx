@@ -30,24 +30,20 @@ export const dynamic = 'force-dynamic';
 
 export default async function RootLayout({ children }: { children: ReactNode }) {
   const auth = await getRequestConsoleAuth();
-  let consoleState: FrameConsole | 'unavailable' | 'none' = 'none';
   const consoleConfigured = auth.consoleConfigured;
   const signedIn = Boolean(auth.session);
   const accountName = auth.session?.actor.subject;
-
-  if (consoleConfigured) {
-    if (auth.cfg && auth.session) {
-      consoleState =
-        (await fetchConsoleFrame(auth.cfg, auth.session.accessToken, auth.session.actor.orgId)) ?? 'unavailable';
-    } else {
-      consoleState = 'unavailable';
-    }
-  }
-
   const requiresSignIn = consoleConfigured && !signedIn && !auth.allowStandaloneFallback;
-  const shell = requiresSignIn
-    ? { pendingDecisionsCount: 0, customObjects: [], source: 'live' as const }
-    : await fetchShellSummary();
+  const [consoleState, shell] = await Promise.all([
+    consoleConfigured
+      ? auth.cfg && auth.session
+        ? fetchConsoleFrame(auth.cfg, auth.session.accessToken, auth.session.actor.orgId).then((r) => r ?? ('unavailable' as const))
+        : Promise.resolve<'unavailable'>('unavailable')
+      : Promise.resolve<'none'>('none'),
+    requiresSignIn
+      ? Promise.resolve({ pendingDecisionsCount: 0, customObjects: [], source: 'live' as const })
+      : fetchShellSummary(),
+  ]);
 
   return (
     <html

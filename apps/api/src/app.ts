@@ -1313,7 +1313,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(422, 'INVALID_REQUEST', 'question is required');
     }
     const policy = await resolveActorPolicy(ctx);
-    const [briefingRaw, dealsRes, peopleRes, companiesRes, threads, cadences, forecastRaw] = await Promise.all([
+    const prefCandidates = extractUserPreferenceCandidates(question);
+    const canReadFocused =
+      Boolean(input.record_object_slug && input.record_id) &&
+      getObjectRule(policy, input.record_object_slug!).object_access.read;
+
+    const [
+      briefingRaw,
+      dealsRes,
+      peopleRes,
+      companiesRes,
+      threads,
+      cadences,
+      forecastRaw,
+      raw360Focused,
+      kbPacket,
+      userMemories,
+    ] = await Promise.all([
       cfg.repo.getTodayBriefing(ctx).catch(() => null),
       cfg.repo.queryRecords(ctx, 'deal', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
       cfg.repo.queryRecords(ctx, 'person', { limit: 40 }).catch(() => ({ rows: [] as Array<Record<string, unknown>> })),
@@ -1321,6 +1337,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
       mcpRuntime.listInboxThreads(ctx, { limit: 30 }).catch(() => []),
       listCadenceRuns(workerDeps, ctx.orgId).catch(() => []),
       revenue.getQuarterlyForecast(ctx).catch(() => null),
+      canReadFocused
+        ? cfg.repo.getRecordContext(ctx, input.record_object_slug!, input.record_id!).catch(() => null)
+        : Promise.resolve(null),
+      kbBridge.getContextPacket(ctx, question, { limit: 4 }).catch(() => null),
+      (async () => {
+        if (prefCandidates.length > 0) {
+          await Promise.all(
+            prefCandidates.map((cand) => v23.addUserMemory(ctx, { content: cand.content, kind: cand.kind }).catch(() => null)),
+          );
+        }
+        return v23.listUserMemories(ctx).catch(() => []);
+      })(),
     ]);
 
     const filterRowsByPolicy = (slug: string, rows: Array<Record<string, unknown>>) => {
@@ -1336,12 +1364,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       : null;
 
     let focusedRecord: AskRevenueContextSnapshot['focusedRecord'] = null;
-    if (input.record_object_slug && input.record_id) {
+    if (raw360Focused && input.record_object_slug && input.record_id) {
       try {
-        assertObjectAccess(policy, input.record_object_slug, 'read');
-        const raw360 = await cfg.repo.getRecordContext(ctx, input.record_object_slug, input.record_id);
         const masked360 = filterAndMaskRecordContext(
-          raw360 as Parameters<typeof filterAndMaskRecordContext>[0],
+          raw360Focused as Parameters<typeof filterAndMaskRecordContext>[0],
           input.record_object_slug,
           policy,
           ctx.actorId,
@@ -1387,15 +1413,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecastSummary,
       focusedRecord,
     };
-
-    const prefCandidates = extractUserPreferenceCandidates(question);
-    for (const cand of prefCandidates) {
-      await v23.addUserMemory(ctx, { content: cand.content, kind: cand.kind }).catch(() => null);
-    }
-    const [userMemories, kbPacket] = await Promise.all([
-      v23.listUserMemories(ctx).catch(() => []),
-      kbBridge.getContextPacket(ctx, question, { limit: 4 }).catch(() => null),
-    ]);
 
     const askResult = await askRevenueAgent(
       cfg.ai,
@@ -1851,7 +1868,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.0',
+      version: '2.3.1',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -1899,26 +1916,79 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const host = fwdHost && /^[a-zA-Z0-9.-]+(:\d+)?$/.test(fwdHost) ? fwdHost : reqUrl.host;
     return `${proto}//${host}`;
   };
-  app.get('/v1/openapi.json', (c) => c.json(buildCrmOpenApiSpec(resolveOrigin(c.req.url, c.req.raw.headers))));
-  app.get('/v1/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url, c.req.raw.headers))));
-  app.get('/.well-known/agent-card.json', (c) => c.json(buildAgentCard(resolveOrigin(c.req.url, c.req.raw.headers))));
-  const sendLlmsTxt = (rawUrl: string, headers: Headers) =>
-    new Response(buildLlmsTxt(resolveOrigin(rawUrl, headers)), {
-      status: 200,
-      headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' },
-    });
-  app.get('/v1/llms.txt', (c) => sendLlmsTxt(c.req.url, c.req.raw.headers));
-  app.get('/llms.txt', (c) => sendLlmsTxt(c.req.url, c.req.raw.headers));
-  const sendLlmsFullTxt = (reqUrl: string, headers: Headers) => {
-    const origin = resolveOrigin(reqUrl, headers);
-    const spec = buildCrmOpenApiSpec(origin) as { paths?: Record<string, Record<string, { summary?: string; tags?: string[] }>> };
-    return new Response(buildLlmsFullTxt(origin, CRM_MCP_TOOLS, spec.paths ?? {}), {
-      status: 200,
-      headers: { 'content-type': 'text/markdown; charset=utf-8', 'cache-control': 'no-store' },
-    });
+  const discoveryCache = new Map<
+    string,
+    { openapi: string; openapiEtag: string; card: string; cardEtag: string; llms: string; llmsEtag: string; llmsFull: string; llmsFullEtag: string }
+  >();
+  const getCachedDiscovery = (origin: string) => {
+    const hit = discoveryCache.get(origin);
+    if (hit) return hit;
+    if (discoveryCache.size >= 32) {
+      const oldest = discoveryCache.keys().next().value;
+      if (oldest !== undefined) discoveryCache.delete(oldest);
+    }
+    const specObj = buildCrmOpenApiSpec(origin) as {
+      paths?: Record<string, Record<string, { summary?: string; tags?: string[] }>>;
+    };
+    const openapi = JSON.stringify(specObj);
+    const card = JSON.stringify(buildAgentCard(origin));
+    const llms = buildLlmsTxt(origin);
+    const llmsFull = buildLlmsFullTxt(origin, CRM_MCP_TOOLS, specObj.paths ?? {});
+    const tag = (body: string) => `"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`;
+    const entry = {
+      openapi,
+      openapiEtag: tag(openapi),
+      card,
+      cardEtag: tag(card),
+      llms,
+      llmsEtag: tag(llms),
+      llmsFull,
+      llmsFullEtag: tag(llmsFull),
+    };
+    discoveryCache.set(origin, entry);
+    return entry;
   };
-  app.get('/v1/llms-full.txt', (c) => sendLlmsFullTxt(c.req.url, c.req.raw.headers));
-  app.get('/llms-full.txt', (c) => sendLlmsFullTxt(c.req.url, c.req.raw.headers));
+  const sendCachedDiscovery = (
+    reqUrl: string,
+    headers: Headers,
+    kind: 'openapi' | 'card' | 'llms' | 'llmsFull',
+    contentType: string,
+  ) => {
+    const d = getCachedDiscovery(resolveOrigin(reqUrl, headers));
+    const body = kind === 'openapi' ? d.openapi : kind === 'card' ? d.card : kind === 'llms' ? d.llms : d.llmsFull;
+    const etag =
+      kind === 'openapi' ? d.openapiEtag : kind === 'card' ? d.cardEtag : kind === 'llms' ? d.llmsEtag : d.llmsFullEtag;
+    const cacheHeaders = {
+      'content-type': contentType,
+      'cache-control': 'public, max-age=300, s-maxage=300',
+      etag,
+    };
+    if (headers.get('if-none-match') === etag) {
+      return new Response(null, { status: 304, headers: cacheHeaders });
+    }
+    return new Response(body, { status: 200, headers: cacheHeaders });
+  };
+  app.get('/v1/openapi.json', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'openapi', 'application/json; charset=utf-8'),
+  );
+  app.get('/v1/agent-card.json', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'card', 'application/json; charset=utf-8'),
+  );
+  app.get('/.well-known/agent-card.json', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'card', 'application/json; charset=utf-8'),
+  );
+  app.get('/v1/llms.txt', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llms', 'text/plain; charset=utf-8'),
+  );
+  app.get('/llms.txt', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llms', 'text/plain; charset=utf-8'),
+  );
+  app.get('/v1/llms-full.txt', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llmsFull', 'text/markdown; charset=utf-8'),
+  );
+  app.get('/llms-full.txt', (c) =>
+    sendCachedDiscovery(c.req.url, c.req.raw.headers, 'llmsFull', 'text/markdown; charset=utf-8'),
+  );
   const docsHtml = renderOpenApiDocsHtml('/v1/openapi.json');
   const sendDocsHtml = () =>
     new Response(docsHtml, {
@@ -2465,22 +2535,36 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update records');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
-    const policy = await resolveActorPolicy(actor);
+    const [policy, allSlugRules] = await Promise.all([
+      resolveActorPolicy(actor),
+      cfg.repo.pool ? v23.listValidationRules(actor, slug).catch(() => []) : Promise.resolve([]),
+    ]);
     assertObjectAccess(policy, slug, 'update');
     const body = (await c.req.json()) as Record<string, unknown>;
     assertFieldWriteAllowed(body, policy, slug);
 
-    const existing = policy.policy_slugs.length > 0 || slug === 'deal' ? (await cfg.repo.getRecord(actor, slug, id)).record : null;
-    if (existing && !matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
-      throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
-    }
-    const before = slug === 'deal' ? existing : null;
+    const activeRules = allSlugRules.filter((r) => r.enabled);
+    const needsDocs = activeRules.some((r) => {
+      const req = (r.requirements_json ?? {}) as Record<string, unknown>;
+      const linked = Array.isArray(req.linked_field_checks) ? req.linked_field_checks : [];
+      return (
+        typeof req.min_documents === 'number' ||
+        linked.some((ch) => typeof ch === 'object' && ch !== null && (ch as Record<string, unknown>).collection === 'documents')
+      );
+    });
+    const needsExisting = policy.policy_slugs.length > 0 || slug === 'deal';
 
-    const activeRules = (await v23.listValidationRules(actor, slug).catch(() => [])).filter((r) => r.enabled);
+    let existing: Record<string, unknown> | null = null;
     if (activeRules.length > 0) {
-      const ctx360 = await cfg.repo.getRecordContext(actor, slug, id).catch(() => null);
-      const mergedRecord = { ...(ctx360?.record ?? existing ?? {}), ...body };
-      const docs = await workspace.listDealDocuments(actor, slug, id).catch(() => []);
+      const [ctx360, docs] = await Promise.all([
+        cfg.repo.getRecordContext(actor, slug, id).catch(() => null),
+        needsDocs ? workspace.listDealDocuments(actor, slug, id).catch(() => []) : Promise.resolve([]),
+      ]);
+      existing = (ctx360?.record as Record<string, unknown> | undefined) ?? (needsExisting ? (await cfg.repo.getRecord(actor, slug, id)).record : null);
+      if (existing && !matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
+        throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
+      }
+      const mergedRecord = { ...(existing ?? {}), ...body };
       const ruleEval = evaluateValidationRules(
         activeRules.map((r) => ({
           id: r.id,
@@ -2507,7 +2591,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
           { violations: ruleEval.violations },
         );
       }
+    } else if (needsExisting) {
+      existing = (await cfg.repo.getRecord(actor, slug, id)).record;
+      if (!matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
+        throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
+      }
     }
+    const before = slug === 'deal' ? existing : null;
 
     // Optional Action Ledger warrant header for approval-gated stage moves
     const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
@@ -3115,8 +3205,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const slug = c.req.param('slug');
     const id = c.req.param('id');
     const compact = c.req.query('compact') === '1' || c.req.query('compact') === 'true';
-    const out = await buildContextPayload(actor, slug, id, compact);
-    const formulaDefs = (await v23.listFormulaFields(actor, slug).catch(() => [])).filter((f) => f.enabled);
+    const [out, allFormulas] = await Promise.all([
+      buildContextPayload(actor, slug, id, compact),
+      cfg.repo.pool ? v23.listFormulaFields(actor, slug).catch(() => []) : Promise.resolve([]),
+    ]);
+    const formulaDefs = allFormulas.filter((f) => f.enabled);
     if (formulaDefs.length > 0) {
       const b = out.body as Record<string, unknown>;
       const rel = (b.related ?? {}) as Record<string, unknown>;
@@ -6300,6 +6393,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const out = await v23.deleteUserMemory(actor, c.req.param('id'));
     return c.json({ ok: true, ...out });
+  });
+
+  app.get('/v1/governance/bootstrap', async (c) => {
+    const actor = c.get('actor');
+    const [principals, subscriptions, deliveries, runs, leases, agentRuns, integrations] = await Promise.all([
+      enterprise.listAgentPrincipals(actor).catch(() => []),
+      enterprise.listWebhookSubscriptions(actor).catch(() => []),
+      enterprise.listWebhookDeliveries(actor, { limit: 20 }).catch(() => []),
+      listPlaybookRuns(cfg.repo.pool, actor.orgId, 30).catch(() => []),
+      coordination.listActiveLeases(actor).catch(() => []),
+      coordination.listAgentRuns(actor, { limit: 20 }).catch(() => []),
+      buildIntegrationsSnapshot(actor).catch(() => null),
+    ]);
+    return c.json({
+      ok: true,
+      principals,
+      subscriptions,
+      deliveries,
+      runs,
+      leases,
+      agent_runs: agentRuns,
+      integrations,
+    });
   });
 
   app.get('/v1/governance/policies', async (c) => {

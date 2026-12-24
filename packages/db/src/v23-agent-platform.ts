@@ -1,8 +1,52 @@
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { isPrivateOrBlockedHost } from './enterprise.js';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
+
+const V23_CACHE_TTL_MS = 30_000;
+const V23_CACHE_MAX_ORGS = 2_000;
+
+interface V23OrgCacheBucket {
+  workspacePolicy?: { value: WorkspacePolicy; expiresAt: number };
+  validationRules?: { value: ValidationRuleRow[]; expiresAt: number };
+  formulaFields?: { value: FormulaFieldRow[]; expiresAt: number };
+}
+
+const v23CacheByPool = new WeakMap<Pool, Map<string, V23OrgCacheBucket>>();
+
+function getV23OrgBucket(pool: Pool, orgId: string): V23OrgCacheBucket {
+  let poolMap = v23CacheByPool.get(pool);
+  if (!poolMap) {
+    poolMap = new Map();
+    v23CacheByPool.set(pool, poolMap);
+  }
+  let bucket = poolMap.get(orgId);
+  if (!bucket) {
+    if (poolMap.size >= V23_CACHE_MAX_ORGS) {
+      const oldest = poolMap.keys().next().value;
+      if (oldest !== undefined) poolMap.delete(oldest);
+    }
+    bucket = {};
+    poolMap.set(orgId, bucket);
+  }
+  return bucket;
+}
+
+export function invalidateV23OrgCache(
+  pool: Pool,
+  orgId: string,
+  key?: keyof V23OrgCacheBucket,
+): void {
+  const poolMap = v23CacheByPool.get(pool);
+  if (!poolMap) return;
+  if (!key) {
+    poolMap.delete(orgId);
+    return;
+  }
+  const bucket = poolMap.get(orgId);
+  if (bucket) delete bucket[key];
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1126,16 +1170,16 @@ export class CrmV23Repository {
     if (opts.root) oneOf(opts.root, FILE_ROOTS, 'INVALID_PATH', 'root');
     if (opts.scope) oneOf(opts.scope, FILE_SCOPES, 'INVALID_PATH', 'scope');
     const limit = clampLimit(opts.limit, MAX_FILES, MAX_FILES);
-    const stored = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Omit<WorkspaceFileEntry, 'read_only'>>(
-        `SELECT ${FILE_COLUMNS} FROM public.crm_workspace_files
-         WHERE ${VISIBLE_FILES} AND ($2::text IS NULL OR root = $2) AND ($3::text IS NULL OR scope = $3)
-         ORDER BY path
-         LIMIT $4`,
-        [ctx.actorId, opts.root ?? null, opts.scope ?? null, limit],
-      );
-      return res.rows.map((row) => hydrateFile(ctx, row));
-    });
+    const storedRes = await withOrgReadQuery<Omit<WorkspaceFileEntry, 'read_only'>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT ${FILE_COLUMNS} FROM public.crm_workspace_files
+       WHERE ${VISIBLE_FILES} AND ($2::text IS NULL OR root = $2) AND ($3::text IS NULL OR scope = $3)
+       ORDER BY path
+       LIMIT $4`,
+      [ctx.actorId, opts.root ?? null, opts.scope ?? null, limit],
+    );
+    const stored = storedRes.rows.map((row) => hydrateFile(ctx, row));
     const builtIn = SYSTEM_SKILLS.filter(
       (skill) => (!opts.root || skill.root === opts.root) && (!opts.scope || skill.scope === opts.scope),
     ).map(({ slug: _slug, content_markdown: _content, frontmatter_json: _frontmatter, ...entry }) => entry);
@@ -1146,14 +1190,14 @@ export class CrmV23Repository {
   async readFilesystemFile(ctx: ActorContext, path: string): Promise<WorkspaceFile | null> {
     const file = normalizeVirtualPath(path);
     if (file.scope === 'system') return SYSTEM_SKILLS.find((skill) => skill.path === file.normalizedPath) ?? null;
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<StoredFile>(
-        `SELECT ${FILE_COLUMNS}, content_markdown, frontmatter_json FROM public.crm_workspace_files
-         WHERE ${VISIBLE_FILES} AND path = $2`,
-        [ctx.actorId, toStoredPath(ctx, file)],
-      );
-      return res.rows[0] ? hydrateFile(ctx, res.rows[0]) : null;
-    });
+    const res = await withOrgReadQuery<StoredFile>(
+      this.pool,
+      ctx.orgId,
+      `SELECT ${FILE_COLUMNS}, content_markdown, frontmatter_json FROM public.crm_workspace_files
+       WHERE ${VISIBLE_FILES} AND path = $2`,
+      [ctx.actorId, toStoredPath(ctx, file)],
+    );
+    return res.rows[0] ? hydrateFile(ctx, res.rows[0]) : null;
   }
 
   /** Creates or replaces a file. Workspace files need an admin, and `user` files belong to the actor. */
@@ -1287,50 +1331,50 @@ export class CrmV23Repository {
     const builtIn = SYSTEM_SKILLS.map(({ root, scope, path, title, tldr, content_markdown }) => ({
       root, scope, path, title, tldr, content_markdown,
     }));
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<WorkspaceFileHit>(
-        `WITH files AS (
-           SELECT root, scope, path, title, tldr, content_markdown FROM public.crm_workspace_files WHERE ${VISIBLE_FILES}
-           UNION ALL
-           SELECT * FROM jsonb_to_recordset($2::jsonb)
-             AS s(root text, scope text, path text, title text, tldr text, content_markdown text)
-         ), scored AS (
-           SELECT f.*, m.score, m.first_match
-           FROM files f
-           CROSS JOIN LATERAL (
-             SELECT sum(5 * (f.title ~* ('\\m' || term))::int
-                      + 3 * (COALESCE(f.tldr, '') ~* ('\\m' || term))::int
-                      + (f.content_markdown ~* ('\\m' || term))::int)::int AS score,
-                    min(NULLIF(regexp_instr(f.content_markdown, '\\m' || term, 1, 1, 0, 'i'), 0)) AS first_match
-             FROM unnest($3::text[]) AS term
-           ) m
-           WHERE ($4::text IS NULL OR f.root = $4) AND ($5::text IS NULL OR f.scope = $5)
-         )
-         SELECT root, scope, path, title, tldr, score,
-                btrim(substr(content_markdown, GREATEST(1, COALESCE(first_match, 1) - 60), 280)) AS snippet
-         FROM scored
-         WHERE score > 0
-         ORDER BY score DESC, path
-         LIMIT $6`,
-        [ctx.actorId, JSON.stringify(builtIn), terms, opts.root ?? null, opts.scope ?? null, clampLimit(opts.limit, MAX_LIMIT, 10)],
-      );
-      return res.rows.map((row) => ({ ...row, path: toVirtualPath(ctx, row) }));
-    });
+    const res = await withOrgReadQuery<WorkspaceFileHit>(
+      this.pool,
+      ctx.orgId,
+      `WITH files AS (
+         SELECT root, scope, path, title, tldr, content_markdown FROM public.crm_workspace_files WHERE ${VISIBLE_FILES}
+         UNION ALL
+         SELECT * FROM jsonb_to_recordset($2::jsonb)
+           AS s(root text, scope text, path text, title text, tldr text, content_markdown text)
+       ), scored AS (
+         SELECT f.*, m.score, m.first_match
+         FROM files f
+         CROSS JOIN LATERAL (
+           SELECT sum(5 * (f.title ~* ('\\m' || term))::int
+                    + 3 * (COALESCE(f.tldr, '') ~* ('\\m' || term))::int
+                    + (f.content_markdown ~* ('\\m' || term))::int)::int AS score,
+                  min(NULLIF(regexp_instr(f.content_markdown, '\\m' || term, 1, 1, 0, 'i'), 0)) AS first_match
+           FROM unnest($3::text[]) AS term
+         ) m
+         WHERE ($4::text IS NULL OR f.root = $4) AND ($5::text IS NULL OR f.scope = $5)
+       )
+       SELECT root, scope, path, title, tldr, score,
+              btrim(substr(content_markdown, GREATEST(1, COALESCE(first_match, 1) - 60), 280)) AS snippet
+       FROM scored
+       WHERE score > 0
+       ORDER BY score DESC, path
+       LIMIT $6`,
+      [ctx.actorId, JSON.stringify(builtIn), terms, opts.root ?? null, opts.scope ?? null, clampLimit(opts.limit, MAX_LIMIT, 10)],
+    );
+    return res.rows.map((row) => ({ ...row, path: toVirtualPath(ctx, row) }));
   }
 
   // Memories. Only the person they are about can list or delete them, whatever anyone's role.
 
   async listUserMemories(ctx: ActorContext): Promise<UserAgentMemoryRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<UserAgentMemoryRow>(
-        `SELECT * FROM public.crm_user_agent_memories
-         WHERE actor_id = $1 AND active
-         ORDER BY created_at DESC, id
-         LIMIT ${MAX_LIMIT}`,
-        [ctx.actorId],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<UserAgentMemoryRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_user_agent_memories
+       WHERE actor_id = $1 AND active
+       ORDER BY created_at DESC, id
+       LIMIT ${MAX_LIMIT}`,
+      [ctx.actorId],
+    );
+    return res.rows;
   }
 
   /** Remembering the same thing twice returns the first memory. */
@@ -1375,7 +1419,19 @@ export class CrmV23Repository {
   // Governance
 
   async getWorkspacePolicy(ctx: ActorContext): Promise<WorkspacePolicy> {
-    return withOrgRead(this.pool, ctx.orgId, (client) => loadPolicy(client));
+    const bucket = getV23OrgBucket(this.pool, ctx.orgId);
+    if (bucket.workspacePolicy && bucket.workspacePolicy.expiresAt > Date.now()) {
+      return structuredClone(bucket.workspacePolicy.value);
+    }
+    const res = await withOrgReadQuery<{ policy_json: unknown }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT policy_json FROM public.crm_workspace_policies WHERE policy_key = $1`,
+      [GOVERNANCE_KEY],
+    );
+    const policy = readPolicy(res.rows[0]?.policy_json);
+    bucket.workspacePolicy = { value: policy, expiresAt: Date.now() + V23_CACHE_TTL_MS };
+    return structuredClone(policy);
   }
 
   /**
@@ -1385,23 +1441,25 @@ export class CrmV23Repository {
   async upsertWorkspacePolicy(ctx: ActorContext, policy: WorkspacePolicyPatch): Promise<WorkspacePolicy> {
     assertAdmin(ctx, 'change the workspace policy');
     assertNotAgent(ctx, 'change the workspace policy');
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const saved = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       const before = await loadPolicy(client, 'FOR UPDATE');
       const after = applyPolicyPatch(before, policy);
       await savePolicyRow(client, ctx, GOVERNANCE_KEY, after);
       await appendAudit(client, ctx, 'workspace_policy', ORG_LEVEL_AUDIT_ID, 'policy.updated', { before, after });
       return after;
     });
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'workspacePolicy');
+    return saved;
   }
 
   async getUserAgentSettings(ctx: ActorContext): Promise<UserAgentSettings> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<{ policy_json: unknown }>(
-        `SELECT policy_json FROM public.crm_workspace_policies WHERE policy_key = $1`,
-        [agentSettingsKey(ctx)],
-      );
-      return readAgentSettings(res.rows[0]?.policy_json);
-    });
+    const res = await withOrgReadQuery<{ policy_json: unknown }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT policy_json FROM public.crm_workspace_policies WHERE policy_key = $1`,
+      [agentSettingsKey(ctx)],
+    );
+    return readAgentSettings(res.rows[0]?.policy_json);
   }
 
   /** Changes the actor's own settings. `delete_always_confirms` stays true whatever is passed. */
@@ -1431,16 +1489,16 @@ export class CrmV23Repository {
 
   /** Most recently deleted first. Follows record visibility and leaves out merged duplicates. */
   async listDeletedItems(ctx: ActorContext, opts: { objectSlug?: string; limit?: number } = {}): Promise<DeletedItem[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<DeletedItem>(
-        `SELECT * FROM (${DELETED_ITEMS}) deleted
-         WHERE ($4::text IS NULL OR object_slug = $4)
-         ORDER BY archived_at DESC, id
-         LIMIT $5`,
-        [...visibilityParams(ctx), opts.objectSlug ?? null, clampLimit(opts.limit)],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<DeletedItem>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM (${DELETED_ITEMS}) deleted
+       WHERE ($4::text IS NULL OR object_slug = $4)
+       ORDER BY archived_at DESC, id
+       LIMIT $5`,
+      [...visibilityParams(ctx), opts.objectSlug ?? null, clampLimit(opts.limit)],
+    );
+    return res.rows;
   }
 
   async restoreDeletedRecord(ctx: ActorContext, objectSlug: string, recordId: string): Promise<{ id: string; object_slug: string }> {
@@ -1557,16 +1615,16 @@ export class CrmV23Repository {
     opts: { status?: ExcludedActivityRow['status'] | 'all'; category_slug?: string; limit?: number } = {},
   ): Promise<ExcludedActivityRow[]> {
     const status = oneOf(opts.status ?? 'quarantined', ['quarantined', 'restored', 'all'], 'INVALID_EXCLUDED_ACTIVITY', 'status');
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<ExcludedActivityRow>(
-        `SELECT * FROM public.crm_excluded_activities
-         WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR category_slug = $2)
-         ORDER BY created_at DESC, id
-         LIMIT $3`,
-        [status === 'all' ? null : status, opts.category_slug ?? null, clampLimit(opts.limit)],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<ExcludedActivityRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_excluded_activities
+       WHERE ($1::text IS NULL OR status = $1) AND ($2::text IS NULL OR category_slug = $2)
+       ORDER BY created_at DESC, id
+       LIMIT $3`,
+      [status === 'all' ? null : status, opts.category_slug ?? null, clampLimit(opts.limit)],
+    );
+    return res.rows;
   }
 
   async quarantineActivity(ctx: ActorContext, input: QuarantineActivityInput): Promise<ExcludedActivityRow> {
@@ -1635,17 +1693,22 @@ export class CrmV23Repository {
   // Outbound MCP connectors
 
   async listMcpConnectors(ctx: ActorContext): Promise<McpConnectorRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<McpConnectorRow>(`SELECT * FROM public.crm_mcp_connectors ORDER BY slug`);
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<McpConnectorRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_mcp_connectors ORDER BY slug`,
+    );
+    return res.rows;
   }
 
   async getMcpConnector(ctx: ActorContext, slug: string): Promise<McpConnectorRow | null> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<McpConnectorRow>(`SELECT * FROM public.crm_mcp_connectors WHERE slug = $1`, [slug]);
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<McpConnectorRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_mcp_connectors WHERE slug = $1`,
+      [slug],
+    );
+    return res.rows[0] ?? null;
   }
 
   /** Writes stay off until someone turns them on. A new address forgets the tools found at the old one. */
@@ -1767,13 +1830,20 @@ export class CrmV23Repository {
   // Validation rules and formula fields
 
   async listValidationRules(ctx: ActorContext, objectSlug?: string): Promise<ValidationRuleRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<ValidationRuleRow>(
-        `SELECT * FROM public.crm_validation_rules WHERE ($1::text IS NULL OR object_slug = $1) ORDER BY object_slug, slug`,
-        [objectSlug ?? null],
+    const bucket = getV23OrgBucket(this.pool, ctx.orgId);
+    let allRules: ValidationRuleRow[];
+    if (bucket.validationRules && bucket.validationRules.expiresAt > Date.now()) {
+      allRules = bucket.validationRules.value;
+    } else {
+      const res = await withOrgReadQuery<ValidationRuleRow>(
+        this.pool,
+        ctx.orgId,
+        `SELECT * FROM public.crm_validation_rules ORDER BY object_slug, slug`,
       );
-      return res.rows;
-    });
+      allRules = res.rows;
+      bucket.validationRules = { value: allRules, expiresAt: Date.now() + V23_CACHE_TTL_MS };
+    }
+    return objectSlug ? allRules.filter((r) => r.object_slug === objectSlug) : [...allRules];
   }
 
   async upsertValidationRule(ctx: ActorContext, input: UpsertValidationRuleInput): Promise<ValidationRuleRow> {
@@ -1792,7 +1862,7 @@ export class CrmV23Repository {
       ctx.actorId,
       input.description !== undefined,
     ];
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const saved = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       await requireDomain(client, ctx, 'data_model');
       const res = await client.query<ValidationRuleRow>(
         `INSERT INTO public.crm_validation_rules AS r
@@ -1818,15 +1888,19 @@ export class CrmV23Repository {
       });
       return row;
     });
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'validationRules');
+    return saved;
   }
 
   async deleteValidationRule(ctx: ActorContext, objectSlug: string, slug: string): Promise<{ slug: string; deleted: boolean }> {
-    return this.deleteDataModelRow(ctx, 'public.crm_validation_rules', 'validation_rule', objectSlug, slug);
+    const out = await this.deleteDataModelRow(ctx, 'public.crm_validation_rules', 'validation_rule', objectSlug, slug);
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'validationRules');
+    return out;
   }
 
   async deleteValidationRuleById(ctx: ActorContext, id: string): Promise<{ id: string; deleted: boolean }> {
     if (!UUID_RE.test(id)) return { id, deleted: false };
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const out = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       await requireDomain(client, ctx, 'data_model');
       const res = await client.query<{ id: string }>(
         `DELETE FROM public.crm_validation_rules WHERE id = $1 RETURNING id`,
@@ -1834,16 +1908,25 @@ export class CrmV23Repository {
       );
       return { id, deleted: (res.rowCount ?? 0) > 0 };
     });
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'validationRules');
+    return out;
   }
 
   async listFormulaFields(ctx: ActorContext, objectSlug?: string): Promise<FormulaFieldRow[]> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<FormulaFieldRow>(
-        `SELECT * FROM public.crm_formula_fields WHERE ($1::text IS NULL OR object_slug = $1) ORDER BY object_slug, slug`,
-        [objectSlug ?? null],
+    const bucket = getV23OrgBucket(this.pool, ctx.orgId);
+    let allFields: FormulaFieldRow[];
+    if (bucket.formulaFields && bucket.formulaFields.expiresAt > Date.now()) {
+      allFields = bucket.formulaFields.value;
+    } else {
+      const res = await withOrgReadQuery<FormulaFieldRow>(
+        this.pool,
+        ctx.orgId,
+        `SELECT * FROM public.crm_formula_fields ORDER BY object_slug, slug`,
       );
-      return res.rows;
-    });
+      allFields = res.rows;
+      bucket.formulaFields = { value: allFields, expiresAt: Date.now() + V23_CACHE_TTL_MS };
+    }
+    return objectSlug ? allFields.filter((f) => f.object_slug === objectSlug) : [...allFields];
   }
 
   /** Stores the expression as text. It is never run as SQL. */
@@ -1864,7 +1947,7 @@ export class CrmV23Repository {
       ctx.actorId,
       input.description !== undefined,
     ];
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const saved = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       await requireDomain(client, ctx, 'data_model');
       const res = await client.query<FormulaFieldRow>(
         `INSERT INTO public.crm_formula_fields AS f
@@ -1890,15 +1973,19 @@ export class CrmV23Repository {
       });
       return row;
     });
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'formulaFields');
+    return saved;
   }
 
   async deleteFormulaField(ctx: ActorContext, objectSlug: string, slug: string): Promise<{ slug: string; deleted: boolean }> {
-    return this.deleteDataModelRow(ctx, 'public.crm_formula_fields', 'formula_field', objectSlug, slug);
+    const out = await this.deleteDataModelRow(ctx, 'public.crm_formula_fields', 'formula_field', objectSlug, slug);
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'formulaFields');
+    return out;
   }
 
   async deleteFormulaFieldById(ctx: ActorContext, id: string): Promise<{ id: string; deleted: boolean }> {
     if (!UUID_RE.test(id)) return { id, deleted: false };
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+    const out = await withOrgTx(this.pool, ctx.orgId, async (client) => {
       await requireDomain(client, ctx, 'data_model');
       const res = await client.query<{ id: string }>(
         `DELETE FROM public.crm_formula_fields WHERE id = $1 RETURNING id`,
@@ -1906,6 +1993,8 @@ export class CrmV23Repository {
       );
       return { id, deleted: (res.rowCount ?? 0) > 0 };
     });
+    invalidateV23OrgCache(this.pool, ctx.orgId, 'formulaFields');
+    return out;
   }
 
   private async deleteDataModelRow(
@@ -1970,13 +2059,13 @@ export class CrmV23Repository {
   ): Promise<PlaybookRunRow[]> {
     const statuses = [opts.status ?? 'held'].flat();
     for (const status of statuses) oneOf(status, RUN_STATUSES, 'INVALID_PLAYBOOK_STATUS', 'status');
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<PlaybookRunRow>(
-        `SELECT * FROM public.crm_playbook_runs WHERE status = ANY($1::text[]) ORDER BY started_at DESC, id LIMIT $2`,
-        [statuses, clampLimit(opts.limit)],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<PlaybookRunRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_playbook_runs WHERE status = ANY($1::text[]) ORDER BY started_at DESC, id LIMIT $2`,
+      [statuses, clampLimit(opts.limit)],
+    );
+    return res.rows;
   }
 
   /** Queues a held run to continue from its last checkpoint. */
@@ -2015,31 +2104,34 @@ export class CrmV23Repository {
     opts: { object_slug?: string; record_id?: string; booking_id?: string; limit?: number } = {},
   ): Promise<MeetingPrepRow[]> {
     const code = 'INVALID_MEETING_PREP';
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<MeetingPrepRow>(
-        `SELECT * FROM public.crm_meeting_preps
-         WHERE ($1::text IS NULL OR object_slug = $1)
-           AND ($2::uuid IS NULL OR record_id = $2)
-           AND ($3::uuid IS NULL OR booking_id = $3)
-         ORDER BY created_at DESC, id
-         LIMIT $4`,
-        [
-          opts.object_slug ?? null,
-          optionalUuid(opts.record_id, code, 'record_id'),
-          optionalUuid(opts.booking_id, code, 'booking_id'),
-          clampLimit(opts.limit),
-        ],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<MeetingPrepRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_meeting_preps
+       WHERE ($1::text IS NULL OR object_slug = $1)
+         AND ($2::uuid IS NULL OR record_id = $2)
+         AND ($3::uuid IS NULL OR booking_id = $3)
+       ORDER BY created_at DESC, id
+       LIMIT $4`,
+      [
+        opts.object_slug ?? null,
+        optionalUuid(opts.record_id, code, 'record_id'),
+        optionalUuid(opts.booking_id, code, 'booking_id'),
+        clampLimit(opts.limit),
+      ],
+    );
+    return res.rows;
   }
 
   async getMeetingPrep(ctx: ActorContext, id: string): Promise<MeetingPrepRow | null> {
     if (!UUID_RE.test(id)) return null;
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<MeetingPrepRow>(`SELECT * FROM public.crm_meeting_preps WHERE id = $1`, [id]);
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<MeetingPrepRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_meeting_preps WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0] ?? null;
   }
 
   /** Regenerating a prep replaces its content and keeps the corrections people made. */

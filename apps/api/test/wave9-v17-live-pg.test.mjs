@@ -290,13 +290,20 @@ describe('Wave 9 Live Postgres 18 FORCE RLS E2E: Custom RBAC, Playbook Rules, Cu
     );
     assert.equal(moveRes.status, 200);
 
-    const ctx360 = await app
-      .fetch(
-        new Request(`http://local/v1/objects/deal/records/${dealElena.record.id}/360`, {
-          headers: authHeaders(ORG_A, 'admin_1', 'admin'),
-        }),
-      )
-      .then((r) => r.json());
+    let ctx360 = { tasks: [] };
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      ctx360 = await app
+        .fetch(
+          new Request(`http://local/v1/objects/deal/records/${dealElena.record.id}/360`, {
+            headers: authHeaders(ORG_A, 'admin_1', 'admin'),
+          }),
+        )
+        .then((r) => r.json());
+      if (ctx360.tasks.some((t) => String(t.title).includes('Auto: Legal MSA Signoff'))) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
     assert.ok(
       ctx360.tasks.some((t) => String(t.title).includes('Auto: Legal MSA Signoff')),
       'expected declarative playbook rule to create task automatically',

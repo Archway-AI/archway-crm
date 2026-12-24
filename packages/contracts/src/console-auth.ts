@@ -30,7 +30,14 @@ export type VerifyConsoleJwtResult =
   | VerifiedConsoleActor
   | { ok: false; status: 401 | 403 | 503; error: string };
 
-const jwksCache = new Map<string, { keys: JsonWebKey[]; fetchedAtMs: number }>();
+interface CachedJwksEntry {
+  keys: JsonWebKey[];
+  keyObjects: Map<string, KeyObject>;
+  fetchedAtMs: number;
+}
+
+const jwksCache = new Map<string, CachedJwksEntry>();
+const inlineKeyCache = new WeakMap<JsonWebKey, KeyObject>();
 
 const ROLE_MAP: Record<string, 'admin' | 'rep' | 'read_only'> = {
   owner: 'admin',
@@ -60,29 +67,47 @@ async function resolveJwks(
   kid: string,
   fetchImpl: typeof fetch,
   nowMs: number,
-): Promise<JsonWebKey[]> {
-  if (cfg.jwks) return cfg.jwks.keys;
+): Promise<{ keys: JsonWebKey[]; keyObjects?: Map<string, KeyObject> }> {
+  if (cfg.jwks) return { keys: cfg.jwks.keys };
   if (!cfg.jwksUri) throw new Error('No JWKS source configured');
   const cached = jwksCache.get(cfg.jwksUri);
   if (cached && nowMs - cached.fetchedAtMs < 300_000 && cached.keys.some((k) => k.kid === kid)) {
-    return cached.keys;
+    return cached;
   }
   const res = await fetchImpl(cfg.jwksUri, { headers: { accept: 'application/json' }, redirect: 'error' });
   if (!res.ok) throw new Error(`JWKS_HTTP_${res.status}`);
   const body = (await res.json()) as { keys?: JsonWebKey[] };
   if (!Array.isArray(body.keys)) throw new Error('Invalid JWKS document');
-  jwksCache.set(cfg.jwksUri, { keys: body.keys, fetchedAtMs: nowMs });
-  return body.keys;
+  const entry: CachedJwksEntry = { keys: body.keys, keyObjects: new Map(), fetchedAtMs: nowMs };
+  jwksCache.set(cfg.jwksUri, entry);
+  return entry;
 }
 
-function selectVerificationKey(keys: JsonWebKey[], kid: string, alg: string): KeyObject {
+function selectVerificationKey(
+  keys: JsonWebKey[],
+  kid: string,
+  alg: string,
+  keyObjects?: Map<string, KeyObject>,
+): KeyObject {
+  const cacheKey = `${alg}:${kid}`;
+  const cachedObj = keyObjects?.get(cacheKey);
+  if (cachedObj) return cachedObj;
+
   const matches = keys.filter((k) => k.kid === kid);
   if (matches.length !== 1) throw new Error('Unknown or ambiguous kid');
   const key = matches[0]!;
   if (key.d !== undefined) throw new Error('Private key material forbidden in JWKS');
   if (alg === 'RS256' && key.kty !== 'RSA') throw new Error('Key type mismatch');
   if (alg === 'ES256' && (key.kty !== 'EC' || key.crv !== 'P-256')) throw new Error('EC key mismatch');
-  return createPublicKey({ key, format: 'jwk' });
+  const inlineHit = inlineKeyCache.get(key);
+  if (inlineHit) {
+    keyObjects?.set(cacheKey, inlineHit);
+    return inlineHit;
+  }
+  const imported = createPublicKey({ key, format: 'jwk' });
+  inlineKeyCache.set(key, imported);
+  keyObjects?.set(cacheKey, imported);
+  return imported;
 }
 
 /**
@@ -138,13 +163,13 @@ export async function verifyConsoleJwt(
       }
     }
 
-    let keys: JsonWebKey[];
+    let resolvedJwks: { keys: JsonWebKey[]; keyObjects?: Map<string, KeyObject> };
     try {
-      keys = await resolveJwks(cfg, kid, opts.fetch ?? fetch, nowMs);
+      resolvedJwks = await resolveJwks(cfg, kid, opts.fetch ?? fetch, nowMs);
     } catch {
       return { ok: false, status: 503, error: 'jwks_unavailable' };
     }
-    const pubKey = selectVerificationKey(keys, kid, alg);
+    const pubKey = selectVerificationKey(resolvedJwks.keys, kid, alg, resolvedJwks.keyObjects);
     const valid = verify(
       'sha256',
       Buffer.from(`${parts[0]}.${parts[1]}`),

@@ -170,6 +170,19 @@ export function GovernanceView({ apiBaseUrl = 'https://api.crm.archwayai.com' }:
   const loadAll = async () => {
     setLoading(true);
     try {
+      const bootRes = await fetch('/api/crm/governance/bootstrap')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      if (bootRes?.ok && Array.isArray(bootRes.principals)) {
+        setPrincipals(bootRes.principals);
+        if (Array.isArray(bootRes.subscriptions)) setWebhooks(bootRes.subscriptions);
+        if (Array.isArray(bootRes.deliveries)) setDeliveries(bootRes.deliveries);
+        if (Array.isArray(bootRes.runs)) setPlaybookRuns(bootRes.runs);
+        if (Array.isArray(bootRes.leases)) setLeases(bootRes.leases);
+        if (Array.isArray(bootRes.agent_runs)) setAgentRuns(bootRes.agent_runs);
+        if (bootRes.integrations?.oauth) setIntegrations(bootRes.integrations as IntegrationsSnapshot);
+        return;
+      }
       const [pRes, wRes, dRes, pbRes, lRes, rRes, iRes] = await Promise.all([
         fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/webhooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),

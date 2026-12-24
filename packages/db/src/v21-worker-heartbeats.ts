@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
 
 export type WorkerHeartbeatStatus = 'ok' | 'degraded' | 'error';
@@ -91,13 +91,13 @@ export class CrmV21WorkerRepository {
   }
 
   async getHeartbeat(ctx: ActorContext): Promise<WorkerHeartbeatRow | null> {
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<WorkerHeartbeatRow>(
-        `SELECT * FROM public.crm_worker_heartbeats WHERE org_id = $1`,
-        [ctx.orgId],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<WorkerHeartbeatRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_worker_heartbeats WHERE org_id = $1`,
+      [ctx.orgId],
+    );
+    return res.rows[0] ?? null;
   }
 
   /**

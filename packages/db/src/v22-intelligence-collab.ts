@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { extractMentionedHandles } from './v20-collab-sequences.js';
 
@@ -467,28 +467,28 @@ export class CrmV22Repository {
     if (ctx.role !== 'admin' && actorId !== ctx.actorId) {
       throw new CrmDomainError(403, 'FORBIDDEN', "Only admins can read another member's Ask history");
     }
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<AskSessionRow>(
-        `SELECT * FROM public.crm_agent_ask_sessions
-         WHERE ($1::text IS NULL OR actor_id = $1)
-         ORDER BY created_at DESC, id DESC
-         LIMIT $2`,
-        [actorId, clampLimit(opts.limit)],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<AskSessionRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_agent_ask_sessions
+       WHERE ($1::text IS NULL OR actor_id = $1)
+       ORDER BY created_at DESC, id DESC
+       LIMIT $2`,
+      [actorId, clampLimit(opts.limit)],
+    );
+    return res.rows;
   }
 
   /** Null when the session does not exist or belongs to someone a non-admin may not read. */
   async getAskSession(ctx: ActorContext, id: string): Promise<AskSessionRow | null> {
     if (!UUID_RE.test(id)) return null;
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<AskSessionRow>(
-        `SELECT * FROM public.crm_agent_ask_sessions WHERE id = $1 AND ($2::boolean OR actor_id = $3)`,
-        [id, ctx.role === 'admin', ctx.actorId],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<AskSessionRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_agent_ask_sessions WHERE id = $1 AND ($2::boolean OR actor_id = $3)`,
+      [id, ctx.role === 'admin', ctx.actorId],
+    );
+    return res.rows[0] ?? null;
   }
 
   async appendExecutedAskAction(
@@ -612,27 +612,27 @@ export class CrmV22Repository {
     if (status !== 'all' && !CAPTURE_STATUSES.includes(status)) {
       throw invalid('INVALID_CAPTURE_SUGGESTION', `status must be one of ${CAPTURE_STATUSES.join(', ')}, all`);
     }
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<CaptureSuggestionRow>(
-        `SELECT ${SUGGESTION_COLUMNS} FROM public.crm_capture_suggestions s
-         WHERE ($1::text IS NULL OR s.status = $1)
-         ORDER BY s.confidence DESC, s.created_at DESC, s.id
-         LIMIT $2`,
-        [status === 'all' ? null : status, clampLimit(opts.limit)],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<CaptureSuggestionRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT ${SUGGESTION_COLUMNS} FROM public.crm_capture_suggestions s
+       WHERE ($1::text IS NULL OR s.status = $1)
+       ORDER BY s.confidence DESC, s.created_at DESC, s.id
+       LIMIT $2`,
+      [status === 'all' ? null : status, clampLimit(opts.limit)],
+    );
+    return res.rows;
   }
 
   async getCaptureSuggestion(ctx: ActorContext, id: string): Promise<CaptureSuggestionRow | null> {
     if (!UUID_RE.test(id)) return null;
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<CaptureSuggestionRow>(
-        `SELECT ${SUGGESTION_COLUMNS} FROM public.crm_capture_suggestions WHERE id = $1`,
-        [id],
-      );
-      return res.rows[0] ?? null;
-    });
+    const res = await withOrgReadQuery<CaptureSuggestionRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT ${SUGGESTION_COLUMNS} FROM public.crm_capture_suggestions WHERE id = $1`,
+      [id],
+    );
+    return res.rows[0] ?? null;
   }
 
   /** Dismissing twice is harmless. An accepted suggestion can no longer be dismissed. */
@@ -756,13 +756,13 @@ export class CrmV22Repository {
   async getThreadStatesByKeys(ctx: ActorContext, threadKeys: string[]): Promise<InboxThreadStateRow[]> {
     const keys = validThreadKeys(threadKeys);
     if (keys.length === 0) return [];
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<InboxThreadStateRow>(
-        `SELECT * FROM public.crm_inbox_thread_states WHERE thread_key = ANY($1::text[])`,
-        [keys],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<InboxThreadStateRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_inbox_thread_states WHERE thread_key = ANY($1::text[])`,
+      [keys],
+    );
+    return res.rows;
   }
 
   /** Only a snoozed thread keeps `snoozed_until`; opening or closing it clears the timer. */
@@ -851,19 +851,19 @@ export class CrmV22Repository {
   async listThreadNotesByKeys(ctx: ActorContext, threadKeys: string[]): Promise<InboxThreadNoteRow[]> {
     const keys = validThreadKeys(threadKeys);
     if (keys.length === 0) return [];
-    return withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<InboxThreadNoteRow>(
-        `SELECT * FROM (
-           SELECT * FROM public.crm_inbox_thread_notes
-           WHERE thread_key = ANY($1::text[])
-           ORDER BY created_at DESC, id DESC
-           LIMIT ${MAX_THREAD_NOTES}
-         ) newest
-         ORDER BY created_at, id`,
-        [keys],
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<InboxThreadNoteRow>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM (
+         SELECT * FROM public.crm_inbox_thread_notes
+         WHERE thread_key = ANY($1::text[])
+         ORDER BY created_at DESC, id DESC
+         LIMIT ${MAX_THREAD_NOTES}
+       ) newest
+       ORDER BY created_at, id`,
+      [keys],
+    );
+    return res.rows;
   }
 
   async listThreadNotes(ctx: ActorContext, threadKey: string): Promise<InboxThreadNoteRow[]> {

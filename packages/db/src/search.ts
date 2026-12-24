@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { withOrgRead, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export type HybridSearchObjectSlug = 'deal' | 'company' | 'person' | 'activity' | 'quote' | 'memory';
@@ -95,7 +95,16 @@ export function tokenizeAndExpand(text: string): { tokens: string[]; expanded: s
     .replace(/[^a-z0-9@._-]+/g, ' ')
     .split(/\s+/)
     .filter((t) => t.length >= 2);
-  const unique = Array.from(new Set(rawTokens));
+  const splitTokens: string[] = [];
+  for (const tok of rawTokens) {
+    splitTokens.push(tok);
+    if (tok.includes('-') || tok.includes('_')) {
+      for (const part of tok.split(/[-_]+/)) {
+        if (part.length >= 2) splitTokens.push(part);
+      }
+    }
+  }
+  const unique = Array.from(new Set(splitTokens));
   const expanded = new Set<string>(unique);
   for (const tok of unique) {
     const syns = CRM_CONCEPT_EXPANSIONS[tok];
@@ -267,34 +276,39 @@ export class CrmWave6Repository {
     );
     const limit = Math.min(Math.max(input.limit ?? 15, 1), 50);
 
-    const candidates = await withOrgRead(this.pool, ctx.orgId, async (client) => {
-      const out: Array<{
-        object_slug: HybridSearchObjectSlug;
-        record_id: string;
-        href: string;
-        title: string;
-        subtitle: string;
-        snippet: string;
-        searchableText: string;
-        ftsScore: number;
-        trigramScore: number;
-        metadata: Record<string, unknown>;
-      }> = [];
+    const { expanded } = tokenizeAndExpand(query);
+    const expandedOrLexemes = expanded
+      .map((t) => t.replace(/[^a-z0-9]+/gi, '').toLowerCase())
+      .filter((t) => t.length >= 2)
+      .slice(0, 16)
+      .join(' | ');
 
-      const qRes = await client.query<{
-        object_slug: HybridSearchObjectSlug;
-        record_id: string;
-        href: string;
-        title: string;
-        subtitle: string;
-        snippet: string;
-        searchable_text: string;
-        fts_score: number;
-        trgm_score: number;
-        metadata_json: Record<string, unknown>;
-      }>(
+    type CandidateRow = {
+      object_slug: HybridSearchObjectSlug;
+      record_id: string;
+      href: string;
+      title: string;
+      subtitle: string;
+      snippet: string;
+      searchable_text: string;
+      fts_score: number;
+      trgm_score: number;
+      metadata_json: Record<string, unknown>;
+    };
+
+    const runHybridQuery = async (indexFiltered: boolean) => {
+      const qRes = await withOrgReadQuery<CandidateRow>(
+        this.pool,
+        ctx.orgId,
         `WITH q AS (
-           SELECT websearch_to_tsquery('english', $1) AS tsq, $1::text AS raw_q
+           SELECT
+             websearch_to_tsquery('english', $1) AS tsq,
+             COALESCE(NULLIF($8::text, ''), '') AS exp_raw,
+             CASE
+               WHEN NULLIF($8::text, '') IS NOT NULL THEN to_tsquery('english', $8::text)
+               ELSE websearch_to_tsquery('english', $1)
+             END AS tsq_exp,
+             $1::text AS raw_q
          ),
          deal_rows AS (
            SELECT
@@ -306,7 +320,7 @@ export class CrmWave6Repository {
              (d.title || ' (' || d.pipeline_slug || ' / ' || d.stage_slug || ')') AS snippet,
              (d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug || ' ' || d.pipeline_slug || ' ' || COALESCE(d.custom_fields::text, '')) AS searchable_text,
              ts_rank_cd(
-               to_tsvector('english', d.title || ' ' || COALESCE(c.name, '') || ' ' || d.stage_slug),
+               to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')),
                q.tsq
              )::double precision AS fts_score,
              GREATEST(
@@ -324,7 +338,17 @@ export class CrmWave6Repository {
            FROM public.crm_deals d
            LEFT JOIN public.crm_companies c ON c.org_id = d.org_id AND c.id = d.company_id
            CROSS JOIN q
-           WHERE $2::boolean AND d.archived_at IS NULL
+           WHERE $2::boolean
+             AND d.archived_at IS NULL
+             AND (
+               NOT $9::boolean
+               OR to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')) @@ q.tsq_exp
+               OR q.raw_q <% d.title
+               OR (c.id IS NOT NULL AND (
+                 to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ q.tsq_exp
+                 OR q.raw_q <% c.name
+               ))
+             )
            ORDER BY fts_score DESC, trgm_score DESC, d.updated_at DESC
            LIMIT 40
          ),
@@ -338,7 +362,7 @@ export class CrmWave6Repository {
              (c.name || COALESCE(' (' || c.industry || ')', '') || COALESCE(' · ' || c.domain_norm, '')) AS snippet,
              (c.name || ' ' || COALESCE(c.domain_norm, '') || ' ' || COALESCE(c.industry, '') || ' ' || c.lifecycle_stage || ' ' || COALESCE(c.custom_fields::text, '')) AS searchable_text,
              ts_rank_cd(
-               to_tsvector('english', c.name || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')),
+               to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')),
                q.tsq
              )::double precision AS fts_score,
              GREATEST(
@@ -354,7 +378,13 @@ export class CrmWave6Repository {
              ) AS metadata_json
            FROM public.crm_companies c
            CROSS JOIN q
-           WHERE $3::boolean AND c.archived_at IS NULL
+           WHERE $3::boolean
+             AND c.archived_at IS NULL
+             AND (
+               NOT $9::boolean
+               OR to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ q.tsq_exp
+               OR q.raw_q <% (COALESCE(c.name, '') || ' ' || COALESCE(c.domain_norm, ''))
+             )
            ORDER BY fts_score DESC, trgm_score DESC, c.updated_at DESC
            LIMIT 40
          ),
@@ -368,7 +398,7 @@ export class CrmWave6Repository {
              (TRIM(COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '')) || COALESCE(' — ' || p.title, '') || COALESCE(' (' || c.name || ')', '')) AS snippet,
              (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')) AS searchable_text,
              ts_rank_cd(
-               to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(c.name, '')),
+               to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')),
                q.tsq
              )::double precision AS fts_score,
              word_similarity(
@@ -386,7 +416,13 @@ export class CrmWave6Repository {
            FROM public.crm_people p
            LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id
            CROSS JOIN q
-           WHERE $4::boolean AND p.archived_at IS NULL
+           WHERE $4::boolean
+             AND p.archived_at IS NULL
+             AND (
+               NOT $9::boolean
+               OR to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')) @@ q.tsq_exp
+               OR q.raw_q <% (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, ''))
+             )
            ORDER BY fts_score DESC, trgm_score DESC, p.updated_at DESC
            LIMIT 40
          ),
@@ -414,6 +450,11 @@ export class CrmWave6Repository {
            FROM public.crm_activities a
            CROSS JOIN q
            WHERE $5::boolean
+             AND (
+               NOT $9::boolean
+               OR to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')) @@ q.tsq_exp
+               OR q.raw_q <% a.summary
+             )
            ORDER BY fts_score DESC, trgm_score DESC, a.occurred_at DESC
            LIMIT 50
          ),
@@ -426,7 +467,7 @@ export class CrmWave6Repository {
              ('Quote v' || qt.version_num::text || ' · ' || qt.status || ' · $' || ROUND(qt.total_cents / 100.0)::text) AS subtitle,
              (qt.title || ' (' || qt.status || COALESCE(' · ' || qt.recipient_email, '') || ')') AS snippet,
              (qt.title || ' ' || COALESCE(qt.recipient_email, '') || ' ' || qt.status || ' quote proposal') AS searchable_text,
-             ts_rank_cd(to_tsvector('english', qt.title), q.tsq)::double precision AS fts_score,
+             ts_rank_cd(to_tsvector('english', COALESCE(qt.title, '')), q.tsq)::double precision AS fts_score,
              word_similarity(q.raw_q, qt.title)::double precision AS trgm_score,
              jsonb_build_object(
                'deal_id', qt.deal_id,
@@ -440,6 +481,11 @@ export class CrmWave6Repository {
            LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
            CROSS JOIN q
            WHERE $6::boolean
+             AND (
+               NOT $9::boolean
+               OR to_tsvector('english', COALESCE(qt.title, '')) @@ q.tsq_exp
+               OR q.raw_q <% qt.title
+             )
            ORDER BY fts_score DESC, trgm_score DESC, qt.updated_at DESC
            LIMIT 30
          ),
@@ -452,7 +498,7 @@ export class CrmWave6Repository {
              ('Memory · ' || m.category || ' · ' || m.object_slug) AS subtitle,
              LEFT(m.summary, 200) AS snippet,
              (m.summary || ' ' || m.category || ' ' || COALESCE(m.details_json::text, '')) AS searchable_text,
-             ts_rank_cd(to_tsvector('english', m.summary), q.tsq)::double precision AS fts_score,
+             ts_rank_cd(to_tsvector('english', COALESCE(m.summary, '')), q.tsq)::double precision AS fts_score,
              word_similarity(q.raw_q, m.summary)::double precision AS trgm_score,
              jsonb_build_object(
                'parent_object_slug', m.object_slug,
@@ -464,6 +510,11 @@ export class CrmWave6Repository {
            FROM public.crm_account_memories m
            CROSS JOIN q
            WHERE $7::boolean
+             AND (
+               NOT $9::boolean
+               OR to_tsvector('english', COALESCE(m.summary, '')) @@ q.tsq_exp
+               OR q.raw_q <% m.summary
+             )
              AND NOT (m.object_slug = 'deal' AND EXISTS (SELECT 1 FROM public.crm_deals d WHERE d.id = m.record_id AND d.archived_at IS NOT NULL))
              AND NOT (m.object_slug = 'company' AND EXISTS (SELECT 1 FROM public.crm_companies c WHERE c.id = m.record_id AND c.archived_at IS NOT NULL))
              AND NOT (m.object_slug = 'person' AND EXISTS (SELECT 1 FROM public.crm_people p WHERE p.id = m.record_id AND p.archived_at IS NOT NULL))
@@ -484,25 +535,30 @@ export class CrmWave6Repository {
           scopes.has('activity'),
           scopes.has('quote'),
           scopes.has('memory'),
+          expandedOrLexemes,
+          indexFiltered,
         ],
       );
+      return qRes.rows;
+    };
 
-      for (const row of qRes.rows) {
-        out.push({
-          object_slug: row.object_slug,
-          record_id: row.record_id,
-          href: row.href,
-          title: row.title || row.record_id,
-          subtitle: row.subtitle,
-          snippet: row.snippet,
-          searchableText: row.searchable_text,
-          ftsScore: Number(row.fts_score ?? 0),
-          trigramScore: Number(row.trgm_score ?? 0),
-          metadata: row.metadata_json ?? {},
-        });
-      }
-      return out;
-    });
+    let rows = await runHybridQuery(true);
+    if (rows.length === 0) {
+      rows = await runHybridQuery(false);
+    }
+
+    const candidates = rows.map((row) => ({
+      object_slug: row.object_slug,
+      record_id: row.record_id,
+      href: row.href,
+      title: row.title || row.record_id,
+      subtitle: row.subtitle,
+      snippet: row.snippet,
+      searchableText: row.searchable_text,
+      ftsScore: Number(row.fts_score ?? 0),
+      trigramScore: Number(row.trgm_score ?? 0),
+      metadata: row.metadata_json ?? {},
+    }));
 
     return computeHybridRrfRanking(query, candidates, limit);
   }
