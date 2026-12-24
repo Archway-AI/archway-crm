@@ -72,7 +72,20 @@
     "crm_mint_portal_link",
     "crm_classify_reply_intent",
     "crm_add_deal_memory",
-    "crm_enrich_record"
+    "crm_enrich_record",
+    "crm_ask_v2",
+    "crm_list_ask_threads",
+    "crm_apply_schema_field",
+    "crm_search_semantic",
+    "crm_reindex_embeddings",
+    "crm_send_slack_notification",
+    "crm_send_meeting_prep_slack",
+    "crm_manage_enrichment_policy",
+    "crm_get_relationships",
+    "crm_recompute_relationships",
+    "crm_clip_upsert",
+    "crm_manage_territories",
+    "crm_manage_teams_sso_scim"
   ],
   "approval_gates": {
     "crm_issue_quote": {
@@ -84,6 +97,18 @@
       "risk": "high"
     },
     "crm_propose_merge": {
+      "require_action_ledger_warrant": true,
+      "risk": "high"
+    },
+    "crm_run_field_backfill": {
+      "require_action_ledger_warrant": true,
+      "risk": "high"
+    },
+    "crm_apply_field_backfill": {
+      "require_action_ledger_warrant": true,
+      "risk": "high"
+    },
+    "crm_enrich_batch": {
       "require_action_ledger_warrant": true,
       "risk": "high"
     },

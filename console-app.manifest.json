@@ -16,7 +16,8 @@
     "openapiPath": "/v1/openapi.json",
     "docsPath": "/v1/docs",
     "agentCardPath": "/v1/agent-card.json",
-    "llmsTxtPath": "/v1/llms.txt"
+    "llmsTxtPath": "/v1/llms.txt",
+    "llmsFullTxtPath": "/v1/llms-full.txt"
   },
   "auth": {
     "mode": "oidc_jwt_v1",
@@ -35,6 +36,7 @@
     "supportsDryRun": true
   },
   "deepLinks": {
+    "ask": "/ask",
     "today": "/today",
     "pipeline": "/pipeline",
     "inbox": "/inbox",
