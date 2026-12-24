@@ -20,4 +20,6 @@ Enter it in the **Tools** field. If your version of the Governance page has no T
 
 ## What a save stores
 
-A contact is matched by email and a company by domain, so saving the same page again updates the record. The update takes the name and title from the popup, so check them before you save a record that already exists. Without an email or domain, each save creates a new record. Company industry is not stored through this path, and the popup says so after the save.
+A contact is matched by email and a company by domain, so saving the same page again updates the record instead of adding another. A repeat clip keeps the stored names and fills an empty one. It updates the title, industry and page address from the popup. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+
+After a save the popup says when the CRM kept a different name, and names any field the server did not store.

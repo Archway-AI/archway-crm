@@ -14,9 +14,9 @@ Create an agent principal for the clipper on the **Governance** page (`/governan
 
 | Tool | Used for |
 |---|---|
-| `crm_clip_upsert` | Saving a person and company |
+| `crm_clip_upsert` | Saving a person, a company and the clip note. Saving needs nothing else |
 | `crm_hybrid_search` | Duplicate check and sidebar lookup |
-| `crm_log_activity` | The clip note and the sidebar note logger |
+| `crm_log_activity` | The sidebar note logger |
 | `crm_ask_revenue_agent` | The sidebar Ask box. Leave it out if you do not use Ask |
 
 Enter them in the **Tools** field. If your version of the Governance page has no Tools field, create the key with `POST /v1/agents/principals`:
@@ -36,6 +36,6 @@ Every request to `/v1/mcp` counts against the key's hourly limit, lookups includ
 
 ## What a save stores
 
-A person is matched by email and a company by domain, so saving the same page again updates the record. The update takes the names and title from the form, so check them before you save a record that already exists. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+A person is matched by email and a company by domain, so saving the same page again updates the record instead of adding another. A repeat clip keeps the stored names and fills an empty one. It updates the title, industry, LinkedIn URLs and page address from the form. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
 
-Company industry, LinkedIn URLs, and enrichment are not applied through this path. The page address is kept only inside a logged note. The extension names what was not stored after each save.
+Enrichment does not run through this path, and the extension says so after a save that asked for it. It also names any field the server did not store.

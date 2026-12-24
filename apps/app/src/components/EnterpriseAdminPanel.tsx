@@ -1953,7 +1953,12 @@ export function EnterpriseAdminPanel({
                   <span className="crm-pill crm-mono">crm_log_activity</span>
                 </div>
                 <div className="crm-dim">
-                  Add <code className="crm-mono">crm_ask_revenue_agent</code> only for the sidebar Ask box.
+                  Saving a clip and its note needs only <code className="crm-mono">crm_clip_upsert</code>. The other two
+                  cover lookups and sidebar notes. Add <code className="crm-mono">crm_ask_revenue_agent</code> only for the
+                  sidebar Ask box.
+                </div>
+                <div className="crm-dim">
+                  A repeat clip of a known company or person keeps the stored name and fills an empty one.
                 </div>
                 <div className="crm-dim">
                   Manifest V3 browser permissions: <code className="crm-mono">activeTab</code>,{' '}

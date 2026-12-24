@@ -1515,7 +1515,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Extension'],
           security: bearerSecurity,
-          summary: 'Upsert and optionally auto-enrich a LinkedIn, Gmail, or web clip from the browser clipper extension',
+          summary: 'Upsert and optionally auto-enrich a LinkedIn, Gmail, or web clip from the browser clipper extension. A match keeps its stored names',
           responses: okResponse('Clipped record'),
         },
       },
