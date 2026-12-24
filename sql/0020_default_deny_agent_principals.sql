@@ -110,7 +110,9 @@ BEGIN
   ALTER TABLE public.crm_agent_principals NO FORCE ROW LEVEL SECURITY;
   ALTER TABLE public.crm_audit_events NO FORCE ROW LEVEL SECURITY;
 
-  -- A trailing * grants what it matched as a prefix. Exact names stay. Everything else granted nothing.
+  -- A trailing * becomes the tools it matched as a prefix, and an exact name of a tool stays. A name of
+  -- no tool granted nothing, so it is dropped: beside a wildcard it could push the row past the limit.
+  -- Values that are not a flat list of names end with no tools, although old code read some as "all".
   WITH legacy AS (
     SELECT id, allowed_tools_json AS stored,
            CASE WHEN jsonb_typeof(allowed_tools_json) = 'array' THEN allowed_tools_json ELSE '[]'::jsonb END AS entries
@@ -135,7 +137,7 @@ BEGIN
             UNION
             SELECT e.value #>> '{}'
             FROM jsonb_array_elements(legacy.entries) AS e(value)
-            WHERE jsonb_typeof(e.value) = 'string' AND (e.value #>> '{}') ~ name_pattern
+            WHERE jsonb_typeof(e.value) = 'string' AND (e.value #>> '{}') = ANY (catalog)
           ) AS granted
         ),
         updated_at = now()

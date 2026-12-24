@@ -26,6 +26,9 @@ const GET_TOOLS = [
   'crm_get_workspace_policy',
 ];
 
+// The old API took 50 entries of any text, so a wildcard could sit beside 49 names of no tool.
+const DEAD_NAMES = Array.from({ length: 49 }, (_, i) => `no_such_tool_${i}`);
+
 // Stored values the previous code accepted or a person could write by hand.
 const LEGACY = {
   star: '["*"]',
@@ -36,6 +39,8 @@ const LEGACY = {
   string: '"*"',
   exact: '["crm_get_record", "crm_create_task"]',
   empty: '[]',
+  crowded_star: JSON.stringify(['*', ...DEAD_NAMES]),
+  crowded_prefix: JSON.stringify(['crm_*', ...DEAD_NAMES]),
 };
 
 const MIGRATORS = [
@@ -119,7 +124,7 @@ for (const { migrator, tag, role } of MIGRATORS) {
     it('rewrites legacy rows in every org to the tools they matched before', async () => {
       for (const orgId of ORGS) {
         const rows = await snapshot(orgId);
-        for (const slug of ['star', 'column_default']) {
+        for (const slug of ['star', 'column_default', 'crowded_star', 'crowded_prefix']) {
           assert.equal(rows[slug].tools.length, 90, slug);
           assert.ok(rows[slug].tools.includes('crm_propose_merge'), slug);
           assert.ok(rows[slug].tools.every((t) => /^crm_[a-z0-9_]+$/.test(t)), slug);
@@ -144,7 +149,7 @@ for (const { migrator, tag, role } of MIGRATORS) {
       );
       assert.deepEqual(
         events.map((e) => e.slug),
-        ['column_default', 'junk', 'mixed', 'object', 'prefix', 'star', 'string'],
+        ['column_default', 'crowded_prefix', 'crowded_star', 'junk', 'mixed', 'object', 'prefix', 'star', 'string'],
       );
       assert.deepEqual(events.find((e) => e.slug === 'prefix').changes.allowed_tools.from, ['crm_get_*']);
     });
