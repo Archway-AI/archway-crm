@@ -28,6 +28,11 @@ import {
   type FavoriteRecordItem,
 } from '@/lib/favorites';
 import {
+  RECENT_CHATS_CHANGED_EVENT,
+  readRecentChats,
+  type RecentChatItem,
+} from '@/lib/recent-chats';
+import {
   REVENUE_AGENT_ASK_EVENT,
   type RevenueAgentAskDetail,
 } from '@/lib/revenue-agent-events';
@@ -127,6 +132,7 @@ export function CrmAppFrame({
   const [createSlug, setCreateSlug] = useState<string>('person');
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [favorites, setFavorites] = useState<FavoriteRecordItem[]>([]);
+  const [recentChats, setRecentChats] = useState<RecentChatItem[]>([]);
   const [pendingAskQuestion, setPendingAskQuestion] = useState<string | null>(null);
   const [askScopeOverride, setAskScopeOverride] = useState<{
     recordObjectSlug?: string;
@@ -141,12 +147,18 @@ export function CrmAppFrame({
       document.documentElement.dataset.dsMode = saved;
     }
     setFavorites(readFavorites());
+    setRecentChats(readRecentChats());
     const onFavs = () => setFavorites(readFavorites());
+    const onChats = () => setRecentChats(readRecentChats());
     window.addEventListener(FAVORITES_CHANGED_EVENT, onFavs);
+    window.addEventListener(RECENT_CHATS_CHANGED_EVENT, onChats);
     window.addEventListener('storage', onFavs);
+    window.addEventListener('storage', onChats);
     return () => {
       window.removeEventListener(FAVORITES_CHANGED_EVENT, onFavs);
+      window.removeEventListener(RECENT_CHATS_CHANGED_EVENT, onChats);
       window.removeEventListener('storage', onFavs);
+      window.removeEventListener('storage', onChats);
     };
   }, []);
 
@@ -299,6 +311,19 @@ export function CrmAppFrame({
               },
             ]
           : []),
+        ...(recentChats.length > 0
+          ? [
+              {
+                label: 'Recent chats',
+                items: recentChats.map((chat) => ({
+                  id: `chat:${chat.id}`,
+                  label: chat.title,
+                  href: `/ask?thread_id=${encodeURIComponent(chat.id)}`,
+                  icon: 'grid' as const,
+                })),
+              },
+            ]
+          : []),
         {
           label: 'Operations',
           items: [
@@ -330,7 +355,7 @@ export function CrmAppFrame({
         icon: 'gear',
       },
     }),
-    [customObjects, favorites, meta.currentId, pendingDecisions],
+    [customObjects, favorites, meta.currentId, pendingDecisions, recentChats],
   );
 
   const defaultCreateSlug = useMemo(() => {
@@ -461,14 +486,18 @@ export function CrmAppFrame({
       >
         <div className="crm-frame-body">
           {children}
-          {!pathname.startsWith('/ask') && !assistantOpen && (
-            <ContextualAskBar
-              pathname={pathname}
-              recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
-              recordId={effectiveScope?.recordId ?? null}
-              onExecutedAction={handleExecutedAgentAction}
-            />
-          )}
+          {!pathname.startsWith('/ask') &&
+            !pathname.startsWith('/inbox') &&
+            !pathname.startsWith('/catalog') &&
+            !pathname.startsWith('/governance') &&
+            !assistantOpen && (
+              <ContextualAskBar
+                pathname={pathname}
+                recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
+                recordId={effectiveScope?.recordId ?? null}
+                onExecutedAction={handleExecutedAgentAction}
+              />
+            )}
         </div>
       </AppFrame>
 

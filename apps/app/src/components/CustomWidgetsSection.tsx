@@ -517,10 +517,23 @@ export function CustomWidgetsSection({
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
                   <div style={{ minWidth: 0 }}>
                     <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
-                    <div className="crm-dim crm-mono" style={{ fontSize: '0.6875rem' }}>
-                      {w.object_slug} · {w.metric}
-                      {w.time_bucket ? ` · ${w.time_bucket}` : ''}
-                      {w.join_field ? ` · company.${w.join_field}` : w.group_by ? ` · by ${w.group_by}` : ''}
+                    <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                      {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)} ·{' '}
+                      {w.metric === 'sum_amount_cents'
+                        ? 'Deal value'
+                        : w.metric === 'avg_amount_cents'
+                          ? 'Avg deal value'
+                          : w.metric === 'sum_arr_cents'
+                            ? 'Company ARR'
+                            : w.metric === 'win_rate'
+                              ? 'Win rate'
+                              : 'Count'}
+                      {w.time_bucket ? ` · by ${w.time_bucket}` : ''}
+                      {w.join_field
+                        ? ` · Company ${formatHumanLabel(w.join_field)}`
+                        : w.group_by
+                          ? ` · by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
+                          : ''}
                     </div>
                   </div>
                   <button

@@ -27,6 +27,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { recordRecentChat } from '@/lib/recent-chats';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   AskArtifactChartCard,
@@ -777,6 +778,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
           if (threadSummary) {
             setActiveThreadId(threadSummary.id);
             upsertThread(threadSummary);
+            recordRecentChat({ id: threadSummary.id, title: threadSummary.title });
           }
           if (sessionId || threadSummary) {
             applyTurnUpdate((prev) => ({
@@ -1163,49 +1165,18 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
   return (
     <div className="crm-page" style={{ maxWidth: '84rem', gap: '1rem', minWidth: 0 }}>
       <header
-        style={{
-          display: 'flex',
-          flexWrap: 'wrap',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          gap: '0.75rem',
-          minWidth: 0,
-        }}
+        className="flex lg:hidden flex-wrap items-center justify-between gap-3 min-w-0"
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
           <button
             type="button"
-            className="crm-btn crm-btn-sm lg:hidden"
+            className="crm-btn crm-btn-sm"
             aria-expanded={mobileSidebarOpen}
             aria-controls="ask-workspace-sidebar"
             onClick={() => setMobileSidebarOpen((v) => !v)}
           >
             <PanelLeft size={14} aria-hidden="true" />
             <span>Threads ({threads.length})</span>
-          </button>
-          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
-            <h1 style={{ margin: 0, fontSize: '1.125rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
-              Ask &amp; Act
-            </h1>
-            <span className="crm-dim" style={{ overflowWrap: 'anywhere' }}>
-              Multi-turn revenue intelligence, live tool traces, interactive artifacts &amp; governed execution
-            </span>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-          <span className="crm-pill crm-num">
-            <span
-              className="crm-live-dot"
-              style={{
-                backgroundColor: embeddingStats.total_chunks > 0 ? 'var(--ds-success)' : 'var(--ds-dim)',
-              }}
-              aria-hidden="true"
-            />
-            {embeddingStats.total_chunks} indexed chunks
-          </span>
-          <button type="button" className="crm-btn crm-btn-sm" onClick={startNewThread}>
-            <Plus size={13} aria-hidden="true" /> New Thread
           </button>
         </div>
       </header>
@@ -1356,33 +1327,6 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                 {reindexNotice}
               </div>
             )}
-          </section>
-
-          {/* Quick-prompt chips */}
-          <section className="crm-card" style={{ padding: '0.75rem', gap: '0.5rem' }} aria-label="Quick prompts">
-            <span style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>Quick Prompts</span>
-            <div style={{ display: 'grid', gap: '0.375rem' }}>
-              {QUICK_PROMPTS.map((prompt) => (
-                <button
-                  key={prompt}
-                  type="button"
-                  className="crm-btn crm-btn-sm"
-                  disabled={streamingTurn !== null}
-                  onClick={() => void submitQuestion(prompt)}
-                  style={{
-                    justifyContent: 'flex-start',
-                    textAlign: 'left',
-                    height: 'auto',
-                    whiteSpace: 'normal',
-                    lineHeight: 1.35,
-                    padding: '0.4375rem 0.625rem',
-                    fontWeight: 400,
-                  }}
-                >
-                  {prompt}
-                </button>
-              ))}
-            </div>
           </section>
         </aside>
 

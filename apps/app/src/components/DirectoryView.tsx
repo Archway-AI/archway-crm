@@ -21,6 +21,7 @@ import {
   DollarSign,
   Download,
   ExternalLink,
+  Filter,
   GitMerge,
   Globe,
   ListPlus,
@@ -564,6 +565,7 @@ export function DirectoryView({
   const [savingViewOpen, setSavingViewOpen] = useState(false);
   const [newViewName, setNewViewName] = useState('');
   const [savingViewBusy, setSavingViewBusy] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(() => Boolean(initialFilterAst));
 
   useEffect(() => {
     if (activeSlug !== 'deal') return;
@@ -2518,6 +2520,16 @@ export function DirectoryView({
                 )}
                 <button
                   type="button"
+                  className="crm-chip-toggle"
+                  data-active={rulesOpen || ruleSet.rules.length > 0 ? 'true' : undefined}
+                  aria-expanded={rulesOpen || ruleSet.rules.length > 0}
+                  onClick={() => setRulesOpen((v) => !v)}
+                >
+                  <Filter size={12} />
+                  {ruleSet.rules.length > 0 ? `Rules (${ruleSet.rules.length})` : 'Filter rules'}
+                </button>
+                <button
+                  type="button"
                   className="crm-btn crm-btn-sm"
                   aria-expanded={colsOpen}
                   onClick={() => setColsOpen((v) => !v)}
@@ -2601,12 +2613,14 @@ export function DirectoryView({
               </button>
             </form>
 
-            <DirectoryFilterBuilder
-              fields={filterFields}
-              ruleSet={ruleSet}
-              sampleRows={initialRows}
-              onChange={(next) => void applyRuleSet(next)}
-            />
+            {(rulesOpen || ruleSet.rules.length > 0) && (
+              <DirectoryFilterBuilder
+                fields={filterFields}
+                ruleSet={ruleSet}
+                sampleRows={initialRows}
+                onChange={(next) => void applyRuleSet(next)}
+              />
+            )}
 
             {ruleSet.rules.length > 0 && (
               <div style={{ display: 'grid', gap: '0.5rem' }}>

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowUp, Lightbulb, PanelRight, Send, Sparkles, X } from 'lucide-react';
+import { ArrowUp, Lightbulb, Minus, PanelRight, Send, Sparkles, X } from 'lucide-react';
 import {
   AgentAnswer,
   asObject,
@@ -64,6 +64,7 @@ export function ContextualAskBar({
   recordId: string | null;
   onExecutedAction?: () => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [input, setInput] = useState('');
   const [open, setOpen] = useState(false);
   const [showStarters, setShowStarters] = useState(false);
@@ -76,6 +77,7 @@ export function ContextualAskBar({
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
   const askingRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement | null>(null);
   const queueRef = useRef<string[]>([]);
   queueRef.current = queue;
 
@@ -84,6 +86,21 @@ export function ContextualAskBar({
   useEffect(() => {
     setShowStarters(false);
   }, [pathname]);
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+        e.preventDefault();
+        setExpanded((prev) => {
+          const next = !prev;
+          if (next) window.requestAnimationFrame(() => inputRef.current?.focus());
+          return next;
+        });
+      }
+    };
+    window.addEventListener('keydown', onShortcut);
+    return () => window.removeEventListener('keydown', onShortcut);
+  }, []);
 
   const runPrompt = useCallback(
     async (question: string) => {
@@ -211,6 +228,26 @@ export function ContextualAskBar({
       recordId: recordId ?? undefined,
     });
   };
+
+  if (!expanded) {
+    return (
+      <div className="crm-context-ask-shell" aria-label="Contextual Ask Archway">
+        <button
+          type="button"
+          className="crm-context-ask-launcher"
+          onClick={() => {
+            setExpanded(true);
+            setShowStarters(!session);
+            window.requestAnimationFrame(() => inputRef.current?.focus());
+          }}
+        >
+          <Sparkles size={14} style={{ color: 'var(--ds-brand)' }} aria-hidden="true" />
+          <span>Ask Archway</span>
+          <span className="crm-kbd">⌘/</span>
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="crm-context-ask-shell" aria-label="Contextual Ask Archway">
@@ -422,6 +459,7 @@ export function ContextualAskBar({
       <form className="crm-context-ask-bar" onSubmit={handleSubmit}>
         <Sparkles size={15} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} aria-hidden="true" />
         <input
+          ref={inputRef}
           type="text"
           value={input}
           onChange={(e) => setInput(e.target.value)}
@@ -440,6 +478,20 @@ export function ContextualAskBar({
           onClick={() => setShowStarters((s) => !s)}
         >
           <Lightbulb size={13} />
+        </button>
+        <button
+          type="button"
+          className="crm-btn crm-btn-ghost crm-btn-sm"
+          style={{ minHeight: '1.75rem', padding: '0 0.375rem' }}
+          title="Minimize Ask Archway"
+          aria-label="Minimize Ask Archway"
+          onClick={() => {
+            setOpen(false);
+            setShowStarters(false);
+            setExpanded(false);
+          }}
+        >
+          <Minus size={13} />
         </button>
         <button
           type="submit"
