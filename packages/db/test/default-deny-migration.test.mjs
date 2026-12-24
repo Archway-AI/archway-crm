@@ -6,6 +6,7 @@ import { applyCrmMigrations, createCrmPool, withOrgTx } from '../dist/index.js';
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 const SQL_DIR = new URL('../../../sql/', import.meta.url);
+const MIGRATION = '0019_default_deny_agent_principals.sql';
 const ORGS = ['org_legacy_a', 'org_legacy_b'];
 const PASSWORD = 'crm_default_deny_migration_password_2026';
 
@@ -42,6 +43,7 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
     let serverPool;
     let pool;
     let untouchedBefore;
+    let rowSecurityAfterFirstRun;
 
     const inOrg = (orgId, sql, values) =>
       withOrgTx(pool, orgId, (client) => client.query(sql, values)).then((res) => res.rows);
@@ -87,6 +89,15 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
         for (const [slug, stored] of Object.entries(LEGACY)) await insert(orgId, slug, stored);
       }
       untouchedBefore = await snapshot(ORGS[0]);
+      // Run 0019 alone and read the flags before anything else can force row security again.
+      await pool.query(readFileSync(new URL(MIGRATION, SQL_DIR), 'utf8'));
+      rowSecurityAfterFirstRun = (
+        await pool.query(
+          `SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
+           WHERE oid IN ('public.crm_agent_principals'::regclass, 'public.crm_audit_events'::regclass)
+           ORDER BY relname`,
+        )
+      ).rows;
       // Every deploy replays all migrations.
       await applyCrmMigrations(pool);
     });
@@ -139,12 +150,8 @@ for (const migrator of ['superuser', 'table owner without BYPASSRLS']) {
     });
 
     it('leaves FORCE RLS on and the new default and constraint in place', async () => {
-      const tables = await pool.query(
-        `SELECT relname, relrowsecurity, relforcerowsecurity FROM pg_class
-         WHERE relname IN ('crm_agent_principals', 'crm_audit_events') ORDER BY relname`,
-      );
       assert.deepEqual(
-        tables.rows.map((r) => [r.relname, r.relrowsecurity, r.relforcerowsecurity]),
+        rowSecurityAfterFirstRun.map((r) => [r.relname, r.relrowsecurity, r.relforcerowsecurity]),
         [['crm_agent_principals', true, true], ['crm_audit_events', true, true]],
       );
       const constraint = await pool.query(
