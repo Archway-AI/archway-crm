@@ -69,12 +69,14 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
     const url = new URL(ADMIN_URL);
     url.pathname = `/${scratch}`;
     adminPool = createCrmPool(url.toString());
+    adminPool.on('error', () => {});
     // Apply twice to confirm full migration replay safety.
     await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
     await applyCrmMigrations(adminPool, { appRole: scratch, appPassword });
     url.username = scratch;
     url.password = appPassword;
     appPool = createCrmPool(url.toString());
+    appPool.on('error', () => {});
   });
 
   after(async () => {
@@ -253,7 +255,7 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
       const discovered = await client.query('SELECT org_id FROM public.crm_discover_active_orgs($1)', [500]);
       assert.deepEqual(discovered.rows.map((r) => r.org_id), [ORG_A, ORG_B]);
     } finally {
-      client.release();
+      client.release(true);
       await adminPool.query(`REVOKE TEMPORARY ON DATABASE ${scratch} FROM ${scratch}`);
     }
   });
