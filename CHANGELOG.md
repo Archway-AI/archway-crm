@@ -7,11 +7,73 @@ All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 ### Security: agent principals are default-deny (breaking)
 
 - `allowed_tools` is a list of up to 128 exact tool names. Omitted means none. Entries with `*`, `?`, spaces, or no characters are rejected, and a stored value that fails the same rule grants nothing. MCP matches names exactly.
-- Agent keys can no longer write through REST, whatever their tools, except proposals, simulations, lease claim and release, and handoff runs. This affects `archway-crm ask` and `archway-crm fs put|rm` with an agent key (they read `ARCHWAY_CRM_AGENT_KEY` before `ARCHWAY_CRM_TOKEN`), the write methods of the TypeScript and Python SDKs built with an agent key, both Chrome clippers (`apps/extension` and `extensions/chrome-clipper`) configured with one, the v2.4.0 REST writes (including Ask, backfill, batch enrichment, semantic reindex and Slack) and the read-only `POST /v1/search/semantic`, and any script that writes over REST with one. Use `/v1/mcp`, or a person's token.
+- Agent keys can no longer write through REST, whatever their tools, except proposals, simulations, lease claim and release, and handoff runs. `archway-crm ask` and `archway-crm fs put|rm` now use `--token` or `ARCHWAY_CRM_TOKEN`, never `ARCHWAY_CRM_AGENT_KEY`, and stop before sending anything when neither holds a person's token. This also affects the write methods of the TypeScript and Python SDKs built with an agent key, both Chrome clippers (`apps/extension` and `extensions/chrome-clipper`) configured with one, the v2.4.0 REST writes (including Ask, backfill, batch enrichment, semantic reindex and Slack) and the read-only `POST /v1/search/semantic`, and any script that writes over REST with one. Use `/v1/mcp`, or a person's token.
 - The REST exemption for query routes now covers only `POST /v1/analytics/query` and `POST /v1/objects/{slug}/query`, not every path ending in `/query`.
 - `crm://agents/status` is closed to every agent principal.
 - Migration `0020` rewrites each stored `*` or prefix wildcard to the tools it matched, drops names of no tool from the rows it rewrites, empties malformed values, and records the previous value in the audit log. Rewritten agents do not receive tools added later.
 - Deploy order: run the migration first, then roll out the new API. In between, the old API answers 500 when asked to create a principal without an explicit tool list. New code against unmigrated rows denies those agents every tool. Running processes can keep a cached tool list for up to 15 seconds after the migration.
+- Before `0020`, a `*` agent could write over REST through the old API. After it, even the old API refuses, and going back to the old image does not restore those writes. Use the rollback below.
+
+#### Roll back migration 0020
+
+1. Put the old image back first. The new API gives no tools to an agent whose list holds a wildcard.
+2. Save the block below as `rollback-0020.sql`. Run it as the owner of the tables or as a superuser: `psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f rollback-0020.sql`. It is one statement, so an error changes nothing.
+3. Wait 15 seconds for cached tool lists to expire.
+
+Each rewritten agent gets its previous list back. This grants wildcard access again, including where the old API read a malformed value as every tool. An agent whose list changed after `0020` keeps the new list, and the run prints its org and slug. Agents created after `0020` keep their lists. The next deploy of the new code runs `0020` again.
+
+```sql
+DO $rollback$
+DECLARE
+  changed record;
+BEGIN
+  -- FORCE RLS binds the table owner too. Lift it for this transaction only.
+  ALTER TABLE public.crm_agent_principals NO FORCE ROW LEVEL SECURITY;
+  ALTER TABLE public.crm_audit_events NO FORCE ROW LEVEL SECURITY;
+
+  ALTER TABLE public.crm_agent_principals DROP CONSTRAINT IF EXISTS crm_agent_principals_allowed_tools_check;
+  ALTER TABLE public.crm_agent_principals ALTER COLUMN allowed_tools_json SET DEFAULT '["*"]'::jsonb;
+
+  -- The newest rewrite of each agent that no rollback has undone yet.
+  CREATE TEMPORARY TABLE rollback_0020 ON COMMIT DROP AS
+  SELECT record_id, org_id, previous, rewritten
+  FROM (
+    SELECT DISTINCT ON (record_id) record_id, org_id, actor_id,
+           field_changes_json->'allowed_tools'->'from' AS previous,
+           field_changes_json->'allowed_tools'->'to' AS rewritten
+    FROM public.crm_audit_events
+    WHERE object_slug = 'agent_principal' AND source_kind = 'cli' AND actor_kind = 'sync'
+      AND actor_id IN ('migration:0020_default_deny_agent_principals', 'rollback:0020_default_deny_agent_principals')
+    ORDER BY record_id, occurred_at DESC, id DESC
+  ) AS latest
+  WHERE actor_id = 'migration:0020_default_deny_agent_principals';
+
+  FOR changed IN
+    SELECT p.org_id, p.slug
+    FROM public.crm_agent_principals AS p
+    JOIN rollback_0020 AS r ON r.record_id = p.id AND r.org_id = p.org_id
+    WHERE p.allowed_tools_json <> r.rewritten
+  LOOP
+    RAISE NOTICE 'kept the current list of agent % in org %, changed after 0020', changed.slug, changed.org_id;
+  END LOOP;
+
+  WITH restored AS (
+    UPDATE public.crm_agent_principals AS p
+    SET allowed_tools_json = r.previous, updated_at = now()
+    FROM rollback_0020 AS r
+    WHERE p.id = r.record_id AND p.org_id = r.org_id AND p.allowed_tools_json = r.rewritten
+    RETURNING p.id, p.org_id, r.previous, r.rewritten
+  )
+  INSERT INTO public.crm_audit_events
+    (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+  SELECT org_id, 'agent_principal', id, 'update', 'cli', 'sync', 'rollback:0020_default_deny_agent_principals',
+         jsonb_build_object('allowed_tools', jsonb_build_object('from', rewritten, 'to', previous))
+  FROM restored;
+
+  ALTER TABLE public.crm_agent_principals FORCE ROW LEVEL SECURITY;
+  ALTER TABLE public.crm_audit_events FORCE ROW LEVEL SECURITY;
+END $rollback$;
+```
 
 ## [2.5.0] - 2026-12-24
 
