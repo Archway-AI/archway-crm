@@ -42,10 +42,14 @@ describe('0019 wildcard backfill against the MCP tool catalog', { skip: !ADMIN_U
     await serverPool?.end();
   });
 
-  it('grants a former "*" row every catalog tool and no other name', async () => {
+  // One direction only: 0019 is frozen, so a tool added later must not fail here.
+  // The db suite pins the count, which catches a missing name.
+  it('grants a former "*" row only names in the catalog', async () => {
     const { rows } = await withOrgTx(pool, ORG, (client) =>
       client.query(`SELECT allowed_tools_json AS tools FROM public.crm_agent_principals WHERE org_id = $1`, [ORG]),
     );
-    assert.deepEqual([...rows[0].tools].sort(), CRM_MCP_TOOLS.map((t) => t.name).sort());
+    const catalog = new Set(CRM_MCP_TOOLS.map((t) => t.name));
+    assert.ok(rows[0].tools.length > 0);
+    assert.deepEqual(rows[0].tools.filter((name) => !catalog.has(name)), []);
   });
 });
