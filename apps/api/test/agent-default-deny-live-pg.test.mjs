@@ -10,6 +10,52 @@ const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 const ORG = 'org_default_deny';
 const TOKEN = 'default_deny_operator_token';
+// A principal that still holds '*' in memory, as a row read before the migration would.
+const STAR_TOKEN = 'default_deny_star_agent_token';
+const STAR_ACTOR = {
+  orgId: ORG,
+  actorId: 'agent:star',
+  actorKind: 'agent',
+  sourceKind: 'agent',
+  role: 'admin',
+  teamIds: [],
+  agentPrincipal: {
+    id: '00000000-0000-7000-8000-00000000000a',
+    slug: 'star',
+    autonomyRung: 'bounded_autonomous',
+    allowedTools: ['*'],
+    maxMutationsPerHour: 100_000,
+    maxAutoDealCents: 0,
+  },
+};
+
+// The only non-GET /v1 routes that the agent gate in app.ts does not refuse.
+const OPEN_TO_AGENT_KEYS = [
+  // Exempt for agents.
+  'POST /v1/agent-proposals',
+  'POST /v1/agents/leases',
+  'POST /v1/agents/leases/release',
+  'POST /v1/agents/runs',
+  'POST /v1/agents/simulate',
+  'POST /v1/analytics/query',
+  'POST /v1/mcp',
+  'POST /v1/nl-filter',
+  'POST /v1/objects/:slug/query',
+  'POST /v1/quotes/price-preview',
+  'POST /v1/search/hybrid',
+  // No bearer auth, so the key is ignored: each checks its own signature or signed token.
+  'POST /v1/commerce/payments/webhook',
+  'POST /v1/mail/inbound/bcc',
+  'POST /v1/mail/inbound/reply',
+  'POST /v1/public/bookings/:token',
+  'POST /v1/public/forms/:token/submit',
+  'POST /v1/public/quotes/:token/accept',
+  'POST /v1/public/quotes/:token/checkout',
+  'POST /v1/public/quotes/:token/comments',
+  'POST /v1/public/quotes/:token/milestones/:milestoneId',
+  'POST /v1/public/slack/interactions/:orgId',
+  'POST /v1/public/webhooks/transcripts/:orgId/:provider',
+];
 
 describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
   const scratch = `crm_deny_${process.pid}_${Date.now()}`;
@@ -52,7 +98,11 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
       replyToDomain: 'inbound.archway.example',
       replySigningSecret: 'default_deny_test_secret_32_bytes_min',
       portalsBaseUrl: 'https://portals.archway.example',
-      auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      auth: {
+        standaloneToken: TOKEN,
+        defaultOrgId: ORG,
+        verifyToken: async (token) => (token === STAR_TOKEN ? STAR_ACTOR : null),
+      },
     }).app;
     const pack = JSON.parse(
       readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'),
@@ -133,6 +183,41 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
     }
     const written = await send(TOKEN, 'POST', '/v1/objects/company/query', {});
     assert.deepEqual(written.body.rows, []);
+  });
+
+  it('refuses every other registered write route to an admin agent, whatever its tools', async () => {
+    const everyAdmin = await mint('every_tool_admin', {
+      role: 'admin',
+      autonomy_rung: 'bounded_autonomous',
+      allowed_tools: CRM_MCP_TOOLS.map((t) => t.name),
+      max_mutations_per_hour: 100_000,
+    });
+    assert.equal(everyAdmin.status, 201);
+    // Middleware registers as ALL. Any other ALL route would be a write route this test skips.
+    assert.deepEqual([...new Set(app.routes.filter((r) => r.method === 'ALL').map((r) => r.path))].sort(), ['/*', '/v1/*']);
+    const writes = [
+      ...new Set(
+        app.routes
+          .filter((r) => !['ALL', 'GET'].includes(r.method) && r.path.startsWith('/v1/'))
+          .map((r) => `${r.method} ${r.path}`),
+      ),
+    ];
+    assert.ok(writes.includes('POST /v1/clipper/upsert'), 'the route table must include the v2.4 routes');
+
+    const open = new Set();
+    for (const bearer of [everyAdmin.body.api_key, STAR_TOKEN]) {
+      // A caller picks path parameters, so also try one that looks like an exempt route's last segment.
+      for (const value of ['00000000-0000-7000-8000-000000000001', 'query']) {
+        for (const route of writes) {
+          const [method, pattern] = route.split(' ');
+          const path = pattern.replace(/:[A-Za-z_]+(\{[^}]*\})?\??|\*/g, value);
+          const res = await send(bearer, method, path, {});
+          const code = res.body?.error?.code;
+          if (res.status !== 403 || !['AGENT_SCOPED_TO_MCP', 'AGENT_ADMIN_FORBIDDEN'].includes(code)) open.add(route);
+        }
+      }
+    }
+    assert.deepEqual([...open].sort(), [...OPEN_TO_AGENT_KEYS].sort());
   });
 
   it('still serves reads and the read and proposal routes to an agent with no tools', async () => {
