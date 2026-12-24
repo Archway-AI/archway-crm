@@ -2,6 +2,15 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [Unreleased]
+
+### Browser clippers save with an agent key that names its tools
+
+- **Update the server before you use the new extensions.** Both Chrome clippers now save through `POST /v1/mcp` with `crm_clip_upsert`. An older server drops the industry, LinkedIn URLs, page address, source type and note of a clip, and replaces stored names with the clipped ones.
+- REST and MCP store a clip through one server function. A match keeps its stored names, and a missing first or last name is filled only when the other one matches. A company without a domain now keeps its LinkedIn URL.
+- The simple clipper no longer fills in a company domain from the page address. It offers the page's host as a choice, and says when no domain was stored.
+- The extensions no longer ask for enrichment. Start it in the CRM.
+
 ## [2.5.0] - 2026-12-24
 
 ### Multi-Pipeline Customization, Visual Stage-Gate Builder, Cross-Pipeline Deal Transfers, and Governed Agent Pipeline Authoring
