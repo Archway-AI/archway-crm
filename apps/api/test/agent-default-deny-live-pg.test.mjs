@@ -225,6 +225,15 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
     assert.equal((await send(key, 'GET', '/v1/today')).status, 200);
     assert.equal((await send(key, 'POST', '/v1/objects/company/query', {})).status, 200);
     const analytics = await send(key, 'POST', '/v1/analytics/query', { object_slug: 'deal', metric: 'count' });
-    assert.notEqual(analytics.body?.error?.code, 'AGENT_SCOPED_TO_MCP');
+    assert.equal(analytics.status, 200);
+    const company = await send(TOKEN, 'POST', '/v1/objects/company/records', { name: 'Northstar' });
+    const proposal = await send(key, 'POST', '/v1/agent-proposals', {
+      kind: 'reply_response',
+      object_slug: 'company',
+      record_id: company.body.record.id,
+      headline: 'Reply to the buyer',
+      rationale: 'The buyer asked for terms.',
+    });
+    assert.equal(proposal.status, 201, JSON.stringify(proposal.body));
   });
 });
