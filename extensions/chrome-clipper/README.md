@@ -20,4 +20,4 @@ Enter it in the **Tools** field. If your version of the Governance page has no T
 
 ## What a save stores
 
-A contact is matched by email and a company by domain, so saving the same page again updates the record. Without an email or domain, each save creates a new record. Company industry is not stored through this path, and the popup says so after the save.
+A contact is matched by email and a company by domain, so saving the same page again updates the record. The update takes the name and title from the popup, so check them before you save a record that already exists. Without an email or domain, each save creates a new record. Company industry is not stored through this path, and the popup says so after the save.

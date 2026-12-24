@@ -36,6 +36,6 @@ Every request to `/v1/mcp` counts against the key's hourly limit, lookups includ
 
 ## What a save stores
 
-A person is matched by email and a company by domain, so saving the same page again updates the record. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+A person is matched by email and a company by domain, so saving the same page again updates the record. The update takes the names and title from the form, so check them before you save a record that already exists. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
 
 Company industry, LinkedIn URLs, and enrichment are not applied through this path. The page address is kept only inside a logged note. The extension names what was not stored after each save.
