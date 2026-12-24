@@ -1649,7 +1649,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         delete: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Dry-run, archive, or delete a pipeline with atomic deal migration and agent Action Ledger governance',
+          summary: 'Dry-run, archive, or delete a pipeline with atomic deal migration. Agent keys use crm_manage_pipeline over /v1/mcp',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Pipeline removal result or dry-run preview'),
         },
