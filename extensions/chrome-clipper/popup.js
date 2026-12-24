@@ -63,7 +63,7 @@ els.form.addEventListener('submit', async (e) => {
   const orgId = els.orgId.value.trim();
   if (!apiUrl || !apiToken) {
     els.cfg.open = true;
-    setStatus('Enter your CRM API URL and scoped API key first.', true);
+    setStatus('Enter your CRM API URL and your own token first. Agent keys cannot save records.', true);
     return;
   }
   chrome.storage.local.set({ apiUrl, apiToken, orgId });
@@ -98,7 +98,14 @@ els.form.addEventListener('submit', async (e) => {
     });
     const json = await res.json();
     if (!res.ok || !json.ok) {
-      setStatus(json?.error?.message || `Error ${res.status}`, true);
+      const isRefusedAgentKey = ['AGENT_SCOPED_TO_MCP', 'SHADOW_MODE_ONLY'].includes(json?.error?.code);
+      if (isRefusedAgentKey) els.cfg.open = true;
+      setStatus(
+        isRefusedAgentKey
+          ? 'This is an agent key, and agent keys cannot save records. Paste your own token in Connection Settings.'
+          : json?.error?.message || `Error ${res.status}`,
+        true,
+      );
       return;
     }
     setStatus(`Saved ${slug} (${String(json.record?.id || '').slice(0, 8)}).`);

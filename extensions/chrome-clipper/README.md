@@ -6,4 +6,4 @@ Capture contacts and companies from LinkedIn, Gmail, X, or any website directly 
 
 1. Open `chrome://extensions` and enable **Developer mode**.
 2. Click **Load unpacked** and select `extensions/chrome-clipper`.
-3. Click the extension icon, open **Connection Settings**, enter `https://api.crm.archwayai.com` (or your self-hosted API URL), and paste a scoped API key generated on `/governance`.
+3. Click the extension icon, open **Connection Settings**, enter `https://api.crm.archwayai.com` (or your self-hosted API URL), and paste a person's token: your Console sign-in token, or the operator token (`ARCHWAY_CRM_TOKEN`) if you run the server. Agent keys (`acrm_ag.…`) cannot save records.

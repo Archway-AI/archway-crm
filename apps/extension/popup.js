@@ -192,7 +192,7 @@ async function runDuplicateLookup() {
       banner,
       'is-warn',
       'Not connected to Archway CRM',
-      'Open Settings to configure your API URL and bearer token.',
+      'Open Settings to add your API URL and your own token, not an agent key.',
     );
     return;
   }
@@ -254,7 +254,7 @@ async function handleClipSubmit(event) {
   const submitBtn = $('save-clip-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your bearer token in Settings before saving.');
+    setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your own token in Settings before saving. Agent keys cannot save.');
     $('settings-panel').classList.remove('hidden');
     $('settings-toggle-btn').setAttribute('aria-expanded', 'true');
     return;

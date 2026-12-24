@@ -237,7 +237,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   if (!state.config.bearerToken) {
     clearActiveRecord(
       'Connect Archway CRM',
-      'Open Settings to add your API URL and bearer token.',
+      'Open Settings to add your API URL and your own token, not an agent key.',
       'is-warn',
     );
     return;
@@ -346,7 +346,7 @@ async function handleLogNote(event) {
   const submitBtn = $('sp-note-submit-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(statusEl, 'is-warn', 'Connection required', 'Configure your API token in Settings first.');
+    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your own token in Settings first. Agent keys cannot save or run Ask.');
     return;
   }
   if (!state.activeRecord) {
@@ -394,7 +394,7 @@ async function handleAskSubmit(event) {
   const submitBtn = $('sp-ask-submit-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(statusEl, 'is-warn', 'Connection required', 'Configure your API token in Settings first.');
+    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your own token in Settings first. Agent keys cannot save or run Ask.');
     return;
   }
 

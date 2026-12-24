@@ -113,10 +113,12 @@ export class ArchwayCrmExtensionClient {
     if (!response.ok) {
       const errObj = data && typeof data === 'object' ? (data.error ?? data) : null;
       const code = (typeof errObj?.code === 'string' && errObj.code) || `HTTP_${response.status}`;
-      const message =
-        (typeof errObj?.message === 'string' && errObj.message) ||
-        response.statusText ||
-        `Archway CRM API error (HTTP ${response.status})`;
+      const isRefusedAgentKey = code === 'AGENT_SCOPED_TO_MCP' || code === 'SHADOW_MODE_ONLY';
+      const message = isRefusedAgentKey
+        ? 'This is an agent key, and agent keys cannot save records or run Ask. Paste a person’s token in Settings.'
+        : (typeof errObj?.message === 'string' && errObj.message) ||
+          response.statusText ||
+          `Archway CRM API error (HTTP ${response.status})`;
       throw new ArchwayApiError(message, {
         status: response.status,
         code,

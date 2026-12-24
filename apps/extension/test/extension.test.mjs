@@ -604,3 +604,20 @@ describe('dist/manifest.json bundle integrity', () => {
     assert.doesNotMatch(sidepanelHtml, /(?:src|href)=["'](?:https?:)?\/\/|\bon[a-z]+\s*=/i);
   });
 });
+
+describe('a refused agent key', () => {
+  it('is told to use a person’s token', async () => {
+    for (const code of ['AGENT_SCOPED_TO_MCP', 'SHADOW_MODE_ONLY']) {
+      const client = new ArchwayCrmExtensionClient({
+        bearerToken: 'acrm_ag.org_test.fake',
+        fetch: async () =>
+          new Response(JSON.stringify({ ok: false, error: { code, message: 'use /v1/mcp' } }), { status: 403 }),
+      });
+      await assert.rejects(client.upsertClip({ person: { email: 'a@example.com' } }), (err) => {
+        assert.equal(err.code, code);
+        assert.match(err.message, /agent keys cannot save.*person.s token in Settings/i);
+        return true;
+      });
+    }
+  });
+});
