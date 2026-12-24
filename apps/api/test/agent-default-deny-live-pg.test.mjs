@@ -185,7 +185,7 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
     assert.deepEqual(written.body.rows, []);
   });
 
-  it('refuses every other registered write route to an admin agent, whatever its tools', async () => {
+  it('refuses every other registered write route to an admin agent, whatever its tools', async (t) => {
     const everyAdmin = await mint('every_tool_admin', {
       role: 'admin',
       autonomy_rung: 'bounded_autonomous',
@@ -202,7 +202,18 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
           .map((r) => `${r.method} ${r.path}`),
       ),
     ];
-    assert.ok(writes.includes('POST /v1/clipper/upsert'), 'the route table must include the v2.4 routes');
+    // Guard against a table that misses the routes registered by the versioned modules.
+    for (const route of [
+      'POST /v1/clipper/upsert',
+      'PATCH /v1/pipelines/:slug',
+      'PUT /v1/pipelines/:slug/stages',
+      'DELETE /v1/pipelines/:slug/stages/:stageSlug',
+      'POST /v1/deals/:id/transfer-pipeline',
+      'POST /v1/agent/ask/apply-pipeline',
+    ]) {
+      assert.ok(writes.includes(route), route);
+    }
+    t.diagnostic(`${writes.length} write routes, ${writes.length - OPEN_TO_AGENT_KEYS.length} refused to agent keys`);
 
     const open = new Set();
     for (const bearer of [everyAdmin.body.api_key, STAR_TOKEN]) {

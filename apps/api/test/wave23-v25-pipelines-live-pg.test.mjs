@@ -7,6 +7,7 @@ import {
   CrmRepository,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { CRM_MCP_TOOLS } from '@archwayai/crm-mcp';
 import { createCrmClient } from '../../../packages/sdk/dist/index.js';
 import { createCrmApp } from '../dist/index.js';
 
@@ -97,6 +98,17 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
       json = { raw: text };
     }
     return { status: res.status, headers: res.headers, json, text };
+  };
+
+  // Agent keys write through MCP; REST refuses them.
+  const agentTool = async (name, args) => {
+    const res = await apiJson('/v1/mcp', {
+      method: 'POST',
+      headers: agentHeaders(activeAgentKey),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.json));
+    return res.json.result;
   };
 
   before(async () => {
@@ -194,7 +206,7 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
         display_name: 'RevOps Builder Bot',
         role: 'admin',
         autonomy_rung: 'bounded_autonomous',
-        allowed_tools: ['*'],
+        allowed_tools: CRM_MCP_TOOLS.map((t) => t.name),
       }),
     });
     assert.equal(ag1.status, 201, JSON.stringify(ag1.json));
@@ -208,7 +220,7 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
         display_name: 'Shadow Pipeline Bot',
         role: 'admin',
         autonomy_rung: 'shadow_mode',
-        allowed_tools: ['*'],
+        allowed_tools: CRM_MCP_TOOLS.map((t) => t.name),
       }),
     });
     assert.equal(ag2.status, 201, JSON.stringify(ag2.json));
@@ -379,40 +391,37 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
     assert.equal(transferOk.json.to_pipeline_slug, 'partner_channel');
     assert.equal(transferOk.json.to_stage_slug, 'intro_fit');
 
-    // Agent transferring deal into won stage (active_partner) WITHOUT warrant returns 403 pending_approval with approvalUrl
-    const agentWonFail = await apiJson(`/v1/deals/${dealAId}/transfer-pipeline`, {
+    // Agent transferring deal into won stage (active_partner) WITHOUT warrant gets pending_approval with approvalUrl
+    const restRefused = await apiJson(`/v1/deals/${dealAId}/transfer-pipeline`, {
       method: 'POST',
       headers: agentHeaders(activeAgentKey),
-      body: JSON.stringify({
-        pipeline_slug: 'partner_channel',
-        stage_slug: 'active_partner',
-      }),
+      body: JSON.stringify({ pipeline_slug: 'partner_channel', stage_slug: 'active_partner' }),
     });
-    assert.equal(agentWonFail.status, 403, JSON.stringify(agentWonFail.json));
-    assert.equal(agentWonFail.json.governed, 'pending_approval');
-    assert.ok(agentWonFail.json.approvalUrl);
+    assert.equal(restRefused.status, 403, JSON.stringify(restRefused.json));
+    assert.equal(restRefused.json.error.code, 'AGENT_SCOPED_TO_MCP');
+
+    const transfer = { deal_id: dealAId, pipeline_slug: 'partner_channel', stage_slug: 'active_partner' };
+    const agentWonFail = (await agentTool('crm_transfer_deal_pipeline', transfer)).structuredContent;
+    assert.equal(agentWonFail.governed, 'pending_approval', JSON.stringify(agentWonFail));
+    assert.ok(agentWonFail.approvalUrl);
 
     // Retry with verified warrant minted by ledger.propose -> succeeds!
-    const agentWonOk = await apiJson(`/v1/deals/${dealAId}/transfer-pipeline`, {
-      method: 'POST',
-      headers: agentHeaders(activeAgentKey),
-      body: JSON.stringify({
-        pipeline_slug: 'partner_channel',
-        stage_slug: 'active_partner',
-        warrant_token: `war_v1_valid_${agentWonFail.json.actionId}`,
-      }),
+    const agentWonOk = await agentTool('crm_transfer_deal_pipeline', {
+      ...transfer,
+      warrant_token: `war_v1_valid_${agentWonFail.actionId}`,
     });
-    assert.equal(agentWonOk.status, 200, JSON.stringify(agentWonOk.json));
-    assert.equal(agentWonOk.json.deal.status, 'won');
+    assert.equal(agentWonOk.structuredContent?.deal?.status, 'won', JSON.stringify(agentWonOk));
 
     // Security regression (HIGH #1): downgrading a 'won' stage to 'open' without warrant is blocked as gate weakening
-    const catDowngrade = await apiJson('/v1/pipelines/partner_channel/stages/active_partner', {
-      method: 'PATCH',
-      headers: agentHeaders(activeAgentKey),
-      body: JSON.stringify({ stage_category: 'open' }),
-    });
-    assert.equal(catDowngrade.status, 403, JSON.stringify(catDowngrade.json));
-    assert.equal(catDowngrade.json.governed, 'pending_approval');
+    const catDowngrade = (
+      await agentTool('crm_manage_pipeline_stages', {
+        action: 'update',
+        pipeline_slug: 'partner_channel',
+        stage_slug: 'active_partner',
+        stage: { stage_category: 'open' },
+      })
+    ).structuredContent;
+    assert.equal(catDowngrade.governed, 'pending_approval', JSON.stringify(catDowngrade));
 
     // Security regression (HIGH #3): non-admin human rep cannot bypass requires_approval on transfer-pipeline
     const repGateDeal = await apiJson('/v1/objects/deal/records', {
@@ -474,42 +483,26 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
     const notCreated = await apiJson('/v1/pipelines/shadow_only_pip', { headers: authHeaders(ORG_A) });
     assert.equal(notCreated.status, 404);
 
-    // 4b. Agent trying to WEAKEN Stage-Gate Blueprint (drop requires_approval / required_fields) without warrant -> 403 pending_approval
-    const weakFail = await apiJson('/v1/pipelines/partner_channel/stages/tech_review', {
-      method: 'PATCH',
-      headers: agentHeaders(activeAgentKey),
-      body: JSON.stringify({
-        stage_gate: {
-          required_fields: [],
-          required_link_roles: [],
-          rules: [],
-          requires_approval: false,
-        },
-      }),
-    });
-    assert.equal(weakFail.status, 403, JSON.stringify(weakFail.json));
-    assert.equal(weakFail.json.governed, 'pending_approval');
-    assert.ok(weakFail.json.approvalUrl);
+    // 4b. Agent trying to WEAKEN Stage-Gate Blueprint (drop requires_approval / required_fields) without warrant -> pending_approval
+    const weaken = (required_fields, required_link_roles, extra = {}) =>
+      agentTool('crm_manage_pipeline_stages', {
+        action: 'update',
+        pipeline_slug: 'partner_channel',
+        stage_slug: 'tech_review',
+        stage: { stage_gate: { required_fields, required_link_roles, rules: [], requires_approval: false } },
+        ...extra,
+      });
+    const weakFail = (await weaken([], [])).structuredContent;
+    assert.equal(weakFail.governed, 'pending_approval', JSON.stringify(weakFail));
+    assert.ok(weakFail.approvalUrl);
 
-    // Retry weakening with verified warrant -> 200 with weakening report
-    const weakWarrant = `war_v1_valid_${weakFail.json.actionId}`;
-    const weakOk = await apiJson('/v1/pipelines/partner_channel/stages/tech_review', {
-      method: 'PATCH',
-      headers: agentHeaders(activeAgentKey),
-      body: JSON.stringify({
-        stage_gate: {
-          required_fields: ['amount_cents'],
-          required_link_roles: ['champion'],
-          rules: [],
-          requires_approval: false,
-        },
-        warrant_token: weakWarrant,
-      }),
+    // Retry weakening with verified warrant -> succeeds with weakening report
+    const weakOk = await weaken(['amount_cents'], ['champion'], {
+      warrant_token: `war_v1_valid_${weakFail.actionId}`,
     });
-    assert.equal(weakOk.status, 200, JSON.stringify(weakOk.json));
-    assert.equal(weakOk.json.weakening.weakened, true);
+    assert.equal(weakOk.structuredContent?.weakening?.weakened, true, JSON.stringify(weakOk));
 
-    // 4c. Workspace policy: setting agents.data_model = 'no_one' blocks BOTH REST and MCP pipeline mutations
+    // 4c. Workspace policy: setting agents.data_model = 'no_one' blocks MCP pipeline mutations
     const polUpdate = await apiJson('/v1/governance/policies', {
       method: 'PUT',
       headers: authHeaders(ORG_A),
@@ -519,18 +512,15 @@ describe('Wave 23 Live Postgres 18 FORCE RLS v2.5.0 Multi-Pipeline Customization
     });
     assert.equal(polUpdate.status, 200, JSON.stringify(polUpdate.json));
 
-    const deniedRest = await apiJson('/v1/pipelines', {
-      method: 'POST',
-      headers: agentHeaders(activeAgentKey),
-      body: JSON.stringify({
-        slug: 'policy_blocked_pip',
-        name: 'Policy Blocked',
-        currency: 'USD',
-        stages: [{ slug: 's1', name: 'S1', probability_bps: 2000, stage_category: 'open' }],
-      }),
+    const denied = await agentTool('crm_manage_pipeline', {
+      action: 'create',
+      slug: 'policy_blocked_pip',
+      name: 'Policy Blocked',
+      currency: 'USD',
+      stages: [{ slug: 's1', name: 'S1', probability_bps: 2000, stage_category: 'open' }],
     });
-    assert.equal(deniedRest.status, 403);
-    assert.equal(deniedRest.json.error.code, 'WORKSPACE_POLICY_DENIED');
+    assert.equal(denied.isError, true, JSON.stringify(denied));
+    assert.match(denied.content[0].text, /WORKSPACE_POLICY_DENIED/);
 
     // Restore agents.data_model = 'owners_and_admins'
     await apiJson('/v1/governance/policies', {
