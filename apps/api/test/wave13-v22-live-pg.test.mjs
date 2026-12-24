@@ -387,11 +387,11 @@ describe('Wave 13 Live Postgres 18 FORCE RLS E2E: Grounded Ask & Act, Zero-Entry
     assert.ok(!mcpAskJson.error);
 
     const card = await (await app.fetch(new Request('http://local/v1/agent-card.json'))).json();
-    assert.equal(card.version, '2.3.2');
+    assert.equal(card.version, '2.3.3');
     assert.equal(card.capabilities.mcp_tools, 74);
 
     const openapi = await (await app.fetch(new Request('http://local/v1/openapi.json'))).json();
-    assert.equal(openapi.info.version, '2.3.2');
+    assert.equal(openapi.info.version, '2.3.3');
     assert.ok(Object.keys(openapi.paths).length >= 103);
     assert.ok(openapi.paths['/v1/agent/ask']);
     assert.ok(openapi.paths['/v1/capture/suggestions']);

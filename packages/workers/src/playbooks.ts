@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { CrmWorkspaceRepository, withOrgRead, withOrgTx, type ActorContext } from '@archwayai/crm-db';
+import { CrmWorkspaceRepository, withOrgReadQuery, withOrgTx, type ActorContext } from '@archwayai/crm-db';
 import type { CrmWorkerDeps } from './index.js';
 
 export interface PlaybookTriggerEvent {
@@ -206,11 +206,11 @@ export async function listPlaybookRuns(
   orgId: string,
   limit = 40,
 ): Promise<Array<Record<string, unknown>>> {
-  return withOrgRead(pool, orgId, async (client) => {
-    const res = await client.query(
-      `SELECT * FROM public.crm_playbook_runs ORDER BY started_at DESC LIMIT $1`,
-      [Math.min(Math.max(limit, 1), 200)],
-    );
-    return res.rows;
-  });
+  const res = await withOrgReadQuery(
+    pool,
+    orgId,
+    `SELECT * FROM public.crm_playbook_runs ORDER BY started_at DESC LIMIT $1`,
+    [Math.min(Math.max(limit, 1), 200)],
+  );
+  return res.rows;
 }

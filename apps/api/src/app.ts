@@ -1868,7 +1868,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.2',
+      version: '2.3.3',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -3148,7 +3148,33 @@ export function createCrmApp(cfg: CrmApiConfig) {
       policy,
       actor.actorId,
       actor.teamIds ?? [],
+    ) as Record<string, unknown>;
+    const canReadCaptures =
+      getObjectRule(policy, 'person').object_access.read || getObjectRule(policy, 'company').object_access.read;
+    if (!canReadCaptures) {
+      filtered.pendingCaptures = [];
+      filtered.pendingCaptureCount = 0;
+    }
+    const dealRule = getObjectRule(policy, 'deal');
+    const rawPreps = Array.isArray(filtered.meetingPreps)
+      ? (filtered.meetingPreps as Array<Record<string, unknown>>)
+      : [];
+    const visibleDealIds = new Set(
+      [
+        ...(Array.isArray(filtered.openDeals) ? (filtered.openDeals as Array<Record<string, unknown>>) : []),
+        ...(Array.isArray(filtered.rottingDeals) ? (filtered.rottingDeals as Array<Record<string, unknown>>) : []),
+      ].map((d) => String(d.id)),
     );
+    filtered.meetingPreps = rawPreps
+      .filter((p) => {
+        const objSlug = String(p.object_slug ?? 'deal');
+        if (!getObjectRule(policy, objSlug).object_access.read) return false;
+        if (objSlug === 'deal' && dealRule.row_scope !== 'all') {
+          return visibleDealIds.has(String(p.record_id ?? ''));
+        }
+        return true;
+      })
+      .map((p) => ({ ...p, sources: p.kb_sources_json }));
     return c.json({ ok: true, ...filtered });
   });
 
@@ -6504,12 +6530,33 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
+      v17.listReportWidgets(actor).catch(() => []),
+      cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
+    const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
+    if (widgets.length > 0) {
+      await Promise.all(
+        widgets.slice(0, 16).map(async (w) => {
+          try {
+            const res = await v17.runCustomAnalyticsQuery(actor, {
+              object_slug: w.object_slug,
+              metric: w.metric,
+              group_by: w.group_by,
+              filter_json: (w.filter_json as Record<string, unknown> | null) ?? null,
+              limit: 12,
+            });
+            widgetResults[w.slug] = (res?.rows ?? []) as unknown as Array<Record<string, unknown>>;
+          } catch {
+            widgetResults[w.slug] = [];
+          }
+        }),
+      );
+    }
     const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
     const boardFiltered = boardRaw
       ? filterAndMaskPipelineBoard(boardRaw as unknown as Record<string, unknown>, policy, actor.actorId, actor.teamIds ?? [])
@@ -6520,12 +6567,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const attrFiltered = attrRaw
       ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: unknown }).attribution
       : null;
+    const objectMap = new Map<string, { slug: string; plural_name: string }>([
+      ['deal', { slug: 'deal', plural_name: 'Deals' }],
+      ['company', { slug: 'company', plural_name: 'Companies' }],
+      ['person', { slug: 'person', plural_name: 'People' }],
+    ]);
+    for (const o of metadata?.objects ?? []) {
+      const slug = String(o.slug);
+      objectMap.set(slug, { slug, plural_name: String(o.plural_name ?? slug) });
+    }
     return c.json({
       ok: true,
       measures: (revFiltered as Record<string, unknown> | null)?.measures ?? null,
       board: boardFiltered,
       forecast: forecastFiltered,
       attribution: attrFiltered,
+      widgets,
+      widget_results: widgetResults,
+      objects: Array.from(objectMap.values()),
     });
   });
 

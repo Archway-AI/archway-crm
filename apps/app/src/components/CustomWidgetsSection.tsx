@@ -38,14 +38,28 @@ const GROUP_OPTIONS: Record<string, string[]> = {
   person: ['title', 'owner_id'],
 };
 
-export function CustomWidgetsSection() {
-  const [widgets, setWidgets] = useState<ReportWidget[]>([]);
-  const [results, setResults] = useState<Record<string, AnalyticsRow[]>>({});
-  const [objects, setObjects] = useState<Array<{ slug: string; plural_name: string }>>([
-    { slug: 'deal', plural_name: 'Deals' },
-    { slug: 'company', plural_name: 'Companies' },
-    { slug: 'person', plural_name: 'People' },
-  ]);
+export function CustomWidgetsSection({
+  initialWidgets,
+  initialResults,
+  initialObjects,
+  deferLoad = false,
+}: {
+  initialWidgets?: ReportWidget[] | null;
+  initialResults?: Record<string, AnalyticsRow[]> | null;
+  initialObjects?: Array<{ slug: string; plural_name: string }> | null;
+  deferLoad?: boolean;
+} = {}) {
+  const [widgets, setWidgets] = useState<ReportWidget[]>(() => (Array.isArray(initialWidgets) ? initialWidgets : []));
+  const [results, setResults] = useState<Record<string, AnalyticsRow[]>>(() => initialResults ?? {});
+  const [objects, setObjects] = useState<Array<{ slug: string; plural_name: string }>>(() =>
+    Array.isArray(initialObjects) && initialObjects.length > 0
+      ? initialObjects
+      : [
+          { slug: 'deal', plural_name: 'Deals' },
+          { slug: 'company', plural_name: 'Companies' },
+          { slug: 'person', plural_name: 'People' },
+        ],
+  );
   const [showBuilder, setShowBuilder] = useState(false);
   const [title, setTitle] = useState('');
   const [widgetType, setWidgetType] = useState<'kpi' | 'bar' | 'funnel' | 'table'>('bar');
@@ -94,8 +108,15 @@ export function CustomWidgetsSection() {
   }, []);
 
   useEffect(() => {
+    if (Array.isArray(initialWidgets)) {
+      setWidgets(initialWidgets);
+      if (initialResults) setResults(initialResults);
+      if (Array.isArray(initialObjects) && initialObjects.length > 0) setObjects(initialObjects);
+      return;
+    }
+    if (deferLoad) return;
     void loadWidgets();
-  }, [loadWidgets]);
+  }, [loadWidgets, initialWidgets, initialResults, initialObjects, deferLoad]);
 
   const handleCreateWidget = async (e: React.FormEvent) => {
     e.preventDefault();

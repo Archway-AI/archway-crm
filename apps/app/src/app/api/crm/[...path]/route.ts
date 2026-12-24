@@ -2377,7 +2377,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         ok: true,
         heartbeat: {
           status: 'healthy',
-          worker_version: '2.3.2',
+          worker_version: '2.3.3',
           shadow_mode: false,
           last_tick_at: new Date(Date.now() - 120_000).toISOString(),
           webhooks_delivered: 2,
@@ -2636,6 +2636,39 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           { channel: 'inbound_portal', touch_count: 5, deal_count: 3, closed_won_credit_cents: 5_500_000, open_pipeline_credit_cents: 4_500_000 },
         ],
       },
+      widgets: [
+        {
+          slug: 'open_pipeline_by_stage',
+          title: 'Open Pipeline by Stage',
+          widget_type: 'bar',
+          object_slug: 'deal',
+          metric: 'sum_amount_cents',
+          group_by: 'stage_slug',
+          filter_json: null,
+        },
+        {
+          slug: 'account_arr_by_industry',
+          title: 'Account ARR by Industry',
+          widget_type: 'bar',
+          object_slug: 'company',
+          metric: 'sum_arr_cents',
+          group_by: 'industry',
+          filter_json: null,
+        },
+      ],
+      widget_results: {
+        open_pipeline_by_stage: [
+          { group_key: 'proposal', value: 14_800_000, record_count: 4, currencies: ['USD'] },
+          { group_key: 'negotiation', value: 9_600_000, record_count: 2, currencies: ['USD'] },
+          { group_key: 'qualified', value: 5_200_000, record_count: 3, currencies: ['USD'] },
+        ],
+        account_arr_by_industry: [
+          { group_key: 'Specialty Beverage', value: 18_400_000, record_count: 4, currencies: ['USD'] },
+          { group_key: 'Cold Chain Logistics', value: 11_200_000, record_count: 3, currencies: ['USD'] },
+          { group_key: 'Organic Retail', value: 6_500_000, record_count: 2, currencies: ['USD'] },
+        ],
+      },
+      objects: DEMO_METADATA.objects.map((o) => ({ slug: String(o.slug), plural_name: String(o.plural_name) })),
     });
   }
 

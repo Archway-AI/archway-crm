@@ -341,6 +341,54 @@ export function getDemoTodayBriefing() {
       agentCount: 0,
       evalRunCount: 0,
     },
+    pendingCaptureCount: 2,
+    pendingCaptures: [
+      {
+        id: '01890000-0000-7000-8000-000000001001',
+        status: 'pending',
+        source_kind: 'email',
+        confidence: 0.94,
+        full_name: 'Elena Vance',
+        company_name: 'Cascade Foods',
+        email_norm: 'elena@cascadefoods.co',
+        company_domain: 'cascadefoods.co',
+        job_title: 'Director of Regional Ops',
+        source_snippet: 'From: Elena Vance <elena@cascadefoods.co> — "Looping in our regional ops lead for the Q1 cold-chain rollout."',
+      },
+      {
+        id: '01890000-0000-7000-8000-000000001002',
+        status: 'pending',
+        source_kind: 'calendar',
+        confidence: 0.87,
+        full_name: 'Marcus Lin',
+        company_name: 'Pacific Roast',
+        email_norm: 'mlin@pacificroast.io',
+        company_domain: 'pacificroast.io',
+        job_title: 'Head of Procurement',
+        source_snippet: 'Attendee on "Wholesale Pricing Walkthrough": Marcus Lin <mlin@pacificroast.io>',
+      },
+    ],
+    meetingPreps: [
+      {
+        id: '01890000-0000-7000-8000-000000001501',
+        booking_id: '01944444-7000-7000-8000-000000000001',
+        object_slug: 'deal',
+        record_id: '01944444-3000-7000-8000-000000000001',
+        title: 'Northstar Q1 Regional Wholesale Rollout',
+        brief_markdown:
+          '### CRM-First Meeting Brief\n- **Deal:** Northstar Q1 Regional Wholesale Rollout ($48,000, Proposal)\n- **Primary Stakeholder:** Maya Chen (VP of Wholesale Buying, Warmth 86/100)\n- **Open Commitment:** Confirm Net-30 finance approval before Friday close.',
+        attendees_json: [{ name: 'Maya Chen', warmth_band: 'strong' }],
+        risk_flags_json: ['Net-30 approval above $40k requires Finance sign-off per ICP & Pricing policy'],
+        talking_points_json: [
+          'Confirm CFO Daniel Ortiz review on Net-30 terms for 20-pallet Q1 rollout.',
+          'Walk through cold-chain dock delivery SLA in Buyer Deal Room.',
+          'Lock target e-sign date before Friday afternoon.',
+        ],
+        kb_sources_json: [{ label: 'B2B Wholesale ICP & Net-30 Tier Pricing', href: '/catalog' }],
+        user_corrections_json: [],
+        updated_at: '2026-12-23T12:00:00Z',
+      },
+    ],
     agentProposals: [] as Array<Record<string, unknown>>,
     pendingQuotes: [
       {
@@ -608,6 +656,9 @@ export function getDemoRecordContext(slug: string, id: string) {
         occurred_at: '2026-11-04T09:00:00Z',
       },
     ],
+    memories: [],
+    documents: [],
+    meetingPreps: [],
     relationshipBreakdown: slug === 'person' ? { score: Number(record.relationship_score ?? 74), band: 'strong' } : null,
   };
 }

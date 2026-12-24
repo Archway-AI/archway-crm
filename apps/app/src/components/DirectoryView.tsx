@@ -208,6 +208,7 @@ export function DirectoryView({
   objects,
   lists,
   initialViews = [],
+  initialPipelines,
   initialRows,
   initialQuery,
   initialFilterAst,
@@ -218,6 +219,7 @@ export function DirectoryView({
   objects: Array<Record<string, unknown>>;
   lists: Array<Record<string, unknown>>;
   initialViews?: Array<Record<string, unknown>>;
+  initialPipelines?: Array<{ slug?: string; stages?: Array<{ slug: string }> }>;
   initialRows: Array<Record<string, unknown>>;
   initialQuery: string;
   initialChips: FilterChip[];
@@ -231,7 +233,13 @@ export function DirectoryView({
     () => (activeObject?.fields as Array<Record<string, unknown>> | undefined) ?? [],
     [activeObject],
   );
-  const [pipelineStages, setPipelineStages] = useState<Record<string, string[]>>({});
+  const [pipelineStages, setPipelineStages] = useState<Record<string, string[]>>(() =>
+    Array.isArray(initialPipelines)
+      ? Object.fromEntries(
+          initialPipelines.map((p) => [String(p.slug ?? ''), (p.stages ?? []).map((s) => s.slug)]),
+        )
+      : {},
+  );
   const stageSlugs = useMemo(() => [...new Set(Object.values(pipelineStages).flat())], [pipelineStages]);
   const filterFields = useMemo(
     () =>
@@ -300,6 +308,7 @@ export function DirectoryView({
 
   useEffect(() => {
     if (activeSlug !== 'deal') return;
+    if (Array.isArray(initialPipelines)) return;
     const controller = new AbortController();
     fetch('/api/crm/metadata', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
@@ -310,7 +319,7 @@ export function DirectoryView({
       })
       .catch(() => null);
     return () => controller.abort();
-  }, [activeSlug]);
+  }, [activeSlug, initialPipelines]);
 
   const loadCadenceOptions = async (signal?: AbortSignal) => {
     const load = async (path: string): Promise<Record<string, unknown> | null> => {

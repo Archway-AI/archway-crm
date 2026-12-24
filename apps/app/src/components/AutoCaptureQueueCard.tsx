@@ -66,12 +66,31 @@ function parseSuggestion(value: unknown): CaptureSuggestion {
 
 const WRAP_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 };
 
-export function AutoCaptureQueueCard({ compact = false, onAccepted }: { compact?: boolean; onAccepted?: () => void }) {
-  const [items, setItems] = useState<CaptureSuggestion[] | null>(null);
-  const [pendingCount, setPendingCount] = useState(0);
+export function AutoCaptureQueueCard({
+  compact = false,
+  onAccepted,
+  initialSuggestions,
+  initialPendingCount,
+}: {
+  compact?: boolean;
+  onAccepted?: () => void;
+  initialSuggestions?: Array<Record<string, unknown>>;
+  initialPendingCount?: number;
+}) {
+  const hasInitial = Array.isArray(initialSuggestions);
+  const [items, setItems] = useState<CaptureSuggestion[] | null>(() =>
+    hasInitial ? initialSuggestions.map(parseSuggestion).filter((s) => s.id) : null,
+  );
+  const [pendingCount, setPendingCount] = useState(() =>
+    typeof initialPendingCount === 'number'
+      ? initialPendingCount
+      : hasInitial
+        ? initialSuggestions.length
+        : 0,
+  );
   const [showAll, setShowAll] = useState(!compact);
   /** `load`, `scan`, `batch`, or the id of the suggestion being decided. */
-  const [busy, setBusy] = useState<string | null>('load');
+  const [busy, setBusy] = useState<string | null>(hasInitial ? null : 'load');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const latestLoad = useRef(0);
@@ -102,8 +121,15 @@ export function AutoCaptureQueueCard({ compact = false, onAccepted }: { compact?
   const reload = useCallback(() => run('load', () => load().then(() => null)), [load, run]);
 
   useEffect(() => {
+    if (hasInitial) {
+      const parsed = initialSuggestions.map(parseSuggestion).filter((s) => s.id);
+      setItems(parsed);
+      setPendingCount(typeof initialPendingCount === 'number' ? initialPendingCount : parsed.length);
+      setBusy(null);
+      return;
+    }
     void reload();
-  }, [reload]);
+  }, [reload, hasInitial, initialSuggestions, initialPendingCount]);
 
   const scan = () =>
     run('scan', async () => {

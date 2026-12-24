@@ -2,6 +2,13 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.3] - 2026-12-23
+
+- Folded `pendingCaptures`, `pendingCaptureCount`, and `meetingPreps` into the single 1-RTT `/v1/today` JSONB query (with RBAC enforcement) so `/today` hydrates `AutoCaptureQueueCard` and `MeetingPrepPanel` directly from SSR with zero mount fetch waterfall.
+- Folded `memories`, `documents`, and `meetingPreps` into the single 1-RTT `getRecordContext` JSONB query so `/records/[slug]/[id]` eliminates 3 client mount requests.
+- Extended `GET /v1/reports/bootstrap` to pre-evaluate custom `widgets` and return `widget_results` plus `objects` in parallel, eliminating N+2 client fetches on `/reports`, and passed SSR `pipelines` into `DirectoryView` to drop the redundant client `/api/crm/metadata` call on `/directory/deal`.
+- Parallelized independent org sweeps inside `runWorkerTickForOrg`, moved remaining worker reads (`dueCadences`, `listPlaybookRuns`) to 1-RTT `withOrgReadQuery`, and upgraded GitHub Actions to Node 24-native majors (`actions/checkout@v6`, `actions/setup-node@v6`, `pnpm/action-setup@v5`).
+
 ## [2.3.2] - 2026-12-23
 
 - Converted remaining database reads across `revenue`, `v20-collab-sequences`, `v18-estate-evals`, `v18-deal-room`, `coordination`, `oauth-vault`, `phase4`, `workspace`, `search`, and `repository` to 1-RTT pipelined `withOrgReadQuery`, collapsed multi-query `getQuarterlyForecast`, `getMultiTouchAttribution`, `listNotifications`, and `listSequenceTemplates` into single-query JSONB reads, parallelized `getEstateSignals` (11 RTTs down to 4), added a 1-RTT cached-schema fast path to `getRecord`, and added a 5s org cache on `getShellSummary`.

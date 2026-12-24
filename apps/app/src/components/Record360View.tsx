@@ -63,6 +63,9 @@ interface RecordContextData {
   activities: Array<Record<string, unknown>>;
   tasks: Array<Record<string, unknown>>;
   history: Array<Record<string, unknown>>;
+  memories?: Array<Record<string, unknown>>;
+  documents?: Array<Record<string, unknown>>;
+  meetingPreps?: Array<Record<string, unknown>>;
   relationshipBreakdown: { score: number; band: string } | null;
 }
 
@@ -90,8 +93,8 @@ export function Record360View({
   const [activities, setActivities] = useState(initialContext.activities);
   const [quotes, setQuotes] = useState(initialContext.related.quotes);
   const [tasks, setTasks] = useState(initialContext.tasks ?? []);
-  const [documents, setDocuments] = useState<Array<Record<string, unknown>>>([]);
-  const [memories, setMemories] = useState<Array<Record<string, unknown>>>([]);
+  const [documents, setDocuments] = useState<Array<Record<string, unknown>>>(initialContext.documents ?? []);
+  const [memories, setMemories] = useState<Array<Record<string, unknown>>>(initialContext.memories ?? []);
   const [showComposer, setShowComposer] = useState(false);
   const [emailTo, setEmailTo] = useState(
     String(
@@ -136,6 +139,8 @@ export function Record360View({
     setActivities(initialContext.activities);
     setQuotes(initialContext.related.quotes);
     setTasks(initialContext.tasks ?? []);
+    if (Array.isArray(initialContext.documents)) setDocuments(initialContext.documents);
+    if (Array.isArray(initialContext.memories)) setMemories(initialContext.memories);
   }, [initialContext]);
 
   const handleArchiveRecord = async () => {
@@ -179,6 +184,7 @@ export function Record360View({
 
   useEffect(() => {
     if (initialContext.source !== 'live') return;
+    if (Array.isArray(initialContext.memories) && Array.isArray(initialContext.documents)) return;
     let cancelled = false;
     Promise.all([
       fetch(`/api/crm/memory?object_slug=${encodeURIComponent(slug)}&record_id=${encodeURIComponent(recordId)}`)
@@ -195,7 +201,7 @@ export function Record360View({
     return () => {
       cancelled = true;
     };
-  }, [initialContext.source, slug, recordId]);
+  }, [initialContext.source, initialContext.memories, initialContext.documents, slug, recordId]);
 
   const handleSendInlineEmail = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1639,7 +1645,12 @@ export function Record360View({
           <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
             <EstateSignalsCard objectSlug={slug} recordId={recordId} />
 
-            <MeetingPrepPanel objectSlug={slug} recordId={recordId} compact={true} />
+            <MeetingPrepPanel
+              objectSlug={slug}
+              recordId={recordId}
+              compact={true}
+              initialPreps={initialContext.meetingPreps}
+            />
 
             <section className="crm-card crm-card-agent">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>

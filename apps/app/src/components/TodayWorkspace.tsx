@@ -50,6 +50,9 @@ interface TodayData {
     agentCount: number;
     evalRunCount: number;
   };
+  pendingCaptures?: Array<Record<string, unknown>>;
+  pendingCaptureCount?: number;
+  meetingPreps?: Array<Record<string, unknown>>;
 }
 
 interface StatusBanner {
@@ -781,7 +784,12 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
 
         {/* Right: Auto-Capture Queue + Open Tasks + Upcoming Bookings + Executive Awareness Log */}
         <div style={{ display: 'grid', gap: '1.25rem' }}>
-          <AutoCaptureQueueCard compact={true} onAccepted={() => router.refresh()} />
+          <AutoCaptureQueueCard
+            compact={true}
+            onAccepted={() => router.refresh()}
+            initialSuggestions={initialData.pendingCaptures}
+            initialPendingCount={initialData.pendingCaptureCount}
+          />
           <section className="crm-section" aria-label="Open tasks">
             <div className="crm-card">
               <div className="crm-section-head">
@@ -932,7 +940,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             </section>
           )}
 
-          <MeetingPrepPanel bookings={bookings} compact={true} />
+          <MeetingPrepPanel bookings={bookings} compact={true} initialPreps={initialData.meetingPreps} />
 
           <section className="crm-section" aria-label="Agent and Flow awareness">
             {awarenessRows.length > 0 ? (

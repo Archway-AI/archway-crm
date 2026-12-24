@@ -70,6 +70,12 @@ export function ReportsDashboardView() {
   const [loading, setLoading] = useState(true);
   const [capturing, setCapturing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [widgetBoot, setWidgetBoot] = useState<{
+    loaded: boolean;
+    widgets?: NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialWidgets'];
+    results?: NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialResults'];
+    objects?: NonNullable<Parameters<typeof CustomWidgetsSection>[0]>['initialObjects'];
+  }>({ loaded: false });
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -113,8 +119,15 @@ export function ReportsDashboardView() {
         if (Array.isArray(bootRes.attribution?.by_channel)) {
           setAttribution(bootRes.attribution.by_channel);
         }
+        setWidgetBoot({
+          loaded: true,
+          widgets: Array.isArray(bootRes.widgets) ? bootRes.widgets : null,
+          results: bootRes.widget_results && typeof bootRes.widget_results === 'object' ? bootRes.widget_results : null,
+          objects: Array.isArray(bootRes.objects) ? bootRes.objects : null,
+        });
         return;
       }
+      setWidgetBoot({ loaded: true });
 
       const [revRes, boardRes, fcRes, attrRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -422,7 +435,12 @@ export function ReportsDashboardView() {
         )}
       </div>
 
-      <CustomWidgetsSection />
+      <CustomWidgetsSection
+        initialWidgets={widgetBoot.widgets}
+        initialResults={widgetBoot.results}
+        initialObjects={widgetBoot.objects}
+        deferLoad={!widgetBoot.loaded}
+      />
     </div>
   );
 }

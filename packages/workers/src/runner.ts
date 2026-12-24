@@ -6,7 +6,7 @@ import {
   CrmRepository,
   CrmV21WorkerRepository,
   CrmV22Repository,
-  withOrgRead,
+  withOrgReadQuery,
   type ActorContext,
 } from '@archwayai/crm-db';
 import {
@@ -48,37 +48,41 @@ export async function runWorkerTickForOrg(
   opts: { shadow?: CrmShadowConfig; shadowFetch?: typeof fetch } = {},
 ): Promise<WorkerTickSummary> {
   const effectiveShadow = opts.shadow ?? deps.shadow;
-  const wh = await enterprise
-    .sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret, {
-      ...(effectiveShadow ? { shadow: effectiveShadow } : {}),
-      ...(opts.shadowFetch ? { fetchImpl: opts.shadowFetch } : {}),
-    })
-    .catch(() => ({
-      attempted: 0,
-      delivered: 0,
-      failed: 0,
-    }));
-  const rot = await runRottingDealSweep(deps, orgId).catch(() => ({
-    checkedCount: 0,
-    escalatedCount: 0,
-    skippedExistingCount: 0,
-    createdTaskIds: [],
-  }));
-  const mail = await runOrgMailboxSyncSweep(deps, orgId).catch(() => ({
-    mailboxesPolled: 0,
-    messagesSynced: 0,
-    deduplicated: 0,
-  }));
-
-  const dueCadences = await withOrgRead(deps.pool, orgId, async (client) => {
-    const res = await client.query<{ id: string }>(
+  const v22 = new CrmV22Repository(deps.pool);
+  const [wh, rot, mail, dueCadences, reopenedThreads] = await Promise.all([
+    enterprise
+      .sweepRetryableWebhookDeliveries(orgId, webhookMasterSecret, {
+        ...(effectiveShadow ? { shadow: effectiveShadow } : {}),
+        ...(opts.shadowFetch ? { fetchImpl: opts.shadowFetch } : {}),
+      })
+      .catch(() => ({
+        attempted: 0,
+        delivered: 0,
+        failed: 0,
+      })),
+    runRottingDealSweep(deps, orgId).catch(() => ({
+      checkedCount: 0,
+      escalatedCount: 0,
+      skippedExistingCount: 0,
+      createdTaskIds: [],
+    })),
+    runOrgMailboxSyncSweep(deps, orgId).catch(() => ({
+      mailboxesPolled: 0,
+      messagesSynced: 0,
+      deduplicated: 0,
+    })),
+    withOrgReadQuery<{ id: string }>(
+      deps.pool,
+      orgId,
       `SELECT id FROM public.crm_cadence_runs
        WHERE status = 'active' AND (next_run_at IS NULL OR next_run_at <= now())
        ORDER BY next_run_at ASC NULLS FIRST
        LIMIT 20`,
-    );
-    return res.rows.map((r) => r.id);
-  }).catch(() => []);
+    )
+      .then((res) => res.rows.map((r) => r.id))
+      .catch(() => []),
+    v22.reopenExpiredSnoozedThreads(orgId).catch(() => []),
+  ]);
 
   const sysActor: ActorContext = {
     orgId,
@@ -93,8 +97,6 @@ export async function runWorkerTickForOrg(
     if (res && res.outcome !== 'noop') cadencesAdvanced += 1;
   }
 
-  const v22 = new CrmV22Repository(deps.pool);
-  const reopenedThreads = await v22.reopenExpiredSnoozedThreads(orgId).catch(() => []);
   for (const reopened of reopenedThreads) {
     await deps.onEvent?.(orgId, 'crm_inbox_thread_unsnoozed', {
       thread_key: reopened.thread_key,
@@ -176,7 +178,7 @@ async function main() {
   const phase2 = new CrmPhase2Repository(pool, repo);
   const enterprise = new CrmEnterpriseRepository(pool, { shadow });
   const workerHeartbeats = new CrmV21WorkerRepository(pool);
-  const WORKER_VERSION = '2.3.2';
+  const WORKER_VERSION = '2.3.3';
   const ai = resolveCrmAiClientFromEnv();
   const publicBaseUrl =
     process.env.CRM_PUBLIC_BASE_URL ??

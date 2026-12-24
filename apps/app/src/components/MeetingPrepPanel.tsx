@@ -91,13 +91,16 @@ export interface MeetingPrepPanelProps {
   objectSlug?: string;
   recordId?: string;
   compact?: boolean;
+  initialPreps?: Array<Record<string, unknown>>;
 }
 
-export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact = false }: MeetingPrepPanelProps) {
+export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact = false, initialPreps }: MeetingPrepPanelProps) {
   const record = objectSlug && recordId ? { object_slug: objectSlug, record_id: recordId } : null;
+  const initialJson = Array.isArray(initialPreps) ? ({ preps: initialPreps } as JsonObject) : null;
   const { data: preps, setData: setPreps, loadError, reload } = useCrmLoad(
     `meetings/prep${record ? `?${new URLSearchParams(record)}` : ''}`,
     parsePreps,
+    { initialJson },
   );
   const { busy, error, notice, run } = useCrmAction();
   const [openId, setOpenId] = useState<string | null>(null);

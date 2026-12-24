@@ -2790,6 +2790,9 @@ export class CrmRepository {
       agentCount: number;
       evalRunCount: number;
     };
+    pendingCaptures: Array<Record<string, unknown>>;
+    pendingCaptureCount: number;
+    meetingPreps: Array<Record<string, unknown>>;
   }> {
     const res = await withOrgReadQuery<{
       payload: {
@@ -2804,6 +2807,9 @@ export class CrmRepository {
           agentCount: number;
           evalRunCount: number;
         };
+        pendingCaptures?: Array<Record<string, unknown>>;
+        pendingCaptureCount?: number;
+        meetingPreps?: Array<Record<string, unknown>>;
       };
     }>(
       this.pool,
@@ -2901,7 +2907,27 @@ export class CrmRepository {
              'mailboxCount', (SELECT COUNT(*)::int FROM public.crm_mailboxes),
              'agentCount', (SELECT COUNT(*)::int FROM public.crm_agent_principals),
              'evalRunCount', (SELECT COUNT(*)::int FROM public.crm_agent_eval_runs WHERE passed_promotion_gate = true)
-           )
+           ),
+           'pendingCaptureCount', (SELECT COUNT(*)::int FROM public.crm_capture_suggestions WHERE status = 'pending'),
+           'pendingCaptures', COALESCE((
+             SELECT jsonb_agg(row_to_json(t))
+             FROM (
+               SELECT *
+               FROM public.crm_capture_suggestions
+               WHERE status = 'pending'
+               ORDER BY confidence DESC, created_at DESC, id
+               LIMIT 25
+             ) t
+           ), '[]'::jsonb),
+           'meetingPreps', COALESCE((
+             SELECT jsonb_agg(row_to_json(t))
+             FROM (
+               SELECT *
+               FROM public.crm_meeting_preps
+               ORDER BY updated_at DESC, id DESC
+               LIMIT 20
+             ) t
+           ), '[]'::jsonb)
          ) AS payload`,
       );
 
@@ -2952,6 +2978,9 @@ export class CrmRepository {
           agentCount: Number(p.onboardingCounts?.agentCount ?? 0),
           evalRunCount: Number(p.onboardingCounts?.evalRunCount ?? 0),
         },
+        pendingCaptures: p.pendingCaptures ?? [],
+        pendingCaptureCount: Number(p.pendingCaptureCount ?? (p.pendingCaptures?.length ?? 0)),
+        meetingPreps: p.meetingPreps ?? [],
       };
   }
 
@@ -3118,6 +3147,9 @@ export class CrmRepository {
     activities: Array<Record<string, unknown>>;
     tasks: Array<Record<string, unknown>>;
     history: Array<Record<string, unknown>>;
+    memories: Array<Record<string, unknown>>;
+    documents: Array<Record<string, unknown>>;
+    meetingPreps: Array<Record<string, unknown>>;
     relationshipBreakdown: { score: number; band: string } | null;
   }> {
     const kernel = await initKernel();
@@ -3129,6 +3161,9 @@ export class CrmRepository {
       activities: Array<Record<string, unknown>>;
       tasks: Array<Record<string, unknown>>;
       history: Array<Record<string, unknown>>;
+      memories?: Array<Record<string, unknown>>;
+      documents?: Array<Record<string, unknown>>;
+      meetingPreps?: Array<Record<string, unknown>>;
       related: {
         company: Record<string, unknown> | null;
         people: Array<Record<string, unknown>>;
@@ -3269,6 +3304,33 @@ export class CrmRepository {
                LIMIT 100
              ) t
            ), '[]'::jsonb),
+           'memories', COALESCE((
+             SELECT jsonb_agg(row_to_json(t)) FROM (
+               SELECT *
+               FROM public.crm_account_memories
+               WHERE object_slug = $1 AND record_id = $2::uuid
+               ORDER BY created_at DESC
+               LIMIT 50
+             ) t
+           ), '[]'::jsonb),
+           'documents', COALESCE((
+             SELECT jsonb_agg(row_to_json(t)) FROM (
+               SELECT *
+               FROM public.crm_deal_documents
+               WHERE object_slug = $1 AND record_id = $2::uuid
+               ORDER BY created_at DESC
+               LIMIT 50
+             ) t
+           ), '[]'::jsonb),
+           'meetingPreps', COALESCE((
+             SELECT jsonb_agg(row_to_json(t)) FROM (
+               SELECT *
+               FROM public.crm_meeting_preps
+               WHERE object_slug = $1 AND record_id = $2::uuid
+               ORDER BY updated_at DESC, id DESC
+               LIMIT 10
+             ) t
+           ), '[]'::jsonb),
            'related', jsonb_build_object(${relatedSql})
          ) AS payload`;
     };
@@ -3374,6 +3436,9 @@ export class CrmRepository {
       activities: finalPayload.activities,
       tasks: finalPayload.tasks,
       history: finalPayload.history,
+      memories: finalPayload.memories ?? [],
+      documents: finalPayload.documents ?? [],
+      meetingPreps: finalPayload.meetingPreps ?? [],
       relationshipBreakdown,
     };
   }
