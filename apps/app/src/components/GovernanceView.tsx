@@ -661,8 +661,7 @@ export function GovernanceView({
           </button>
           <button
             type="button"
-            className="crm-btn crm-btn-sm"
-            style={{ backgroundColor: 'var(--ds-danger)', color: '#fff', borderColor: 'var(--ds-danger)' }}
+            className="crm-btn crm-btn-danger crm-btn-sm"
             disabled={busy}
             onClick={handleKillAllAgents}
           >
@@ -774,7 +773,10 @@ export function GovernanceView({
                 <button
                   key={key}
                   type="button"
-                  className={`crm-btn crm-btn-sm ${connectClient === key ? 'crm-btn-primary' : ''}`}
+                  role="tab"
+                  aria-selected={connectClient === key}
+                  className="crm-chip-toggle"
+                  data-active={connectClient === key ? 'true' : undefined}
                   onClick={() => {
                     setConnectClient(key);
                     setCopiedSnippet(false);
@@ -1394,7 +1396,8 @@ export function GovernanceView({
                 type="button"
                 role="tab"
                 aria-selected={v24Tab === key}
-                className={`crm-btn crm-btn-sm ${v24Tab === key ? 'crm-btn-primary' : 'crm-btn-secondary'}`}
+                className="crm-chip-toggle"
+                data-active={v24Tab === key ? 'true' : undefined}
                 onClick={() => setV24Tab((prev) => (prev === key ? 'none' : key))}
               >
                 {label}

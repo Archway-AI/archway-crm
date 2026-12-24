@@ -1339,6 +1339,30 @@ export class CrmRepository {
       const stageChanged =
         (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
+      if (stageChanged && (patch.status === undefined || patch.probability_bps === undefined)) {
+        const targetStageRes = await client.query<{
+          stage_category: string | null;
+          probability_bps: number | null;
+        }>(
+          `SELECT s.stage_category, s.probability_bps
+           FROM public.crm_pipeline_stages s
+           JOIN public.crm_pipelines p ON p.id = s.pipeline_id
+           WHERE p.slug = $1 AND s.slug = $2
+           LIMIT 1`,
+          [String(merged.pipeline_slug), String(merged.stage_slug)],
+        );
+        const targetStage = targetStageRes.rows[0];
+        if (targetStage) {
+          const cat = String(targetStage.stage_category ?? 'open');
+          if (patch.status === undefined) {
+            merged.status = cat === 'won' ? 'won' : cat === 'lost' ? 'lost' : 'open';
+          }
+          if (patch.probability_bps === undefined) {
+            merged.probability_bps =
+              cat === 'lost' ? 0 : cat === 'won' ? 10000 : Number(targetStage.probability_bps ?? merged.probability_bps ?? 0);
+          }
+        }
+      }
       await enforceValidationAndStageGate(client, meta, merged, {
         recordId: id,
         pipelineSlug: String(merged.pipeline_slug),
@@ -3467,18 +3491,21 @@ export class CrmRepository {
       const columns = stages.map((rawStage) => {
         const stage = hydrateNumericCols(rawStage);
         const stSlug = String(stage.slug);
+        const stageCat = String(stage.stage_category ?? 'open');
         const stageProb = Number(stage.probability_bps ?? 0);
         const rottingDays = stage.rotting_days ? Number(stage.rotting_days) : null;
         const deals: Array<Record<string, unknown>> = (dealsByStage.get(stSlug) ?? []).map((d) => {
           const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
           const isRotting =
-            d.status === 'open' && rottingDays !== null && daysInStage >= rottingDays;
+            d.status === 'open' && stageCat === 'open' && rottingDays !== null && daysInStage >= rottingDays;
           const amount = Number(d.amount_cents ?? 0);
-          const prob = Number(d.probability_bps ?? stageProb);
+          const prob =
+            stageCat === 'lost' ? 0 : stageCat === 'won' ? 10000 : Number(d.probability_bps ?? stageProb);
           const weighted = Math.round((amount * prob) / 10000);
           if (typeof d.currency === 'string') currency = d.currency;
           return {
             ...d,
+            probability_bps: prob,
             days_in_stage: daysInStage,
             is_rotting: isRotting,
             weighted_cents: weighted,

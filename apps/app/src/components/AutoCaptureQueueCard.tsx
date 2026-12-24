@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Check, RefreshCw, UserPlus, X } from 'lucide-react';
 import { asObject, asText, crmRequest, errorMessage } from '@/components/RevenueAgentDrawer';
-import { stableInitialJsonKey } from '@/components/KnowledgeSkillsPanel';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 import { formatHumanLabel } from '@/lib/format';
 
 interface CaptureSuggestion {

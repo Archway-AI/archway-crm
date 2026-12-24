@@ -24,6 +24,7 @@ import type {
   TerritoryRuleUpsert,
 } from '@archwayai/crm-contracts';
 import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/components/RevenueAgentDrawer';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 import {
   CARD,
   ConfirmButton,
@@ -542,33 +543,44 @@ export function EnterpriseAdminPanel({
     }
   }, []);
 
+  const initialKey = initialData ? stableInitialJsonKey('enterprise/admin', initialData) : null;
+  const initialDataRef = useRef(initialData);
+  initialDataRef.current = initialData;
+  const appliedInitialKey = useRef<string | null>(initialKey);
+
   useEffect(() => {
-    if (!initialData) return;
-    if (initialData.teams) {
-      setTeams(parseTeams(initialData.teams));
+    if (initialKey === null) {
+      appliedInitialKey.current = null;
+      return;
+    }
+    if (appliedInitialKey.current === initialKey || !initialDataRef.current) return;
+    appliedInitialKey.current = initialKey;
+    const data = initialDataRef.current;
+    if (data.teams) {
+      setTeams(parseTeams(data.teams));
       setTeamsLoaded(true);
     }
-    if (initialData.territories) {
-      setTerritories(parseTerritories(initialData.territories));
+    if (data.territories) {
+      setTerritories(parseTerritories(data.territories));
       setTeamsLoaded(true);
     }
-    if (initialData.sso) {
-      setSsoProviders(parseSsoProviders(initialData.sso));
+    if (data.sso) {
+      setSsoProviders(parseSsoProviders(data.sso));
       setSsoLoaded(true);
     }
-    if (initialData.scim_tokens) {
-      setScimTokens(parseScimTokens(initialData.scim_tokens));
+    if (data.scim_tokens) {
+      setScimTokens(parseScimTokens(data.scim_tokens));
       setSsoLoaded(true);
     }
-    if (initialData.scim_users) {
-      setScimUsers(parseScimUsers(initialData.scim_users));
+    if (data.scim_users) {
+      setScimUsers(parseScimUsers(data.scim_users));
       setSsoLoaded(true);
     }
-    if (initialData.catalog) {
-      setCatalog(parseCatalog(initialData.catalog));
+    if (data.catalog) {
+      setCatalog(parseCatalog(data.catalog));
       setCatalogLoaded(true);
     }
-  }, [initialData]);
+  }, [initialKey]);
 
   useEffect(() => {
     if (deferLoad || teamsLoaded) return;

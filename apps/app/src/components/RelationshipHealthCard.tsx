@@ -9,7 +9,7 @@ import {
   TrendingUp,
   Users,
 } from 'lucide-react';
-import { formatRelativeTime } from '@/lib/format';
+import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 export type RelationshipTier = 'very_strong' | 'strong' | 'warm' | 'weak' | 'cold';
 export type RelationshipTrend = 'rising' | 'steady' | 'cooling';
@@ -44,6 +44,28 @@ export interface RelationshipHealthCardProps {
   objectSlug: 'company' | 'person';
   recordId: string;
   initialScore?: RelationshipScoreData | null;
+  fallbackBreakdown?: { score: number; band: string } | null;
+}
+
+const WARMTH_BANDS = ['cold', 'fading', 'warm', 'strong'] as const;
+type WarmthBand = (typeof WARMTH_BANDS)[number];
+
+function resolveFallbackWarmth(bandRaw: string): {
+  index: number;
+  tone: WarmthBand;
+  pillClass: string;
+} {
+  const key = bandRaw.trim().toLowerCase();
+  if (key === 'strong' || key === 'very_strong') {
+    return { index: 3, tone: 'strong', pillClass: 'crm-pill-ok' };
+  }
+  if (key === 'warm') {
+    return { index: 2, tone: 'warm', pillClass: 'crm-pill-agent' };
+  }
+  if (key === 'fading' || key === 'weak') {
+    return { index: 1, tone: 'fading', pillClass: 'crm-pill-warn' };
+  }
+  return { index: 0, tone: 'cold', pillClass: '' };
 }
 
 const TIER_META: Record<
@@ -202,6 +224,7 @@ export function RelationshipHealthCard({
   objectSlug,
   recordId,
   initialScore,
+  fallbackBreakdown = null,
 }: RelationshipHealthCardProps) {
   const [score, setScore] = useState<RelationshipScoreData | null>(() =>
     initialScore === undefined ? null : initialScore,
@@ -326,7 +349,7 @@ export function RelationshipHealthCard({
       <div
         style={{
           display: 'flex',
-          flexWrap: 'wrap',
+          flexWrap: 'nowrap',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: '0.5rem',
@@ -340,19 +363,24 @@ export function RelationshipHealthCard({
             display: 'inline-flex',
             alignItems: 'center',
             gap: '0.375rem',
+            whiteSpace: 'nowrap',
+            minWidth: 0,
           }}
         >
-          <Activity size={14} style={{ color: 'var(--ds-brand)' }} />
+          <Activity size={14} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} />
           Relationship Health
         </h2>
         <button
           type="button"
           className="crm-btn crm-btn-sm"
+          style={{ minHeight: '1.625rem', padding: '0.1875rem 0.5rem', fontSize: '0.75rem', flexShrink: 0 }}
           disabled={recomputing || loading}
+          aria-label="Recompute relationship score"
+          title="Recompute relationship score"
           onClick={() => void handleRecompute()}
         >
-          <RefreshCw size={12} />
-          {recomputing ? 'Recomputing...' : 'Recompute'}
+          <RefreshCw size={11} />
+          {recomputing ? 'Updating...' : 'Refresh'}
         </button>
       </div>
 
@@ -385,13 +413,53 @@ export function RelationshipHealthCard({
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
           Loading relationship intelligence...
         </p>
+      ) : !score && fallbackBreakdown ? (
+        (() => {
+          const clampedFallback = Math.max(
+            0,
+            Math.min(100, Math.round(Number.isFinite(fallbackBreakdown.score) ? fallbackBreakdown.score : 0)),
+          );
+          const fallbackMeta = resolveFallbackWarmth(fallbackBreakdown.band);
+          return (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
+                <span className="crm-mono" style={{ fontSize: '1.0625rem', fontWeight: 700, color: 'var(--ds-foreground)' }}>
+                  {clampedFallback}/100
+                </span>
+                <span className={`crm-pill ${fallbackMeta.pillClass}`}>
+                  <span className="crm-pill-dot" aria-hidden="true" />
+                  {formatHumanLabel(fallbackBreakdown.band)}
+                </span>
+              </div>
+              <div className="crm-warmth-track" aria-hidden="true">
+                {WARMTH_BANDS.map((band, idx) => (
+                  <div
+                    key={band}
+                    className="crm-warmth-seg"
+                    data-tone={idx <= fallbackMeta.index ? fallbackMeta.tone : undefined}
+                  />
+                ))}
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.6875rem' }} className="crm-dim">
+                {WARMTH_BANDS.map((band, idx) => (
+                  <span
+                    key={band}
+                    style={idx === fallbackMeta.index ? { fontWeight: 600, color: 'var(--ds-foreground)' } : undefined}
+                  >
+                    {formatHumanLabel(band)}
+                  </span>
+                ))}
+              </div>
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                Baseline warmth score (30-day decay). Recompute to break down team touchpoints and intro paths.
+              </p>
+            </div>
+          );
+        })()
       ) : !score ? (
-        <div style={{ display: 'grid', gap: '0.375rem' }}>
-          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-            No relationship score computed for this {objectSlug} yet. Recompute to analyze email,
-            meeting, and call touchpoints across your team.
-          </p>
-        </div>
+        <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+          No interactions analyzed yet. Recompute after logging emails, calls, or meetings.
+        </p>
       ) : (
         <>
           {/* Score ring + Tier & Trend pills */}

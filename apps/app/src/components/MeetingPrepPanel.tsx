@@ -132,13 +132,40 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
 
   return (
     <section className="crm-card" style={CARD} aria-label="Meeting prep" aria-busy={busy !== null}>
-      <PanelHeading icon={<CalendarClock size={16} aria-hidden="true" />} title="Meeting Prep">
-        {record && (
-          <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
-            <Sparkles size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
-          </button>
-        )}
-      </PanelHeading>
+      {compact ? (
+        <div style={SPREAD_ROW}>
+          <h2
+            style={{
+              margin: 0,
+              fontSize: '0.875rem',
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.375rem',
+            }}
+          >
+            <CalendarClock size={14} aria-hidden="true" /> Meeting Prep
+          </h2>
+          {record && (
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={busy !== null || !preps}
+              onClick={() => void generate('record', record)}
+            >
+              <Sparkles size={12} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+            </button>
+          )}
+        </div>
+      ) : (
+        <PanelHeading icon={<CalendarClock size={16} aria-hidden="true" />} title="Meeting Prep">
+          {record && (
+            <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
+              <Sparkles size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+            </button>
+          )}
+        </PanelHeading>
+      )}
       <PanelStatus loading={!preps} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
 
       {upcoming.length > 0 && preps && (
@@ -179,8 +206,10 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
       )}
 
       {preps?.length === 0 && (
-        <p className="crm-muted" style={{ margin: 0 }}>
-          {upcoming.length > 0 || record ? 'No brief yet. Prepare one from your CRM records.' : 'No meeting briefs yet.'}
+        <p className="crm-muted" style={{ margin: 0, fontSize: compact ? '0.8125rem' : undefined }}>
+          {upcoming.length > 0 || record
+            ? 'Synthesize stakeholders, open quotes, and account risks before your next call.'
+            : 'No meeting briefs yet.'}
         </p>
       )}
       {current && <MeetingPrepBrief key={current.id} prep={current} busy={busy} onCorrect={(text) => correct(current, text)} />}

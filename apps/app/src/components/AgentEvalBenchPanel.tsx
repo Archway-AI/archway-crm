@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, FlaskConical, GitCompare, KeyRound, OctagonAlert, Play, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 interface AgentPrincipal {
   id: string;
@@ -129,10 +130,14 @@ export function AgentEvalBenchPanel({
   initialRuns?: EvalRun[] | null;
   deferLoad?: boolean;
 }) {
+  const initialKey = Array.isArray(initialRuns) ? stableInitialJsonKey('agents/eval/runs', initialRuns) : null;
   const [runs, setRuns] = useState<EvalRun[]>(() => (Array.isArray(initialRuns) ? initialRuns : []));
   const [loadState, setLoadState] = useState<'loading' | 'error' | 'ready'>(() =>
     Array.isArray(initialRuns) ? 'ready' : 'loading',
   );
+  const initialRunsRef = useRef(initialRuns);
+  initialRunsRef.current = initialRuns;
+  const appliedInitialKey = useRef<string | null>(initialKey);
   const [selectedId, setSelectedId] = useState('');
   const [mode, setMode] = useState<EvalMode>('deterministic');
   const [busy, setBusy] = useState(false);
@@ -158,14 +163,18 @@ export function AgentEvalBenchPanel({
   }, []);
 
   useEffect(() => {
-    if (Array.isArray(initialRuns)) {
-      setRuns(initialRuns);
-      setLoadState('ready');
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && Array.isArray(initialRunsRef.current)) {
+        appliedInitialKey.current = initialKey;
+        setRuns(initialRunsRef.current);
+        setLoadState('ready');
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void loadRuns();
-  }, [loadRuns, initialRuns, deferLoad]);
+  }, [loadRuns, initialKey, deferLoad]);
 
   const selectedBase = agents.find((a) => a.id === selectedId) ?? agents[0];
   const agent = selectedBase ? (updated[selectedBase.id] ?? selectedBase) : undefined;

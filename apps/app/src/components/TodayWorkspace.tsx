@@ -185,7 +185,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         );
         setStatusBanner({
           tone: 'warn',
-          text: `Action Ledger warrant required for Quote v${String(quote.version_num)} (${json.actionId ?? 'pending'}).`,
+          text: `Action Ledger approval required for Quote v${String(quote.version_num)} (${json.actionId ?? 'pending'}).`,
           actionUrl: json.approvalUrl,
           actionLabel: 'Approve in Action Ledger',
         });
@@ -195,7 +195,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
       setStatusBanner({
         tone: 'success',
-        text: `Quote v${String(quote.version_num)} sent via ${json.provider ?? 'Lane 2 mail'}${json.ledgerReceiptId ? ` · Receipt ${json.ledgerReceiptId}` : ''}.`,
+        text: `Quote v${String(quote.version_num)} sent via ${json.provider ?? 'Transactional email'}${json.ledgerReceiptId ? ` · Receipt ${json.ledgerReceiptId}` : ''}.`,
       });
     } catch {
       setErrorBanner('Could not reach Archway CRM API. Approval was not recorded.');
@@ -275,7 +275,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         );
         setStatusBanner({
           tone: 'warn',
-          text: `Action Ledger warrant required for Reply Agent proposal (${json.actionId ?? 'pending'}).`,
+          text: `Action Ledger approval required for Reply Agent proposal (${json.actionId ?? 'pending'}).`,
           actionUrl: json.approvalUrl,
           actionLabel: 'Approve in Action Ledger',
         });
@@ -395,6 +395,17 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     inspectHref: `/records/${String(a.object_slug)}/${String(a.record_id)}`,
   }));
 
+  const pendingDecisionsTotal = quotes.length + proposals.length + rottingDeals.length;
+  const pendingDecisionParts = [
+    quotes.length > 0 ? `${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'}` : null,
+    proposals.length > 0 ? `${proposals.length} ${proposals.length === 1 ? 'agent reply' : 'agent replies'}` : null,
+    rottingDeals.length > 0
+      ? `${rottingDeals.length} ${rottingDeals.length === 1 ? 'overdue deal' : 'overdue deals'}`
+      : null,
+  ].filter(Boolean);
+  const pendingDecisionSummary =
+    pendingDecisionParts.length === 0 ? 'Inbox clear' : pendingDecisionParts.join(' · ');
+
   return (
     <div className="crm-page">
       {onboardingCounts && (
@@ -409,10 +420,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         <div className="crm-subtle-banner">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
             <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
-            <span>
-              Preview dataset active. Set <span className="crm-mono">CRM_API_URL</span> to connect live Postgres 18{' '}
-              <span className="crm-mono">FORCE RLS</span> records.
-            </span>
+            <span>Sample workspace active. Connect your CRM backend to load live records.</span>
           </span>
           <AutonomyLadderBadge rung="human_approved" acceptanceRatePct={96} />
         </div>
@@ -456,7 +464,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 href={statusBanner.actionUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="crm-btn crm-btn-primary crm-btn-sm"
+                className="crm-btn crm-btn-sm"
               >
                 {statusBanner.actionLabel ?? 'Open Action Ledger'}
                 <ExternalLink size={12} />
@@ -488,7 +496,9 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           <span className="crm-kpi-value">
             {formatCurrencyCents(summary.openPipelineCents, summary.currency)}
           </span>
-          <span className="crm-kpi-sub">{summary.openDealsCount} active B2B deals</span>
+          <span className="crm-kpi-sub">
+            {summary.openDealsCount} active B2B {summary.openDealsCount === 1 ? 'deal' : 'deals'}
+          </span>
         </div>
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Weighted forecast</span>
@@ -516,12 +526,8 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         </div>
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Pending decisions</span>
-          <span className="crm-kpi-value">{quotes.length + proposals.length + rottingDeals.length}</span>
-          <span className="crm-kpi-sub">
-            {quotes.length + proposals.length + rottingDeals.length === 0
-              ? 'Inbox clear'
-              : `${quotes.length} quote · ${proposals.length} reply agent · ${rottingDeals.length} rotting`}
-          </span>
+          <span className="crm-kpi-value">{pendingDecisionsTotal}</span>
+          <span className="crm-kpi-sub">{pendingDecisionSummary}</span>
         </div>
       </section>
 
@@ -589,7 +595,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                   <div key={qid} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
                     <DecisionCard
                       eyebrow={`Quote v${String(q.version_num)} · ${String(q.company_name ?? 'B2B Account')}`}
-                      urgencyLabel={isPendingLedger ? 'Pending Ledger warrant' : 'Action Ledger gate'}
+                      urgencyLabel={isPendingLedger ? 'Pending approval' : 'Action Ledger gate'}
                       highRisk
                       headline={`Issue ${amount} quote to ${String(q.recipient_email ?? 'buyer')}`}
                       artifact={
@@ -599,16 +605,16 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                             { label: 'Quote total', value: amount, tone: 'positive' },
                             { label: 'Version', value: `v${String(q.version_num)}`, tone: 'neutral' },
                             { label: 'Deal stage', value: formatHumanLabel(String(q.stage_slug ?? 'proposal')), tone: 'neutral' },
-                            { label: 'Mail lane', value: 'Lane 2 Transactional', tone: 'neutral' },
+                            { label: 'Delivery', value: 'Transactional email', tone: 'neutral' },
                           ]}
                           notice={
                             isPendingLedger
-                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'warrant pending')}).`
-                              : 'Cold outbound is blocked on Lane 2. Send runs only with a verified warrant.'
+                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}).`
+                              : 'Cold outbound is blocked on transactional email. Requires approval before sending.'
                           }
                         />
                       }
-                      trustLine="Proposes to Action Ledger, sends via Lane 2 mail, and records an immutable receipt."
+                      trustLine="Proposes to Action Ledger, sends via transactional email, and records an immutable receipt."
                       primaryLabel={
                         busyQuoteId === qid
                           ? 'Submitting...'
@@ -629,7 +635,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                           rel="noreferrer"
                           className="crm-btn crm-btn-sm"
                         >
-                          Open Action Ledger approval ({String(q.ledger_action_id ?? 'warrant')})
+                          Open Action Ledger approval ({String(q.ledger_action_id ?? 'pending')})
                           <ExternalLink size={12} />
                         </a>
                       </div>

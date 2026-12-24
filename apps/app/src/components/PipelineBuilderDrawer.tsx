@@ -4,6 +4,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Archive,
+  ArrowLeft,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -466,7 +467,69 @@ function gateSummaryCounts(row: EditableStageRow): {
   return { fields, roles, approval, total: fields + roles + (approval ? 1 : 0) };
 }
 
+function serializeEditableStages(rows: EditableStageRow[]): string {
+  return JSON.stringify(
+    rows.map((r) => ({
+      slug: r.slug.trim(),
+      name: r.name,
+      probabilityPct: r.probabilityPct,
+      stageCategory: r.stageCategory,
+      rottingDays: r.rottingDays,
+      commonFields: [...r.commonFields].sort(),
+      customFields: r.customFieldsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .sort(),
+      commonRoles: [...r.commonRoles].sort(),
+      extraRoles: [...r.extraRoles].sort(),
+      requiresApproval: r.requiresApproval,
+    })),
+  );
+}
+
+function normalizeErrText(s: string): string {
+  return s.trim().toLowerCase().replace(/[.:\s]+$/, '');
+}
+
+function sentenceCase(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '';
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
 function ErrorBanner({ error, onDismiss }: { error: BannerError; onDismiss?: () => void }) {
+  const uniqueViolations: ApiViolation[] = [];
+  const seen = new Set<string>();
+  for (const v of error.violations ?? []) {
+    const key = normalizeErrText(v.message);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    uniqueViolations.push(v);
+  }
+
+  const normMessage = normalizeErrText(error.message);
+  const joinedViolations = normalizeErrText(uniqueViolations.map((v) => v.message).join('; '));
+  const messageDuplicatesViolations =
+    uniqueViolations.length > 0 &&
+    (normMessage === joinedViolations ||
+      (uniqueViolations.length === 1 && normMessage === normalizeErrText(uniqueViolations[0]!.message)));
+
+  const distinctViolations = messageDuplicatesViolations
+    ? uniqueViolations.length > 1
+      ? uniqueViolations
+      : []
+    : uniqueViolations.filter((v) => normalizeErrText(v.message) !== normMessage);
+
+  const heading =
+    messageDuplicatesViolations && uniqueViolations.length > 1
+      ? error.requiresApproval
+        ? 'Approval required'
+        : 'Please review the following issues'
+      : messageDuplicatesViolations && uniqueViolations.length === 1
+        ? sentenceCase(uniqueViolations[0]!.message)
+        : error.message;
+
   return (
     <div
       className={error.requiresApproval ? 'crm-approval-callout' : 'crm-gate-callout'}
@@ -482,18 +545,13 @@ function ErrorBanner({ error, onDismiss }: { error: BannerError; onDismiss?: () 
           )}
           <div style={{ display: 'grid', gap: '0.3125rem', minWidth: 0 }}>
             <span style={{ fontWeight: 600, color: 'var(--ds-foreground)', overflowWrap: 'anywhere' }}>
-              {error.message}
+              {heading}
             </span>
-            {error.violations && error.violations.length > 0 && (
-              <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem' }}>
-                {error.violations.map((v, idx) => (
-                  <li key={`${v.field ?? 'rule'}-${idx}`} style={{ color: 'var(--ds-foreground)' }}>
-                    {v.field && (
-                      <span className="crm-mono" style={{ fontWeight: 600, marginRight: '0.375rem' }}>
-                        {v.field}:
-                      </span>
-                    )}
-                    {v.message}
+            {distinctViolations.length > 0 && (
+              <ul className="crm-gate-violations">
+                {distinctViolations.map((v, idx) => (
+                  <li key={`${v.field ?? 'rule'}-${idx}`}>
+                    <span>{sentenceCase(v.message)}</span>
                   </li>
                 ))}
               </ul>
@@ -567,15 +625,15 @@ function StageListEditor({
   };
 
   return (
-    <div style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}>
+    <div style={{ display: 'grid', gap: '0.5rem', minWidth: 0 }}>
       {stages.map((row, idx) => {
         const counts = gateSummaryCounts(row);
-        const categoryPillClass =
+        const categoryDotColor =
           row.stageCategory === 'won'
-            ? 'crm-pill crm-pill-ok'
+            ? 'var(--ds-success)'
             : row.stageCategory === 'lost'
-              ? 'crm-pill crm-pill-danger'
-              : 'crm-pill';
+              ? 'var(--ds-danger)'
+              : 'var(--ds-dim)';
 
         return (
           <div
@@ -583,14 +641,14 @@ function StageListEditor({
             style={{
               border: '1px solid var(--ds-line)',
               borderRadius: 'var(--ds-radius-md)',
-              backgroundColor: 'var(--ds-ground)',
-              padding: '0.75rem',
+              backgroundColor: 'var(--ds-subtle)',
+              padding: '0.5625rem 0.6875rem',
               display: 'grid',
-              gap: '0.625rem',
+              gap: '0.5rem',
               minWidth: 0,
             }}
           >
-            {/* Stage Row Header: reorder controls + pills + gate toggle + remove */}
+            {/* Stage Row Header: reorder controls + index dot + badges + gate toggle + remove */}
             <div
               style={{
                 display: 'flex',
@@ -606,7 +664,7 @@ function StageListEditor({
                   <button
                     type="button"
                     className="crm-btn crm-btn-ghost crm-btn-sm"
-                    style={{ padding: '0.1875rem', minHeight: '1.625rem' }}
+                    style={{ padding: '0.1875rem', minHeight: '1.5rem' }}
                     disabled={disabled || idx === 0}
                     aria-label={`Move ${row.name || `stage ${idx + 1}`} up`}
                     title="Move stage up"
@@ -617,7 +675,7 @@ function StageListEditor({
                   <button
                     type="button"
                     className="crm-btn crm-btn-ghost crm-btn-sm"
-                    style={{ padding: '0.1875rem', minHeight: '1.625rem' }}
+                    style={{ padding: '0.1875rem', minHeight: '1.5rem' }}
                     disabled={disabled || idx === stages.length - 1}
                     aria-label={`Move ${row.name || `stage ${idx + 1}`} down`}
                     title="Move stage down"
@@ -627,15 +685,39 @@ function StageListEditor({
                   </button>
                 </div>
 
-                <span className="crm-pill crm-num" style={{ fontSize: '0.6875rem' }}>
+                <span
+                  className="crm-num"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.3125rem',
+                    fontSize: '0.75rem',
+                    fontWeight: 600,
+                    color: 'var(--ds-muted)',
+                  }}
+                  title={`Category: ${formatHumanLabel(row.stageCategory)}`}
+                >
+                  <span
+                    aria-hidden="true"
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      backgroundColor: categoryDotColor,
+                      flexShrink: 0,
+                    }}
+                  />
                   #{idx + 1}
                 </span>
-                <span className={categoryPillClass} style={{ fontSize: '0.6875rem' }}>
-                  {formatHumanLabel(row.stageCategory)}
-                </span>
-                <span className="crm-pill crm-num" style={{ fontSize: '0.6875rem' }}>
-                  {row.dealCount} {row.dealCount === 1 ? 'deal' : 'deals'}
-                </span>
+
+                {row.isExisting && row.dealCount > 0 && (
+                  <span
+                    className="crm-pill crm-num"
+                    style={{ fontSize: '0.6875rem', backgroundColor: 'var(--ds-card)' }}
+                  >
+                    {row.dealCount} {row.dealCount === 1 ? 'deal' : 'deals'}
+                  </span>
+                )}
                 {counts.approval && (
                   <span className="crm-pill crm-pill-warn" style={{ fontSize: '0.6875rem' }}>
                     <Lock size={10} />
@@ -644,48 +726,47 @@ function StageListEditor({
                 )}
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.25rem' }}>
                 <button
                   type="button"
                   className="crm-btn crm-btn-sm"
+                  style={{ minHeight: '1.75rem', padding: '0.1875rem 0.5rem' }}
                   disabled={disabled}
                   aria-expanded={row.gateExpanded}
                   onClick={() => updateRow(row.localId, { gateExpanded: !row.gateExpanded })}
                 >
-                  <ShieldCheck size={13} style={{ color: counts.total > 0 ? 'var(--ds-brand)' : 'var(--ds-dim)' }} />
+                  <ShieldCheck size={12} style={{ color: counts.total > 0 ? 'var(--ds-brand)' : 'var(--ds-dim)' }} />
                   Gate rules{counts.total > 0 ? ` (${counts.total})` : ''}
                   {row.gateExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
                 </button>
                 <button
                   type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  style={{ color: 'var(--ds-danger)' }}
+                  className="crm-btn crm-btn-danger-ghost crm-btn-sm"
+                  style={{ padding: 0, minHeight: '1.75rem', width: '1.75rem' }}
                   disabled={disabled || stages.length <= 1}
-                  aria-label={`Remove ${row.name || `stage ${idx + 1}`}`}
-                  title={stages.length <= 1 ? 'Pipeline requires at least one stage' : 'Remove stage'}
+                  aria-label="Remove stage"
+                  title={stages.length <= 1 ? 'Pipeline requires at least one stage' : `Remove ${row.name || `stage ${idx + 1}`}`}
                   onClick={() => onRequestRemove(row)}
                 >
                   <Trash2 size={13} />
-                  Remove
                 </button>
               </div>
             </div>
 
-            {/* Stage Editable Fields Grid */}
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr))',
-                gap: '0.5rem',
-                minWidth: 0,
-              }}
-            >
+            {/* Compact Single-Row Stage Fields Grid */}
+            <div className="crm-stage-fields-grid">
               <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
                 <span className="crm-dim">Stage name</span>
                 <input
                   type="text"
                   className="crm-input"
-                  style={{ width: '100%', minWidth: 0, minHeight: '2rem', fontSize: '0.8125rem' }}
+                  style={{
+                    width: '100%',
+                    minWidth: 0,
+                    minHeight: '2rem',
+                    fontSize: '0.8125rem',
+                    backgroundColor: 'var(--ds-card)',
+                  }}
                   disabled={disabled}
                   placeholder="Qualification"
                   value={row.name}
@@ -701,8 +782,9 @@ function StageListEditor({
               </label>
 
               <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">
-                  Slug{row.isExisting ? ' (locked)' : ''}
+                <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                  Slug
+                  {row.isExisting && <Lock size={10} aria-label="Locked" />}
                 </span>
                 <input
                   type="text"
@@ -712,7 +794,7 @@ function StageListEditor({
                     minWidth: 0,
                     minHeight: '2rem',
                     fontSize: '0.75rem',
-                    backgroundColor: row.isExisting ? 'var(--ds-subtle)' : 'var(--ds-ground)',
+                    backgroundColor: row.isExisting ? 'var(--ds-ground)' : 'var(--ds-card)',
                     color: row.isExisting ? 'var(--ds-muted)' : 'var(--ds-foreground)',
                   }}
                   disabled={disabled}
@@ -727,14 +809,21 @@ function StageListEditor({
               </label>
 
               <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">Probability %</span>
+                <span className="crm-dim">Prob %</span>
                 <input
                   type="number"
                   min={0}
                   max={100}
                   step={1}
                   className="crm-input crm-num"
-                  style={{ width: '100%', minWidth: 0, minHeight: '2rem', fontSize: '0.8125rem' }}
+                  style={{
+                    width: '100%',
+                    minWidth: 0,
+                    minHeight: '2rem',
+                    fontSize: '0.8125rem',
+                    paddingInline: '0.5rem',
+                    backgroundColor: 'var(--ds-card)',
+                  }}
                   disabled={disabled}
                   value={row.probabilityPct}
                   onChange={(e) => updateRow(row.localId, { probabilityPct: e.target.value })}
@@ -745,7 +834,15 @@ function StageListEditor({
                 <span className="crm-dim">Category</span>
                 <select
                   className="crm-select"
-                  style={{ width: '100%', minWidth: 0, minHeight: '2rem', fontSize: '0.8125rem' }}
+                  style={{
+                    width: '100%',
+                    minWidth: 0,
+                    minHeight: '2rem',
+                    fontSize: '0.8125rem',
+                    paddingLeft: '0.5rem',
+                    paddingRight: '1.5rem',
+                    backgroundColor: 'var(--ds-card)',
+                  }}
                   disabled={disabled}
                   value={row.stageCategory}
                   onChange={(e) => {
@@ -763,14 +860,21 @@ function StageListEditor({
               </label>
 
               <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">Rotting SLA (days)</span>
+                <span className="crm-dim">SLA (d)</span>
                 <input
                   type="number"
                   min={1}
                   max={365}
                   step={1}
                   className="crm-input crm-num"
-                  style={{ width: '100%', minWidth: 0, minHeight: '2rem', fontSize: '0.8125rem' }}
+                  style={{
+                    width: '100%',
+                    minWidth: 0,
+                    minHeight: '2rem',
+                    fontSize: '0.8125rem',
+                    paddingInline: '0.5rem',
+                    backgroundColor: 'var(--ds-card)',
+                  }}
                   disabled={disabled}
                   placeholder="None"
                   value={row.rottingDays}
@@ -926,7 +1030,7 @@ function StageListEditor({
                       Require Action Ledger approval warrant
                     </span>
                     <span className="crm-dim">
-                      Sets <span className="crm-mono">requires_approval</span> so transitions into this stage require a signed approval warrant.
+                      Pauses transitions into this stage until an approver signs a warrant in Action Ledger.
                     </span>
                   </div>
                   <input
@@ -974,6 +1078,7 @@ export function PipelineBuilderDrawer({
   onChanged,
 }: PipelineBuilderDrawerProps) {
   const titleId = useId();
+  const createFormId = useId();
   const nextLocalIdRef = useRef(1);
   const allocateLocalId = (prefix: string) => {
     const id = `${prefix}_${nextLocalIdRef.current}`;
@@ -1008,14 +1113,13 @@ export function PipelineBuilderDrawer({
   const [metaName, setMetaName] = useState('');
   const [metaDescription, setMetaDescription] = useState('');
   const [metaCurrency, setMetaCurrency] = useState<string>('USD');
-  const [savingMeta, setSavingMeta] = useState(false);
+  const [savingAll, setSavingAll] = useState(false);
   const [settingDefault, setSettingDefault] = useState(false);
   const [unarchivingSlug, setUnarchivingSlug] = useState<string | null>(null);
 
   // Customize Stages state
   const [editStages, setEditStages] = useState<EditableStageRow[]>([]);
   const [removedMigrations, setRemovedMigrations] = useState<RemovedStageMigration[]>([]);
-  const [savingStages, setSavingStages] = useState(false);
 
   // Archive / Delete state
   const [dangerExpanded, setDangerExpanded] = useState(false);
@@ -1046,12 +1150,36 @@ export function PipelineBuilderDrawer({
 
   const busy =
     creating ||
-    savingMeta ||
+    savingAll ||
     settingDefault ||
-    savingStages ||
     checkingImpact ||
     deletingPipeline ||
     unarchivingSlug !== null;
+
+  const metaDirty = useMemo(() => {
+    if (!selectedPipeline) return false;
+    return (
+      metaName !== selectedPipeline.name ||
+      metaDescription !== (selectedPipeline.description ?? '') ||
+      metaCurrency !== selectedPipeline.currency
+    );
+  }, [selectedPipeline, metaName, metaDescription, metaCurrency]);
+
+  const baselineStagesSig = useMemo(() => {
+    if (!selectedPipeline) return '';
+    return serializeEditableStages(
+      selectedPipeline.stages.map((st) => makeEditableFromPersisted(st, 'baseline')),
+    );
+  }, [selectedPipeline]);
+
+  const currentStagesSig = useMemo(() => serializeEditableStages(editStages), [editStages]);
+
+  const stagesDirty = useMemo(() => {
+    if (!selectedPipeline) return false;
+    return removedMigrations.length > 0 || currentStagesSig !== baselineStagesSig;
+  }, [selectedPipeline, removedMigrations.length, currentStagesSig, baselineStagesSig]);
+
+  const isDirty = metaDirty || stagesDirty;
 
   const applyStarterTemplate = useCallback((key: TemplateKey) => {
     setSelectedTemplate(key);
@@ -1289,42 +1417,125 @@ export function PipelineBuilderDrawer({
     }
   };
 
-  const handleSaveMetadata = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedPipeline) return;
+  const handleSaveAll = async () => {
+    if (!selectedPipeline || (!metaDirty && !stagesDirty)) return;
     setNotice(null);
     setActionError(null);
 
     const trimmedName = metaName.trim();
-    if (!trimmedName) {
+    if (metaDirty && !trimmedName) {
       setActionError({ message: 'Pipeline name cannot be empty.' });
       return;
     }
 
-    setSavingMeta(true);
-    try {
-      const res = await fetch(`/api/crm/pipelines/${encodeURIComponent(selectedPipeline.slug)}`, {
-        method: 'PATCH',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          name: trimmedName,
-          description: metaDescription.trim() || null,
-          currency: metaCurrency,
-        }),
-      });
-      const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!res.ok || json?.ok === false) {
-        setActionError(parseApiError(res.status, json, 'Could not save pipeline details'));
+    let stagesPayload: Record<string, unknown> | null = null;
+    if (stagesDirty) {
+      const built = buildStageInputs(editStages);
+      if (!built.ok) {
+        setActionError({ message: built.error });
         return;
       }
 
-      setNotice('Saved pipeline details.');
+      const retainedSlugs = new Set(built.stages.map((s) => s.slug));
+      const migrateRemovedTo: Record<string, string> = {};
+      for (const rem of removedMigrations) {
+        if (rem.stage.dealCount <= 0) continue;
+        if (!rem.migrateToSlug || !retainedSlugs.has(rem.migrateToSlug)) {
+          setActionError({
+            message: `Choose a remaining destination stage to migrate ${rem.stage.dealCount} deal(s) from "${rem.stage.name}".`,
+          });
+          return;
+        }
+        migrateRemovedTo[rem.stage.slug] = rem.migrateToSlug;
+      }
+
+      stagesPayload = { stages: built.stages };
+      if (Object.keys(migrateRemovedTo).length > 0) {
+        stagesPayload.migrate_removed_to = migrateRemovedTo;
+      }
+    }
+
+    setSavingAll(true);
+    let savedMeta = false;
+    let savedStages = false;
+    let migratedCount = 0;
+
+    try {
+      if (metaDirty) {
+        const res = await fetch(`/api/crm/pipelines/${encodeURIComponent(selectedPipeline.slug)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            name: trimmedName,
+            description: metaDescription.trim() || null,
+            currency: metaCurrency,
+          }),
+        });
+        const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || json?.ok === false) {
+          setActionError(parseApiError(res.status, json, 'Could not save pipeline details'));
+          return;
+        }
+        savedMeta = true;
+      }
+
+      if (stagesPayload) {
+        const res = await fetch(
+          `/api/crm/pipelines/${encodeURIComponent(selectedPipeline.slug)}/stages`,
+          {
+            method: 'PUT',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(stagesPayload),
+          },
+        );
+        const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+        if (!res.ok || json?.ok === false) {
+          if (savedMeta) {
+            setPipelines((prev) =>
+              prev.map((p) =>
+                p.slug === selectedPipeline.slug
+                  ? {
+                      ...p,
+                      name: trimmedName,
+                      description: metaDescription.trim() || null,
+                      currency: metaCurrency,
+                    }
+                  : p,
+              ),
+            );
+            onChanged?.(selectedPipeline.slug);
+          }
+          setActionError(parseApiError(res.status, json, 'Could not save stages'));
+          return;
+        }
+        savedStages = true;
+        migratedCount = Number(json?.migrated_deals ?? 0);
+      }
+
+      if (savedMeta && savedStages) {
+        setNotice(
+          migratedCount > 0
+            ? `Saved pipeline changes and migrated ${migratedCount} ${migratedCount === 1 ? 'deal' : 'deals'}.`
+            : 'Saved pipeline details and stages.',
+        );
+      } else if (savedMeta) {
+        setNotice('Saved pipeline details.');
+      } else if (savedStages) {
+        setNotice(
+          migratedCount > 0
+            ? `Saved stages and migrated ${migratedCount} ${migratedCount === 1 ? 'deal' : 'deals'}.`
+            : 'Saved pipeline stages and entry rules.',
+        );
+      }
+
       await fetchPipelines(selectedPipeline.slug);
       onChanged?.(selectedPipeline.slug);
     } catch (err) {
-      setActionError({ message: err instanceof Error ? err.message : 'Network error saving pipeline details.' });
+      setActionError({
+        message: err instanceof Error ? err.message : 'Network error saving pipeline changes.',
+      });
     } finally {
-      setSavingMeta(false);
+      setSavingAll(false);
     }
   };
 
@@ -1417,66 +1628,6 @@ export function PipelineBuilderDrawer({
     if (!entry) return;
     setRemovedMigrations((prev) => prev.filter((m) => m.stage.slug !== slugToRestore));
     setEditStages((prev) => [...prev, entry.stage]);
-  };
-
-  const handleSaveStages = async () => {
-    if (!selectedPipeline) return;
-    setNotice(null);
-    setActionError(null);
-
-    const built = buildStageInputs(editStages);
-    if (!built.ok) {
-      setActionError({ message: built.error });
-      return;
-    }
-
-    const retainedSlugs = new Set(built.stages.map((s) => s.slug));
-    const migrateRemovedTo: Record<string, string> = {};
-    for (const rem of removedMigrations) {
-      if (rem.stage.dealCount <= 0) continue;
-      if (!rem.migrateToSlug || !retainedSlugs.has(rem.migrateToSlug)) {
-        setActionError({
-          message: `Choose a remaining destination stage to migrate ${rem.stage.dealCount} deal(s) from "${rem.stage.name}".`,
-        });
-        return;
-      }
-      migrateRemovedTo[rem.stage.slug] = rem.migrateToSlug;
-    }
-
-    setSavingStages(true);
-    try {
-      const payload: Record<string, unknown> = { stages: built.stages };
-      if (Object.keys(migrateRemovedTo).length > 0) {
-        payload.migrate_removed_to = migrateRemovedTo;
-      }
-
-      const res = await fetch(
-        `/api/crm/pipelines/${encodeURIComponent(selectedPipeline.slug)}/stages`,
-        {
-          method: 'PUT',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
-      );
-      const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-      if (!res.ok || json?.ok === false) {
-        setActionError(parseApiError(res.status, json, 'Could not save stages'));
-        return;
-      }
-
-      const migratedCount = Number(json?.migrated_deals ?? 0);
-      setNotice(
-        migratedCount > 0
-          ? `Saved stages and migrated ${migratedCount} ${migratedCount === 1 ? 'deal' : 'deals'}.`
-          : 'Saved pipeline stages and Stage-Gate rules.',
-      );
-      await fetchPipelines(selectedPipeline.slug);
-      onChanged?.(selectedPipeline.slug);
-    } catch (err) {
-      setActionError({ message: err instanceof Error ? err.message : 'Network error saving stages.' });
-    } finally {
-      setSavingStages(false);
-    }
   };
 
   const handleCheckDeleteImpact = async () => {
@@ -1635,189 +1786,230 @@ export function PipelineBuilderDrawer({
     impactPreview.active_pipelines_remaining !== 0 &&
     (impactPreview.affected_deals === 0 || (Boolean(migrateToPipelineSlug) && Boolean(migrateToStageSlug)));
 
-  const builderContent = (
-    <div style={{ display: 'grid', gap: '1rem', alignContent: 'start', minWidth: 0 }}>
-      {/* Pipeline Switcher Bar / List */}
-      <section className="crm-card" style={{ gap: '0.625rem' }}>
-        <div
-          style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.5rem',
+  const subheaderSwitcher =
+    view === 'create' ? (
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '0.5rem',
+          minHeight: '2.75rem',
+          padding: mode === 'drawer' ? '0.375rem 1.25rem' : '0.375rem 0.75rem',
+          borderBottom: mode === 'drawer' ? '1px solid var(--ds-line)' : undefined,
+          border: mode === 'embedded' ? '1px solid var(--ds-line)' : undefined,
+          borderRadius: mode === 'embedded' ? 'var(--ds-radius-md)' : undefined,
+          backgroundColor: 'var(--ds-card)',
+          flexShrink: 0,
+        }}
+      >
+        <button
+          type="button"
+          className="crm-btn crm-btn-ghost crm-btn-sm"
+          style={{ paddingLeft: '0.25rem', color: 'var(--ds-muted)' }}
+          disabled={busy}
+          onClick={() => {
+            setView('customize');
+            setActionError(null);
+            setNotice(null);
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-            <span style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Active Pipelines</span>
-            <span className="crm-pill crm-num">{activePipelines.length}</span>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-            <button
-              type="button"
-              className="crm-btn crm-btn-sm"
-              disabled={loading || busy}
-              onClick={() => void fetchPipelines(selectedPipeline?.slug)}
-            >
-              <RefreshCw size={12} />
-              Refresh
-            </button>
-            <button
-              type="button"
-              className={`crm-btn crm-btn-sm ${view === 'create' ? 'crm-btn-primary' : ''}`}
-              disabled={busy}
-              onClick={handleOpenCreateView}
-            >
-              <Plus size={13} />
-              New pipeline
-            </button>
-          </div>
-        </div>
-
-        {loading && pipelines.length === 0 ? (
-          <div style={{ display: 'grid', gap: '0.5rem' }}>
-            <div className="crm-skeleton-bar" style={{ width: '100%', height: '2.5rem' }} />
-            <div className="crm-skeleton-bar" style={{ width: '72%', height: '2.5rem' }} />
-          </div>
-        ) : activePipelines.length === 0 ? (
-          <div className="crm-subtle-banner">
-            <span>No active pipelines found. Create your first pipeline to get started.</span>
-          </div>
-        ) : (
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))',
-              gap: '0.5rem',
-              minWidth: 0,
-            }}
-          >
-            {activePipelines.map((pip) => {
-              const isSelected = view === 'customize' && selectedPipeline?.slug === pip.slug;
+          <ArrowLeft size={13} />
+          Back to {selectedPipeline?.name ?? 'pipelines'}
+        </button>
+      </div>
+    ) : (
+      <div
+        style={{
+          display: 'flex',
+          flexWrap: 'wrap',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: '0.5rem',
+          minHeight: '2.75rem',
+          padding: mode === 'drawer' ? '0.375rem 1.25rem' : '0.4375rem 0.75rem',
+          borderBottom: mode === 'drawer' ? '1px solid var(--ds-line)' : undefined,
+          border: mode === 'embedded' ? '1px solid var(--ds-line)' : undefined,
+          borderRadius: mode === 'embedded' ? 'var(--ds-radius-md)' : undefined,
+          backgroundColor: 'var(--ds-card)',
+          flexShrink: 0,
+          minWidth: 0,
+        }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0, flex: 1 }}>
+          {loading && pipelines.length === 0 ? (
+            <span className="crm-dim">Loading pipelines...</span>
+          ) : activePipelines.length === 0 ? (
+            <span className="crm-dim">No active pipelines</span>
+          ) : activePipelines.length <= 3 ? (
+            activePipelines.map((pip) => {
+              const isSelected = selectedPipeline?.slug === pip.slug;
               return (
                 <button
                   key={pip.slug}
                   type="button"
+                  className="crm-chip-toggle"
+                  data-active={isSelected ? 'true' : undefined}
+                  disabled={busy}
                   onClick={() => handleSelectPipeline(pip)}
-                  style={{
-                    textAlign: 'left',
-                    padding: '0.625rem 0.75rem',
-                    borderRadius: 'var(--ds-radius-sm)',
-                    border: isSelected ? '1px solid var(--ds-brand)' : '1px solid var(--ds-line)',
-                    backgroundColor: isSelected
-                      ? 'color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card))'
-                      : 'var(--ds-ground)',
-                    color: 'var(--ds-foreground)',
-                    cursor: 'pointer',
-                    display: 'grid',
-                    gap: '0.3125rem',
-                    minWidth: 0,
-                  }}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.375rem',
-                      minWidth: 0,
-                    }}
-                  >
+                  <span>{pip.name}</span>
+                  {pip.is_default && (
                     <span
                       style={{
-                        fontSize: '0.8125rem',
+                        fontSize: '0.625rem',
                         fontWeight: 600,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
+                        padding: '0.0625rem 0.3125rem',
+                        borderRadius: 'var(--ds-radius-pill)',
+                        backgroundColor: isSelected
+                          ? 'color-mix(in srgb, var(--ds-brand) 16%, transparent)'
+                          : 'var(--ds-subtle)',
+                        color: isSelected ? 'var(--ds-brand)' : 'var(--ds-dim)',
                       }}
                     >
-                      {pip.name}
+                      Default
                     </span>
-                    {pip.is_default && (
-                      <span className="crm-pill crm-pill-brand" style={{ fontSize: '0.6875rem' }}>
-                        Default
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
-                    <span className="crm-mono crm-dim" style={{ overflowWrap: 'anywhere' }}>
-                      {pip.slug}
-                    </span>
-                    <span className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>
-                      {pip.currency}
-                    </span>
-                    <span className="crm-pill crm-num" style={{ fontSize: '0.6875rem' }}>
-                      {pip.deal_count} {pip.deal_count === 1 ? 'deal' : 'deals'}
-                    </span>
-                  </div>
+                  )}
+                  <span className="crm-num" style={{ fontSize: '0.6875rem', opacity: 0.75 }}>
+                    {pip.deal_count}
+                  </span>
                 </button>
               );
-            })}
-          </div>
-        )}
+            })
+          ) : (
+            <select
+              aria-label="Select pipeline to customize"
+              className="crm-select"
+              style={{ minHeight: '2rem', fontSize: '0.8125rem', fontWeight: 500, maxWidth: '20rem' }}
+              disabled={busy}
+              value={selectedPipeline?.slug ?? ''}
+              onChange={(e) => {
+                const matched = activePipelines.find((p) => p.slug === e.target.value);
+                if (matched) handleSelectPipeline(matched);
+              }}
+            >
+              {activePipelines.map((pip) => (
+                <option key={pip.slug} value={pip.slug}>
+                  {pip.name}
+                  {pip.is_default ? ' · Default' : ''} ({pip.deal_count} {pip.deal_count === 1 ? 'deal' : 'deals'})
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
 
-        {/* Collapsible Archived Pipelines */}
-        {archivedPipelines.length > 0 && (
-          <div style={{ borderTop: '1px solid var(--ds-line)', paddingTop: '0.5rem', display: 'grid', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+          {mode === 'embedded' && (
             <button
               type="button"
               className="crm-btn crm-btn-ghost crm-btn-sm"
-              style={{ justifySelf: 'start', paddingLeft: '0.25rem' }}
-              aria-expanded={archivedExpanded}
-              onClick={() => setArchivedExpanded((v) => !v)}
+              style={{ padding: '0.25rem', width: '2rem' }}
+              disabled={loading || busy}
+              aria-label="Refresh pipelines"
+              title="Refresh pipelines"
+              onClick={() => void fetchPipelines(selectedPipeline?.slug)}
             >
-              {archivedExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              <Archive size={13} />
-              Archived pipelines ({archivedPipelines.length})
+              <RefreshCw size={13} />
             </button>
+          )}
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            disabled={busy}
+            onClick={handleOpenCreateView}
+          >
+            <Plus size={13} />
+            New pipeline
+          </button>
+        </div>
+      </div>
+    );
 
-            {archivedExpanded && (
-              <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
-                {archivedPipelines.map((pip) => (
-                  <div
-                    key={pip.slug}
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.5rem',
-                      padding: '0.5rem 0.625rem',
-                      border: '1px solid var(--ds-line)',
-                      borderRadius: 'var(--ds-radius-sm)',
-                      backgroundColor: 'var(--ds-subtle)',
-                      minWidth: 0,
-                    }}
-                  >
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
-                      <span style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--ds-muted)' }}>
-                        {pip.name}
-                      </span>
-                      <span className="crm-mono crm-dim">{pip.slug}</span>
-                      <span className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>
-                        {pip.currency}
-                      </span>
-                      <span className="crm-pill crm-num" style={{ fontSize: '0.6875rem' }}>
-                        {pip.deal_count} {pip.deal_count === 1 ? 'deal' : 'deals'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      disabled={busy}
-                      onClick={() => void handleUnarchivePipeline(pip)}
-                    >
-                      {unarchivingSlug === pip.slug ? 'Unarchiving...' : 'Unarchive'}
-                    </button>
-                  </div>
-                ))}
+  const archivedSection = archivedPipelines.length > 0 && (
+    <section className="crm-card" style={{ gap: '0.5rem' }}>
+      <button
+        type="button"
+        className="crm-btn crm-btn-ghost crm-btn-sm"
+        style={{
+          justifyContent: 'space-between',
+          width: '100%',
+          padding: '0.125rem 0',
+          minHeight: 'auto',
+        }}
+        aria-expanded={archivedExpanded}
+        onClick={() => setArchivedExpanded((v) => !v)}
+      >
+        <span
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '0.4375rem',
+            fontSize: '0.8125rem',
+            fontWeight: 500,
+            color: 'var(--ds-muted)',
+          }}
+        >
+          <Archive size={14} />
+          Archived pipelines ({archivedPipelines.length})
+        </span>
+        {archivedExpanded ? <ChevronUp size={14} /> : <ChevronRight size={14} />}
+      </button>
+
+      {archivedExpanded && (
+        <div
+          style={{
+            borderTop: '1px solid var(--ds-line)',
+            paddingTop: '0.625rem',
+            display: 'grid',
+            gap: '0.375rem',
+            minWidth: 0,
+          }}
+        >
+          {archivedPipelines.map((pip) => (
+            <div
+              key={pip.slug}
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                padding: '0.5rem 0.625rem',
+                border: '1px solid var(--ds-line)',
+                borderRadius: 'var(--ds-radius-sm)',
+                backgroundColor: 'var(--ds-subtle)',
+                minWidth: 0,
+              }}
+            >
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
+                <span style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--ds-muted)' }}>
+                  {pip.name}
+                </span>
+                <span className="crm-mono crm-dim">{pip.slug}</span>
+                <span className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>
+                  {pip.currency}
+                </span>
+                <span className="crm-pill crm-num" style={{ fontSize: '0.6875rem' }}>
+                  {pip.deal_count} {pip.deal_count === 1 ? 'deal' : 'deals'}
+                </span>
               </div>
-            )}
-          </div>
-        )}
-      </section>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={busy}
+                onClick={() => void handleUnarchivePipeline(pip)}
+              >
+                {unarchivingSlug === pip.slug ? 'Unarchiving...' : 'Unarchive'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
 
+  const builderContent = (
+    <div style={{ display: 'grid', gap: '0.875rem', alignContent: 'start', minWidth: 0 }}>
       {/* Inline Status & Error Banners */}
       {loadError && <ErrorBanner error={loadError} onDismiss={() => setLoadError(null)} />}
       {actionError && <ErrorBanner error={actionError} onDismiss={() => setActionError(null)} />}
@@ -1855,15 +2047,15 @@ export function PipelineBuilderDrawer({
 
       {/* CREATE PIPELINE VIEW */}
       {view === 'create' && (
-        <form onSubmit={handleCreatePipeline} style={{ display: 'grid', gap: '1rem', minWidth: 0 }}>
+        <form id={createFormId} onSubmit={handleCreatePipeline} style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
           <section className="crm-card">
-            <div style={{ display: 'grid', gap: '0.25rem' }}>
+            <div style={{ display: 'grid', gap: '0.1875rem' }}>
               <h3 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
                 <Sparkles size={15} style={{ color: 'var(--ds-brand)' }} />
                 Create Pipeline
               </h3>
               <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                Start from an Archway blueprint or build a blank custom motion with tailored Stage-Gate rules.
+                Start from an Archway blueprint or build a blank custom motion with tailored entry rules.
               </p>
             </div>
 
@@ -1877,7 +2069,8 @@ export function PipelineBuilderDrawer({
                   <button
                     key={tmpl.key}
                     type="button"
-                    className={`crm-btn crm-btn-sm ${selectedTemplate === tmpl.key ? 'crm-btn-primary' : ''}`}
+                    className="crm-chip-toggle"
+                    data-active={selectedTemplate === tmpl.key ? 'true' : undefined}
                     disabled={creating}
                     onClick={() => applyStarterTemplate(tmpl.key)}
                   >
@@ -1886,7 +2079,8 @@ export function PipelineBuilderDrawer({
                 ))}
                 <button
                   type="button"
-                  className={`crm-btn crm-btn-sm ${selectedTemplate === 'blank_custom' ? 'crm-btn-primary' : ''}`}
+                  className="crm-chip-toggle"
+                  data-active={selectedTemplate === 'blank_custom' ? 'true' : undefined}
                   disabled={creating}
                   onClick={() => applyStarterTemplate('blank_custom')}
                 >
@@ -1899,7 +2093,7 @@ export function PipelineBuilderDrawer({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))',
+                gridTemplateColumns: 'minmax(0, 1.15fr) minmax(0, 1fr) 6rem',
                 gap: '0.625rem',
                 minWidth: 0,
               }}
@@ -1969,7 +2163,8 @@ export function PipelineBuilderDrawer({
               <span>Description (optional)</span>
               <textarea
                 className="crm-textarea"
-                style={{ width: '100%', minWidth: 0, minHeight: '3.75rem' }}
+                rows={2}
+                style={{ width: '100%', minWidth: 0, minHeight: '2.75rem' }}
                 maxLength={500}
                 disabled={creating}
                 placeholder="Describe which revenue motion and deal segment belong in this pipeline."
@@ -2004,7 +2199,7 @@ export function PipelineBuilderDrawer({
               <div style={{ display: 'grid', gap: '0.125rem' }}>
                 <h4 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Initial Stages</h4>
                 <span className="crm-dim">
-                  Reorder, tune probability %, rotting SLA days, and Stage-Gate Blueprints before creating.
+                  Reorder stages, tune win probabilities and inactivity alerts, or set entry rules.
                 </span>
               </div>
               <span className="crm-pill crm-num">{createStages.length} stages</span>
@@ -2019,42 +2214,30 @@ export function PipelineBuilderDrawer({
               }}
               onAddStage={() => appendNewStage(setCreateStages, 'create_stage')}
             />
-
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'flex-end',
-                gap: '0.5rem',
-                paddingTop: '0.5rem',
-                borderTop: '1px solid var(--ds-line)',
-              }}
-            >
-              {selectedPipeline && (
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-sm"
-                  disabled={creating}
-                  onClick={() => setView('customize')}
-                >
-                  Cancel
-                </button>
-              )}
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={creating}>
-                <Plus size={13} />
-                {creating ? 'Creating pipeline...' : 'Create pipeline'}
-              </button>
-            </div>
           </section>
         </form>
       )}
 
       {/* CUSTOMIZE PIPELINE VIEW */}
+      {view === 'customize' && !selectedPipeline && !loading && (
+        <div style={{ display: 'grid', gap: '0.875rem' }}>
+          <div className="crm-subtle-banner">
+            <span>No active pipelines found. Create your first pipeline to get started.</span>
+          </div>
+          {archivedSection}
+        </div>
+      )}
+
       {view === 'customize' && selectedPipeline && (
-        <div style={{ display: 'grid', gap: '1rem', minWidth: 0 }}>
+        <div style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
           {/* Pipeline Metadata Card */}
-          <form onSubmit={handleSaveMetadata} className="crm-card">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (isDirty && !busy) void handleSaveAll();
+            }}
+            className="crm-card"
+          >
             <div
               style={{
                 display: 'flex',
@@ -2100,7 +2283,7 @@ export function PipelineBuilderDrawer({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))',
+                gridTemplateColumns: 'minmax(0, 1fr) 6rem',
                 gap: '0.625rem',
                 minWidth: 0,
               }}
@@ -2140,7 +2323,8 @@ export function PipelineBuilderDrawer({
               <span>Description</span>
               <textarea
                 className="crm-textarea"
-                style={{ width: '100%', minWidth: 0, minHeight: '3.5rem' }}
+                rows={2}
+                style={{ width: '100%', minWidth: 0, minHeight: '2.75rem' }}
                 maxLength={500}
                 disabled={busy}
                 placeholder="Optional pipeline description..."
@@ -2148,13 +2332,6 @@ export function PipelineBuilderDrawer({
                 onChange={(e) => setMetaDescription(e.target.value)}
               />
             </label>
-
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: '0.5rem' }}>
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-                <Save size={13} />
-                {savingMeta ? 'Saving details...' : 'Save pipeline details'}
-              </button>
-            </div>
           </form>
 
           {/* Stage & Stage-Gate Blueprint Editor Card */}
@@ -2165,7 +2342,7 @@ export function PipelineBuilderDrawer({
                   Stages &amp; Stage-Gate Blueprint
                 </h4>
                 <span className="crm-dim">
-                  Changes apply atomically via <span className="crm-mono">PUT /pipelines/{selectedPipeline.slug}/stages</span>.
+                  Reorder stages, adjust probabilities and inactivity alerts, or set entry rules. Stage updates save together.
                 </span>
               </div>
               <span className="crm-pill crm-num">{editStages.length} stages</span>
@@ -2256,41 +2433,6 @@ export function PipelineBuilderDrawer({
                 </div>
               </div>
             )}
-
-            <div
-              style={{
-                display: 'flex',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '0.5rem',
-                paddingTop: '0.5rem',
-                borderTop: '1px solid var(--ds-line)',
-              }}
-            >
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                disabled={busy}
-                onClick={() => {
-                  setActionError(null);
-                  setNotice(null);
-                  hydrateCustomizeFromPipeline(selectedPipeline);
-                }}
-              >
-                <RotateCcw size={13} />
-                Reset edits
-              </button>
-              <button
-                type="button"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                disabled={busy}
-                onClick={() => void handleSaveStages()}
-              >
-                <Save size={13} />
-                {savingStages ? 'Saving stages...' : 'Save stages'}
-              </button>
-            </div>
           </section>
 
           {/* Safe Archive or Delete Collapsible Card */}
@@ -2476,13 +2618,7 @@ export function PipelineBuilderDrawer({
                       </button>
                       <button
                         type="button"
-                        className="crm-btn crm-btn-sm"
-                        style={{
-                          borderColor: 'var(--ds-danger)',
-                          backgroundColor: 'var(--ds-danger)',
-                          color: 'var(--ds-on-brand)',
-                          fontWeight: 600,
-                        }}
+                        className="crm-btn crm-btn-danger crm-btn-sm"
                         disabled={busy || !canConfirmDelete}
                         onClick={() => void handleConfirmDeleteOrArchive()}
                       >
@@ -2501,10 +2637,79 @@ export function PipelineBuilderDrawer({
               </div>
             )}
           </section>
+
+          {archivedSection}
         </div>
       )}
     </div>
   );
+
+  const footerContent =
+    view === 'create' ? (
+      <>
+        <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
+          {createStages.length} {createStages.length === 1 ? 'stage' : 'stages'} · {createCurrency}
+        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            disabled={creating}
+            onClick={() => {
+              if (selectedPipeline) {
+                setView('customize');
+                setActionError(null);
+              } else {
+                onClose?.();
+              }
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            form={createFormId}
+            className="crm-btn crm-btn-primary crm-btn-sm"
+            disabled={creating}
+          >
+            <Plus size={13} />
+            {creating ? 'Creating pipeline...' : 'Create pipeline'}
+          </button>
+        </div>
+      </>
+    ) : selectedPipeline ? (
+      <>
+        <button
+          type="button"
+          className="crm-btn crm-btn-ghost crm-btn-sm"
+          disabled={busy || !isDirty}
+          onClick={() => {
+            setActionError(null);
+            setNotice(null);
+            hydrateCustomizeFromPipeline(selectedPipeline);
+          }}
+        >
+          <RotateCcw size={13} />
+          Reset edits
+        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+          {mode === 'drawer' && onClose && (
+            <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={onClose}>
+              Close
+            </button>
+          )}
+          <button
+            type="button"
+            className="crm-btn crm-btn-primary crm-btn-sm"
+            disabled={!isDirty || busy}
+            onClick={() => void handleSaveAll()}
+          >
+            <Save size={13} />
+            {savingAll ? 'Saving...' : 'Save changes'}
+          </button>
+        </div>
+      </>
+    ) : null;
 
   if (mode === 'embedded') {
     return (
@@ -2516,11 +2721,29 @@ export function PipelineBuilderDrawer({
               Pipelines &amp; Stage-Gate Blueprints
             </h2>
             <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Create revenue pipelines, reorder stages, configure required fields, buying committee roles, and approval gates.
+              Configure stages, win probabilities, inactivity alerts, and entry rules.
             </p>
           </div>
         </div>
+        {subheaderSwitcher}
         {builderContent}
+        {footerContent && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+              padding: '0.75rem 1rem',
+              border: '1px solid var(--ds-line)',
+              borderRadius: 'var(--ds-radius-md)',
+              backgroundColor: 'var(--ds-card)',
+              boxShadow: 'var(--ds-shadow-card)',
+            }}
+          >
+            {footerContent}
+          </div>
+        )}
       </section>
     );
   }
@@ -2531,7 +2754,7 @@ export function PipelineBuilderDrawer({
         position: 'fixed',
         inset: 0,
         zIndex: 65,
-        backgroundColor: 'color-mix(in srgb, var(--ds-foreground) 34%, transparent)',
+        backgroundColor: 'var(--crm-scrim)',
         display: 'flex',
         justifyContent: 'flex-end',
       }}
@@ -2545,7 +2768,7 @@ export function PipelineBuilderDrawer({
         aria-labelledby={titleId}
         style={{
           width: '100%',
-          maxWidth: '46rem',
+          maxWidth: '48rem',
           height: '100%',
           backgroundColor: 'var(--ds-card)',
           borderLeft: '1px solid var(--crm-line-control)',
@@ -2563,8 +2786,9 @@ export function PipelineBuilderDrawer({
             alignItems: 'flex-start',
             justifyContent: 'space-between',
             gap: '0.75rem',
-            padding: '1.125rem 1.25rem',
+            padding: '1rem 1.25rem',
             borderBottom: '1px solid var(--ds-line)',
+            backgroundColor: 'var(--ds-card)',
             flexShrink: 0,
           }}
         >
@@ -2584,7 +2808,7 @@ export function PipelineBuilderDrawer({
               Pipeline &amp; Stage-Gate Builder
             </h2>
             <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Configure pipelines, stage probability, rotting SLAs, and Action Ledger Stage-Gate rules.
+              Configure stages, win probabilities, inactivity alerts, and entry rules.
             </p>
           </div>
           <button
@@ -2598,18 +2822,40 @@ export function PipelineBuilderDrawer({
           </button>
         </div>
 
-        {/* Drawer Body */}
+        {/* Subheader Pipeline Switcher / Back Bar */}
+        {subheaderSwitcher}
+
+        {/* Drawer Scrollable Body */}
         <div
           style={{
             flex: 1,
             overflowY: 'auto',
             overflowX: 'hidden',
             padding: '1rem 1.25rem 1.5rem',
+            backgroundColor: 'var(--ds-ground)',
             minWidth: 0,
           }}
         >
           {builderContent}
         </div>
+
+        {/* Sticky Bottom Footer */}
+        {footerContent && (
+          <div
+            style={{
+              flexShrink: 0,
+              borderTop: '1px solid var(--ds-line)',
+              padding: '0.75rem 1.25rem',
+              backgroundColor: 'var(--ds-card)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.75rem',
+            }}
+          >
+            {footerContent}
+          </div>
+        )}
       </div>
     </div>
   );

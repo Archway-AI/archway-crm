@@ -21,6 +21,7 @@ import {
   useCrmAction,
 } from '@/components/KnowledgeSkillsPanel';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 const SECRET_REF_RE = /^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/;
 
@@ -317,6 +318,7 @@ export function EnrichmentProvidersPanel({
   initialData = null,
   deferLoad = true,
 }: EnrichmentProvidersPanelProps = {}) {
+  const initialKey = initialData ? stableInitialJsonKey('enrichment/policy', initialData) : null;
   const initialSlices = extractInitialSlices(initialData);
 
   const [draft, setDraft] = useState<EnrichmentPolicyDraft>(() => initialSlices.policy ?? defaultPolicyDraft());
@@ -328,6 +330,9 @@ export function EnrichmentProvidersPanel({
 
   const { busy, error, notice, run } = useCrmAction();
   const latestLoad = useRef(0);
+  const initialDataRef = useRef(initialData);
+  initialDataRef.current = initialData;
+  const appliedInitialKey = useRef<string | null>(initialKey);
 
   const reload = useCallback(async () => {
     const id = ++latestLoad.current;
@@ -352,22 +357,26 @@ export function EnrichmentProvidersPanel({
   }, []);
 
   useEffect(() => {
-    if (initialData) {
-      const slices = extractInitialSlices(initialData);
-      if (slices.policy) setDraft(slices.policy);
-      if (slices.relationships) setRelStatus(slices.relationships);
-      if (slices.embeddings) setEmbStatus(slices.embeddings);
-      setLoaded(slices.policy !== null);
-      setLoading(false);
-      setLoadError(null);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && initialDataRef.current) {
+        appliedInitialKey.current = initialKey;
+        const slices = extractInitialSlices(initialDataRef.current);
+        if (slices.policy) setDraft(slices.policy);
+        if (slices.relationships) setRelStatus(slices.relationships);
+        if (slices.embeddings) setEmbStatus(slices.embeddings);
+        setLoaded(slices.policy !== null);
+        setLoading(false);
+        setLoadError(null);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void reload();
     return () => {
       latestLoad.current += 1;
     };
-  }, [initialData, deferLoad, reload]);
+  }, [initialKey, deferLoad, reload]);
 
   const moveProvider = (index: number, delta: -1 | 1) => {
     setDraft((prev) => {

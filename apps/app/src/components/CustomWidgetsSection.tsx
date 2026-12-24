@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, Plus, Send, Trash2 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
 
 interface ReportWidget {
@@ -68,6 +69,13 @@ export function CustomWidgetsSection({
   initialObjects?: Array<{ slug: string; plural_name: string }> | null;
   deferLoad?: boolean;
 } = {}) {
+  const initialKey = Array.isArray(initialWidgets)
+    ? stableInitialJsonKey('reports/widgets', {
+        widgets: initialWidgets,
+        results: initialResults ?? null,
+        objects: initialObjects ?? null,
+      })
+    : null;
   const [widgets, setWidgets] = useState<ReportWidget[]>(() => (Array.isArray(initialWidgets) ? initialWidgets : []));
   const [results, setResults] = useState<Record<string, AnalyticsRow[]>>(() => initialResults ?? {});
   const [objects, setObjects] = useState<Array<{ slug: string; plural_name: string }>>(() =>
@@ -79,6 +87,9 @@ export function CustomWidgetsSection({
           { slug: 'person', plural_name: 'People' },
         ],
   );
+  const initialRef = useRef({ widgets: initialWidgets, results: initialResults, objects: initialObjects });
+  initialRef.current = { widgets: initialWidgets, results: initialResults, objects: initialObjects };
+  const appliedInitialKey = useRef<string | null>(initialKey);
   const [dashboards, setDashboards] = useState<ReportDashboard[]>([
     { slug: 'overview', name: 'Overview', digest_schedule: 'off', digest_channel: 'slack' },
   ]);
@@ -150,15 +161,21 @@ export function CustomWidgetsSection({
   }, []);
 
   useEffect(() => {
-    if (Array.isArray(initialWidgets)) {
-      setWidgets(initialWidgets);
-      if (initialResults) setResults(initialResults);
-      if (Array.isArray(initialObjects) && initialObjects.length > 0) setObjects(initialObjects);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && Array.isArray(initialRef.current.widgets)) {
+        appliedInitialKey.current = initialKey;
+        setWidgets(initialRef.current.widgets);
+        if (initialRef.current.results) setResults(initialRef.current.results);
+        if (Array.isArray(initialRef.current.objects) && initialRef.current.objects.length > 0) {
+          setObjects(initialRef.current.objects);
+        }
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void loadWidgets();
-  }, [loadWidgets, initialWidgets, initialResults, initialObjects, deferLoad]);
+  }, [loadWidgets, initialKey, deferLoad]);
 
   const handleCreateDashboard = async (e: React.FormEvent) => {
     e.preventDefault();

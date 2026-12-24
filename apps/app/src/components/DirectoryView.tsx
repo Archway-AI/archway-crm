@@ -264,6 +264,8 @@ export function DirectoryView({
   const [csvOpen, setCsvOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [dupOpen, setDupOpen] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const [createdBanner, setCreatedBanner] = useState<{ slug: string; id: string; label: string } | null>(null);
   const [intakeLink, setIntakeLink] = useState<{ url: string; copied: boolean } | null>(null);
   const [mintingIntake, setMintingIntake] = useState(false);
@@ -628,11 +630,38 @@ export function DirectoryView({
     }
   };
 
+  useEffect(() => {
+    setActionsOpen(false);
+  }, [activeSlug]);
+
+  useEffect(() => {
+    if (!actionsOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (actionsMenuRef.current && !actionsMenuRef.current.contains(event.target as Node)) {
+        setActionsOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setActionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [actionsOpen]);
+
   const applyRuleSet = async (next: FilterRuleSet) => {
     const onlyCombinatorChanged = next.rules === ruleSet.rules;
     setActiveViewSlug(null);
     setRuleSet(next);
-    if (next.rules.length === 0) setQueryText('');
+    if (next.rules.length === 0) {
+      setQueryText('');
+      setShowAst(false);
+    }
     if (onlyCombinatorChanged && next.rules.length < 2) return;
     await runQuery(buildFilterAstFromRules(next, filterFields));
   };
@@ -687,6 +716,7 @@ export function DirectoryView({
     setActiveViewSlug(null);
     setRuleSet({ combinator: 'and', rules: [] });
     setQueryText('');
+    setShowAst(false);
     await runQuery(null);
   };
 
@@ -694,6 +724,7 @@ export function DirectoryView({
     setActiveViewSlug(view.slug);
     const nextRules = parseFilterAstToRules(view.filter_ast_json, filterFields);
     setRuleSet(nextRules);
+    if (nextRules.rules.length === 0) setShowAst(false);
     setQueryText(view.sort_json?.query ?? '');
 
     const savedColumns = view.sort_json?.columns ?? [];
@@ -1539,7 +1570,7 @@ export function DirectoryView({
   };
 
   return (
-    <div className="crm-page">
+    <div className="crm-page crm-page-wide">
       <div className="crm-underline-bar">
         <div className="crm-underline-tabs" role="tablist" aria-label="CRM Directory Objects">
           {navTabs.map((t) => (
@@ -1570,10 +1601,82 @@ export function DirectoryView({
                     aria-pressed={viewMode === mode}
                     onClick={() => changeViewMode(mode)}
                   >
-                    <Icon size={13} style={{ display: 'inline', marginRight: 4, verticalAlign: '-2px' }} />
+                    <Icon size={13} aria-hidden="true" />
                     {label}
                   </button>
                 ))}
+              </div>
+              <div className="crm-menu-anchor" ref={actionsMenuRef}>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  aria-haspopup="menu"
+                  aria-expanded={actionsOpen}
+                  onClick={() => setActionsOpen((open) => !open)}
+                >
+                  Actions
+                  <ChevronDown size={13} aria-hidden="true" />
+                </button>
+                {actionsOpen && (
+                  <div className="crm-menu-popover" role="menu" aria-label="Directory actions">
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="crm-menu-item"
+                      onClick={() => {
+                        setActionsOpen(false);
+                        setCsvOpen(true);
+                      }}
+                    >
+                      <Upload size={13} aria-hidden="true" />
+                      <span>Import CSV</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="crm-menu-item"
+                      disabled={sortedRows.length === 0}
+                      onClick={() => {
+                        setActionsOpen(false);
+                        handleExportCsv();
+                      }}
+                    >
+                      <Download size={13} aria-hidden="true" />
+                      <span>Export CSV ({sortedRows.length})</span>
+                    </button>
+                    {(activeSlug === 'company' || activeSlug === 'person') && (
+                      <>
+                        <div className="crm-menu-divider" role="separator" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="crm-menu-item"
+                          onClick={() => {
+                            setActionsOpen(false);
+                            setDupOpen(true);
+                          }}
+                        >
+                          <GitMerge size={13} aria-hidden="true" />
+                          <span>Duplicates</span>
+                        </button>
+                      </>
+                    )}
+                    <div className="crm-menu-divider" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="crm-menu-item"
+                      disabled={mintingIntake}
+                      onClick={() => {
+                        setActionsOpen(false);
+                        void handleShareIntakeLink();
+                      }}
+                    >
+                      <Share2 size={13} aria-hidden="true" />
+                      <span>{mintingIntake ? 'Creating Intake Link...' : 'Share Intake Link'}</span>
+                    </button>
+                  </div>
+                )}
               </div>
               <button
                 type="button"
@@ -1588,25 +1691,6 @@ export function DirectoryView({
                     : activeSlug === 'deal'
                       ? 'Deal'
                       : String(activeObject?.singular_name ?? formatHumanLabel(activeSlug))}
-              </button>
-              {(activeSlug === 'company' || activeSlug === 'person') && (
-                <button type="button" className="crm-btn crm-btn-sm" onClick={() => setDupOpen(true)}>
-                  <GitMerge size={13} /> Duplicates
-                </button>
-              )}
-              <button type="button" className="crm-btn crm-btn-sm" onClick={() => setCsvOpen(true)}>
-                <Upload size={13} /> Import CSV
-              </button>
-              <button type="button" className="crm-btn crm-btn-sm" onClick={handleExportCsv} disabled={sortedRows.length === 0}>
-                <Download size={13} /> Export CSV ({sortedRows.length})
-              </button>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                disabled={mintingIntake}
-                onClick={handleShareIntakeLink}
-              >
-                <Share2 size={13} /> Share Intake Link
               </button>
             </>
           )}
@@ -1708,8 +1792,7 @@ export function DirectoryView({
           <div className="crm-empty-card">
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>No curated lists yet</h2>
             <p className="crm-muted" style={{ margin: 0, maxWidth: '28rem' }}>
-              Define lists in your CRM GitOps pack or sync a high-intent cohort from{' '}
-              <span className="crm-mono">connections-cdp</span>.
+              Create a curated list or sync a segment from Connections to organize accounts and contacts.
             </p>
           </div>
         ) : (
@@ -1723,8 +1806,9 @@ export function DirectoryView({
                     <button
                       key={lSlug}
                       type="button"
-                      className={`crm-btn crm-btn-sm ${isActive ? 'crm-btn-primary' : ''}`}
-                      style={{ borderRadius: '999px' }}
+                      className="crm-chip-toggle"
+                      data-active={isActive ? 'true' : undefined}
+                      aria-pressed={isActive}
                       onClick={() => setSelectedListSlug(lSlug)}
                     >
                       <span>{String(l.name)}</span>
@@ -1837,58 +1921,53 @@ export function DirectoryView({
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                 <button
                   type="button"
-                  className={`crm-btn crm-btn-sm ${activeViewSlug === null ? 'crm-btn-primary' : ''}`}
-                  style={{ borderRadius: '999px' }}
+                  className="crm-chip-toggle"
+                  data-active={activeViewSlug === null ? 'true' : undefined}
+                  aria-pressed={activeViewSlug === null}
                   onClick={() => void clearAllFilters()}
                 >
                   All {activeSlug === 'company' ? 'Companies' : activeSlug === 'person' ? 'People' : activeSlug === 'deal' ? 'Deals' : formatHumanLabel(activeSlug)}
                 </button>
-                {savedViews.map((v) => (
-                  <span
-                    key={v.slug}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      borderRadius: '999px',
-                      border: `1px solid ${activeViewSlug === v.slug ? 'var(--ds-brand)' : 'var(--crm-line-control)'}`,
-                      backgroundColor: activeViewSlug === v.slug ? 'var(--ds-brand)' : 'var(--ds-card)',
-                      color: activeViewSlug === v.slug ? 'var(--ds-on-brand)' : 'var(--ds-foreground)',
-                      fontSize: '0.75rem',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      style={{
-                        all: 'unset',
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '0.3125rem',
-                        padding: '0.25rem 0.5rem 0.25rem 0.625rem',
-                        fontWeight: 500,
-                      }}
-                      onClick={() => void applySavedView(v)}
+                {savedViews.map((v) => {
+                  const isActive = activeViewSlug === v.slug;
+                  return (
+                    <span
+                      key={v.slug}
+                      className="crm-chip-toggle"
+                      data-active={isActive ? 'true' : undefined}
                     >
-                      <Bookmark size={11} />
-                      {v.name}
-                    </button>
-                    <button
-                      type="button"
-                      aria-label={`Delete view ${v.name}`}
-                      style={{
-                        all: 'unset',
-                        cursor: 'pointer',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        padding: '0.25rem 0.4375rem 0.25rem 0.125rem',
-                        opacity: 0.72,
-                      }}
-                      onClick={() => void handleDeleteView(v.slug)}
-                    >
-                      <X size={11} />
-                    </button>
-                  </span>
-                ))}
+                      <button
+                        type="button"
+                        aria-pressed={isActive}
+                        style={{
+                          all: 'unset',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '0.3125rem',
+                        }}
+                        onClick={() => void applySavedView(v)}
+                      >
+                        <Bookmark size={11} />
+                        {v.name}
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete view ${v.name}`}
+                        style={{
+                          all: 'unset',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          opacity: 0.72,
+                        }}
+                        onClick={() => void handleDeleteView(v.slug)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  );
+                })}
                 {savingViewOpen ? (
                   <form onSubmit={handleSaveCurrentView} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                     <input
@@ -1981,7 +2060,7 @@ export function DirectoryView({
               </div>
             )}
 
-            <form onSubmit={handleNlSubmit} style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+            <form onSubmit={handleNlSubmit} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
               <div
                 style={{
                   flex: 1,
@@ -2002,7 +2081,7 @@ export function DirectoryView({
                   placeholder={placeholderBySlug[activeSlug] ?? `Filter ${activeSlug} (e.g. tier:enterprise)`}
                   style={{
                     width: '100%',
-                    minHeight: '2.25rem',
+                    minHeight: '2rem',
                     border: 0,
                     outline: 'none',
                     background: 'transparent',
@@ -2011,16 +2090,8 @@ export function DirectoryView({
                   }}
                 />
               </div>
-              <button type="submit" className="crm-btn crm-btn-primary" disabled={loading}>
+              <button type="submit" className="crm-btn crm-btn-sm" disabled={loading}>
                 <Search size={14} /> Filter
-              </button>
-              <button
-                type="button"
-                className="crm-btn crm-mono"
-                onClick={() => setShowAst((v) => !v)}
-                aria-expanded={showAst}
-              >
-                <Code2 size={14} /> AST
               </button>
             </form>
 
@@ -2031,20 +2102,35 @@ export function DirectoryView({
               onChange={(next) => void applyRuleSet(next)}
             />
 
-            {showAst && (
-              <pre
-                className="crm-mono"
-                style={{
-                  margin: 0,
-                  padding: '0.75rem',
-                  borderRadius: '6px',
-                  backgroundColor: 'var(--ds-subtle)',
-                  fontSize: '0.75rem',
-                  overflowX: 'auto',
-                }}
-              >
-                {JSON.stringify(filterAst ?? { filter: null, note: 'Unfiltered crm-kernel keyset scan' }, null, 2)}
-              </pre>
+            {ruleSet.rules.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.5rem' }}>
+                <div>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm crm-dim"
+                    onClick={() => setShowAst((v) => !v)}
+                    aria-expanded={showAst}
+                  >
+                    <Code2 size={12} aria-hidden="true" />
+                    {showAst ? 'Hide filter query' : 'Inspect filter query'}
+                  </button>
+                </div>
+                {showAst && (
+                  <pre
+                    className="crm-mono"
+                    style={{
+                      margin: 0,
+                      padding: '0.75rem',
+                      borderRadius: '6px',
+                      backgroundColor: 'var(--ds-subtle)',
+                      fontSize: '0.75rem',
+                      overflowX: 'auto',
+                    }}
+                  >
+                    {JSON.stringify(filterAst, null, 2)}
+                  </pre>
+                )}
+              </div>
             )}
           </section>
 
@@ -2275,8 +2361,7 @@ export function DirectoryView({
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                     <button
                       type="button"
-                      className="crm-btn crm-btn-sm"
-                      style={{ backgroundColor: 'var(--ds-danger)', color: '#fff', borderColor: 'var(--ds-danger)' }}
+                      className="crm-btn crm-btn-danger crm-btn-sm"
                       disabled={bulkBusy}
                       onClick={runBulkArchive}
                     >
@@ -2409,12 +2494,12 @@ export function DirectoryView({
               <div className="crm-table-footer">
                 <span className="crm-mono">
                   {loading
-                    ? 'Running crm-kernel keyset scan...'
+                    ? 'Loading records...'
                     : truncated
-                      ? `Showing the first ${sortedRows.length} records${recordGroups ? ', and group totals cover only these' : ''} · Click or double-click a cell to edit inline`
-                      : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'} · Click or double-click a cell to edit inline`}
+                      ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
+                      : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
                 </span>
-                <span>Keyset pagination · Zero raw SQL</span>
+                <span>Click or double-click a cell to edit inline</span>
               </div>
             </div>
           )}

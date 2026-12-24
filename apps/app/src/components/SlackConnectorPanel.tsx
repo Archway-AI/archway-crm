@@ -22,6 +22,7 @@ import {
   useCrmAction,
 } from '@/components/KnowledgeSkillsPanel';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 const SECRET_REF_RE = /^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/;
 
@@ -202,6 +203,9 @@ export function SlackConnectorPanel({
   const [draft, setDraft] = useState<SlackConnectionDraft>(() => initialParsed?.draft ?? { ...DEFAULT_DRAFT });
   const [configured, setConfigured] = useState<boolean>(() => initialParsed?.configured ?? false);
   const [deliveries, setDeliveries] = useState<SlackDeliveryItem[]>(() => initialParsed?.deliveries ?? []);
+  const initialKey = initialData
+    ? stableInitialJsonKey('integrations/slack', { data: initialData, fallback: fallbackCallbackUrl })
+    : null;
   const [callbackUrl, setCallbackUrl] = useState<string>(
     () => initialParsed?.interaction_webhook_url ?? fallbackCallbackUrl,
   );
@@ -213,6 +217,9 @@ export function SlackConnectorPanel({
 
   const { busy, error, notice, run } = useCrmAction();
   const latestLoad = useRef(0);
+  const initialDataRef = useRef(initialData);
+  initialDataRef.current = initialData;
+  const appliedInitialKey = useRef<string | null>(initialKey);
 
   const reload = useCallback(async () => {
     const id = ++latestLoad.current;
@@ -236,24 +243,28 @@ export function SlackConnectorPanel({
   }, [fallbackCallbackUrl]);
 
   useEffect(() => {
-    if (initialData) {
-      const parsed = parseSlackConnectorState(initialData, fallbackCallbackUrl);
-      setDraft(parsed.draft);
-      setConfigured(parsed.configured);
-      setDeliveries(parsed.deliveries);
-      setCallbackUrl(parsed.interaction_webhook_url);
-      setUpdatedAt(parsed.updated_at);
-      setLoaded(true);
-      setLoading(false);
-      setLoadError(null);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && initialDataRef.current) {
+        appliedInitialKey.current = initialKey;
+        const parsed = parseSlackConnectorState(initialDataRef.current, fallbackCallbackUrl);
+        setDraft(parsed.draft);
+        setConfigured(parsed.configured);
+        setDeliveries(parsed.deliveries);
+        setCallbackUrl(parsed.interaction_webhook_url);
+        setUpdatedAt(parsed.updated_at);
+        setLoaded(true);
+        setLoading(false);
+        setLoadError(null);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void reload();
     return () => {
       latestLoad.current += 1;
     };
-  }, [initialData, deferLoad, fallbackCallbackUrl, reload]);
+  }, [initialKey, deferLoad, fallbackCallbackUrl, reload]);
 
   const copyCallbackUrl = async () => {
     try {

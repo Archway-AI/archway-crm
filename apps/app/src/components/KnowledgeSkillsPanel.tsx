@@ -12,6 +12,9 @@ import {
   type JsonObject,
 } from '@/components/RevenueAgentDrawer';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
+
+export { stableInitialJsonKey };
 
 /* Shared by the four v2.3 panels. */
 
@@ -43,15 +46,6 @@ export function asRows(...values: unknown[]): JsonObject[] {
 export function asId(...values: unknown[]): string {
   const id = values.find((v) => (typeof v === 'string' && v !== '') || typeof v === 'number');
   return id === undefined ? '' : String(id);
-}
-
-export function stableInitialJsonKey(path: string, initialJson: JsonObject | null): string | null {
-  if (!initialJson) return null;
-  try {
-    return `${path}\u0000${JSON.stringify(initialJson)}`;
-  } catch {
-    return `${path}\u0000unserializable`;
-  }
 }
 
 /** Loads one CRM resource. `parse` must keep the same identity between renders. */

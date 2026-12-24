@@ -57,10 +57,12 @@ try {
   assert.equal(healthJson.ok, true);
   assert.equal(healthJson.service, 'archway-crm-app');
 
-  // 2. All 4 Calm Screens + plural Console deep links + Custom Object 360
+  // 2. All operator workspace routes + plural Console deep links + Custom Object 360
   const routes = [
     ['/today', 'Needs your decision'],
+    ['/ask', 'Ask &amp; Act'],
     ['/pipeline', 'B2B Wholesale'],
+    ['/inbox', 'Inbox'],
     ['/directory/deal', 'Northstar Q1 Regional Wholesale Rollout'],
     ['/directory/company', 'Northstar Roasters'],
     ['/directory/companies', 'Northstar Roasters'],
@@ -68,9 +70,12 @@ try {
     ['/directory/people', 'Maya Chen'],
     ['/directory/lists', 'Q1 Target Wholesale Accounts'],
     ['/directory/wholesale_contract', 'WC-2026-014'],
+    ['/reports', 'Reports'],
+    ['/catalog', 'Catalog &amp; Settings'],
+    ['/governance', 'Governance'],
     ['/records/deal/01944444-3000-7000-8000-000000000001', 'Buying Committee'],
     ['/records/company/01944444-1000-7000-8000-000000000001', 'northstarroasters.com'],
-    ['/records/person/01944444-2000-7000-8000-000000000001', 'Warmest Intro Score'],
+    ['/records/person/01944444-2000-7000-8000-000000000001', 'Relationship Health'],
     ['/records/wholesale_contract/01944444-4000-7000-8000-000000000001', 'Contract Code'],
   ];
 
@@ -85,7 +90,13 @@ try {
     assert.ok(html.includes(expectedText), `${route} missing expected content "${expectedText}"`);
   }
 
-  // 3. BFF Proxy routes (NL filter, CSV dedupe preview, Stage-Gate 403 approval gate)
+  // 3. BFF Proxy routes (SSE stream handshake, NL filter, CSV dedupe preview, Stage-Gate 403 approval gate)
+  const sseRes = await fetch(`${baseUrl}/api/crm/events/stream`);
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get('content-type') ?? '', /text\/event-stream/);
+  const sseBody = await sseRes.text();
+  assert.match(sseBody, /event: ready/);
+
   const nlRes = await fetch(`${baseUrl}/api/crm/nl-filter`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -119,7 +130,7 @@ try {
   const gateJson = await gateRes.json();
   assert.equal(gateJson.error.code, 'APPROVAL_REQUIRED');
 
-  console.log(`SSR Smoke OK: ${routes.length} routes + /api/health + 3 BFF proxy checks passed on ${baseUrl}.`);
+  console.log(`SSR Smoke OK: ${routes.length} routes + /api/health + 4 BFF proxy checks passed on ${baseUrl}.`);
 } catch (err) {
   console.error('SSR smoke failed:', err);
   if (logs) console.error('Next server output:\n', logs);

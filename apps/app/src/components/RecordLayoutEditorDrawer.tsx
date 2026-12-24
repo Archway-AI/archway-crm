@@ -102,7 +102,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
     },
     {
       id: 'estate_signals',
-      label: 'Estate Signals',
+      label: 'Account Signals',
       column: 'right',
       visible: true,
       pinned: true,
@@ -117,20 +117,12 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       order: 1,
     },
     {
-      id: 'pre_meeting_brief',
-      label: 'Pre-Meeting Brief',
-      column: 'right',
-      visible: true,
-      pinned: false,
-      order: 2,
-    },
-    {
       id: 'institutional_memory',
       label: 'Institutional Memory',
       column: 'right',
       visible: true,
       pinned: false,
-      order: 3,
+      order: 2,
     },
     {
       id: 'transcript_extract',
@@ -138,7 +130,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       column: 'right',
       visible: true,
       pinned: false,
-      order: 4,
+      order: 3,
     },
   ],
   person: [
@@ -184,7 +176,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
     },
     {
       id: 'estate_signals',
-      label: 'Estate Signals',
+      label: 'Account Signals',
       column: 'right',
       visible: true,
       pinned: false,
@@ -199,20 +191,12 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       order: 1,
     },
     {
-      id: 'pre_meeting_brief',
-      label: 'Pre-Meeting Brief',
-      column: 'right',
-      visible: true,
-      pinned: false,
-      order: 2,
-    },
-    {
       id: 'institutional_memory',
       label: 'Institutional Memory',
       column: 'right',
       visible: true,
       pinned: false,
-      order: 3,
+      order: 2,
     },
     {
       id: 'transcript_extract',
@@ -220,7 +204,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       column: 'right',
       visible: true,
       pinned: false,
-      order: 4,
+      order: 3,
     },
   ],
   deal: [
@@ -258,7 +242,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
     },
     {
       id: 'estate_signals',
-      label: 'Estate Signals',
+      label: 'Account Signals',
       column: 'right',
       visible: true,
       pinned: true,
@@ -273,20 +257,12 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       order: 1,
     },
     {
-      id: 'pre_meeting_brief',
-      label: 'Pre-Meeting Brief',
-      column: 'right',
-      visible: true,
-      pinned: false,
-      order: 2,
-    },
-    {
       id: 'institutional_memory',
       label: 'Institutional Memory',
       column: 'right',
       visible: true,
       pinned: false,
-      order: 3,
+      order: 2,
     },
     {
       id: 'transcript_extract',
@@ -294,7 +270,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       column: 'right',
       visible: true,
       pinned: false,
-      order: 4,
+      order: 3,
     },
   ],
 };
@@ -333,7 +309,15 @@ function normalizeLayoutSections(
 
   const seenIds = new Set<string>();
   for (const raw of source) {
-    if (!raw || typeof raw.id !== 'string' || !raw.id.trim() || seenIds.has(raw.id)) continue;
+    if (
+      !raw ||
+      typeof raw.id !== 'string' ||
+      !raw.id.trim() ||
+      raw.id.trim() === 'pre_meeting_brief' ||
+      seenIds.has(raw.id)
+    ) {
+      continue;
+    }
     seenIds.add(raw.id);
     const col: RecordLayoutColumn =
       raw.column === 'center' || raw.column === 'right' ? raw.column : 'left';

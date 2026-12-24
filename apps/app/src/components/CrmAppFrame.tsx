@@ -21,6 +21,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   REVENUE_AGENT_ASK_EVENT,
   type RevenueAgentAskDetail,
@@ -88,6 +89,8 @@ export function CrmAppFrame({
   const pathname = usePathname() || '/today';
   const router = useRouter();
   const signOutRef = useRef<HTMLFormElement>(null);
+  const frameHostRef = useRef<HTMLDivElement>(null);
+  const [bellPortalHost, setBellPortalHost] = useState<HTMLSpanElement | null>(null);
   const [mode, setMode] = useState<'light' | 'dark'>('light');
   const [cmdOpen, setCmdOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
@@ -144,6 +147,24 @@ export function CrmAppFrame({
   useEffect(() => {
     setAskScopeOverride(null);
   }, [pathname]);
+
+  useEffect(() => {
+    const tools = frameHostRef.current?.querySelector('.aui-frame__tools');
+    if (!tools) return;
+    const host = document.createElement('span');
+    host.className = 'crm-frame-bell-slot';
+    const anchor = tools.lastElementChild;
+    if (anchor) {
+      tools.insertBefore(host, anchor);
+    } else {
+      tools.appendChild(host);
+    }
+    setBellPortalHost(host);
+    return () => {
+      setBellPortalHost(null);
+      host.remove();
+    };
+  }, []);
 
   const toggleMode = useCallback(() => {
     setMode((cur) => {
@@ -252,20 +273,20 @@ export function CrmAppFrame({
     setCreateOpen(true);
   }, []);
 
+  const hasContextualPageCreate =
+    pathname.startsWith('/pipeline') || pathname.startsWith('/directory') || pathname.startsWith('/records/');
+
   const actions: FrameActions = useMemo(
-    () => ({
-      primary: {
-        label: '+ New',
-        onSelect: () => openCreateDialog(defaultCreateSlug),
-      },
-      secondary: [
-        {
-          label: mode === 'light' ? 'Dark' : 'Light',
-          onSelect: toggleMode,
-        },
-      ],
-    }),
-    [defaultCreateSlug, mode, openCreateDialog, toggleMode],
+    () =>
+      hasContextualPageCreate
+        ? {}
+        : {
+            primary: {
+              label: '+ New',
+              onSelect: () => openCreateDialog(defaultCreateSlug),
+            },
+          },
+    [defaultCreateSlug, hasContextualPageCreate, openCreateDialog],
   );
 
   const account: FrameAccount = useMemo(
@@ -346,7 +367,7 @@ export function CrmAppFrame({
   );
 
   return (
-    <>
+    <div ref={frameHostRef} style={{ display: 'contents' }}>
       <AppFrame
         appSlug="crm"
         appName="CRM"
@@ -364,27 +385,18 @@ export function CrmAppFrame({
         account={account}
         LinkComponent={FrameLink}
       >
-        <div className="crm-frame-body">
-          <div
-            style={{
-              width: '100%',
-              maxWidth: '82rem',
-              margin: '0 auto 0.25rem',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'flex-end',
-              gap: '0.5rem',
-            }}
-          >
-            <NotificationBell
-              dataSource={dataSource}
-              initialNotifications={initialNotifications}
-              initialUnreadCount={initialUnreadNotifications}
-            />
-          </div>
-          {children}
-        </div>
+        <div className="crm-frame-body">{children}</div>
       </AppFrame>
+
+      {bellPortalHost &&
+        createPortal(
+          <NotificationBell
+            dataSource={dataSource}
+            initialNotifications={initialNotifications}
+            initialUnreadCount={initialUnreadNotifications}
+          />,
+          bellPortalHost,
+        )}
 
       {consoleConfigured && signedIn && (
         <form ref={signOutRef} method="post" action="/api/auth/sign-out" style={{ display: 'none' }} aria-hidden="true" />
@@ -407,6 +419,6 @@ export function CrmAppFrame({
           onClose={() => setCreateOpen(false)}
         />
       ) : null}
-    </>
+    </div>
   );
 }

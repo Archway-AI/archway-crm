@@ -311,7 +311,6 @@ export function DirectoryFilterBuilder({
             Clear
           </button>
         )}
-        {rules.length > 0 && <span className="crm-dim crm-mono crm-filter-note">Compiled by crm-kernel</span>}
       </div>
 
       {draft && draftField && (
