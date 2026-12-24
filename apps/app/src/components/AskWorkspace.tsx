@@ -27,6 +27,7 @@ import {
   Wrench,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   AskArtifactChartCard,
   AskArtifactTableCard,
@@ -173,6 +174,17 @@ const QUICK_PROMPTS: readonly string[] = [
 ];
 
 const FIELD_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
+
+const BACKFILL_OBJECT_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'deal', label: 'Deal' },
+  { value: 'company', label: 'Company' },
+  { value: 'person', label: 'Person' },
+];
+
+const BACKFILL_MODE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'propose', label: 'Propose (review first)', hint: 'Writes zero records until approved' },
+  { value: 'apply', label: 'Apply (auto-write ≥70%)', hint: 'Writes high-confidence extractions immediately' },
+];
 
 function parseThreadSummary(raw: unknown): AskThreadSummary | null {
   const r = asObject(raw);
@@ -1869,121 +1881,117 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
               aria-label="AI Field Backfill Jobs"
             >
               {/* Launch Governed Backfill Form */}
-              <form onSubmit={launchBackfillJob} className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.75rem' }}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <section className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.875rem' }}>
+                <div className="crm-section-head">
                   <div>
                     <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>
                       Launch Governed AI Field Backfill
                     </h2>
-                    <span className="crm-dim">
+                    <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
                       Extract structured field values from emails, call transcripts, notes, and deal context.
-                    </span>
+                    </p>
                   </div>
                   <span className="crm-pill crm-pill-agent">Evidence-grounded</span>
                 </div>
 
-                <div
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(11rem, 100%), 1fr))',
-                    gap: '0.625rem',
-                  }}
-                >
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                    <span>Target Object</span>
-                    <select
-                      className="crm-select"
-                      value={bfObjectSlug}
-                      onChange={(e) => setBfObjectSlug(e.target.value)}
-                    >
-                      <option value="deal">Deal</option>
-                      <option value="company">Company</option>
-                      <option value="person">Person</option>
-                    </select>
-                  </label>
+                <form onSubmit={launchBackfillJob} className="crm-form-panel">
+                  <div className="crm-form-grid">
+                    <div className="crm-form-field">
+                      <label htmlFor="ask-bf-object" className="crm-form-label">Target object</label>
+                      <CrmSelect
+                        id="ask-bf-object"
+                        ariaLabel="Target object"
+                        value={bfObjectSlug}
+                        options={BACKFILL_OBJECT_OPTIONS}
+                        onChange={setBfObjectSlug}
+                      />
+                    </div>
 
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                    <span>Field Slug</span>
-                    <input
-                      className="crm-input crm-mono"
-                      placeholder="competitor"
-                      value={bfFieldSlug}
-                      onChange={(e) => setBfFieldSlug(e.target.value)}
-                    />
-                  </label>
+                    <div className="crm-form-field">
+                      <label htmlFor="ask-bf-field" className="crm-form-label">Field slug</label>
+                      <input
+                        id="ask-bf-field"
+                        className="crm-input crm-mono"
+                        placeholder="e.g. competitor"
+                        value={bfFieldSlug}
+                        onChange={(e) => setBfFieldSlug(e.target.value)}
+                      />
+                    </div>
 
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                    <span>Execution Mode</span>
-                    <select
-                      className="crm-select"
-                      value={bfMode}
-                      onChange={(e) => setBfMode(e.target.value === 'apply' ? 'apply' : 'propose')}
-                    >
-                      <option value="propose">Propose (review first)</option>
-                      <option value="apply">Apply (auto-write ≥70%)</option>
-                    </select>
-                  </label>
+                    <div className="crm-form-field">
+                      <label htmlFor="ask-bf-mode" className="crm-form-label">Execution mode</label>
+                      <CrmSelect
+                        id="ask-bf-mode"
+                        ariaLabel="Execution mode"
+                        value={bfMode}
+                        options={BACKFILL_MODE_OPTIONS}
+                        onChange={(val) => setBfMode(val === 'apply' ? 'apply' : 'propose')}
+                      />
+                    </div>
 
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                    <span>Max Records</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={250}
-                      className="crm-input crm-num"
-                      value={bfMaxRecords}
-                      onChange={(e) => setBfMaxRecords(Number(e.target.value))}
-                    />
-                  </label>
-                </div>
-
-                <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                  <span>Extraction Prompt</span>
-                  <textarea
-                    className="crm-textarea"
-                    rows={2}
-                    placeholder="Extract the primary incumbent competitor mentioned in call transcripts, buyer emails, or deal notes."
-                    value={bfPrompt}
-                    onChange={(e) => setBfPrompt(e.target.value)}
-                  />
-                </label>
-
-                {bfError && (
-                  <div className="crm-gate-callout" role="alert" style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
-                    {bfError}
+                    <div className="crm-form-field">
+                      <label htmlFor="ask-bf-max" className="crm-form-label">Max records</label>
+                      <input
+                        id="ask-bf-max"
+                        type="number"
+                        min={1}
+                        max={250}
+                        className="crm-input crm-num"
+                        value={bfMaxRecords}
+                        onChange={(e) => setBfMaxRecords(Number(e.target.value))}
+                      />
+                    </div>
                   </div>
-                )}
 
-                {bfNotice && (
-                  <div
-                    className="crm-subtle-banner"
-                    role="status"
-                    style={{
-                      backgroundColor: 'var(--ds-success-soft)',
-                      color: 'var(--ds-success)',
-                      justifyContent: 'flex-start',
-                      gap: '0.375rem',
-                    }}
-                  >
-                    <Check size={14} aria-hidden="true" />
-                    <span style={{ overflowWrap: 'anywhere' }}>{bfNotice}</span>
+                  <div className="crm-form-field">
+                    <label htmlFor="ask-bf-prompt" className="crm-form-label">Extraction prompt</label>
+                    <textarea
+                      id="ask-bf-prompt"
+                      className="crm-textarea"
+                      rows={2}
+                      placeholder="Extract the primary incumbent competitor mentioned in call transcripts, buyer emails, or deal notes."
+                      value={bfPrompt}
+                      onChange={(e) => setBfPrompt(e.target.value)}
+                    />
                   </div>
-                )}
 
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <span className="crm-dim">
-                    Propose mode writes zero records until you apply high-confidence proposals.
-                  </span>
-                  <button
-                    type="submit"
-                    className="crm-btn crm-btn-primary crm-btn-sm"
-                    disabled={bfSubmitting}
-                  >
-                    <Sparkles size={13} aria-hidden="true" />
-                    {bfSubmitting ? 'Running backfill…' : 'Start AI Backfill Job'}
-                  </button>
-                </div>
-              </form>
+                  {bfError && (
+                    <div className="crm-gate-callout" role="alert" style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
+                      {bfError}
+                    </div>
+                  )}
+
+                  {bfNotice && (
+                    <div
+                      className="crm-subtle-banner"
+                      role="status"
+                      style={{
+                        backgroundColor: 'var(--ds-success-soft)',
+                        color: 'var(--ds-success)',
+                        justifyContent: 'flex-start',
+                        gap: '0.375rem',
+                      }}
+                    >
+                      <Check size={14} aria-hidden="true" />
+                      <span style={{ overflowWrap: 'anywhere' }}>{bfNotice}</span>
+                    </div>
+                  )}
+
+                  <div className="crm-form-footer">
+                    <span className="crm-dim">
+                      Propose mode writes zero records until you apply high-confidence proposals.
+                    </span>
+                    <button
+                      type="submit"
+                      className="crm-btn crm-btn-primary crm-btn-sm"
+                      disabled={bfSubmitting}
+                    >
+                      <Sparkles size={13} aria-hidden="true" />
+                      {bfSubmitting ? 'Running backfill…' : 'Start AI Backfill Job'}
+                    </button>
+                  </div>
+                </form>
+              </section>
 
               {/* Backfill Jobs List */}
               <div className="crm-section-head">
@@ -2098,15 +2106,15 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                         )}
 
                         {job.proposals.length > 0 && (
-                          <div style={{ width: '100%', maxWidth: '100%', overflowX: 'auto', border: '1px solid var(--ds-line)', borderRadius: 'var(--ds-radius-sm)' }}>
-                            <table className="crm-table" style={{ fontSize: '0.8125rem' }}>
+                          <div className="crm-table-wrap">
+                            <table className="crm-table">
                               <thead>
                                 <tr>
                                   <th scope="col">Record</th>
                                   <th scope="col">Proposed Value</th>
                                   <th scope="col">Confidence</th>
                                   <th scope="col">Evidence</th>
-                                  <th scope="col">Status</th>
+                                  <th scope="col" style={{ textAlign: 'right' }}>Status</th>
                                 </tr>
                               </thead>
                               <tbody>
@@ -2142,15 +2150,18 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                       <td className="crm-mono" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
                                         {formatProposedValue(prop.proposed_value)}
                                       </td>
-                                      <td>
+                                      <td style={{ whiteSpace: 'nowrap' }}>
                                         <span className={confTone}>{pct}%</span>
                                       </td>
-                                      <td style={{ color: 'var(--ds-muted)', minWidth: '14rem', maxWidth: '24rem', overflowWrap: 'anywhere' }}>
+                                      <td style={{ color: 'var(--ds-muted)', minWidth: '14rem', maxWidth: '26rem', overflowWrap: 'anywhere' }}>
                                         {prop.evidence || '—'}
                                       </td>
-                                      <td style={{ whiteSpace: 'nowrap' }}>
+                                      <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                                         {prop.applied ? (
-                                          <span className="crm-pill crm-pill-ok">Applied</span>
+                                          <span className="crm-pill crm-pill-ok">
+                                            <span className="crm-pill-dot" aria-hidden="true" />
+                                            Applied
+                                          </span>
                                         ) : (
                                           <span className="crm-pill">Pending</span>
                                         )}
@@ -2160,6 +2171,12 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                 })}
                               </tbody>
                             </table>
+                            <div className="crm-table-footer">
+                              <span className="crm-num">
+                                {job.proposals.length} proposal{job.proposals.length === 1 ? '' : 's'} · {job.applied_count} applied
+                              </span>
+                              <span>Records apply automatically at ≥ 70% confidence in Apply mode.</span>
+                            </div>
                           </div>
                         )}
                       </article>

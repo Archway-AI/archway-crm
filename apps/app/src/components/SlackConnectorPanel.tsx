@@ -7,8 +7,6 @@ import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/c
 import {
   CARD,
   ConfirmButton,
-  FORM_GRID,
-  FULL_WIDTH,
   Field,
   PanelHeading,
   PanelStatus,
@@ -376,7 +374,7 @@ export function SlackConnectorPanel({
         </span>
       </div>
 
-      <form onSubmit={saveConnection} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.75rem', minWidth: 0 }}>
+      <form onSubmit={saveConnection} className="crm-form-panel">
         <div style={SPREAD_ROW}>
           <div style={{ minWidth: 0 }}>
             <strong style={{ fontSize: '0.875rem' }}>Delivery Status</strong>
@@ -396,11 +394,11 @@ export function SlackConnectorPanel({
           />
         </div>
 
-        <div style={FORM_GRID}>
-          <Field label="Workspace Name">
+        <div className="crm-form-grid">
+          <Field label="Workspace Name" htmlFor="slack-workspace-name">
             <input
+              id="slack-workspace-name"
               className="crm-input"
-              style={FULL_WIDTH}
               required
               maxLength={120}
               placeholder="Acme Revenue Slack"
@@ -408,20 +406,20 @@ export function SlackConnectorPanel({
               onChange={(e) => setDraft((prev) => ({ ...prev, workspace_name: e.target.value }))}
             />
           </Field>
-          <Field label="Slack Team ID">
+          <Field label="Slack Team ID" htmlFor="slack-team-id">
             <input
+              id="slack-team-id"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               maxLength={64}
               placeholder="T0123456789"
               value={draft.team_id}
               onChange={(e) => setDraft((prev) => ({ ...prev, team_id: e.target.value }))}
             />
           </Field>
-          <Field label="Meeting Prep Lead (minutes)">
+          <Field label="Meeting Prep Lead (minutes)" htmlFor="slack-prep-lead">
             <input
+              id="slack-prep-lead"
               className="crm-input crm-num"
-              style={FULL_WIDTH}
               type="number"
               min={5}
               max={240}
@@ -437,31 +435,31 @@ export function SlackConnectorPanel({
           </Field>
         </div>
 
-        <div style={FORM_GRID}>
-          <Field label="Bot Credential Ref ($secretRef)">
+        <div className="crm-form-grid">
+          <Field label="Bot Credential Ref ($secretRef)" htmlFor="slack-bot-ref">
             <input
+              id="slack-bot-ref"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               autoComplete="off"
               placeholder="env:SLACK_BOT_TOKEN or connect:slack/bot"
               value={draft.bot_credential_ref}
               onChange={(e) => setDraft((prev) => ({ ...prev, bot_credential_ref: e.target.value }))}
             />
           </Field>
-          <Field label="Signing Secret Ref ($secretRef)">
+          <Field label="Signing Secret Ref ($secretRef)" htmlFor="slack-signing-ref">
             <input
+              id="slack-signing-ref"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               autoComplete="off"
               placeholder="env:SLACK_SIGNING_SECRET"
               value={draft.signing_secret_ref}
               onChange={(e) => setDraft((prev) => ({ ...prev, signing_secret_ref: e.target.value }))}
             />
           </Field>
-          <Field label="Incoming Webhook Ref ($secretRef)">
+          <Field label="Incoming Webhook Ref ($secretRef)" htmlFor="slack-webhook-ref">
             <input
+              id="slack-webhook-ref"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               autoComplete="off"
               placeholder="env:SLACK_WEBHOOK_URL"
               value={draft.webhook_url_ref}
@@ -470,41 +468,41 @@ export function SlackConnectorPanel({
           </Field>
         </div>
 
-        <div style={FORM_GRID}>
-          <Field label="Default Channel ID">
+        <div className="crm-form-grid">
+          <Field label="Default Channel ID" htmlFor="slack-default-channel">
             <input
+              id="slack-default-channel"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               maxLength={64}
               placeholder="C0123DEFAULT"
               value={draft.default_channel_id}
               onChange={(e) => setDraft((prev) => ({ ...prev, default_channel_id: e.target.value }))}
             />
           </Field>
-          <Field label="Meeting Prep Channel ID">
+          <Field label="Meeting Prep Channel ID" htmlFor="slack-prep-channel">
             <input
+              id="slack-prep-channel"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               maxLength={64}
               placeholder="C0123PREP"
               value={draft.meeting_prep_channel_id}
               onChange={(e) => setDraft((prev) => ({ ...prev, meeting_prep_channel_id: e.target.value }))}
             />
           </Field>
-          <Field label="Approvals Channel ID">
+          <Field label="Approvals Channel ID" htmlFor="slack-approvals-channel">
             <input
+              id="slack-approvals-channel"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               maxLength={64}
               placeholder="C0123APPROVALS"
               value={draft.approvals_channel_id}
               onChange={(e) => setDraft((prev) => ({ ...prev, approvals_channel_id: e.target.value }))}
             />
           </Field>
-          <Field label="Deal Alerts Channel ID">
+          <Field label="Deal Alerts Channel ID" htmlFor="slack-alerts-channel">
             <input
+              id="slack-alerts-channel"
               className="crm-input crm-mono"
-              style={FULL_WIDTH}
               maxLength={64}
               placeholder="C0123DEALS"
               value={draft.deal_alerts_channel_id}
@@ -513,26 +511,28 @@ export function SlackConnectorPanel({
           </Field>
         </div>
 
-        <div style={WRAP_ROW}>
+        <div className="crm-form-footer">
+          <div style={WRAP_ROW}>
+            <button
+              type="button"
+              className="crm-btn"
+              disabled={busy !== null}
+              onClick={sendTestAlert}
+            >
+              <Send size={13} aria-hidden="true" /> {busy === 'test' ? 'Sending...' : 'Send Test Alert'}
+            </button>
+            {configured && (
+              <ConfirmButton
+                label="Disconnect"
+                subject={draft.workspace_name}
+                disabled={busy !== null}
+                onConfirm={removeConnection}
+              />
+            )}
+          </div>
           <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
             {busy === 'save' ? 'Saving...' : 'Save Slack Connector'}
           </button>
-          <button
-            type="button"
-            className="crm-btn"
-            disabled={busy !== null}
-            onClick={sendTestAlert}
-          >
-            <Send size={13} aria-hidden="true" /> {busy === 'test' ? 'Sending...' : 'Send Test Alert'}
-          </button>
-          {configured && (
-            <ConfirmButton
-              label="Disconnect"
-              subject={draft.workspace_name}
-              disabled={busy !== null}
-              onConfirm={removeConnection}
-            />
-          )}
         </div>
       </form>
 
@@ -541,7 +541,7 @@ export function SlackConnectorPanel({
           <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <BellRing size={14} aria-hidden="true" /> Recent Deliveries
           </strong>
-          <span className="crm-dim crm-num">{deliveries.length} logged</span>
+          <span className="crm-dim crm-num">{deliveries.length.toLocaleString()} logged</span>
         </div>
 
         {deliveries.length === 0 ? (
@@ -551,14 +551,14 @@ export function SlackConnectorPanel({
               : 'Click Load Config to inspect saved Slack settings and recent deliveries.'}
           </p>
         ) : (
-          <div className="crm-table-wrap">
+          <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
             <table className="crm-table" aria-label="Recent Slack deliveries">
               <thead>
                 <tr>
                   <th>Event</th>
                   <th>Channel</th>
                   <th>Status</th>
-                  <th>Timestamp</th>
+                  <th style={{ textAlign: 'right' }}>Timestamp</th>
                 </tr>
               </thead>
               <tbody>
@@ -578,13 +578,18 @@ export function SlackConnectorPanel({
                     <td>
                       <div style={{ display: 'grid', gap: '0.25rem' }}>
                         <span className={`crm-pill ${deliveryStatusTone(d.status)}`} style={{ justifySelf: 'start' }}>
+                          <span className="crm-pill-dot" aria-hidden="true" />
                           {formatHumanLabel(d.status)}
                         </span>
                         {d.error_message && <span className="crm-dim">{d.error_message}</span>}
                       </div>
                     </td>
-                    <td className="crm-dim crm-num" title={d.created_at || undefined} style={{ whiteSpace: 'nowrap' }}>
-                      {formatRelativeTime(d.created_at)}
+                    <td
+                      className="crm-dim crm-num"
+                      title={d.created_at || undefined}
+                      style={{ textAlign: 'right', whiteSpace: 'nowrap' }}
+                    >
+                      {d.created_at ? formatRelativeTime(d.created_at) : '—'}
                     </td>
                   </tr>
                 ))}

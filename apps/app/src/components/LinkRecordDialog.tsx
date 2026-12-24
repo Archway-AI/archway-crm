@@ -1,9 +1,10 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Link2, X } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 interface LookupRow {
   id: string;
@@ -20,6 +21,17 @@ const COMMITTEE_ROLES = [
   'executive_sponsor',
   'blocker',
 ];
+
+const CUSTOM_TARGET_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'company', label: 'Company' },
+  { value: 'person', label: 'Contact' },
+  { value: 'deal', label: 'Deal' },
+];
+
+const COMMITTEE_ROLE_OPTIONS: readonly CrmSelectOption[] = COMMITTEE_ROLES.map((r) => ({
+  value: r,
+  label: formatHumanLabel(r),
+}));
 
 type LinkMode =
   | 'deal_stakeholder'
@@ -62,6 +74,7 @@ export function LinkRecordDialog({
   onLinked: (result: { kind: LinkMode; target: Record<string, unknown>; role?: string; linkId?: string }) => void;
 }) {
   const router = useRouter();
+  const fieldId = useId();
   const modes = defaultModesFor(slug);
   const [mode, setMode] = useState<LinkMode>(modes[0]!.mode);
   const [customTargetSlug, setCustomTargetSlug] = useState<'company' | 'person' | 'deal'>('company');
@@ -152,6 +165,15 @@ export function LinkRecordDialog({
       cancelled = true;
     };
   }, [open, querySlug, recordId]);
+
+  const targetSelectOptions = useMemo<CrmSelectOption[]>(() => {
+    if (loading) return [{ value: '', label: 'Loading records...' }];
+    if (options.length === 0) return [{ value: '', label: `No available ${querySlug} records found` }];
+    return options.map((opt) => ({
+      value: opt.id,
+      label: opt.sublabel ? `${opt.label} (${opt.sublabel})` : opt.label,
+    }));
+  }, [loading, options, querySlug]);
 
   if (!open) return null;
 
@@ -265,6 +287,7 @@ export function LinkRecordDialog({
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: '0.75rem',
             padding: '1.125rem 1.375rem',
             borderBottom: '1px solid var(--ds-line)',
           }}
@@ -275,7 +298,7 @@ export function LinkRecordDialog({
               Associate another CRM record with <strong>{recordTitle}</strong>.
             </p>
           </div>
-          <button type="button" className="crm-btn crm-btn-ghost" onClick={onClose} aria-label="Close">
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
             <X size={16} />
           </button>
         </div>
@@ -301,19 +324,17 @@ export function LinkRecordDialog({
             )}
 
             {mode === 'custom_link' && (
-              <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                Target object
-                <select
-                  className="crm-select"
-                  style={{ width: '100%', marginTop: '0.25rem' }}
+              <div className="crm-form-field">
+                <label htmlFor={`${fieldId}-target-object`} className="crm-form-label">Target object</label>
+                <CrmSelect
+                  id={`${fieldId}-target-object`}
+                  ariaLabel="Target object"
                   value={customTargetSlug}
-                  onChange={(e) => setCustomTargetSlug(e.target.value as 'company' | 'person' | 'deal')}
-                >
-                  <option value="company">Company</option>
-                  <option value="person">Contact</option>
-                  <option value="deal">Deal</option>
-                </select>
-              </label>
+                  options={CUSTOM_TARGET_OPTIONS}
+                  onChange={(val) => setCustomTargetSlug(val as 'company' | 'person' | 'deal')}
+                  style={{ width: '100%' }}
+                />
+              </div>
             )}
 
             {error && (
@@ -322,52 +343,44 @@ export function LinkRecordDialog({
               </div>
             )}
 
-            <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-              Select {formatHumanLabel(querySlug)}
-              <select
-                className="crm-select"
-                style={{ width: '100%', marginTop: '0.25rem' }}
+            <div className="crm-form-field">
+              <label htmlFor={`${fieldId}-target-record`} className="crm-form-label">
+                Select {formatHumanLabel(querySlug)}
+              </label>
+              <CrmSelect
+                id={`${fieldId}-target-record`}
+                ariaLabel={`Select ${formatHumanLabel(querySlug)}`}
                 disabled={loading || options.length === 0}
                 value={targetId}
-                onChange={(e) => setTargetId(e.target.value)}
-              >
-                {loading ? (
-                  <option value="">Loading records...</option>
-                ) : options.length === 0 ? (
-                  <option value="">No available {querySlug} records found</option>
-                ) : (
-                  options.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                      {opt.sublabel ? ` (${opt.sublabel})` : ''}
-                    </option>
-                  ))
-                )}
-              </select>
-            </label>
+                options={targetSelectOptions}
+                onChange={setTargetId}
+                style={{ width: '100%' }}
+              />
+            </div>
 
             {(mode === 'deal_stakeholder' || mode === 'person_deal') && (
-              <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                Buying Committee role
-                <select
-                  className="crm-select"
-                  style={{ width: '100%', marginTop: '0.25rem' }}
+              <div className="crm-form-field">
+                <label htmlFor={`${fieldId}-committee-role`} className="crm-form-label">
+                  Buying Committee role
+                </label>
+                <CrmSelect
+                  id={`${fieldId}-committee-role`}
+                  ariaLabel="Buying Committee role"
                   value={role}
-                  onChange={(e) => setRole(e.target.value)}
-                >
-                  {COMMITTEE_ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {formatHumanLabel(r)}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={COMMITTEE_ROLE_OPTIONS}
+                  onChange={setRole}
+                  style={{ width: '100%' }}
+                />
+              </div>
             )}
           </div>
 
-          <div className="crm-cmd-footer" style={{ padding: '0.875rem 1.375rem' }}>
+          <div
+            className="crm-cmd-footer"
+            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem' }}
+          >
             <span>Tenant-scoped under Postgres 18 FORCE RLS.</span>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
                 Cancel
               </button>

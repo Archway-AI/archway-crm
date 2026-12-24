@@ -13,6 +13,7 @@ import {
 } from '@/components/RevenueAgentDrawer';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 
 export { stableInitialJsonKey };
 
@@ -162,10 +163,20 @@ export function PanelStatus({
   );
 }
 
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, htmlFor, children }: { label: string; htmlFor?: string; children: ReactNode }) {
+  if (htmlFor) {
+    return (
+      <div className="crm-form-field">
+        <label htmlFor={htmlFor} className="crm-form-label">
+          {label}
+        </label>
+        {children}
+      </div>
+    );
+  }
   return (
-    <label style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.25rem', minWidth: 0, alignContent: 'start' }}>
-      <span className="crm-kpi-label">{label}</span>
+    <label className="crm-form-field" style={{ alignContent: 'start' }}>
+      <span className="crm-form-label">{label}</span>
       {children}
     </label>
   );
@@ -271,6 +282,16 @@ const MEMORY_KINDS = [
   { id: 'correction', label: 'Correction' },
   { id: 'follow_up', label: 'Follow-up' },
 ] as const;
+
+const WRITABLE_SCOPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'workspace', label: 'Workspace', hint: 'Shared across your team' },
+  { value: 'user', label: 'Personal', hint: 'Private to your account' },
+];
+
+const MEMORY_KIND_OPTIONS: readonly CrmSelectOption[] = MEMORY_KINDS.map((k) => ({
+  value: k.id,
+  label: k.label,
+}));
 
 const SCOPE_LABELS: Record<string, string> = { workspace: 'Workspace', user: 'Personal', personal: 'Personal', system: 'System' };
 
@@ -718,7 +739,11 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
         {/* Right pane: Editor, Selected Skill runner/viewer, or Explore Skills gallery */}
         <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0, alignContent: 'start' }}>
           {draft ? (
-            <form onSubmit={(e) => void saveSkill(e)} style={ROW} aria-label={draft.path ? `Edit ${draft.title}` : 'New skill'}>
+            <form
+              onSubmit={(e) => void saveSkill(e)}
+              className="crm-form-panel"
+              aria-label={draft.path ? `Edit ${draft.title}` : 'New skill'}
+            >
               <div style={SPREAD_ROW}>
                 <strong style={{ fontSize: '0.9375rem' }}>{draft.path ? `Edit ${draft.title}` : 'New Skill'}</strong>
                 <button
@@ -730,34 +755,33 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                   Cancel
                 </button>
               </div>
-              <div style={FORM_GRID}>
-                <Field label="Title">
+              <div className="crm-form-grid">
+                <Field label="Title" htmlFor="ks-skill-title">
                   <input
+                    id="ks-skill-title"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     required
                     value={draft.title}
                     onChange={(e) => setDraft({ ...draft, title: e.target.value })}
                   />
                 </Field>
                 {!draft.path && (
-                  <Field label="Scope">
-                    <select
-                      className="crm-select"
-                      style={FULL_WIDTH}
+                  <Field label="Scope" htmlFor="ks-skill-scope">
+                    <CrmSelect
+                      id="ks-skill-scope"
+                      ariaLabel="Skill scope"
                       value={draft.scope}
-                      onChange={(e) => setDraft({ ...draft, scope: e.target.value as WritableScope })}
-                    >
-                      <option value="workspace">Workspace</option>
-                      <option value="user">Personal</option>
-                    </select>
+                      options={WRITABLE_SCOPE_OPTIONS}
+                      disabled={busy !== null}
+                      onChange={(value) => setDraft({ ...draft, scope: value as WritableScope })}
+                    />
                   </Field>
                 )}
               </div>
-              <Field label="Summary (TL;DR)">
+              <Field label="Summary (TL;DR)" htmlFor="ks-skill-tldr">
                 <input
+                  id="ks-skill-tldr"
                   className="crm-input"
-                  style={FULL_WIDTH}
                   value={draft.tldr}
                   onChange={(e) => setDraft({ ...draft, tldr: e.target.value })}
                 />
@@ -771,33 +795,36 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
               {preview ? (
                 <AgentAnswer markdown={draft.content || 'Nothing to preview.'} />
               ) : (
-                <Field label="Markdown">
+                <Field label="Markdown" htmlFor="ks-skill-markdown">
                   <textarea
+                    id="ks-skill-markdown"
                     className="crm-textarea crm-mono"
-                    style={{ ...FULL_WIDTH, minHeight: '12rem' }}
+                    style={{ minHeight: '12rem' }}
                     required
                     value={draft.content}
                     onChange={(e) => setDraft({ ...draft, content: e.target.value })}
                   />
                 </Field>
               )}
-              <div className="crm-dim crm-mono">{draftPath}</div>
-              <div style={WRAP_ROW}>
-                <button
-                  type="submit"
-                  className="crm-btn crm-btn-primary crm-btn-sm"
-                  disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}
-                >
-                  {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : 'Save skill'}
-                </button>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  disabled={busy !== null}
-                  onClick={() => openDraft(null)}
-                >
-                  Cancel
-                </button>
+              <div className="crm-form-footer">
+                <span className="crm-dim crm-mono">{draftPath}</span>
+                <div style={WRAP_ROW}>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm"
+                    disabled={busy !== null}
+                    onClick={() => openDraft(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="crm-btn crm-btn-primary crm-btn-sm"
+                    disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}
+                  >
+                    {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : 'Save skill'}
+                  </button>
+                </div>
               </div>
             </form>
           ) : showingExplore ? (
@@ -809,19 +836,21 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                     Run ready-made GTM playbooks right away or copy them into your workspace to customize.
                   </span>
                 </div>
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.75rem', color: 'var(--ds-muted)' }}>
-                  <span>Copy to</span>
-                  <select
-                    aria-label="Destination scope for copied skills"
-                    className="crm-select"
-                    style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <label htmlFor="ks-explore-copy-scope" className="crm-form-label" style={{ whiteSpace: 'nowrap' }}>
+                    Copy to
+                  </label>
+                  <CrmSelect
+                    id="ks-explore-copy-scope"
+                    ariaLabel="Destination scope for copied skills"
+                    size="sm"
+                    style={{ minWidth: '7.5rem' }}
                     value={copyScope}
-                    onChange={(e) => setCopyScope(e.target.value as WritableScope)}
-                  >
-                    <option value="workspace">Workspace</option>
-                    <option value="user">Personal</option>
-                  </select>
-                </label>
+                    options={WRITABLE_SCOPE_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) => setCopyScope(value as WritableScope)}
+                  />
+                </div>
               </div>
 
               <div className="crm-skill-gallery-grid">
@@ -1047,22 +1076,41 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
       <PanelStatus loading={false} loadError={null} onReload={() => void reload()} error={error} notice={notice} />
 
       {draft && (
-        <form onSubmit={(e) => void save(e)} style={ROW} aria-label={draft.path ? `Edit ${draft.title}` : `New ${noun}`}>
-          <div style={FORM_GRID}>
-            <Field label="Title">
-              <input className="crm-input" style={FULL_WIDTH} required value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+        <form
+          onSubmit={(e) => void save(e)}
+          className="crm-form-panel"
+          aria-label={draft.path ? `Edit ${draft.title}` : `New ${noun}`}
+        >
+          <div className="crm-form-grid">
+            <Field label="Title" htmlFor={`ks-file-title-${root}`}>
+              <input
+                id={`ks-file-title-${root}`}
+                className="crm-input"
+                required
+                value={draft.title}
+                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+              />
             </Field>
             {!draft.path && (
-              <Field label="Scope">
-                <select className="crm-select" style={FULL_WIDTH} value={draft.scope} onChange={(e) => setDraft({ ...draft, scope: e.target.value as WritableScope })}>
-                  <option value="workspace">Workspace</option>
-                  <option value="user">Personal</option>
-                </select>
+              <Field label="Scope" htmlFor={`ks-file-scope-${root}`}>
+                <CrmSelect
+                  id={`ks-file-scope-${root}`}
+                  ariaLabel="Knowledge scope"
+                  value={draft.scope}
+                  options={WRITABLE_SCOPE_OPTIONS}
+                  disabled={busy !== null}
+                  onChange={(value) => setDraft({ ...draft, scope: value as WritableScope })}
+                />
               </Field>
             )}
           </div>
-          <Field label="Summary (TL;DR)">
-            <input className="crm-input" style={FULL_WIDTH} value={draft.tldr} onChange={(e) => setDraft({ ...draft, tldr: e.target.value })} />
+          <Field label="Summary (TL;DR)" htmlFor={`ks-file-tldr-${root}`}>
+            <input
+              id={`ks-file-tldr-${root}`}
+              className="crm-input"
+              value={draft.tldr}
+              onChange={(e) => setDraft({ ...draft, tldr: e.target.value })}
+            />
           </Field>
           <TabButtons
             label="Editor mode"
@@ -1073,22 +1121,27 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
           {preview ? (
             <AgentAnswer markdown={draft.content || 'Nothing to preview.'} />
           ) : (
-            <Field label="Markdown">
+            <Field label="Markdown" htmlFor={`ks-file-markdown-${root}`}>
               <textarea
+                id={`ks-file-markdown-${root}`}
                 className="crm-textarea crm-mono"
-                style={{ ...FULL_WIDTH, minHeight: '12rem' }}
+                style={{ minHeight: '12rem' }}
                 required
                 value={draft.content}
                 onChange={(e) => setDraft({ ...draft, content: e.target.value })}
               />
             </Field>
           )}
-          <div className="crm-dim crm-mono">{draftPath}</div>
-          <div style={WRAP_ROW}>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}>
-              {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : `Save ${noun}`}
-            </button>
-            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy !== null} onClick={() => openDraft(null)}>Cancel</button>
+          <div className="crm-form-footer">
+            <span className="crm-dim crm-mono">{draftPath}</span>
+            <div style={WRAP_ROW}>
+              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy !== null} onClick={() => openDraft(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}>
+                {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : `Save ${noun}`}
+              </button>
+            </div>
           </div>
         </form>
       )}
@@ -1170,22 +1223,30 @@ function MemoryTab() {
   return (
     <>
       <p className="crm-muted" style={{ margin: 0 }}>Private to you. Your agent uses these in every chat.</p>
-      <form onSubmit={(e) => void add(e)} style={ROW}>
-        <Field label="Kind">
-          <select className="crm-select" style={{ ...FULL_WIDTH, maxWidth: '14rem' }} value={kind} onChange={(e) => setKind(e.target.value)}>
-            {MEMORY_KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
-          </select>
-        </Field>
-        <Field label="What should your agent remember?">
-          <input
-            className="crm-input"
-            style={FULL_WIDTH}
-            placeholder="Keep deal summaries under five bullets"
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-          />
-        </Field>
-        <div>
+      <form onSubmit={(e) => void add(e)} className="crm-form-panel">
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 0.45fr) minmax(16rem, 1fr)' }}>
+          <Field label="Kind" htmlFor="ks-memory-kind">
+            <CrmSelect
+              id="ks-memory-kind"
+              ariaLabel="Memory kind"
+              value={kind}
+              options={MEMORY_KIND_OPTIONS}
+              disabled={busy !== null}
+              onChange={setKind}
+            />
+          </Field>
+          <Field label="What should your agent remember?" htmlFor="ks-memory-content">
+            <input
+              id="ks-memory-content"
+              className="crm-input"
+              placeholder="Keep deal summaries under five bullets"
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+            />
+          </Field>
+        </div>
+        <div className="crm-form-footer">
+          <span className="crm-dim">Applied privately to your Revenue Agent chats.</span>
           <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !content.trim()}>
             <Plus size={13} aria-hidden="true" /> {busy === 'add' ? 'Saving...' : 'Add memory'}
           </button>

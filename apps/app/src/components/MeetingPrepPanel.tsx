@@ -1,13 +1,12 @@
 'use client';
 
-import { useMemo, useState, type FormEvent } from 'react';
+import { useId, useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { CalendarClock, Sparkles } from 'lucide-react';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { AgentAnswer, asObject, asText, crmRequest, sanitizeCitationHref, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
   CARD,
-  FULL_WIDTH,
-  Field,
   LIST,
   PanelHeading,
   PanelStatus,
@@ -107,9 +106,19 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
   );
   const { busy, error, notice, run } = useCrmAction();
   const [openId, setOpenId] = useState<string | null>(null);
+  const briefSelectId = useId();
 
   const upcoming = bookings.map((b) => ({ row: b, id: asId(b.id) })).filter((b) => b.id);
   const current = preps?.find((p) => p.id === openId) ?? preps?.[0];
+  const prepOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      (preps ?? []).map((p) => ({
+        value: p.id,
+        label: p.title,
+        hint: p.generatedAt ? formatRelativeTime(p.generatedAt) : undefined,
+      })),
+    [preps],
+  );
 
   const generate = (key: string, body: JsonObject) =>
     run(key, async () => {
@@ -196,13 +205,17 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
       )}
 
       {preps && preps.length > 1 && !compact && (
-        <Field label="Brief">
-          <select className="crm-select" style={FULL_WIDTH} value={current?.id} onChange={(e) => setOpenId(e.target.value)}>
-            {preps.map((p) => (
-              <option key={p.id} value={p.id}>{p.title}{p.generatedAt ? ` (${formatRelativeTime(p.generatedAt)})` : ''}</option>
-            ))}
-          </select>
-        </Field>
+        <div className="crm-form-field">
+          <label htmlFor={briefSelectId} className="crm-form-label">Brief</label>
+          <CrmSelect
+            id={briefSelectId}
+            ariaLabel="Meeting brief"
+            value={current?.id ?? ''}
+            options={prepOptions}
+            style={{ width: '100%' }}
+            onChange={setOpenId}
+          />
+        </div>
       )}
 
       {preps?.length === 0 && (
@@ -219,6 +232,7 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
 
 export function MeetingPrepBrief({ prep, busy, onCorrect }: { prep: MeetingPrep; busy: string | null; onCorrect: (correction: string) => Promise<boolean> }) {
   const [correction, setCorrection] = useState('');
+  const correctionId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -276,19 +290,21 @@ export function MeetingPrepBrief({ prep, busy, onCorrect }: { prep: MeetingPrep;
         </div>
       )}
 
-      <form onSubmit={(e) => void submit(e)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', paddingTop: '0.75rem', borderTop: '1px solid var(--ds-line)' }}>
-        <Field label="Correct & Teach Future Preps">
+      <form onSubmit={(e) => void submit(e)} className="crm-form-panel">
+        <div className="crm-form-field">
+          <label htmlFor={correctionId} className="crm-form-label">Correct &amp; Teach Future Preps</label>
           <textarea
+            id={correctionId}
             className="crm-textarea"
-            style={{ ...FULL_WIDTH, minHeight: '3.5rem' }}
+            style={{ minHeight: '3.75rem' }}
             placeholder="Priya is the economic buyer, not the champion"
             value={correction}
             onChange={(e) => setCorrection(e.target.value)}
           />
-        </Field>
-        <div style={SPREAD_ROW}>
+        </div>
+        <div className="crm-form-footer">
           <span className="crm-dim">{formatPrepCorrectionCount(prep.corrections)}</span>
-          <button type="submit" className="crm-btn crm-btn-sm" disabled={busy !== null || !correction.trim()}>
+          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !correction.trim()}>
             {busy === `correct:${prep.id}` ? 'Saving...' : 'Save correction'}
           </button>
         </div>

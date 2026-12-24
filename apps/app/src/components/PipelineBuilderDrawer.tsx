@@ -30,6 +30,7 @@ import {
   type StageGateConfig,
 } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 export interface PipelineBuilderDrawerProps {
   mode: 'drawer' | 'embedded';
@@ -130,6 +131,15 @@ interface BannerError {
 }
 
 const CURRENCY_OPTIONS = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'] as const;
+const CURRENCY_SELECT_OPTIONS: readonly CrmSelectOption[] = CURRENCY_OPTIONS.map((ccy) => ({
+  value: ccy,
+  label: ccy,
+}));
+const STAGE_CATEGORY_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'open', label: 'Open' },
+  { value: 'won', label: 'Won' },
+  { value: 'lost', label: 'Lost' },
+];
 const SLUG_RE = /^[a-z][a-z0-9_]{1,62}$/;
 const FIELD_SLUG_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const COMMON_FIELD_SET = new Set(STAGE_GATE_COMMON_FIELDS.map((f) => f.slug));
@@ -755,15 +765,16 @@ function StageListEditor({
 
             {/* Compact Single-Row Stage Fields Grid */}
             <div className="crm-stage-fields-grid">
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">Stage name</span>
+              <div className="crm-form-field">
+                <label htmlFor={`${row.localId}-name`} className="crm-form-label">
+                  Stage name
+                </label>
                 <input
+                  id={`${row.localId}-name`}
                   type="text"
                   className="crm-input"
                   style={{
-                    width: '100%',
-                    minWidth: 0,
-                    minHeight: '2rem',
+                    minHeight: 'var(--crm-ctrl-sm)',
                     fontSize: '0.8125rem',
                     backgroundColor: 'var(--ds-card)',
                   }}
@@ -779,20 +790,23 @@ function StageListEditor({
                     }
                   }}
                 />
-              </label>
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+              <div className="crm-form-field">
+                <label
+                  htmlFor={`${row.localId}-slug`}
+                  className="crm-form-label"
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
+                >
                   Slug
                   {row.isExisting && <Lock size={10} aria-label="Locked" />}
-                </span>
+                </label>
                 <input
+                  id={`${row.localId}-slug`}
                   type="text"
                   className="crm-input crm-mono"
                   style={{
-                    width: '100%',
-                    minWidth: 0,
-                    minHeight: '2rem',
+                    minHeight: 'var(--crm-ctrl-sm)',
                     fontSize: '0.75rem',
                     backgroundColor: row.isExisting ? 'var(--ds-ground)' : 'var(--ds-card)',
                     color: row.isExisting ? 'var(--ds-muted)' : 'var(--ds-foreground)',
@@ -806,20 +820,21 @@ function StageListEditor({
                     updateRow(row.localId, { slug: e.target.value.toLowerCase(), slugEdited: true });
                   }}
                 />
-              </label>
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">Prob %</span>
+              <div className="crm-form-field">
+                <label htmlFor={`${row.localId}-prob`} className="crm-form-label">
+                  Prob %
+                </label>
                 <input
+                  id={`${row.localId}-prob`}
                   type="number"
                   min={0}
                   max={100}
                   step={1}
                   className="crm-input crm-num"
                   style={{
-                    width: '100%',
-                    minWidth: 0,
-                    minHeight: '2rem',
+                    minHeight: 'var(--crm-ctrl-sm)',
                     fontSize: '0.8125rem',
                     paddingInline: '0.5rem',
                     backgroundColor: 'var(--ds-card)',
@@ -828,50 +843,43 @@ function StageListEditor({
                   value={row.probabilityPct}
                   onChange={(e) => updateRow(row.localId, { probabilityPct: e.target.value })}
                 />
-              </label>
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">Category</span>
-                <select
-                  className="crm-select crm-select-sm"
-                  style={{
-                    width: '100%',
-                    minWidth: 0,
-                    minHeight: '2rem',
-                    fontSize: '0.8125rem',
-                    paddingLeft: '0.625rem',
-                    paddingRight: '2.125rem',
-                    backgroundPosition: 'right 0.625rem center',
-                    backgroundColor: 'var(--ds-card)',
-                  }}
+              <div className="crm-form-field">
+                <label htmlFor={`${row.localId}-category`} className="crm-form-label">
+                  Category
+                </label>
+                <CrmSelect
+                  id={`${row.localId}-category`}
+                  ariaLabel={`Stage ${idx + 1} category`}
+                  size="sm"
                   disabled={disabled}
                   value={row.stageCategory}
-                  onChange={(e) => {
-                    const nextCat = e.target.value as StageCategory;
+                  options={STAGE_CATEGORY_OPTIONS}
+                  style={{ width: '100%', backgroundColor: 'var(--ds-card)', fontSize: '0.8125rem' }}
+                  onChange={(val) => {
+                    const nextCat = val as StageCategory;
                     const patch: Partial<EditableStageRow> = { stageCategory: nextCat };
                     if (nextCat === 'won' && row.probabilityPct !== '100') patch.probabilityPct = '100';
                     if (nextCat === 'lost' && row.probabilityPct !== '0') patch.probabilityPct = '0';
                     updateRow(row.localId, patch);
                   }}
-                >
-                  <option value="open">Open</option>
-                  <option value="won">Won</option>
-                  <option value="lost">Lost</option>
-                </select>
-              </label>
+                />
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: 0 }}>
-                <span className="crm-dim">SLA (d)</span>
+              <div className="crm-form-field">
+                <label htmlFor={`${row.localId}-sla`} className="crm-form-label">
+                  SLA (d)
+                </label>
                 <input
+                  id={`${row.localId}-sla`}
                   type="number"
                   min={1}
                   max={365}
                   step={1}
                   className="crm-input crm-num"
                   style={{
-                    width: '100%',
-                    minWidth: 0,
-                    minHeight: '2rem',
+                    minHeight: 'var(--crm-ctrl-sm)',
                     fontSize: '0.8125rem',
                     paddingInline: '0.5rem',
                     backgroundColor: 'var(--ds-card)',
@@ -881,7 +889,7 @@ function StageListEditor({
                   value={row.rottingDays}
                   onChange={(e) => updateRow(row.localId, { rottingDays: e.target.value })}
                 />
-              </label>
+              </div>
             </div>
 
             {/* Expandable Stage-Gate Blueprint Editor */}
@@ -932,18 +940,21 @@ function StageListEditor({
                       );
                     })}
                   </div>
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', marginTop: '0.25rem', minWidth: 0 }}>
-                    <span className="crm-dim">Custom required field slugs (comma-separated)</span>
+                  <div className="crm-form-field" style={{ marginTop: '0.25rem' }}>
+                    <label htmlFor={`${row.localId}-custom-fields`} className="crm-form-label">
+                      Custom required field slugs (comma-separated)
+                    </label>
                     <input
+                      id={`${row.localId}-custom-fields`}
                       type="text"
                       className="crm-input crm-mono"
-                      style={{ width: '100%', minWidth: 0, minHeight: '2rem', fontSize: '0.75rem' }}
+                      style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
                       disabled={disabled}
                       placeholder="e.g. champion_notes, legal_entity_id"
                       value={row.customFieldsText}
                       onChange={(e) => updateRow(row.localId, { customFieldsText: e.target.value })}
                     />
-                  </label>
+                  </div>
                 </div>
 
                 <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
@@ -1339,6 +1350,52 @@ export function PipelineBuilderDrawer({
       setMigrateToStageSlug(nextStageSlug);
     }
   }, [otherActivePipelines, migrateToPipelineSlug, migrateToStageSlug]);
+
+  const metaCurrencyOptions = useMemo<CrmSelectOption[]>(() => {
+    const base: string[] = [...CURRENCY_OPTIONS];
+    if (metaCurrency && !base.includes(metaCurrency)) base.push(metaCurrency);
+    return base.map((ccy) => ({ value: ccy, label: ccy }));
+  }, [metaCurrency]);
+
+  const activePipelineOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      activePipelines.map((pip) => ({
+        value: pip.slug,
+        label: `${pip.name}${pip.is_default ? ' · Default' : ''}`,
+        hint: `${pip.deal_count} ${pip.deal_count === 1 ? 'deal' : 'deals'}`,
+      })),
+    [activePipelines],
+  );
+
+  const editStageMigrationOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      editStages.map((s) => ({
+        value: s.slug,
+        label: s.name,
+        hint: s.slug,
+      })),
+    [editStages],
+  );
+
+  const migrationPipelineOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      otherActivePipelines.map((p) => ({
+        value: p.slug,
+        label: p.name,
+        hint: p.currency,
+      })),
+    [otherActivePipelines],
+  );
+
+  const migrationStageOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      (destinationPipeline?.stages ?? []).map((st) => ({
+        value: st.slug,
+        label: st.name,
+        hint: `${Math.round(st.probability_bps / 100)}%`,
+      })),
+    [destinationPipeline],
+  );
 
   if (mode === 'drawer' && !open) {
     return null;
@@ -1775,12 +1832,6 @@ export function PipelineBuilderDrawer({
     });
   };
 
-  const currencyChoices = useMemo(() => {
-    const base: string[] = [...CURRENCY_OPTIONS];
-    if (metaCurrency && !base.includes(metaCurrency)) base.push(metaCurrency);
-    return base;
-  }, [metaCurrency]);
-
   const canConfirmDelete =
     impactPreview !== null &&
     impactPreview.mode === deleteMode &&
@@ -1878,24 +1929,18 @@ export function PipelineBuilderDrawer({
               );
             })
           ) : (
-            <select
-              aria-label="Select pipeline to customize"
-              className="crm-select"
-              style={{ minHeight: '2rem', fontSize: '0.8125rem', fontWeight: 500, maxWidth: '20rem' }}
+            <CrmSelect
+              ariaLabel="Select pipeline to customize"
+              size="sm"
               disabled={busy}
               value={selectedPipeline?.slug ?? ''}
-              onChange={(e) => {
-                const matched = activePipelines.find((p) => p.slug === e.target.value);
+              options={activePipelineOptions}
+              style={{ fontSize: '0.8125rem', fontWeight: 500, minWidth: '12rem', maxWidth: '20rem' }}
+              onChange={(val) => {
+                const matched = activePipelines.find((p) => p.slug === val);
                 if (matched) handleSelectPipeline(matched);
               }}
-            >
-              {activePipelines.map((pip) => (
-                <option key={pip.slug} value={pip.slug}>
-                  {pip.name}
-                  {pip.is_default ? ' · Default' : ''} ({pip.deal_count} {pip.deal_count === 1 ? 'deal' : 'deals'})
-                </option>
-              ))}
-            </select>
+            />
           )}
         </div>
 
@@ -2094,18 +2139,21 @@ export function PipelineBuilderDrawer({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'minmax(0, 1.15fr) minmax(0, 1fr) 6rem',
+                gridTemplateColumns: 'minmax(0, 1.15fr) minmax(0, 1fr) 6.5rem',
                 gap: '0.625rem',
+                alignItems: 'end',
                 minWidth: 0,
               }}
             >
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                <span>Pipeline name</span>
+              <div className="crm-form-field">
+                <label htmlFor={`${createFormId}-name`} className="crm-form-label">
+                  Pipeline name
+                </label>
                 <input
+                  id={`${createFormId}-name`}
                   required
                   type="text"
                   className="crm-input"
-                  style={{ width: '100%', minWidth: 0 }}
                   disabled={creating}
                   placeholder="Enterprise New Business"
                   value={createName}
@@ -2117,15 +2165,17 @@ export function PipelineBuilderDrawer({
                     }
                   }}
                 />
-              </label>
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                <span>Slug</span>
+              <div className="crm-form-field">
+                <label htmlFor={`${createFormId}-slug`} className="crm-form-label">
+                  Slug
+                </label>
                 <input
+                  id={`${createFormId}-slug`}
                   required
                   type="text"
                   className="crm-input crm-mono"
-                  style={{ width: '100%', minWidth: 0 }}
                   disabled={creating}
                   placeholder="enterprise_new_business"
                   value={createSlug}
@@ -2134,24 +2184,23 @@ export function PipelineBuilderDrawer({
                     setCreateSlugEdited(true);
                   }}
                 />
-              </label>
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                <span>Currency</span>
-                <select
-                  className="crm-select crm-mono"
-                  style={{ width: '100%', minWidth: 0 }}
+              <div className="crm-form-field">
+                <label htmlFor={`${createFormId}-currency`} className="crm-form-label">
+                  Currency
+                </label>
+                <CrmSelect
+                  id={`${createFormId}-currency`}
+                  ariaLabel="Pipeline currency"
+                  mono
                   disabled={creating}
                   value={createCurrency}
-                  onChange={(e) => setCreateCurrency(e.target.value)}
-                >
-                  {CURRENCY_OPTIONS.map((ccy) => (
-                    <option key={ccy} value={ccy}>
-                      {ccy}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={CURRENCY_SELECT_OPTIONS}
+                  style={{ width: '100%' }}
+                  onChange={setCreateCurrency}
+                />
+              </div>
             </div>
 
             {createSlug && pipelines.some((p) => p.slug === createSlug.trim()) && (
@@ -2160,19 +2209,22 @@ export function PipelineBuilderDrawer({
               </p>
             )}
 
-            <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-              <span>Description (optional)</span>
+            <div className="crm-form-field">
+              <label htmlFor={`${createFormId}-desc`} className="crm-form-label">
+                Description (optional)
+              </label>
               <textarea
+                id={`${createFormId}-desc`}
                 className="crm-textarea"
                 rows={2}
-                style={{ width: '100%', minWidth: 0, minHeight: '2.75rem' }}
+                style={{ minHeight: '2.75rem' }}
                 maxLength={500}
                 disabled={creating}
                 placeholder="Describe which revenue motion and deal segment belong in this pipeline."
                 value={createDescription}
                 onChange={(e) => setCreateDescription(e.target.value)}
               />
-            </label>
+            </div>
 
             <label
               style={{
@@ -2284,55 +2336,60 @@ export function PipelineBuilderDrawer({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: 'minmax(0, 1fr) 6rem',
+                gridTemplateColumns: 'minmax(0, 1fr) 6.5rem',
                 gap: '0.625rem',
+                alignItems: 'end',
                 minWidth: 0,
               }}
             >
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                <span>Pipeline name</span>
+              <div className="crm-form-field">
+                <label htmlFor={`${titleId}-meta-name`} className="crm-form-label">
+                  Pipeline name
+                </label>
                 <input
+                  id={`${titleId}-meta-name`}
                   required
                   type="text"
                   className="crm-input"
-                  style={{ width: '100%', minWidth: 0 }}
                   disabled={busy}
                   value={metaName}
                   onChange={(e) => setMetaName(e.target.value)}
                 />
-              </label>
+              </div>
 
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                <span>Currency</span>
-                <select
-                  className="crm-select crm-mono"
-                  style={{ width: '100%', minWidth: 0 }}
+              <div className="crm-form-field">
+                <label htmlFor={`${titleId}-meta-currency`} className="crm-form-label">
+                  Currency
+                </label>
+                <CrmSelect
+                  id={`${titleId}-meta-currency`}
+                  ariaLabel="Pipeline currency"
+                  mono
                   disabled={busy}
                   value={metaCurrency}
-                  onChange={(e) => setMetaCurrency(e.target.value)}
-                >
-                  {currencyChoices.map((ccy) => (
-                    <option key={ccy} value={ccy}>
-                      {ccy}
-                    </option>
-                  ))}
-                </select>
-              </label>
+                  options={metaCurrencyOptions}
+                  style={{ width: '100%' }}
+                  onChange={setMetaCurrency}
+                />
+              </div>
             </div>
 
-            <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-              <span>Description</span>
+            <div className="crm-form-field">
+              <label htmlFor={`${titleId}-meta-desc`} className="crm-form-label">
+                Description
+              </label>
               <textarea
+                id={`${titleId}-meta-desc`}
                 className="crm-textarea"
                 rows={2}
-                style={{ width: '100%', minWidth: 0, minHeight: '2.75rem' }}
+                style={{ minHeight: '2.75rem' }}
                 maxLength={500}
                 disabled={busy}
                 placeholder="Optional pipeline description..."
                 value={metaDescription}
                 onChange={(e) => setMetaDescription(e.target.value)}
               />
-            </label>
+            </div>
           </form>
 
           {/* Stage & Stage-Gate Blueprint Editor Card */}
@@ -2380,7 +2437,7 @@ export function PipelineBuilderDrawer({
                         backgroundColor: 'var(--ds-card)',
                       }}
                     >
-                      <label
+                      <div
                         style={{
                           display: 'flex',
                           flexWrap: 'wrap',
@@ -2395,31 +2452,23 @@ export function PipelineBuilderDrawer({
                           {rem.stage.dealCount === 1 ? 'deal' : 'deals'} from{' '}
                           <span className="crm-mono">{rem.stage.name}</span> to
                         </span>
-                        <select
-                          aria-label={`Migrate ${rem.stage.dealCount} deals from ${rem.stage.name} to`}
-                          className="crm-select"
-                          style={{ minHeight: '1.875rem', fontSize: '0.75rem', maxWidth: '100%' }}
+                        <CrmSelect
+                          ariaLabel={`Migrate ${rem.stage.dealCount} deals from ${rem.stage.name} to`}
+                          size="sm"
                           disabled={busy}
+                          placeholder="Select destination stage..."
                           value={editStages.some((s) => s.slug === rem.migrateToSlug) ? rem.migrateToSlug : ''}
-                          onChange={(e) => {
-                            const nextTarget = e.target.value;
+                          options={editStageMigrationOptions}
+                          style={{ minWidth: '12rem', maxWidth: '100%' }}
+                          onChange={(nextTarget) => {
                             setRemovedMigrations((prev) =>
                               prev.map((m) =>
                                 m.stage.slug === rem.stage.slug ? { ...m, migrateToSlug: nextTarget } : m,
                               ),
                             );
                           }}
-                        >
-                          {!editStages.some((s) => s.slug === rem.migrateToSlug) && (
-                            <option value="">Select destination stage...</option>
-                          )}
-                          {editStages.map((s) => (
-                            <option key={s.localId} value={s.slug}>
-                              {s.name} ({s.slug})
-                            </option>
-                          ))}
-                        </select>
-                      </label>
+                        />
+                      </div>
                       <button
                         type="button"
                         className="crm-btn crm-btn-sm"
@@ -2567,38 +2616,36 @@ export function PipelineBuilderDrawer({
                               gap: '0.5rem',
                             }}
                           >
-                            <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                              <span>Destination pipeline</span>
-                              <select
-                                className="crm-select"
-                                style={{ width: '100%', minWidth: 0, fontSize: '0.8125rem' }}
+                            <div className="crm-form-field">
+                              <label htmlFor={`${titleId}-migrate-pipeline`} className="crm-form-label">
+                                Destination pipeline
+                              </label>
+                              <CrmSelect
+                                id={`${titleId}-migrate-pipeline`}
+                                ariaLabel="Destination pipeline"
+                                size="sm"
                                 disabled={busy}
                                 value={migrateToPipelineSlug}
-                                onChange={(e) => setMigrateToPipelineSlug(e.target.value)}
-                              >
-                                {otherActivePipelines.map((p) => (
-                                  <option key={p.slug} value={p.slug}>
-                                    {p.name} ({p.currency})
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500 }}>
-                              <span>Destination stage</span>
-                              <select
-                                className="crm-select"
-                                style={{ width: '100%', minWidth: 0, fontSize: '0.8125rem' }}
+                                options={migrationPipelineOptions}
+                                style={{ width: '100%' }}
+                                onChange={setMigrateToPipelineSlug}
+                              />
+                            </div>
+                            <div className="crm-form-field">
+                              <label htmlFor={`${titleId}-migrate-stage`} className="crm-form-label">
+                                Destination stage
+                              </label>
+                              <CrmSelect
+                                id={`${titleId}-migrate-stage`}
+                                ariaLabel="Destination stage"
+                                size="sm"
                                 disabled={busy || !destinationPipeline}
                                 value={migrateToStageSlug}
-                                onChange={(e) => setMigrateToStageSlug(e.target.value)}
-                              >
-                                {(destinationPipeline?.stages ?? []).map((st) => (
-                                  <option key={st.slug} value={st.slug}>
-                                    {st.name} ({Math.round(st.probability_bps / 100)}%)
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
+                                options={migrationStageOptions}
+                                style={{ width: '100%' }}
+                                onChange={setMigrateToStageSlug}
+                              />
+                            </div>
                           </div>
                         )}
                       </div>

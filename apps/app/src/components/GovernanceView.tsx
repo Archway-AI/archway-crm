@@ -2,8 +2,10 @@
 
 import { useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
 import {
   Activity,
+  ArrowRight,
   ArrowRightLeft,
   Bot,
   Calendar,
@@ -16,6 +18,7 @@ import {
   OctagonAlert,
   Play,
   RefreshCw,
+  ShieldCheck,
   Terminal,
   Unlock,
   Webhook,
@@ -236,7 +239,8 @@ export function GovernanceView({
         }
       : { loaded: false },
   );
-  const [v24Tab, setV24Tab] = useState<'none' | 'slack' | 'enrichment' | 'enterprise'>('none');
+  const [govSection, setGovSection] = useState<'agents' | 'connectors' | 'runtime' | 'policies'>('agents');
+  const [v24Tab, setV24Tab] = useState<'none' | 'slack' | 'enrichment' | 'enterprise'>('slack');
 
   const loadAll = async () => {
     setLoading(true);
@@ -652,50 +656,119 @@ export function GovernanceView({
   };
 
   return (
-    <div className="crm-page">
-      <div className="crm-section-head">
-        <div>
-          <h1 style={{ margin: 0, fontSize: '1.375rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
-            Agent Governance, Webhooks &amp; Evals
-          </h1>
-          <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.875rem' }}>
-            Manage scoped AI agent principals, emergency kill switch, signed outbound webhooks, playbooks, and AI shadow-evals.
-          </p>
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <button type="button" className="crm-btn crm-btn-sm" disabled={loading || busy} onClick={() => void loadAll()}>
-            <RefreshCw size={13} /> Refresh
-          </button>
-          <button
-            type="button"
-            className="crm-btn crm-btn-danger crm-btn-sm"
-            disabled={busy}
-            onClick={handleKillAllAgents}
-          >
-            <OctagonAlert size={13} /> Kill All Agents
-          </button>
-        </div>
-      </div>
+    <div className="crm-page crm-page-wide">
+      <div className="crm-settings-shell">
+        <aside className="crm-settings-nav" aria-label="Governance sections">
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Governance</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={govSection === 'agents'}
+              data-active={govSection === 'agents'}
+              className="crm-settings-nav-item"
+              onClick={() => setGovSection('agents')}
+            >
+              <span className="crm-settings-nav-item-left"><Bot size={14} /> Agents &amp; Evals</span>
+              <span className="crm-settings-nav-count">{principals.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={govSection === 'connectors'}
+              data-active={govSection === 'connectors'}
+              className="crm-settings-nav-item"
+              onClick={() => setGovSection('connectors')}
+            >
+              <span className="crm-settings-nav-item-left"><Mail size={14} /> Mailboxes &amp; Connectors</span>
+              <span className="crm-settings-nav-count">{integrations?.mailboxes.length ?? 0}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={govSection === 'runtime'}
+              data-active={govSection === 'runtime'}
+              className="crm-settings-nav-item"
+              onClick={() => setGovSection('runtime')}
+            >
+              <span className="crm-settings-nav-item-left"><Webhook size={14} /> Webhooks &amp; Runtime</span>
+              <span className="crm-settings-nav-count">{webhooks.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={govSection === 'policies'}
+              data-active={govSection === 'policies'}
+              className="crm-settings-nav-item"
+              onClick={() => setGovSection('policies')}
+            >
+              <span className="crm-settings-nav-item-left"><ShieldCheck size={14} /> Policies &amp; Enterprise</span>
+            </button>
+          </div>
 
-      {banner && (
-        <div
-          className={
-            banner.tone === 'err'
-              ? 'crm-gate-callout'
-              : banner.tone === 'warn'
-                ? 'crm-approval-callout'
-                : 'crm-subtle-banner'
-          }
-          role="status"
-        >
-          <span>{banner.text}</span>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setBanner(null)}>
-            Dismiss
-          </button>
-        </div>
-      )}
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Workspace Settings</div>
+            <Link href="/catalog?tab=knowledge" className="crm-settings-nav-item">
+              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Knowledge &amp; Skills</span>
+            </Link>
+            <Link href="/catalog?tab=playbooks" className="crm-settings-nav-item">
+              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Playbooks</span>
+            </Link>
+            <Link href="/catalog?tab=rbac" className="crm-settings-nav-item">
+              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Roles &amp; RBAC</span>
+            </Link>
+            <Link href="/catalog" className="crm-settings-nav-item">
+              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Commercial Catalog</span>
+            </Link>
+          </div>
+        </aside>
 
-      <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
+        <div className="crm-settings-body">
+          <div className="crm-section-head">
+            <div>
+              <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
+                Agent Governance, Webhooks &amp; Evals
+              </h1>
+              <p className="crm-muted" style={{ margin: '0.2rem 0 0', fontSize: '0.8125rem' }}>
+                Manage scoped AI agent principals, emergency kill switch, signed outbound webhooks, connectors, and enterprise controls.
+              </p>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={loading || busy} onClick={() => void loadAll()}>
+                <RefreshCw size={13} /> Refresh
+              </button>
+              <button
+                type="button"
+                className="crm-btn crm-btn-danger crm-btn-sm"
+                disabled={busy}
+                onClick={handleKillAllAgents}
+              >
+                <OctagonAlert size={13} /> Kill All Agents
+              </button>
+            </div>
+          </div>
+
+          {banner && (
+            <div
+              className={
+                banner.tone === 'err'
+                  ? 'crm-gate-callout'
+                  : banner.tone === 'warn'
+                    ? 'crm-approval-callout'
+                    : 'crm-subtle-banner'
+              }
+              role="status"
+            >
+              <span>{banner.text}</span>
+              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setBanner(null)}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {govSection === 'agents' && (
+            <>
+              <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
           <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
             <Bot size={16} /> Agent Principals &amp; Autonomy Ladders
@@ -902,7 +975,11 @@ export function GovernanceView({
         initialRuns={bootExtra.eval_runs as NonNullable<Parameters<typeof AgentEvalBenchPanel>[0]>['initialRuns']}
         deferLoad={!bootExtra.loaded}
       />
+            </>
+          )}
 
+          {govSection === 'runtime' && (
+            <>
       <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
           <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -1125,6 +1202,56 @@ export function GovernanceView({
         </section>
       </div>
 
+      <WorkerHealthCard
+        initialStatus={bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']}
+        deferLoad={!bootExtra.loaded}
+      />
+
+      <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Activity size={16} /> Declarative Playbook Runs
+          </h2>
+          <span className="crm-dim crm-mono">Idempotent per event</span>
+        </div>
+        {playbookRuns.length === 0 ? (
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            No playbook runs logged yet. Playbooks fire automatically on Helpdesk VIP escalations, Deal Won / Paid checkout, and high-value rotting deals.
+          </p>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            {playbookRuns.slice(0, 8).map((run) => (
+              <div
+                key={run.id}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  paddingTop: '0.5rem',
+                  borderTop: '1px solid var(--ds-line)',
+                  fontSize: '0.8125rem',
+                }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600 }}>{formatHumanLabel(run.playbook_slug)}</div>
+                  <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                    {run.trigger_event_name} · {(run.actions_executed_json ?? []).join(', ')}
+                  </div>
+                </div>
+                <span className={`crm-pill ${run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+                  {run.status}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+            </>
+          )}
+
+          {govSection === 'connectors' && (
+            <>
       <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div>
@@ -1351,77 +1478,36 @@ export function GovernanceView({
         </div>
       </section>
 
-      <WorkerHealthCard
-        initialStatus={bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']}
+      <TranscriptConnectorsPanel
+        apiBaseUrl={apiBaseUrl}
+        initialConfig={bootExtra.transcript_config as NonNullable<Parameters<typeof TranscriptConnectorsPanel>[0]>['initialConfig']}
         deferLoad={!bootExtra.loaded}
       />
 
-      <GovernancePoliciesPanel bootstrap={bootExtra.loaded ? bootExtra : null} deferLoad={!bootExtra.loaded} />
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 22rem), 1fr))', gap: '0.875rem' }}>
-        <TranscriptConnectorsPanel
-          apiBaseUrl={apiBaseUrl}
-          initialConfig={bootExtra.transcript_config as NonNullable<Parameters<typeof TranscriptConnectorsPanel>[0]>['initialConfig']}
-          deferLoad={!bootExtra.loaded}
-        />
-
-        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Activity size={16} /> Declarative Playbook Runs
-            </h2>
-            <span className="crm-dim crm-mono">Idempotent per event</span>
-          </div>
-          {playbookRuns.length === 0 ? (
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              No playbook runs logged yet. Playbooks fire automatically on Helpdesk VIP escalations, Deal Won / Paid checkout, and high-value rotting deals.
-            </p>
-          ) : (
-            <div style={{ display: 'grid', gap: '0.5rem' }}>
-              {playbookRuns.slice(0, 8).map((run) => (
-                <div
-                  key={run.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '0.5rem',
-                    paddingTop: '0.5rem',
-                    borderTop: '1px solid var(--ds-line)',
-                    fontSize: '0.8125rem',
-                  }}
-                >
-                  <div>
-                    <div style={{ fontWeight: 600 }}>{formatHumanLabel(run.playbook_slug)}</div>
-                    <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                      {run.trigger_event_name} · {(run.actions_executed_json ?? []).join(', ')}
-                    </div>
-                  </div>
-                  <span className={`crm-pill ${run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
-                    {run.status}
-                  </span>
-                </div>
-              ))}
-            </div>
+      <SlackConnectorPanel deferLoad={false} />
+      <EnrichmentProvidersPanel deferLoad={false} />
+            </>
           )}
-        </section>
-      </div>
+
+          {govSection === 'policies' && (
+            <>
+      <GovernancePoliciesPanel bootstrap={bootExtra.loaded ? bootExtra : null} deferLoad={!bootExtra.loaded} />
 
       <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div>
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
-              v2.4 Platform Connectors, Enrichment &amp; Enterprise Administration
+              Enterprise Administration, Teams, Territories &amp; SSO
             </h2>
             <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.8125rem' }}>
-              Configure native Slack briefs and approvals, commercial enrichment waterfalls, relationship intelligence, sales teams, territory routing, SAML/OIDC SSO, SCIM 2.0, and the browser clipper.
+              Configure sales teams, territory routing, SAML/OIDC SSO, SCIM 2.0 provisioning, and the browser clipper.
             </p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Platform and enterprise controls">
             {([
+              ['enterprise', 'Teams, Territories, SSO & SCIM'],
               ['slack', 'Slack Briefs & Approvals'],
               ['enrichment', 'Enrichment & Embeddings'],
-              ['enterprise', 'Teams, Territories, SSO & SCIM'],
             ] as const).map(([key, label]) => (
               <button
                 key={key}
@@ -1437,10 +1523,14 @@ export function GovernanceView({
             ))}
           </div>
         </div>
+        {v24Tab === 'enterprise' && <EnterpriseAdminPanel apiBaseUrl={apiBaseUrl} deferLoad={false} />}
         {v24Tab === 'slack' && <SlackConnectorPanel deferLoad={false} />}
         {v24Tab === 'enrichment' && <EnrichmentProvidersPanel deferLoad={false} />}
-        {v24Tab === 'enterprise' && <EnterpriseAdminPanel apiBaseUrl={apiBaseUrl} deferLoad={false} />}
       </section>
+            </>
+          )}
+        </div>
+      </div>
     </div>
   );
 }

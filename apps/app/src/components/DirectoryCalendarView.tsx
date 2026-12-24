@@ -5,6 +5,7 @@ import { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { readRecordField } from '@/lib/directory-filter-ast';
 import { formatCurrencyCents, formatHumanLabel, recordDisplayTitle } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 type Tone = 'neutral' | 'info' | 'brand' | 'ok' | 'warn' | 'danger';
 
@@ -119,6 +120,10 @@ export function DirectoryCalendarView({
   const [expandedDays, setExpandedDays] = useState<string[]>([]);
 
   const preferred = dateFields[0]!;
+  const dateFieldOptions = useMemo<CrmSelectOption[]>(
+    () => dateFields.map((f) => ({ value: f.key, label: f.label })),
+    [dateFields],
+  );
   const firstPopulated = useMemo(
     () => dateFields.find((f) => rows.some((row) => toDayKey(readRecordField(row, f.key)))),
     [dateFields, rows],
@@ -180,20 +185,18 @@ export function DirectoryCalendarView({
             {monthLabel}
           </h2>
         </div>
-        <label className="crm-cal-field">
-          <span className="crm-dim">Date</span>
-          <select
-            className="crm-select"
+        <div className="crm-cal-field">
+          <span className="crm-form-label">Date</span>
+          <CrmSelect
+            ariaLabel="Calendar date field"
+            size="sm"
+            align="right"
             value={activeField.key}
-            onChange={(e) => setChosenField(e.target.value)}
-          >
-            {dateFields.map((f) => (
-              <option key={f.key} value={f.key}>
-                {f.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={dateFieldOptions}
+            style={{ minWidth: '8.5rem' }}
+            onChange={setChosenField}
+          />
+        </div>
       </div>
 
       {!chosenField && activeField !== preferred && (

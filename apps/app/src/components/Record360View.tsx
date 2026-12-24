@@ -4,6 +4,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
   useEffect,
+  useId,
   useRef,
   useState,
   type CSSProperties,
@@ -41,10 +42,15 @@ import {
   Send,
   Share2,
   Sparkles,
+  Star,
   Users,
   Wand2,
   X,
 } from 'lucide-react';
+import {
+  isFavoriteRecord,
+  toggleFavoriteRecord,
+} from '@/lib/favorites';
 import {
   formatCurrencyCents,
   formatHumanLabel,
@@ -53,6 +59,7 @@ import {
   recordDisplayTitle,
 } from '@/lib/format';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { DealRoomSellerPanel } from './DealRoomSellerPanel';
 import { EstateSignalsCard, type EstateSignalsPayload } from './EstateSignalsCard';
@@ -91,6 +98,29 @@ const INSPECTOR_STORAGE_KEY = 'archway-crm-inspector-width';
 const INSPECTOR_DEFAULT_WIDTH = 360;
 const INSPECTOR_MIN_WIDTH = 280;
 const INSPECTOR_MAX_WIDTH = 520;
+
+const ACTIVITY_KIND_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'note', label: 'Note' },
+  { value: 'call', label: 'Call' },
+  { value: 'meeting', label: 'Meeting' },
+];
+
+const DOC_KIND_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'msa', label: 'MSA / Agreement' },
+  { value: 'w9', label: 'W-9 Tax Form' },
+  { value: 'soc2', label: 'SOC 2 Report' },
+  { value: 'order_form', label: 'Order Form' },
+  { value: 'proposal_pdf', label: 'Proposal PDF' },
+  { value: 'other', label: 'Other' },
+];
+
+const MEMORY_CATEGORY_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'objection', label: 'Objection' },
+  { value: 'concession', label: 'Concession' },
+  { value: 'competitor', label: 'Competitor' },
+  { value: 'commitment', label: 'Commitment' },
+  { value: 'stakeholder_preference', label: 'Preference' },
+];
 
 function clampInspectorWidth(width: number): number {
   return Math.min(INSPECTOR_MAX_WIDTH, Math.max(INSPECTOR_MIN_WIDTH, Math.round(width)));
@@ -319,6 +349,7 @@ export function Record360View({
   portalsBaseUrl?: string;
 }) {
   const router = useRouter();
+  const formId = useId();
   const [record, setRecord] = useState(initialContext.record);
   const [related, setRelated] = useState(initialContext.related);
   const [links, setLinks] = useState(initialContext.links);
@@ -376,6 +407,7 @@ export function Record360View({
   const [inspectorWidth, setInspectorWidth] = useState<number>(INSPECTOR_DEFAULT_WIDTH);
   const [resizingInspector, setResizingInspector] = useState(false);
   const [showMoreProps, setShowMoreProps] = useState(false);
+  const [isPinned, setIsPinned] = useState(false);
   const inspectorWidthRef = useRef<number>(INSPECTOR_DEFAULT_WIDTH);
   inspectorWidthRef.current = inspectorWidth;
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -386,6 +418,10 @@ export function Record360View({
   const isCustom = String(object.kind ?? '') === 'custom';
   const customValues = (record.values_json as Record<string, unknown> | undefined) ?? {};
   const customFields = (object.fields as Array<Record<string, unknown>> | undefined) ?? [];
+
+  useEffect(() => {
+    setIsPinned(isFavoriteRecord(slug, recordId));
+  }, [slug, recordId]);
 
   useEffect(() => {
     try {
@@ -1179,6 +1215,20 @@ export function Record360View({
           </Link>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
             <h1 style={{ margin: 0, fontSize: '1.375rem', fontWeight: 600, letterSpacing: '-0.02em' }}>{title}</h1>
+            <button
+              type="button"
+              className="crm-star-btn"
+              data-pinned={isPinned ? 'true' : undefined}
+              aria-pressed={isPinned}
+              aria-label={isPinned ? `Unpin ${title} from Favorites` : `Pin ${title} to Favorites`}
+              title={isPinned ? 'Pinned to Favorites' : 'Pin to Favorites'}
+              onClick={() => {
+                const res = toggleFavoriteRecord({ objectSlug: slug, id: recordId, title });
+                setIsPinned(res.pinned);
+              }}
+            >
+              <Star size={15} fill={isPinned ? 'currentColor' : 'none'} aria-hidden="true" />
+            </button>
             <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
               {String(object.singular_name ?? slug)}
             </span>
@@ -1540,35 +1590,50 @@ export function Record360View({
               )}
               {showComposer && (
                 <form className="crm-card" onSubmit={handleSendInlineEmail}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                     <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>1:1 Email Composer</h3>
                     <span className="crm-dim">Consent-guarded · Signed Reply-To</span>
                   </div>
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.5rem' }}>
-                    <input
-                      className="crm-input"
-                      type="email"
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(13rem, 1fr))', gap: '0.75rem' }}>
+                    <div className="crm-form-field">
+                      <label htmlFor={`${formId}-email-to`} className="crm-form-label">Recipient email</label>
+                      <input
+                        id={`${formId}-email-to`}
+                        className="crm-input crm-mono"
+                        type="email"
+                        required
+                        placeholder="maya@northstarroasters.com"
+                        value={emailTo}
+                        onChange={(e) => setEmailTo(e.target.value)}
+                      />
+                    </div>
+                    <div className="crm-form-field">
+                      <label htmlFor={`${formId}-email-subject`} className="crm-form-label">Subject</label>
+                      <input
+                        id={`${formId}-email-subject`}
+                        className="crm-input"
+                        required
+                        placeholder="Subject line"
+                        value={emailSubject}
+                        onChange={(e) => setEmailSubject(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${formId}-email-body`} className="crm-form-label">Message</label>
+                    <textarea
+                      id={`${formId}-email-body`}
+                      className="crm-textarea"
                       required
-                      placeholder="Recipient email (e.g. maya@northstar.io)"
-                      value={emailTo}
-                      onChange={(e) => setEmailTo(e.target.value)}
-                    />
-                    <input
-                      className="crm-input"
-                      required
-                      placeholder="Subject line"
-                      value={emailSubject}
-                      onChange={(e) => setEmailSubject(e.target.value)}
+                      placeholder="Write your 1:1 follow-up..."
+                      value={emailBody}
+                      onChange={(e) => setEmailBody(e.target.value)}
                     />
                   </div>
-                  <textarea
-                    className="crm-textarea"
-                    required
-                    placeholder="Write your 1:1 follow-up..."
-                    value={emailBody}
-                    onChange={(e) => setEmailBody(e.target.value)}
-                  />
-                  <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                  <div className="crm-form-footer" style={{ justifyContent: 'flex-end' }}>
+                    <button type="button" className="crm-btn crm-btn-sm" onClick={() => setShowComposer(false)} disabled={busy}>
+                      Cancel
+                    </button>
                     <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
                       <Send size={13} /> Send &amp; Log
                     </button>
@@ -1576,29 +1641,30 @@ export function Record360View({
                 </form>
               )}
               <form className="crm-card" onSubmit={handleLogActivity}>
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                  <select
-                    className="crm-select"
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                  <CrmSelect
+                    ariaLabel="Activity type"
+                    size="sm"
                     value={noteKind}
-                    onChange={(e) => setNoteKind(e.target.value as 'note' | 'call' | 'meeting')}
-                  >
-                    <option value="note">Note</option>
-                    <option value="call">Call</option>
-                    <option value="meeting">Meeting</option>
-                  </select>
+                    options={ACTIVITY_KIND_OPTIONS}
+                    onChange={(val) => setNoteKind(val as 'note' | 'call' | 'meeting')}
+                    style={{ minWidth: '7.25rem' }}
+                  />
                   <input
                     className="crm-input"
-                    style={{ flex: 1, minWidth: '12rem' }}
-                    placeholder="Log a call summary, buyer objection, or next step..."
+                    style={{ flex: 1, minWidth: '13rem', minHeight: 'var(--crm-ctrl-sm)' }}
+                    aria-label="Activity summary"
+                    placeholder="Log a call summary, objection, or next step..."
                     value={noteSummary}
                     onChange={(e) => setNoteSummary(e.target.value)}
                   />
-                  <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
-                    <Plus size={14} /> Log
+                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
+                    <Plus size={13} /> Log
                   </button>
                 </div>
                 <textarea
                   className="crm-textarea"
+                  aria-label="Activity details"
                   placeholder="Optional details..."
                   value={noteBody}
                   onChange={(e) => setNoteBody(e.target.value)}
@@ -1691,7 +1757,17 @@ export function Record360View({
               {quotes.map((q) => {
                 const items = (q.line_items as Array<Record<string, unknown>> | undefined) ?? [];
                 const status = String(q.status ?? 'draft');
+                const quoteCurrency = String(q.currency ?? 'USD');
                 const canIssue = status === 'draft' || status === 'pending_approval';
+                const hasDiscounts = items.some((li) => Number(li.discount_bps ?? 0) > 0);
+                const statusPillClass =
+                  status === 'sent' || status === 'accepted'
+                    ? 'crm-pill-ok'
+                    : status === 'pending_approval'
+                      ? 'crm-pill-warn'
+                      : status === 'rejected' || status === 'expired'
+                        ? 'crm-pill-danger'
+                        : '';
                 return (
                   <div key={String(q.id)} className="crm-card">
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
@@ -1700,21 +1776,14 @@ export function Record360View({
                           v{String(q.version_num)}
                         </span>
                         <strong style={{ fontSize: '0.875rem' }}>{String(q.title)}</strong>
-                        <span
-                          className={`crm-pill ${
-                            status === 'sent' || status === 'accepted'
-                              ? 'crm-pill-ok'
-                              : status === 'pending_approval'
-                                ? 'crm-pill-warn'
-                                : ''
-                          }`}
-                        >
+                        <span className={`crm-pill ${statusPillClass}`}>
+                          <span className="crm-pill-dot" />
                           {formatHumanLabel(status)}
                         </span>
                       </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
                         <span className="crm-num" style={{ fontWeight: 600, fontSize: '0.9375rem' }}>
-                          {formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'))}
+                          {formatCurrencyCents(Number(q.total_cents ?? 0), quoteCurrency)}
                         </span>
                         <button
                           type="button"
@@ -1756,26 +1825,66 @@ export function Record360View({
                               <th>Line item</th>
                               <th>SKU</th>
                               <th style={{ textAlign: 'right' }}>Qty</th>
-                              <th style={{ textAlign: 'right' }}>Unit</th>
-                              <th style={{ textAlign: 'right' }}>Total</th>
+                              <th style={{ textAlign: 'right' }}>Unit price</th>
+                              {hasDiscounts && <th style={{ textAlign: 'right' }}>Discount</th>}
+                              <th style={{ textAlign: 'right' }}>Line total</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {items.map((li, i) => (
-                              <tr key={String(li.id ?? i)}>
-                                <td style={{ fontWeight: 500 }}>{String(li.name)}</td>
-                                <td className="crm-mono crm-dim">{String(li.sku ?? '—')}</td>
-                                <td className="crm-num" style={{ textAlign: 'right' }}>{String(li.quantity)}</td>
-                                <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
-                                  {formatCurrencyCents(Number(li.unit_price_cents ?? 0))}
-                                </td>
-                                <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                                  {formatCurrencyCents(Number(li.line_total_cents ?? 0))}
-                                </td>
-                              </tr>
-                            ))}
+                            {items.map((li, i) => {
+                              const discBps = Number(li.discount_bps ?? 0);
+                              const interval = String(li.billing_interval ?? '');
+                              return (
+                                <tr key={String(li.id ?? i)}>
+                                  <td style={{ fontWeight: 500 }}>
+                                    <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                                      <span>{String(li.name)}</span>
+                                      {interval && interval !== 'one_time' && (
+                                        <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>
+                                          {formatHumanLabel(interval)}
+                                        </span>
+                                      )}
+                                    </span>
+                                  </td>
+                                  <td className="crm-mono crm-dim" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                                    {li.sku ? String(li.sku) : '—'}
+                                  </td>
+                                  <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                    {String(li.quantity)}
+                                  </td>
+                                  <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                    {formatCurrencyCents(Number(li.unit_price_cents ?? 0), quoteCurrency)}
+                                  </td>
+                                  {hasDiscounts && (
+                                    <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                                      {discBps > 0 ? (
+                                        <span className="crm-pill crm-pill-ok crm-num" style={{ fontSize: '0.6875rem' }}>
+                                          −{(discBps / 100).toFixed(1)}%
+                                        </span>
+                                      ) : (
+                                        <span className="crm-dim">—</span>
+                                      )}
+                                    </td>
+                                  )}
+                                  <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                                    {formatCurrencyCents(Number(li.line_total_cents ?? 0), quoteCurrency)}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
+                        <div className="crm-table-footer">
+                          <span className="crm-num">
+                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{quoteCurrency}</span>
+                          </span>
+                          <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: '0.5rem' }}>
+                            <span>Quote total</span>
+                            <strong className="crm-num" style={{ color: 'var(--ds-foreground)', fontSize: '0.8125rem' }}>
+                              {formatCurrencyCents(Number(q.total_cents ?? 0), quoteCurrency)}
+                            </strong>
+                          </span>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1818,36 +1927,46 @@ export function Record360View({
                     />
                   </label>
                 </div>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-                  <input
-                    className="crm-input"
-                    required
-                    placeholder="Document title (e.g. W-9 2026, Master MSA)"
-                    value={docTitle}
-                    onChange={(e) => setDocTitle(e.target.value)}
-                  />
-                  <select
-                    className="crm-select"
-                    value={docKind}
-                    onChange={(e) => setDocKind(e.target.value as typeof docKind)}
-                  >
-                    <option value="msa">MSA / Agreement</option>
-                    <option value="w9">W-9 Tax Form</option>
-                    <option value="soc2">SOC 2 Report</option>
-                    <option value="order_form">Order Form</option>
-                    <option value="proposal_pdf">Proposal PDF</option>
-                    <option value="other">Other</option>
-                  </select>
-                  <input
-                    className="crm-input"
-                    required
-                    placeholder="Or external URI (e.g. r2://crm-docs/msa-2026.pdf)"
-                    value={docRef}
-                    onChange={(e) => setDocRef(e.target.value)}
-                  />
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.625rem', alignItems: 'end' }}>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${formId}-doc-title`} className="crm-form-label">Document title</label>
+                    <input
+                      id={`${formId}-doc-title`}
+                      className="crm-input"
+                      style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem' }}
+                      required
+                      placeholder="e.g. W-9 2026, Master MSA"
+                      value={docTitle}
+                      onChange={(e) => setDocTitle(e.target.value)}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${formId}-doc-kind`} className="crm-form-label">Document kind</label>
+                    <CrmSelect
+                      id={`${formId}-doc-kind`}
+                      ariaLabel="Document kind"
+                      size="sm"
+                      value={docKind}
+                      options={DOC_KIND_OPTIONS}
+                      onChange={(val) => setDocKind(val as typeof docKind)}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${formId}-doc-ref`} className="crm-form-label">External URI</label>
+                    <input
+                      id={`${formId}-doc-ref`}
+                      className="crm-input crm-mono"
+                      style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem' }}
+                      required
+                      placeholder="r2://crm-docs/msa-2026.pdf"
+                      value={docRef}
+                      onChange={(e) => setDocRef(e.target.value)}
+                    />
+                  </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.75rem' }}>
+                <div className="crm-form-footer">
+                  <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
                     <input
                       type="checkbox"
                       checked={docSharePortal}
@@ -2438,28 +2557,26 @@ export function Record360View({
               )}
               <form
                 onSubmit={handleAddMemory}
-                style={{ display: 'grid', gap: '0.375rem', paddingTop: '0.5rem', borderTop: '1px solid var(--ds-line)' }}
+                style={{ display: 'grid', gap: '0.5rem', paddingTop: '0.625rem', borderTop: '1px solid var(--ds-line)' }}
               >
                 <input
                   className="crm-input"
-                  style={{ fontSize: '0.75rem', width: '100%', minWidth: 0 }}
+                  aria-label="Institutional memory summary"
+                  style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', width: '100%', minWidth: 0 }}
                   placeholder="e.g. Requires Net-30 + SOC 2..."
                   value={memSummary}
                   onChange={(e) => setMemSummary(e.target.value)}
                 />
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <select
-                    className="crm-select"
-                    style={{ fontSize: '0.75rem', flex: 1, minWidth: 0 }}
+                  <CrmSelect
+                    ariaLabel="Memory category"
+                    size="sm"
+                    align="right"
                     value={memCategory}
-                    onChange={(e) => setMemCategory(e.target.value as typeof memCategory)}
-                  >
-                    <option value="objection">Objection</option>
-                    <option value="concession">Concession</option>
-                    <option value="competitor">Competitor</option>
-                    <option value="commitment">Commitment</option>
-                    <option value="stakeholder_preference">Preference</option>
-                  </select>
+                    options={MEMORY_CATEGORY_OPTIONS}
+                    onChange={(val) => setMemCategory(val as typeof memCategory)}
+                    style={{ flex: 1, minWidth: 0 }}
+                  />
                   <button
                     type="submit"
                     className="crm-btn crm-btn-sm"
@@ -2499,13 +2616,17 @@ export function Record360View({
               </div>
               {transcriptOpen && (
                 <form onSubmit={handleIngestTranscript} style={{ display: 'grid', gap: '0.625rem' }}>
-                  <textarea
-                    className="crm-textarea"
-                    style={{ minHeight: '4.75rem', fontSize: '0.8125rem' }}
-                    placeholder="Paste call notes (e.g. 'Buyer ready for $48k Net-30 quote by Friday.')"
-                    value={transcriptText}
-                    onChange={(e) => setTranscriptText(e.target.value)}
-                  />
+                  <div className="crm-form-field">
+                    <label htmlFor={`${formId}-transcript`} className="crm-form-label">Call notes or transcript</label>
+                    <textarea
+                      id={`${formId}-transcript`}
+                      className="crm-textarea"
+                      style={{ minHeight: '4.75rem', fontSize: '0.8125rem' }}
+                      placeholder="Paste call notes (e.g. 'Buyer ready for $48k Net-30 quote.')"
+                      value={transcriptText}
+                      onChange={(e) => setTranscriptText(e.target.value)}
+                    />
+                  </div>
                   {proposals.length > 0 && (
                     <div className="crm-approval-callout" style={{ padding: '0.625rem 0.75rem', fontSize: '0.75rem' }}>
                       <strong style={{ color: 'var(--ds-warning)' }}>Draft updates queued</strong>
@@ -2617,9 +2738,12 @@ export function Record360View({
               Archiving removes this record from active Directory, Pipeline, and Search views while preserving its
               immutable audit trail and receipts.
             </div>
-            <div className="crm-cmd-footer" style={{ padding: '0.875rem 1.375rem' }}>
+            <div
+              className="crm-cmd-footer"
+              style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem' }}
+            >
               <span>Audit history and receipts stay preserved.</span>
-              <div style={{ display: 'flex', gap: '0.5rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                 <button type="button" className="crm-btn" onClick={() => setArchiveOpen(false)} disabled={archiving}>
                   Cancel
                 </button>

@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { renderTemplateVariables } from '@archwayai/crm-contracts';
 import { formatCaptureConfidence } from '@/components/AutoCaptureQueueCard';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { DealRoomReplyComposer, postDealRoomReply } from '@/components/DealRoomSellerPanel';
 import type { DealRoomReply } from '@/components/DealRoomSellerPanel';
 import {
@@ -96,6 +97,21 @@ interface InternalNote {
 }
 
 const DEFAULT_TRIAGE: TriageState = { status: 'open', assignee_actor_id: null, priority: 'normal', snoozed_until: null };
+
+const TRIAGE_PRIORITY_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'normal', label: 'Normal' },
+  { value: 'high', label: 'High' },
+  { value: 'urgent', label: 'Urgent' },
+];
+
+const EMAIL_TEMPLATE_CATEGORY_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'follow_up', label: 'Follow-up' },
+  { value: 'quote_send', label: 'Quote Send' },
+  { value: 'intro', label: 'Warm Intro' },
+  { value: 'renewal', label: 'Renewal' },
+  { value: 'onboarding', label: 'Onboarding' },
+  { value: 'other', label: 'Other' },
+];
 
 const COPILOT_TONES = [
   { value: 'concise', label: 'Concise' },
@@ -803,6 +819,62 @@ export function InboxWorkspace({
   const livePreviewSubject = useMemo(() => renderTemplateVariables(tplSubject, SAMPLE_VARS), [tplSubject]);
   const livePreviewBody = useMemo(() => renderTemplateVariables(tplBody, SAMPLE_VARS), [tplBody]);
 
+  const replyTemplateOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      templates.map((t) => ({
+        value: t.slug,
+        label: t.name,
+        hint: formatHumanLabel(t.category),
+      })),
+    [templates],
+  );
+
+  const savedSequenceOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      savedSequenceTemplates.map((t) => ({
+        value: t.slug,
+        label: t.name,
+        hint: `${t.steps_json.length} step${t.steps_json.length === 1 ? '' : 's'}`,
+      })),
+    [savedSequenceTemplates],
+  );
+
+  const mailboxOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      mailboxes.map((m) => ({
+        value: m.id,
+        label: m.email_address,
+        hint: formatHumanLabel(m.provider),
+      })),
+    [mailboxes],
+  );
+
+  const personOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      people.map((p) => {
+        const fullName = `${p.first_name ?? ''} ${p.last_name ?? ''}`.trim();
+        return {
+          value: p.id,
+          label: fullName || p.primary_email_norm || p.id,
+          hint: fullName && p.primary_email_norm ? p.primary_email_norm : undefined,
+        };
+      }),
+    [people],
+  );
+
+  const dealOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'No linked deal' },
+      ...deals.map((d) => ({ value: d.id, label: d.title })),
+    ],
+    [deals],
+  );
+
+  const activeCadenceCount = useMemo(
+    () => cadences.filter((run) => run.status === 'active').length,
+    [cadences],
+  );
+
   return (
     <div style={{ display: 'grid', gap: '1.125rem' }}>
       <div className="crm-underline-bar">
@@ -1065,51 +1137,59 @@ export function InboxWorkspace({
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                       <strong style={{ fontSize: '0.875rem' }}>Reply in Thread</strong>
                       {templates.length > 0 && (
-                        <select
-                          aria-label="Insert email template"
-                          className="crm-select"
-                          style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                        <CrmSelect
+                          ariaLabel="Insert email template"
+                          size="sm"
+                          align="right"
                           value={selectedReplyTpl}
-                          onChange={(e) => applyTemplateToReply(e.target.value)}
-                        >
-                          <option value="">Insert template...</option>
-                          {templates.map((t) => (
-                            <option key={t.slug} value={t.slug}>
-                              {t.name} ({t.category})
-                            </option>
-                          ))}
-                        </select>
+                          options={replyTemplateOptions}
+                          placeholder="Insert template..."
+                          style={{ minWidth: '10.5rem', maxWidth: '16rem' }}
+                          onChange={applyTemplateToReply}
+                        />
                       )}
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
-                      <input
-                        aria-label="Reply recipient email"
-                        className="crm-input"
-                        type="email"
+                    <div className="crm-form-grid">
+                      <div className="crm-form-field">
+                        <label htmlFor="inbox-reply-to" className="crm-form-label">Recipient email</label>
+                        <input
+                          id="inbox-reply-to"
+                          aria-label="Reply recipient email"
+                          className="crm-input"
+                          type="email"
+                          required
+                          placeholder="buyer@company.com"
+                          value={replyToEmail}
+                          onChange={(e) => setReplyToEmail(e.target.value)}
+                        />
+                      </div>
+                      <div className="crm-form-field">
+                        <label htmlFor="inbox-reply-subject" className="crm-form-label">Subject</label>
+                        <input
+                          id="inbox-reply-subject"
+                          aria-label="Reply subject"
+                          className="crm-input"
+                          required
+                          placeholder="Subject line"
+                          value={replySubject}
+                          onChange={(e) => updateReplyDraft(activeThread.thread_key, { subject: e.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <div className="crm-form-field">
+                      <label htmlFor="inbox-reply-body" className="crm-form-label">Message</label>
+                      <textarea
+                        id="inbox-reply-body"
+                        aria-label="Reply body"
+                        className="crm-textarea"
                         required
-                        placeholder="buyer@company.com"
-                        value={replyToEmail}
-                        onChange={(e) => setReplyToEmail(e.target.value)}
-                      />
-                      <input
-                        aria-label="Reply subject"
-                        className="crm-input"
-                        required
-                        placeholder="Subject line"
-                        value={replySubject}
-                        onChange={(e) => updateReplyDraft(activeThread.thread_key, { subject: e.target.value })}
+                        placeholder="Write your reply (automatically attaches signed Reply-To tracking)..."
+                        value={replyBody}
+                        onChange={(e) => updateReplyDraft(activeThread.thread_key, { body: e.target.value })}
+                        readOnly={draftingKey === activeThread.thread_key}
                       />
                     </div>
-                    <textarea
-                      aria-label="Reply body"
-                      className="crm-textarea"
-                      required
-                      placeholder="Write your reply (automatically attaches signed Reply-To tracking)..."
-                      value={replyBody}
-                      onChange={(e) => updateReplyDraft(activeThread.thread_key, { body: e.target.value })}
-                      readOnly={draftingKey === activeThread.thread_key}
-                    />
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                    <div className="crm-form-footer">
                       <span className="crm-dim">Consent-checked · Signed reply+ tracking</span>
                       <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply || draftingKey === activeThread.thread_key}>
                         <Send size={13} /> {sendingReply ? 'Sending...' : 'Send Reply'}
@@ -1125,131 +1205,176 @@ export function InboxWorkspace({
 
       {tab === 'templates' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <form className="crm-card" onSubmit={handleSaveTemplate} style={{ display: 'grid', gap: '0.75rem' }}>
-            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Create Reusable Email Template</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-              <input
-                className="crm-input"
-                required
-                placeholder="Template name (e.g. Quote Follow-Up)"
-                value={tplName}
-                onChange={(e) => {
-                  setTplName(e.target.value);
-                  if (!tplSlug) setTplSlug(slugify(e.target.value));
+          <section className="crm-card" style={{ gap: '0.875rem' }}>
+            <div className="crm-section-head">
+              <div>
+                <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Create Reusable Email Template</h2>
+                <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
+                  Compose merge-ready templates with tokens like <code className="crm-mono">{'{{first_name}}'}</code> and{' '}
+                  <code className="crm-mono">{'{{deal.title}}'}</code>.
+                </p>
+              </div>
+              <span className="crm-pill">Live Merge Preview</span>
+            </div>
+
+            <form className="crm-form-panel" onSubmit={handleSaveTemplate}>
+              <div className="crm-form-grid">
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-tpl-name" className="crm-form-label">Template name</label>
+                  <input
+                    id="inbox-tpl-name"
+                    className="crm-input"
+                    required
+                    placeholder="e.g. Quote Follow-Up"
+                    value={tplName}
+                    onChange={(e) => {
+                      setTplName(e.target.value);
+                      if (!tplSlug) setTplSlug(slugify(e.target.value));
+                    }}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-tpl-slug" className="crm-form-label">Template slug</label>
+                  <input
+                    id="inbox-tpl-slug"
+                    className="crm-input crm-mono"
+                    required
+                    placeholder="e.g. quote_followup"
+                    value={tplSlug}
+                    onChange={(e) => setTplSlug(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-tpl-category" className="crm-form-label">Category</label>
+                  <CrmSelect
+                    id="inbox-tpl-category"
+                    ariaLabel="Template category"
+                    value={tplCategory}
+                    options={EMAIL_TEMPLATE_CATEGORY_OPTIONS}
+                    onChange={(val) => setTplCategory(val as EmailTemplateRow['category'])}
+                  />
+                </div>
+              </div>
+
+              <div className="crm-form-field">
+                <label htmlFor="inbox-tpl-subject" className="crm-form-label">Subject template</label>
+                <input
+                  id="inbox-tpl-subject"
+                  aria-label="Template subject"
+                  className="crm-input"
+                  required
+                  placeholder="Subject line with {{variables}}"
+                  value={tplSubject}
+                  onChange={(e) => setTplSubject(e.target.value)}
+                />
+              </div>
+
+              <div className="crm-form-field">
+                <label htmlFor="inbox-tpl-body" className="crm-form-label">Body template</label>
+                <textarea
+                  id="inbox-tpl-body"
+                  aria-label="Template body"
+                  className="crm-textarea"
+                  style={{ minHeight: '6.5rem' }}
+                  required
+                  value={tplBody}
+                  onChange={(e) => setTplBody(e.target.value)}
+                />
+              </div>
+
+              <div
+                style={{
+                  padding: '0.75rem 0.875rem',
+                  borderRadius: 'var(--ds-radius-sm)',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-card)',
+                  fontSize: '0.8125rem',
+                  display: 'grid',
+                  gap: '0.3125rem',
                 }}
-              />
-              <input
-                className="crm-input crm-mono"
-                required
-                placeholder="slug (e.g. quote_followup)"
-                value={tplSlug}
-                onChange={(e) => setTplSlug(e.target.value)}
-              />
-              <select
-                aria-label="Template category"
-                className="crm-select"
-                value={tplCategory}
-                onChange={(e) => setTplCategory(e.target.value as EmailTemplateRow['category'])}
               >
-                <option value="follow_up">Follow-up</option>
-                <option value="quote_send">Quote Send</option>
-                <option value="intro">Warm Intro</option>
-                <option value="renewal">Renewal</option>
-                <option value="onboarding">Onboarding</option>
-                <option value="other">Other</option>
-              </select>
-            </div>
-            <input
-              aria-label="Template subject"
-              className="crm-input"
-              required
-              placeholder="Subject template with {{variables}}"
-              value={tplSubject}
-              onChange={(e) => setTplSubject(e.target.value)}
-            />
-            <textarea
-              aria-label="Template body"
-              className="crm-textarea"
-              style={{ minHeight: '6.5rem' }}
-              required
-              value={tplBody}
-              onChange={(e) => setTplBody(e.target.value)}
-            />
-            <div
-              style={{
-                padding: '0.625rem 0.75rem',
-                borderRadius: '6px',
-                border: '1px solid var(--ds-line)',
-                backgroundColor: 'var(--ds-subtle)',
-                fontSize: '0.75rem',
-                display: 'grid',
-                gap: '0.25rem',
-              }}
-            >
-              <span className="crm-dim">Live Merge Preview (Northstar Roasters sample)</span>
-              <strong>{livePreviewSubject}</strong>
-              <div className="crm-muted" style={{ whiteSpace: 'pre-wrap' }}>{livePreviewBody}</div>
-            </div>
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingTpl}>
-                <Plus size={13} /> {savingTpl ? 'Saving...' : 'Save Template'}
-              </button>
-            </div>
-          </form>
+                <span className="crm-dim">Live Merge Preview (Northstar Roasters sample)</span>
+                <strong>{livePreviewSubject}</strong>
+                <div className="crm-muted" style={{ fontSize: '0.8125rem', whiteSpace: 'pre-wrap' }}>{livePreviewBody}</div>
+              </div>
+
+              <div className="crm-form-footer">
+                <span className="crm-dim">Available across 1:1 thread replies and team outreach.</span>
+                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingTpl}>
+                  <Plus size={13} /> {savingTpl ? 'Saving...' : 'Save Template'}
+                </button>
+              </div>
+            </form>
+          </section>
 
           <div className="crm-table-wrap">
             <table className="crm-table">
               <thead>
                 <tr>
-                  <th>Template</th>
-                  <th>Category</th>
-                  <th>Subject</th>
-                  <th>Merge Tokens</th>
-                  <th style={{ textAlign: 'right' }}>Actions</th>
+                  <th scope="col">Template</th>
+                  <th scope="col">Category</th>
+                  <th scope="col">Subject</th>
+                  <th scope="col">Merge Tokens</th>
+                  <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {templates.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.75rem 1rem' }}>
                       No email templates yet. Create your first reusable template above.
                     </td>
                   </tr>
                 ) : (
-                  templates.map((t) => (
-                    <tr key={t.id || t.slug}>
-                      <td>
-                        <strong>{t.name}</strong>
-                        <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{t.slug}</div>
-                      </td>
-                      <td>
-                        <span className="crm-pill">{formatHumanLabel(t.category)}</span>
-                      </td>
-                      <td className="crm-muted">{t.subject_template}</td>
-                      <td>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
-                          {(t.variables_json ?? []).map((v) => (
-                            <span key={v} className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>
-                              {`{{${v}}}`}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-ghost crm-btn-sm"
-                          aria-label={`Delete template ${t.name}`}
-                          onClick={() => void handleDeleteTemplate(t.slug)}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  templates.map((t) => {
+                    const tokens = t.variables_json ?? [];
+                    return (
+                      <tr key={t.id || t.slug}>
+                        <td style={{ minWidth: '11rem' }}>
+                          <strong style={{ display: 'block' }}>{t.name}</strong>
+                          <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{t.slug}</span>
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
+                          <span className="crm-pill">{formatHumanLabel(t.category)}</span>
+                        </td>
+                        <td className="crm-muted" style={{ minWidth: '13rem', maxWidth: '24rem', overflowWrap: 'anywhere' }}>
+                          {t.subject_template}
+                        </td>
+                        <td>
+                          {tokens.length === 0 ? (
+                            <span className="crm-dim">—</span>
+                          ) : (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
+                              {tokens.map((v) => (
+                                <span key={v} className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>
+                                  {`{{${v}}}`}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          <button
+                            type="button"
+                            className="crm-btn crm-btn-danger-ghost crm-btn-sm"
+                            aria-label={`Delete template ${t.name}`}
+                            onClick={() => void handleDeleteTemplate(t.slug)}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
+            <div className="crm-table-footer">
+              <span className="crm-num">
+                {templates.length} reusable template{templates.length === 1 ? '' : 's'}
+              </span>
+              <span>Merge tokens interpolate automatically when inserted into a reply.</span>
+            </div>
           </div>
         </div>
       )}
@@ -1258,205 +1383,220 @@ export function InboxWorkspace({
         <div style={{ display: 'grid', gap: '1rem' }}>
           <SequenceTemplatesPanel onEnrolled={() => void loadAll()} />
 
-          <form className="crm-card" onSubmit={handleEnrollSequence} style={{ display: 'grid', gap: '0.75rem' }}>
-            <div>
-              <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Multi-Step Sequence Builder &amp; Enrollment</h2>
-              <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-                Sends via rep work mailbox (Lane 1) and stops automatically on buyer reply, consent opt-out, or deal close.
-              </p>
+          <section className="crm-card" style={{ gap: '0.875rem' }}>
+            <div className="crm-section-head">
+              <div>
+                <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Enroll Contact in Sequence</h2>
+                <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
+                  Sends via rep work mailbox (Lane 1) and stops automatically on buyer reply, consent opt-out, or deal close.
+                </p>
+              </div>
+              <span className="crm-pill crm-num">
+                {seqSteps.length} step{seqSteps.length === 1 ? '' : 's'}
+              </span>
             </div>
 
-            <select
-              aria-label="Load saved sequence template"
-              className="crm-select"
-              style={{ width: '100%', minWidth: 0 }}
-              value={selectedSequenceSlug}
-              onChange={(e) => applySequenceTemplate(e.target.value)}
-            >
-              <option value="">Load saved template (optional)</option>
-              {savedSequenceTemplates.map((t) => (
-                <option key={t.slug} value={t.slug}>
-                  {t.name} ({t.steps_json.length} step{t.steps_json.length === 1 ? '' : 's'})
-                </option>
-              ))}
-            </select>
-
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-              <input
-                aria-label="Sequence slug"
-                className="crm-input crm-mono"
-                required
-                placeholder="cadence_slug"
-                value={seqSlug}
-                onChange={(e) => {
-                  setSeqSlug(e.target.value);
-                  setSelectedSequenceSlug('');
-                }}
-              />
-              <select
-                aria-label="Sending mailbox"
-                className="crm-select"
-                value={seqMailboxId}
-                onChange={(e) => setSeqMailboxId(e.target.value)}
-              >
-                {mailboxes.length === 0 && <option value="">No mailboxes connected</option>}
-                {mailboxes.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.email_address} ({m.provider})
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="Target contact"
-                className="crm-select"
-                value={seqPersonId}
-                onChange={(e) => setSeqPersonId(e.target.value)}
-              >
-                {people.length === 0 && <option value="">No contacts</option>}
-                {people.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {`${p.first_name ?? ''} ${p.last_name ?? ''}`.trim() || p.primary_email_norm || p.id}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="Linked deal"
-                className="crm-select"
-                value={seqDealId}
-                onChange={(e) => setSeqDealId(e.target.value)}
-              >
-                <option value="">No linked deal</option>
-                {deals.map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.title}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div style={{ display: 'grid', gap: '0.5rem' }}>
-              {seqSteps.map((step, idx) => (
-                <div
-                  key={idx}
-                  style={{
-                    padding: '0.625rem',
-                    borderRadius: '8px',
-                    border: '1px solid var(--ds-line)',
-                    backgroundColor: 'var(--ds-subtle)',
-                    display: 'grid',
-                    gap: '0.5rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <strong className="crm-mono" style={{ fontSize: '0.75rem' }}>
-                      Step {idx + 1}
-                    </strong>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.75rem' }}>
-                        <span className="crm-dim">Delay (hrs)</span>
-                        <input
-                          className="crm-input crm-num"
-                          style={{ width: '4.5rem', minHeight: '1.75rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
-                          type="number"
-                          min="0"
-                          value={step.delay_hours}
-                          onChange={(e) =>
-                            setSeqSteps((prev) =>
-                              prev.map((s, i) => (i === idx ? { ...s, delay_hours: Number(e.target.value) || 0 } : s)),
-                            )
-                          }
-                        />
-                      </label>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.75rem' }}>
-                        <input
-                          type="checkbox"
-                          checked={step.requires_approval}
-                          onChange={(e) =>
-                            setSeqSteps((prev) =>
-                              prev.map((s, i) => (i === idx ? { ...s, requires_approval: e.target.checked } : s)),
-                            )
-                          }
-                        />
-                        Warrant gate
-                      </label>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
-                        disabled={seqSteps.length <= 1}
-                        onClick={() => setSeqSteps((prev) => prev.filter((_, i) => i !== idx))}
-                        aria-label={`Remove step ${idx + 1}`}
-                      >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                  </div>
-                  <input
-                    className="crm-input"
-                    style={{ minHeight: '1.875rem', fontSize: '0.8125rem', backgroundColor: 'var(--ds-card)' }}
-                    placeholder="Step email subject"
-                    value={step.subject}
-                    onChange={(e) =>
-                      setSeqSteps((prev) =>
-                        prev.map((s, i) => (i === idx ? { ...s, subject: e.target.value } : s)),
-                      )
-                    }
-                  />
-                  <textarea
-                    className="crm-textarea"
-                    style={{ minHeight: '3.5rem', fontSize: '0.8125rem', backgroundColor: 'var(--ds-card)' }}
-                    placeholder="Step email body"
-                    value={step.body_text}
-                    onChange={(e) =>
-                      setSeqSteps((prev) =>
-                        prev.map((s, i) => (i === idx ? { ...s, body_text: e.target.value } : s)),
-                      )
-                    }
+            <form className="crm-form-panel" onSubmit={handleEnrollSequence}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(14rem, 1fr))' }}>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-seq-template" className="crm-form-label">Saved sequence template (optional)</label>
+                  <CrmSelect
+                    id="inbox-seq-template"
+                    ariaLabel="Load saved sequence template"
+                    value={selectedSequenceSlug}
+                    options={savedSequenceOptions}
+                    placeholder={savedSequenceTemplates.length === 0 ? 'No saved templates yet' : 'Load saved template...'}
+                    disabled={savedSequenceTemplates.length === 0}
+                    onChange={applySequenceTemplate}
                   />
                 </div>
-              ))}
-            </div>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-seq-slug" className="crm-form-label">Sequence slug</label>
+                  <input
+                    id="inbox-seq-slug"
+                    aria-label="Sequence slug"
+                    className="crm-input crm-mono"
+                    required
+                    placeholder="e.g. post_sample_followup"
+                    value={seqSlug}
+                    onChange={(e) => {
+                      setSeqSlug(e.target.value);
+                      setSelectedSequenceSlug('');
+                    }}
+                  />
+                </div>
+              </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                onClick={() =>
-                  setSeqSteps((prev) => [
-                    ...prev,
-                    { delay_hours: 96, subject: 'Quick follow-up', body_text: 'Let me know if you want to review options.', requires_approval: false },
-                  ])
-                }
-              >
-                <Plus size={12} /> Add Step
-              </button>
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={enrollingSeq}>
-                <Play size={12} /> {enrollingSeq ? 'Enrolling...' : 'Enroll in Sequence'}
-              </button>
-            </div>
-          </form>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(13rem, 1fr))' }}>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-seq-mailbox" className="crm-form-label">Sending mailbox</label>
+                  <CrmSelect
+                    id="inbox-seq-mailbox"
+                    ariaLabel="Sending mailbox"
+                    value={seqMailboxId}
+                    options={mailboxOptions}
+                    placeholder={mailboxes.length === 0 ? 'No mailboxes connected' : 'Select sending mailbox...'}
+                    disabled={mailboxes.length === 0}
+                    onChange={setSeqMailboxId}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-seq-contact" className="crm-form-label">Target contact</label>
+                  <CrmSelect
+                    id="inbox-seq-contact"
+                    ariaLabel="Target contact"
+                    value={seqPersonId}
+                    options={personOptions}
+                    placeholder={people.length === 0 ? 'No contacts available' : 'Select target contact...'}
+                    disabled={people.length === 0}
+                    onChange={setSeqPersonId}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="inbox-seq-deal" className="crm-form-label">Linked deal (optional)</label>
+                  <CrmSelect
+                    id="inbox-seq-deal"
+                    ariaLabel="Linked deal"
+                    value={seqDealId}
+                    options={dealOptions}
+                    placeholder="No linked deal"
+                    onChange={setSeqDealId}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'grid', gap: '0.625rem' }}>
+                {seqSteps.map((step, idx) => (
+                  <div
+                    key={idx}
+                    style={{
+                      padding: '0.75rem 0.875rem',
+                      borderRadius: 'var(--ds-radius-sm)',
+                      border: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-card)',
+                      display: 'grid',
+                      gap: '0.625rem',
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                      <span className="crm-pill crm-mono">Step {idx + 1}</span>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.625rem' }}>
+                        <label htmlFor={`seq-step-delay-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                          <span className="crm-form-label">Delay (hrs)</span>
+                          <input
+                            id={`seq-step-delay-${idx}`}
+                            className="crm-input crm-num"
+                            style={{ width: '4.75rem', minHeight: '1.875rem', fontSize: '0.75rem' }}
+                            type="number"
+                            min="0"
+                            value={step.delay_hours}
+                            onChange={(e) =>
+                              setSeqSteps((prev) =>
+                                prev.map((s, i) => (i === idx ? { ...s, delay_hours: Number(e.target.value) || 0 } : s)),
+                              )
+                            }
+                          />
+                        </label>
+                        <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
+                          <input
+                            type="checkbox"
+                            checked={step.requires_approval}
+                            onChange={(e) =>
+                              setSeqSteps((prev) =>
+                                prev.map((s, i) => (i === idx ? { ...s, requires_approval: e.target.checked } : s)),
+                              )
+                            }
+                          />
+                          Warrant gate
+                        </label>
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          disabled={seqSteps.length <= 1}
+                          onClick={() => setSeqSteps((prev) => prev.filter((_, i) => i !== idx))}
+                          aria-label={`Remove step ${idx + 1}`}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="crm-form-field">
+                      <label htmlFor={`seq-step-subject-${idx}`} className="crm-form-label">Step {idx + 1} subject</label>
+                      <input
+                        id={`seq-step-subject-${idx}`}
+                        className="crm-input"
+                        placeholder="Email subject line"
+                        value={step.subject}
+                        onChange={(e) =>
+                          setSeqSteps((prev) =>
+                            prev.map((s, i) => (i === idx ? { ...s, subject: e.target.value } : s)),
+                          )
+                        }
+                      />
+                    </div>
+                    <div className="crm-form-field">
+                      <label htmlFor={`seq-step-body-${idx}`} className="crm-form-label">Step {idx + 1} body</label>
+                      <textarea
+                        id={`seq-step-body-${idx}`}
+                        className="crm-textarea"
+                        style={{ minHeight: '3.75rem' }}
+                        placeholder="Email message body"
+                        value={step.body_text}
+                        onChange={(e) =>
+                          setSeqSteps((prev) =>
+                            prev.map((s, i) => (i === idx ? { ...s, body_text: e.target.value } : s)),
+                          )
+                        }
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="crm-form-footer">
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  onClick={() =>
+                    setSeqSteps((prev) => [
+                      ...prev,
+                      { delay_hours: 96, subject: 'Quick follow-up', body_text: 'Let me know if you want to review options.', requires_approval: false },
+                    ])
+                  }
+                >
+                  <Plus size={12} /> Add Step
+                </button>
+                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={enrollingSeq}>
+                  <Play size={12} /> {enrollingSeq ? 'Enrolling...' : 'Enroll in Sequence'}
+                </button>
+              </div>
+            </form>
+          </section>
 
           <div className="crm-table-wrap">
             <table className="crm-table">
               <thead>
                 <tr>
-                  <th>Sequence</th>
-                  <th>Progress</th>
-                  <th>Status</th>
-                  <th>Stop Reason</th>
-                  <th style={{ textAlign: 'right' }}>Action</th>
+                  <th scope="col">Sequence</th>
+                  <th scope="col">Progress</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Stop Reason</th>
+                  <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {cadences.length === 0 ? (
                   <tr>
-                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.5rem' }}>
+                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.75rem 1rem' }}>
                       No active sequence runs yet. Enroll a contact above to start automated follow-ups.
                     </td>
                   </tr>
                 ) : (
                   cadences.map((run) => {
-                    const totalSteps = Array.isArray(run.steps_json) ? run.steps_json.length : 1;
+                    const totalSteps = Math.max(1, Array.isArray(run.steps_json) ? run.steps_json.length : 1);
                     const stepIdx = run.current_step ?? run.current_step_idx ?? 0;
+                    const displayStep = Math.min(stepIdx + 1, totalSteps);
+                    const stopReason = run.stopped_reason ?? run.stop_reason;
                     const actions: CadenceAction[] =
                       run.status === 'active'
                         ? ['advance', 'pause', 'cancel']
@@ -1465,34 +1605,43 @@ export function InboxWorkspace({
                           : [];
                     return (
                       <tr key={run.id}>
-                        <td className="crm-mono" style={{ fontWeight: 600 }}>{run.cadence_slug}</td>
-                        <td className="crm-mono">
-                          Step {Math.min(stepIdx + 1, totalSteps)} / {totalSteps}
+                        <td className="crm-mono" style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                          {run.cadence_slug}
                         </td>
-                        <td>
+                        <td className="crm-mono" style={{ whiteSpace: 'nowrap' }}>
+                          Step {displayStep} / {totalSteps}
+                        </td>
+                        <td style={{ whiteSpace: 'nowrap' }}>
                           <span className={`crm-pill ${cadenceStatusTone(run.status)}`}>
+                            <span className="crm-pill-dot" aria-hidden="true" />
                             {formatHumanLabel(run.status)}
                           </span>
                         </td>
-                        <td className="crm-muted">{run.stopped_reason ?? run.stop_reason ?? '—'}</td>
-                        <td style={{ textAlign: 'right' }}>
-                          <div style={{ display: 'inline-flex', gap: '0.375rem' }}>
-                            {actions.map((action) => {
-                              const { label, busy, Icon } = CADENCE_ACTIONS[action];
-                              const pending = pendingRun?.id === run.id && pendingRun.action === action;
-                              return (
-                                <button
-                                  key={action}
-                                  type="button"
-                                  className={`crm-btn crm-btn-sm ${action === 'cancel' ? 'crm-btn-ghost' : ''}`}
-                                  disabled={pendingRun !== null}
-                                  onClick={() => void runCadenceAction(run, action)}
-                                >
-                                  <Icon size={12} /> {pending ? busy : label}
-                                </button>
-                              );
-                            })}
-                          </div>
+                        <td className="crm-muted" style={{ minWidth: '9rem', overflowWrap: 'anywhere' }}>
+                          {stopReason ?? '—'}
+                        </td>
+                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                          {actions.length === 0 ? (
+                            <span className="crm-dim">—</span>
+                          ) : (
+                            <div style={{ display: 'inline-flex', gap: '0.375rem' }}>
+                              {actions.map((action) => {
+                                const { label, busy, Icon } = CADENCE_ACTIONS[action];
+                                const pending = pendingRun?.id === run.id && pendingRun.action === action;
+                                return (
+                                  <button
+                                    key={action}
+                                    type="button"
+                                    className={`crm-btn crm-btn-sm ${action === 'cancel' ? 'crm-btn-danger-ghost' : ''}`}
+                                    disabled={pendingRun !== null}
+                                    onClick={() => void runCadenceAction(run, action)}
+                                  >
+                                    <Icon size={12} /> {pending ? busy : label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1500,6 +1649,12 @@ export function InboxWorkspace({
                 )}
               </tbody>
             </table>
+            <div className="crm-table-footer">
+              <span className="crm-num">
+                {cadences.length} sequence run{cadences.length === 1 ? '' : 's'} · {activeCadenceCount} active
+              </span>
+              <span>Auto-stops on buyer reply, opt-out, or deal close.</span>
+            </div>
           </div>
         </div>
       )}
@@ -1577,6 +1732,14 @@ function TriageToolbar({
     onChange({ status: 'snoozed', snoozed_until: until }, `${formatWakeTime(until)}.`);
   };
 
+  const snoozeOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      ...(status === 'snoozed' ? [{ value: 'wake', label: 'Wake up', hint: 'Return to Open' }] : []),
+      ...SNOOZE_PRESETS.map(({ value, label }) => ({ value, label })),
+    ],
+    [status],
+  );
+
   return (
     <div
       role="group"
@@ -1613,28 +1776,24 @@ function TriageToolbar({
         )}
       </form>
 
-      <select
-        aria-label="Priority"
-        className="crm-select"
-        style={TOOL_CONTROL}
+      <CrmSelect
+        ariaLabel="Priority"
+        size="sm"
         disabled={busy}
         value={state.priority}
-        onChange={(e) => onChange({ priority: e.target.value as TriagePriority }, `priority set to ${e.target.value}.`)}
-      >
-        <option value="normal">Normal</option>
-        <option value="high">High</option>
-        <option value="urgent">Urgent</option>
-      </select>
+        options={TRIAGE_PRIORITY_OPTIONS}
+        onChange={(val) => onChange({ priority: val as TriagePriority }, `priority set to ${val}.`)}
+      />
 
-      <select aria-label="Snooze" className="crm-select" style={TOOL_CONTROL} disabled={busy} value="" onChange={(e) => handleSnooze(e.target.value)}>
-        <option value="">{status === 'snoozed' ? formatWakeTime(state.snoozed_until) : 'Snooze...'}</option>
-        {status === 'snoozed' && <option value="wake">Wake up</option>}
-        {SNOOZE_PRESETS.map(({ value, label }) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
-      </select>
+      <CrmSelect
+        ariaLabel="Snooze"
+        size="sm"
+        disabled={busy}
+        value=""
+        placeholder={status === 'snoozed' ? formatWakeTime(state.snoozed_until) : 'Snooze...'}
+        options={snoozeOptions}
+        onChange={handleSnooze}
+      />
 
       {status === 'closed' ? (
         <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => onChange({ status: 'open', snoozed_until: null }, 'reopened.')}>
@@ -1770,19 +1929,13 @@ function CopilotDraftBar({
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem' }}>
       <div style={TOOL_ROW}>
-        <select
-          aria-label="Copilot tone"
-          className="crm-select"
-          style={TOOL_CONTROL}
+        <CrmSelect
+          ariaLabel="Copilot tone"
+          size="sm"
           value={tone}
-          onChange={(e) => onToneChange(e.target.value as CopilotTone)}
-        >
-          {COPILOT_TONES.map(({ value, label }) => (
-            <option key={value} value={value}>
-              {label}
-            </option>
-          ))}
-        </select>
+          options={COPILOT_TONES}
+          onChange={(val) => onToneChange(val as CopilotTone)}
+        />
         <button type="button" className="crm-btn crm-btn-sm" disabled={disabled} onClick={onDraft}>
           <Sparkles size={13} aria-hidden="true" /> {drafting ? 'Drafting...' : 'Draft with AI Copilot'}
         </button>

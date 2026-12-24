@@ -23,6 +23,11 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  FAVORITES_CHANGED_EVENT,
+  readFavorites,
+  type FavoriteRecordItem,
+} from '@/lib/favorites';
+import {
   REVENUE_AGENT_ASK_EVENT,
   type RevenueAgentAskDetail,
 } from '@/lib/revenue-agent-events';
@@ -59,9 +64,31 @@ function pageMeta(pathname: string): { title: string; currentId: string } {
   if (pathname.startsWith('/pipeline')) return { title: 'Pipeline', currentId: 'pipeline' };
   if (pathname.startsWith('/inbox')) return { title: 'Inbox', currentId: 'inbox' };
   if (pathname.startsWith('/reports')) return { title: 'Reports', currentId: 'reports' };
-  if (pathname.startsWith('/directory')) return { title: 'Directory', currentId: 'directory' };
-  if (pathname.startsWith('/records/')) return { title: 'Record 360', currentId: 'directory' };
-  if (pathname.startsWith('/catalog')) return { title: 'Catalog & Settings', currentId: 'catalog' };
+  if (pathname.startsWith('/directory/company') || pathname.startsWith('/directory/companies')) {
+    return { title: 'Companies', currentId: 'companies' };
+  }
+  if (pathname.startsWith('/directory/person') || pathname.startsWith('/directory/people')) {
+    return { title: 'People', currentId: 'people' };
+  }
+  if (pathname.startsWith('/directory/deal') || pathname.startsWith('/directory/deals')) {
+    return { title: 'Deals', currentId: 'deals' };
+  }
+  if (pathname.startsWith('/directory/lists')) {
+    return { title: 'Lists', currentId: 'lists' };
+  }
+  if (pathname.startsWith('/directory/')) {
+    const slug = pathname.split('/')[2] ?? '';
+    return { title: 'Directory', currentId: slug ? `custom:${slug}` : 'deals' };
+  }
+  if (pathname.startsWith('/directory')) return { title: 'Deals', currentId: 'deals' };
+  if (pathname.startsWith('/records/company/')) return { title: 'Record 360', currentId: 'companies' };
+  if (pathname.startsWith('/records/person/')) return { title: 'Record 360', currentId: 'people' };
+  if (pathname.startsWith('/records/deal/')) return { title: 'Record 360', currentId: 'deals' };
+  if (pathname.startsWith('/records/')) {
+    const slug = pathname.split('/')[2] ?? '';
+    return { title: 'Record 360', currentId: slug ? `custom:${slug}` : 'deals' };
+  }
+  if (pathname.startsWith('/catalog')) return { title: 'Catalog & Settings', currentId: 'settings' };
   if (pathname.startsWith('/governance')) return { title: 'Governance', currentId: 'governance' };
   return { title: 'Today', currentId: 'today' };
 }
@@ -99,6 +126,7 @@ export function CrmAppFrame({
   const [createOpen, setCreateOpen] = useState(false);
   const [createSlug, setCreateSlug] = useState<string>('person');
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [favorites, setFavorites] = useState<FavoriteRecordItem[]>([]);
   const [pendingAskQuestion, setPendingAskQuestion] = useState<string | null>(null);
   const [askScopeOverride, setAskScopeOverride] = useState<{
     recordObjectSlug?: string;
@@ -112,6 +140,14 @@ export function CrmAppFrame({
       setMode(saved);
       document.documentElement.dataset.dsMode = saved;
     }
+    setFavorites(readFavorites());
+    const onFavs = () => setFavorites(readFavorites());
+    window.addEventListener(FAVORITES_CHANGED_EVENT, onFavs);
+    window.addEventListener('storage', onFavs);
+    return () => {
+      window.removeEventListener(FAVORITES_CHANGED_EVENT, onFavs);
+      window.removeEventListener('storage', onFavs);
+    };
   }, []);
 
   useEffect(() => {
@@ -186,7 +222,7 @@ export function CrmAppFrame({
       currentId: meta.currentId,
       groups: [
         {
-          label: 'Daily driver',
+          label: 'Workspace',
           items: [
             {
               id: 'today',
@@ -202,64 +238,99 @@ export function CrmAppFrame({
               icon: 'grid',
             },
             {
-              id: 'pipeline',
-              label: 'Pipeline',
-              href: '/pipeline',
-              icon: 'trend',
-            },
-            {
               id: 'inbox',
               label: 'Inbox',
               href: '/inbox',
               icon: 'mail',
             },
             {
-              id: 'directory',
-              label: 'Directory',
-              href: '/directory',
+              id: 'pipeline',
+              label: 'Pipeline',
+              href: '/pipeline',
+              icon: 'trend',
+            },
+          ],
+        },
+        {
+          label: 'Records',
+          items: [
+            {
+              id: 'companies',
+              label: 'Companies',
+              href: '/directory/company',
+              icon: 'building',
+            },
+            {
+              id: 'people',
+              label: 'People',
+              href: '/directory/person',
               icon: 'people',
             },
+            {
+              id: 'deals',
+              label: 'Deals',
+              href: '/directory/deal',
+              icon: 'bag',
+            },
+            {
+              id: 'lists',
+              label: 'Lists',
+              href: '/directory/lists',
+              icon: 'star',
+            },
+            ...customObjects.map((obj) => ({
+              id: `custom:${obj.slug}`,
+              label: obj.pluralName,
+              href: `/directory/${obj.slug}`,
+              icon: 'grid' as const,
+            })),
+          ],
+        },
+        ...(favorites.length > 0
+          ? [
+              {
+                label: 'Favorites',
+                items: favorites.map((fav) => ({
+                  id: `fav:${fav.objectSlug}:${fav.id}`,
+                  label: fav.title,
+                  href: `/records/${encodeURIComponent(fav.objectSlug)}/${encodeURIComponent(fav.id)}`,
+                  icon: 'star' as const,
+                })),
+              },
+            ]
+          : []),
+        {
+          label: 'Operations',
+          items: [
             {
               id: 'reports',
               label: 'Reports',
               href: '/reports',
               icon: 'chart',
             },
-          ],
-        },
-        {
-          label: 'Controls',
-          items: [
             {
-              id: 'catalog',
-              label: 'Catalog & Settings',
-              href: '/catalog',
-              icon: 'bag',
+              id: 'knowledge',
+              label: 'Knowledge & Skills',
+              href: '/catalog?tab=knowledge',
+              icon: 'flow',
             },
             {
               id: 'governance',
               label: 'Governance',
               href: '/governance',
-              icon: 'gear',
+              icon: 'check',
             },
           ],
         },
-        ...(customObjects.length > 0
-          ? [
-              {
-                label: 'Custom objects',
-                items: customObjects.map((obj) => ({
-                  id: `custom:${obj.slug}`,
-                  label: obj.pluralName,
-                  href: `/directory/${obj.slug}`,
-                  icon: 'grid' as const,
-                })),
-              },
-            ]
-          : []),
       ],
+      settings: {
+        id: 'settings',
+        label: 'Catalog & Settings',
+        href: '/catalog',
+        icon: 'gear',
+      },
     }),
-    [customObjects, meta.currentId, pendingDecisions],
+    [customObjects, favorites, meta.currentId, pendingDecisions],
   );
 
   const defaultCreateSlug = useMemo(() => {
@@ -305,7 +376,7 @@ export function CrmAppFrame({
           onSelect: () => setCmdOpen(true),
         },
         {
-          label: 'Ask Revenue Agent (⌘J)',
+          label: 'Ask Archway (⌘J)',
           onSelect: () => setAssistantOpen(true),
         },
         ...(consoleConfigured && signedIn
@@ -339,7 +410,7 @@ export function CrmAppFrame({
 
   const assistant: FrameAssistant = useMemo(
     () => ({
-      name: 'Revenue Agent',
+      name: 'Ask Archway',
       context: `Viewing ${meta.title}${pendingDecisions > 0 ? ` · ${pendingDecisions} pending` : ''} · ⌘J`,
       open: assistantOpen,
       onOpenChange: setAssistantOpen,

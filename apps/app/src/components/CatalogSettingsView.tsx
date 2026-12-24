@@ -124,13 +124,50 @@ function normalizeSlug(input: string): string {
   return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `pb_${cleaned}`.slice(0, 62);
 }
 
-export function CatalogSettingsView({ initialData = null }: { initialData?: Record<string, unknown> | null }) {
+const VALID_TABS: readonly SettingsTab[] = [
+  'products',
+  'price_books',
+  'fx_rates',
+  'calendars',
+  'pipelines',
+  'studio',
+  'knowledge',
+  'capture_rules',
+  'playbooks',
+  'rbac',
+];
+
+function resolveSettingsTab(raw?: string | null): SettingsTab {
+  if (raw && (VALID_TABS as readonly string[]).includes(raw)) return raw as SettingsTab;
+  return 'products';
+}
+
+export function CatalogSettingsView({
+  initialData = null,
+  initialTab,
+}: {
+  initialData?: Record<string, unknown> | null;
+  initialTab?: string | null;
+}) {
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.products));
   const initialCalendars =
     hasInitial && Array.isArray(initialData!.calendars) ? (initialData!.calendars as CalendarRow[]) : [];
   const firstCal = initialCalendars[0];
 
-  const [tab, setTab] = useState<SettingsTab>('products');
+  const [tab, setTabState] = useState<SettingsTab>(() => resolveSettingsTab(initialTab));
+
+  useEffect(() => {
+    if (initialTab) setTabState(resolveSettingsTab(initialTab));
+  }, [initialTab]);
+
+  const setTab = useCallback((next: SettingsTab) => {
+    setTabState(next);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', next);
+      window.history.replaceState(null, '', url.pathname + url.search);
+    }
+  }, []);
   const [products, setProducts] = useState<ProductRow[]>(
     hasInitial ? (initialData!.products as ProductRow[]) : [],
   );
@@ -427,129 +464,147 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
   };
 
   return (
-    <div style={{ display: 'grid', gap: '1.125rem' }}>
-      <div className="crm-underline-bar crm-underline-bar-scroll">
-        <div className="crm-underline-tabs" role="tablist" aria-label="Catalog and settings sections">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'products'}
-            data-active={tab === 'products'}
-            className="crm-underline-tab"
-            onClick={() => setTab('products')}
-          >
-            <Package size={13} />
-            Products ({products.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'price_books'}
-            data-active={tab === 'price_books'}
-            className="crm-underline-tab"
-            onClick={() => setTab('price_books')}
-          >
-            <BookOpen size={13} />
-            Price Books ({priceBooks.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'fx_rates'}
-            data-active={tab === 'fx_rates'}
-            className="crm-underline-tab"
-            onClick={() => setTab('fx_rates')}
-          >
-            <Coins size={13} />
-            FX Rates ({fxRates.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'calendars'}
-            data-active={tab === 'calendars'}
-            className="crm-underline-tab"
-            onClick={() => setTab('calendars')}
-          >
-            <CalendarClock size={13} />
-            Calendar ({calendars.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'pipelines'}
-            data-active={tab === 'pipelines'}
-            className="crm-underline-tab"
-            onClick={() => setTab('pipelines')}
-          >
-            <GitBranch size={13} />
-            Pipelines
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'studio'}
-            data-active={tab === 'studio'}
-            className="crm-underline-tab"
-            onClick={() => setTab('studio')}
-          >
-            <Blocks size={13} />
-            Data Model
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'knowledge'}
-            data-active={tab === 'knowledge'}
-            className="crm-underline-tab"
-            onClick={() => setTab('knowledge')}
-          >
-            <Brain size={13} />
-            Knowledge
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'capture_rules'}
-            data-active={tab === 'capture_rules'}
-            className="crm-underline-tab"
-            onClick={() => setTab('capture_rules')}
-          >
-            <ShieldCheck size={13} />
-            Capture
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'playbooks'}
-            data-active={tab === 'playbooks'}
-            className="crm-underline-tab"
-            onClick={() => setTab('playbooks')}
-          >
-            <Zap size={13} />
-            Playbooks
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'rbac'}
-            data-active={tab === 'rbac'}
-            className="crm-underline-tab"
-            onClick={() => setTab('rbac')}
-          >
-            <Lock size={13} />
-            Roles
-          </button>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', paddingBottom: '0.4375rem', flexShrink: 0 }}>
-          <Link href="/governance" className="crm-btn crm-btn-sm">
-            Mailboxes <ArrowRight size={12} />
-          </Link>
-          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw size={12} /> {loading ? 'Loading...' : 'Refresh'}
-          </button>
-        </div>
-      </div>
+    <div className="crm-page crm-page-wide">
+      <div className="crm-settings-shell">
+        <aside className="crm-settings-nav" aria-label="Catalog and settings sections">
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Workspace &amp; AI</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'knowledge'}
+              data-active={tab === 'knowledge'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('knowledge')}
+            >
+              <span className="crm-settings-nav-item-left"><Brain size={14} /> Knowledge &amp; Skills</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'capture_rules'}
+              data-active={tab === 'capture_rules'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('capture_rules')}
+            >
+              <span className="crm-settings-nav-item-left"><ShieldCheck size={14} /> Capture &amp; Rules</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'playbooks'}
+              data-active={tab === 'playbooks'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('playbooks')}
+            >
+              <span className="crm-settings-nav-item-left"><Zap size={14} /> Playbooks</span>
+            </button>
+          </div>
+
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">CRM Structure</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'pipelines'}
+              data-active={tab === 'pipelines'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('pipelines')}
+            >
+              <span className="crm-settings-nav-item-left"><GitBranch size={14} /> Pipelines</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'studio'}
+              data-active={tab === 'studio'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('studio')}
+            >
+              <span className="crm-settings-nav-item-left"><Blocks size={14} /> Data Model</span>
+            </button>
+          </div>
+
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Commercial Catalog</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'products'}
+              data-active={tab === 'products'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('products')}
+            >
+              <span className="crm-settings-nav-item-left"><Package size={14} /> Products</span>
+              <span className="crm-settings-nav-count">{products.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'price_books'}
+              data-active={tab === 'price_books'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('price_books')}
+            >
+              <span className="crm-settings-nav-item-left"><BookOpen size={14} /> Price Books</span>
+              <span className="crm-settings-nav-count">{priceBooks.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'fx_rates'}
+              data-active={tab === 'fx_rates'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('fx_rates')}
+            >
+              <span className="crm-settings-nav-item-left"><Coins size={14} /> FX Rates</span>
+              <span className="crm-settings-nav-count">{fxRates.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'calendars'}
+              data-active={tab === 'calendars'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('calendars')}
+            >
+              <span className="crm-settings-nav-item-left"><CalendarClock size={14} /> Calendar</span>
+              <span className="crm-settings-nav-count">{calendars.length}</span>
+            </button>
+          </div>
+
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Access &amp; Governance</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'rbac'}
+              data-active={tab === 'rbac'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('rbac')}
+            >
+              <span className="crm-settings-nav-item-left"><Lock size={14} /> Roles &amp; RBAC</span>
+            </button>
+            <Link href="/governance" className="crm-settings-nav-item">
+              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Agents &amp; Mailboxes</span>
+            </Link>
+          </div>
+        </aside>
+
+        <div className="crm-settings-body">
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <div className="crm-dim" style={{ fontSize: '0.8125rem' }}>
+              Workspace configuration synced to Postgres 18 FORCE RLS
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Link href="/governance" className="crm-btn crm-btn-sm">
+                Mailboxes &amp; OAuth <ArrowRight size={12} />
+              </Link>
+              <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
+                <RefreshCw size={12} /> {loading ? 'Loading...' : 'Refresh'}
+              </button>
+            </div>
+          </div>
 
       {feedback && (
         <div
@@ -1133,6 +1188,8 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
         </div>
       )}
       {tab === 'rbac' && <RolesAndRulesPanel mode="rbac" />}
+        </div>
+      </div>
     </div>
   );
 }

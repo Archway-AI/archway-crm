@@ -23,6 +23,27 @@
   --crm-shadow-card-hover: 0 2px 8px rgb(0 0 0 / 0.45), 0 10px 24px -8px rgb(0 0 0 / 0.6);
 }
 
+/* Wave C: Harmonize topbar Ask Archway button with calm CRM brand palette */
+.aui-frame__assistant-button {
+  border-color: color-mix(in srgb, var(--ds-brand) 30%, var(--ds-line)) !important;
+  background-color: color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card)) !important;
+  color: var(--ds-foreground) !important;
+  font-weight: 500 !important;
+  box-shadow: 0 1px 2px rgb(28 25 23 / 0.04) !important;
+}
+
+.aui-frame__assistant-button:hover {
+  border-color: color-mix(in srgb, var(--ds-brand) 48%, var(--ds-line)) !important;
+  background-color: color-mix(in srgb, var(--ds-brand) 14%, var(--ds-card)) !important;
+}
+
+.aui-frame__assistant-button [class*='avatar'],
+.aui-frame__assistant-button [class*='mark'],
+.aui-frame__assistant-button > span:first-child {
+  background-color: var(--ds-brand) !important;
+  color: var(--ds-on-brand) !important;
+}
+
 .crm-frame-body {
   container-type: inline-size;
   container-name: crm-main;
@@ -560,6 +581,41 @@ select.crm-input {
   font-size: 0.75rem;
 }
 
+.crm-cselect-xs {
+  min-height: 1.75rem;
+  padding: 0.1875rem 0.5625rem;
+  gap: 0.4375rem;
+  font-size: 0.75rem;
+}
+
+.crm-cselect-subtle {
+  background-color: var(--ds-subtle);
+  border-color: var(--ds-line);
+  color: var(--ds-muted);
+  box-shadow: none;
+}
+
+.crm-cselect-subtle:hover:not(:disabled),
+.crm-cselect-subtle[data-open='true'] {
+  background-color: var(--ds-card);
+  color: var(--ds-foreground);
+}
+
+.crm-cselect-pill {
+  border-radius: var(--ds-radius-pill);
+  background-color: color-mix(in srgb, var(--ds-subtle) 72%, transparent);
+  border-color: transparent;
+  color: var(--ds-muted);
+  box-shadow: none;
+}
+
+.crm-cselect-pill:hover:not(:disabled),
+.crm-cselect-pill[data-open='true'] {
+  background-color: var(--ds-subtle);
+  border-color: var(--crm-line-control);
+  color: var(--ds-foreground);
+}
+
 .crm-cselect-value {
   flex: 1;
   min-width: 0;
@@ -596,9 +652,57 @@ select.crm-input {
   border-radius: 9px;
   background-color: var(--ds-card);
   box-shadow: var(--ds-shadow-float);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.crm-cselect-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 0.125rem 0.125rem 0.375rem;
+  margin-bottom: 0.25rem;
+  border-bottom: 1px solid var(--ds-line);
+}
+
+.crm-cselect-search-icon {
+  position: absolute;
+  left: 0.625rem;
+  color: var(--ds-dim);
+  pointer-events: none;
+}
+
+.crm-cselect-search-input {
+  width: 100%;
+  min-width: 0;
+  height: 1.875rem;
+  padding: 0.25rem 0.5rem 0.25rem 1.75rem;
+  border: 1px solid var(--ds-line);
+  border-radius: 6px;
+  background-color: var(--ds-subtle);
+  color: var(--ds-foreground);
+  font-family: inherit;
+  font-size: 0.75rem;
+  outline: none;
+}
+
+.crm-cselect-search-input:focus {
+  border-color: var(--ds-brand);
+  background-color: var(--ds-card);
+}
+
+.crm-cselect-options {
   overflow-y: auto;
   display: grid;
   gap: 0.125rem;
+}
+
+.crm-cselect-empty {
+  padding: 0.625rem 0.75rem;
+  font-size: 0.75rem;
+  color: var(--ds-dim);
+  text-align: center;
 }
 
 .crm-cselect-option {
@@ -1995,4 +2099,184 @@ select.crm-input {
   .crm-seq-split {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* Wave C: Linear/Attio Master-Detail Settings Shell */
+.crm-settings-shell {
+  display: grid;
+  grid-template-columns: 14.5rem minmax(0, 1fr);
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.crm-settings-nav {
+  position: sticky;
+  top: 0.75rem;
+  display: grid;
+  gap: 1rem;
+  min-width: 0;
+  padding-right: 0.75rem;
+  border-right: 1px solid var(--ds-line);
+}
+
+.crm-settings-group {
+  display: grid;
+  gap: 0.1875rem;
+}
+
+.crm-settings-group-label {
+  padding: 0 0.625rem 0.25rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--ds-dim);
+}
+
+.crm-settings-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4375rem 0.625rem;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ds-muted);
+  font-family: inherit;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.crm-settings-nav-item:hover {
+  background-color: var(--ds-hover);
+  color: var(--ds-foreground);
+}
+
+.crm-settings-nav-item[data-active='true'] {
+  background-color: color-mix(in srgb, var(--ds-brand) 10%, var(--ds-card));
+  color: var(--ds-brand);
+  font-weight: 600;
+}
+
+.crm-settings-nav-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-width: 0;
+}
+
+.crm-settings-nav-count {
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--ds-dim);
+}
+
+.crm-settings-nav-item[data-active='true'] .crm-settings-nav-count {
+  color: var(--ds-brand);
+}
+
+.crm-settings-body {
+  min-width: 0;
+  display: grid;
+  gap: 1rem;
+}
+
+@container crm-main (max-width: 56rem) {
+  .crm-settings-shell {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 1rem;
+  }
+
+  .crm-settings-nav {
+    position: static;
+    padding-right: 0;
+    padding-bottom: 0.75rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--ds-line);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.75rem 1.25rem;
+  }
+
+  .crm-settings-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .crm-settings-group-label {
+    padding: 0 0.25rem 0 0;
+  }
+
+  .crm-settings-nav-item {
+    width: auto;
+  }
+}
+
+/* Wave C: Compact Auto-Capture, Onboarding & Today KPI strips */
+.crm-capture-strip,
+.crm-onboarding-strip {
+  display: grid;
+  gap: 0.625rem;
+  padding: 0.5625rem 0.875rem;
+  border: 1px solid var(--ds-line);
+  border-radius: var(--ds-radius-md);
+  background-color: var(--ds-card);
+}
+
+.crm-capture-strip-row,
+.crm-onboarding-strip-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  min-width: 0;
+}
+
+.crm-kpi-strip-compact {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  gap: 0.625rem;
+}
+
+.crm-kpi-strip-compact .crm-kpi-card {
+  padding: 0.75rem 0.9375rem;
+  gap: 0.125rem;
+}
+
+.crm-kpi-strip-compact .crm-kpi-value {
+  font-size: 1.3125rem;
+}
+
+.crm-star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.875rem;
+  height: 1.875rem;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--ds-radius-sm);
+  background: transparent;
+  color: var(--ds-dim);
+  cursor: pointer;
+  transition: color 110ms ease, background-color 110ms ease, border-color 110ms ease;
+}
+
+.crm-star-btn:hover {
+  background-color: var(--ds-hover);
+  border-color: var(--ds-line);
+  color: var(--ds-foreground);
+}
+
+.crm-star-btn[data-pinned='true'] {
+  color: var(--ds-warning);
 }

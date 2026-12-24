@@ -1,9 +1,10 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Calculator, Plus, Trash2 } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 export interface CatalogProduct {
   id: string;
@@ -58,6 +59,11 @@ interface PricedPreview {
 
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'] as const;
 
+const CURRENCY_SELECT_OPTIONS: readonly CrmSelectOption[] = CURRENCIES.map((c) => ({
+  value: c,
+  label: c,
+}));
+
 export function CpqQuoteBuilder({
   dealId,
   dealTitle,
@@ -71,6 +77,7 @@ export function CpqQuoteBuilder({
   nextVersionNum: number;
   onCreated: (quote: Record<string, unknown>) => void;
 }) {
+  const fieldId = useId();
   const [products, setProducts] = useState<CatalogProduct[]>([]);
   const [priceBooks, setPriceBooks] = useState<CatalogPriceBook[]>([]);
   const [quoteTitle, setQuoteTitle] = useState('');
@@ -135,6 +142,28 @@ export function CpqQuoteBuilder({
   const catalogLines = useMemo(
     () => lines.filter((l) => l.mode === 'catalog' && l.sku.trim().length > 0),
     [lines],
+  );
+
+  const priceBookOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'Standard List Price' },
+      ...priceBooks.map((pb) => ({
+        value: pb.slug,
+        label: `${pb.name} (${pb.currency})`,
+      })),
+    ],
+    [priceBooks],
+  );
+
+  const productSkuOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      ...products.map((p) => ({
+        value: p.sku,
+        label: `${p.sku} · ${p.name}`,
+      })),
+      { value: '__custom__', label: 'Custom line item...' },
+    ],
+    [products],
   );
 
   useEffect(() => {
@@ -377,42 +406,42 @@ export function CpqQuoteBuilder({
         </Link>
       </div>
 
-      <div style={{ display: 'grid', gap: '0.5rem' }}>
-        <input
-          className="crm-input"
-          style={{ width: '100%', minWidth: 0 }}
-          placeholder={`Quote title (default: ${dealTitle} · Quote v${nextVersionNum})`}
-          value={quoteTitle}
-          onChange={(e) => setQuoteTitle(e.target.value)}
-        />
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 6.5rem', gap: '0.5rem' }}>
-          <select
-            aria-label="Price book"
-            className="crm-select"
-            style={{ width: '100%', minWidth: 0 }}
-            value={priceBookSlug}
-            onChange={(e) => setPriceBookSlug(e.target.value)}
-          >
-            <option value="">Standard List Price</option>
-            {priceBooks.map((pb) => (
-              <option key={pb.slug} value={pb.slug}>
-                {pb.name} ({pb.currency})
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Quote currency"
-            className="crm-select crm-mono"
-            style={{ width: '100%', minWidth: 0 }}
-            value={currency}
-            onChange={(e) => setCurrency(e.target.value)}
-          >
-            {CURRENCIES.map((c) => (
-              <option key={c} value={c}>
-                {c}
-              </option>
-            ))}
-          </select>
+      <div style={{ display: 'grid', gap: '0.75rem' }}>
+        <div className="crm-form-field">
+          <label htmlFor={`${fieldId}-quote-title`} className="crm-form-label">Quote title</label>
+          <input
+            id={`${fieldId}-quote-title`}
+            className="crm-input"
+            placeholder={`${dealTitle} · Quote v${nextVersionNum}`}
+            value={quoteTitle}
+            onChange={(e) => setQuoteTitle(e.target.value)}
+          />
+        </div>
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 7.5rem', gap: '0.75rem' }}>
+          <div className="crm-form-field">
+            <label htmlFor={`${fieldId}-price-book`} className="crm-form-label">Price book</label>
+            <CrmSelect
+              id={`${fieldId}-price-book`}
+              ariaLabel="Price book"
+              value={priceBookSlug}
+              options={priceBookOptions}
+              onChange={setPriceBookSlug}
+              style={{ width: '100%' }}
+            />
+          </div>
+          <div className="crm-form-field">
+            <label htmlFor={`${fieldId}-currency`} className="crm-form-label">Currency</label>
+            <CrmSelect
+              id={`${fieldId}-currency`}
+              ariaLabel="Quote currency"
+              value={currency}
+              options={CURRENCY_SELECT_OPTIONS}
+              onChange={setCurrency}
+              mono
+              align="right"
+              style={{ width: '100%' }}
+            />
+          </div>
         </div>
       </div>
 
@@ -426,7 +455,7 @@ export function CpqQuoteBuilder({
                 display: 'grid',
                 gap: '0.5rem',
                 minWidth: 0,
-                padding: '0.625rem',
+                padding: '0.6875rem 0.75rem',
                 borderRadius: '8px',
                 border: '1px solid var(--ds-line)',
                 backgroundColor: 'var(--ds-subtle)',
@@ -434,24 +463,18 @@ export function CpqQuoteBuilder({
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
                 {products.length > 0 ? (
-                  <select
-                    aria-label={`Line ${idx + 1} catalog SKU`}
-                    className="crm-select"
-                    style={{ flex: 1, minWidth: 0, width: '100%', minHeight: '1.875rem', fontSize: '0.75rem' }}
+                  <CrmSelect
+                    ariaLabel={`Line ${idx + 1} catalog SKU`}
+                    size="sm"
                     value={line.mode === 'catalog' ? line.sku : '__custom__'}
-                    onChange={(e) => handleSelectSku(line.key, e.target.value)}
-                  >
-                    {products.map((p) => (
-                      <option key={p.sku} value={p.sku}>
-                        {p.sku} · {p.name}
-                      </option>
-                    ))}
-                    <option value="__custom__">Custom line item...</option>
-                  </select>
+                    options={productSkuOptions}
+                    onChange={(val) => handleSelectSku(line.key, val)}
+                    style={{ flex: 1, minWidth: 0, width: '100%' }}
+                  />
                 ) : (
                   <input
                     className="crm-input"
-                    style={{ flex: 1, minWidth: 0, width: '100%', minHeight: '1.875rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ flex: 1, minWidth: 0, width: '100%', minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
                     required
                     placeholder="Line item description"
                     value={line.name}
@@ -476,7 +499,7 @@ export function CpqQuoteBuilder({
               {products.length > 0 && line.mode === 'custom' && (
                 <input
                   className="crm-input"
-                  style={{ width: '100%', minWidth: 0, minHeight: '1.875rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                  style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
                   required
                   placeholder="Line item description"
                   value={line.name}
@@ -491,17 +514,20 @@ export function CpqQuoteBuilder({
               <div
                 style={{
                   display: 'grid',
-                  gridTemplateColumns: 'minmax(0, 0.7fr) minmax(0, 1fr) minmax(0, 0.75fr) minmax(5.25rem, auto)',
-                  gap: '0.375rem',
+                  gridTemplateColumns: 'minmax(0, 0.7fr) minmax(0, 1fr) minmax(0, 0.75fr) minmax(5.5rem, auto)',
+                  gap: '0.5rem',
                   alignItems: 'end',
                 }}
               >
-                <label style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
-                  <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>Qty</span>
+                <div className="crm-form-field">
+                  <label htmlFor={`${fieldId}-qty-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
+                    Qty
+                  </label>
                   <input
+                    id={`${fieldId}-qty-${line.key}`}
                     aria-label={`Line ${idx + 1} quantity`}
                     className="crm-input crm-num"
-                    style={{ width: '100%', minWidth: 0, minHeight: '1.875rem', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
                     type="number"
                     min="1"
                     value={line.quantity}
@@ -513,14 +539,17 @@ export function CpqQuoteBuilder({
                       )
                     }
                   />
-                </label>
+                </div>
 
-                <label style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
-                  <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>Unit ({currency})</span>
+                <div className="crm-form-field">
+                  <label htmlFor={`${fieldId}-unit-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
+                    Unit ({currency})
+                  </label>
                   <input
+                    id={`${fieldId}-unit-${line.key}`}
                     aria-label={`Line ${idx + 1} unit price`}
                     className="crm-input crm-num"
-                    style={{ width: '100%', minWidth: 0, minHeight: '1.875rem', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
                     type="number"
                     min="0"
                     step="0.01"
@@ -536,14 +565,17 @@ export function CpqQuoteBuilder({
                       )
                     }
                   />
-                </label>
+                </div>
 
-                <label style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
-                  <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>Extra %</span>
+                <div className="crm-form-field">
+                  <label htmlFor={`${fieldId}-disc-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
+                    Extra %
+                  </label>
                   <input
+                    id={`${fieldId}-disc-${line.key}`}
                     aria-label={`Line ${idx + 1} extra discount percent`}
                     className="crm-input crm-num"
-                    style={{ width: '100%', minWidth: 0, minHeight: '1.875rem', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ width: '100%', minWidth: 0, minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.75rem', padding: '0.25rem 0.5rem', backgroundColor: 'var(--ds-card)' }}
                     type="number"
                     min="0"
                     max="100"
@@ -557,14 +589,14 @@ export function CpqQuoteBuilder({
                       )
                     }
                   />
-                </label>
+                </div>
 
-                <div style={{ textAlign: 'right', paddingBottom: '0.1875rem' }}>
-                  <div className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
+                <div style={{ textAlign: 'right', paddingBottom: '0.25rem' }}>
+                  <div className="crm-num" style={{ fontSize: '0.8125rem', fontWeight: 600, whiteSpace: 'nowrap' }}>
                     {formatCurrencyCents(resolved?.line_total_cents ?? 0, currency)}
                   </div>
                   {Boolean(resolved?.volume_discount_bps) && (
-                    <div className="crm-mono" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)' }}>
+                    <div className="crm-mono" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)', whiteSpace: 'nowrap' }}>
                       -{(resolved!.volume_discount_bps! / 100).toFixed(1)}% tier
                     </div>
                   )}

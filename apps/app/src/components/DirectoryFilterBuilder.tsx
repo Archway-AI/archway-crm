@@ -1,6 +1,6 @@
 'use client';
 
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { ListFilter, Plus, X } from 'lucide-react';
 import type { FilterNode } from '@archwayai/crm-contracts';
 import {
@@ -19,6 +19,7 @@ import {
   type FilterRuleSet,
 } from '@/lib/directory-filter-ast';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 const OPERATOR_LABELS: Record<FilterOperator, string> = {
   eq: 'is',
@@ -102,6 +103,11 @@ export function DirectoryFilterBuilder({
 
   const draftField = draft ? fields.find((f) => f.key === draft.field) : undefined;
   const draftOptions = draftField?.type === 'boolean' ? ['true', 'false'] : draftField?.options;
+
+  const fieldOptions = useMemo<CrmSelectOption[]>(
+    () => fields.map((f) => ({ value: f.key, label: f.label })),
+    [fields],
+  );
 
   const toRule = (d: Draft): ConditionRule => ({
     kind: 'condition',
@@ -193,20 +199,20 @@ export function DirectoryFilterBuilder({
 
     if (draftOptions) {
       const choices = d.text && !draftOptions.includes(d.text) ? [...draftOptions, d.text] : draftOptions;
+      const valueOptions: CrmSelectOption[] = choices.map((option) => ({
+        value: option,
+        label: formatHumanLabel(option),
+      }));
       return (
-        <select
-          aria-label="Filter value"
-          className="crm-select"
+        <CrmSelect
+          ariaLabel="Filter value"
+          size="sm"
+          placeholder="Choose a value"
           value={d.text}
-          onChange={(e) => setDraft({ ...d, text: e.target.value })}
-        >
-          <option value="">Choose a value</option>
-          {choices.map((option) => (
-            <option key={option} value={option}>
-              {formatHumanLabel(option)}
-            </option>
-          ))}
-        </select>
+          options={valueOptions}
+          style={{ minWidth: '9.5rem' }}
+          onChange={(val) => setDraft({ ...d, text: val })}
+        />
       );
     }
 
@@ -225,7 +231,8 @@ export function DirectoryFilterBuilder({
       <>
         <input
           aria-label="Filter value"
-          className="crm-input"
+          className={isNumeric || isDateType(field.type) ? 'crm-input crm-num' : 'crm-input'}
+          style={{ minHeight: 'var(--crm-ctrl-sm)', minWidth: '10rem' }}
           type={isNumeric ? 'number' : isDateType(field.type) ? 'date' : 'text'}
           step={field.type === 'money' ? '0.01' : isNumeric ? 'any' : undefined}
           placeholder={
@@ -322,30 +329,25 @@ export function DirectoryFilterBuilder({
             if (e.key === 'Escape') setDraft(null);
           }}
         >
-          <select
-            aria-label="Filter field"
-            className="crm-select"
+          <CrmSelect
+            ariaLabel="Filter field"
+            size="sm"
             value={draft.field}
-            onChange={(e) => changeField(e.target.value)}
-          >
-            {fields.map((f) => (
-              <option key={f.key} value={f.key}>
-                {f.label}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Filter operator"
-            className="crm-select"
+            options={fieldOptions}
+            style={{ minWidth: '8.5rem' }}
+            onChange={changeField}
+          />
+          <CrmSelect
+            ariaLabel="Filter operator"
+            size="sm"
             value={draft.op}
-            onChange={(e) => setDraft({ ...draft, op: e.target.value as FilterOperator })}
-          >
-            {(draftOperators.includes(draft.op) ? draftOperators : [...draftOperators, draft.op]).map((op) => (
-              <option key={op} value={op}>
-                {operatorLabel(op, draftField.type)}
-              </option>
-            ))}
-          </select>
+            options={(draftOperators.includes(draft.op) ? draftOperators : [...draftOperators, draft.op]).map((op) => ({
+              value: op,
+              label: operatorLabel(op, draftField.type),
+            }))}
+            style={{ minWidth: '8rem' }}
+            onChange={(val) => setDraft({ ...draft, op: val as FilterOperator })}
+          />
           {renderValueControl(draft, draftField)}
           <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={!draftComplete}>
             Apply

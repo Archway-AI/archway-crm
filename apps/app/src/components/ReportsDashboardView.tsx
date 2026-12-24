@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, Camera, Download, RefreshCw, Target, TrendingUp } from 'lucide-react';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
 
@@ -60,6 +61,7 @@ interface AttributionRow {
 }
 
 const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
+const QUARTER_OPTIONS: readonly CrmSelectOption[] = QUARTERS.map((q) => ({ value: q, label: q }));
 
 function parseBoardStages(boardObj: Record<string, unknown> | null | undefined): StageSummary[] {
   if (!boardObj) return [];
@@ -222,19 +224,15 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
     <div style={{ display: 'grid', gap: '1.125rem' }}>
       <div className="crm-section-head">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-          <select
-            aria-label="Fiscal quarter"
-            className="crm-select crm-mono"
-            style={{ minHeight: '2rem', fontSize: '0.8125rem' }}
+          <CrmSelect
+            ariaLabel="Fiscal quarter"
+            size="sm"
+            mono
             value={quarter}
-            onChange={(e) => setQuarter(e.target.value)}
-          >
-            {QUARTERS.map((q) => (
-              <option key={q} value={q}>
-                {q}
-              </option>
-            ))}
-          </select>
+            options={QUARTER_OPTIONS}
+            style={{ minWidth: '7rem' }}
+            onChange={setQuarter}
+          />
           <span className="crm-dim">Semantic Layer v3 · BigInt integer-cents rollups</span>
         </div>
 

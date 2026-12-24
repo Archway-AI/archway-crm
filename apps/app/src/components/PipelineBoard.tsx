@@ -33,6 +33,7 @@ import {
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
@@ -226,40 +227,27 @@ function DealStageSelect({
   disabled: boolean;
   onChange: (nextSlug: string) => void;
 }) {
-  const [hovered, setHovered] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const active = hovered || focused;
+  const options = useMemo<CrmSelectOption[]>(
+    () => stages.map((s) => ({ value: s.slug, label: s.name })),
+    [stages],
+  );
 
   return (
-    <select
-      aria-label={`Move ${dealTitle} stage`}
-      className="crm-select crm-select-sm"
-      style={{
-        minHeight: '1.75rem',
-        padding: '0.125rem 2.125rem 0.125rem 0.625rem',
-        backgroundPosition: 'right 0.5625rem center',
-        fontSize: '0.75rem',
-        borderRadius: 'var(--ds-radius-pill)',
-        backgroundColor: active ? 'var(--ds-subtle)' : 'color-mix(in srgb, var(--ds-subtle) 65%, transparent)',
-        borderColor: active ? 'var(--crm-line-control)' : 'transparent',
-        color: active ? 'var(--ds-foreground)' : 'var(--ds-muted)',
-      }}
+    <CrmSelect
+      ariaLabel={`Move ${dealTitle} stage`}
+      size="xs"
+      variant="pill"
+      stopPropagation
       disabled={disabled}
       value={stageSlug}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      onFocus={() => setFocused(true)}
-      onBlur={() => setFocused(false)}
-      onChange={(e) => onChange(e.target.value)}
-    >
-      {stages.map((s) => (
-        <option key={s.slug} value={s.slug}>
-          {s.name}
-        </option>
-      ))}
-    </select>
+      options={options}
+      style={{ width: '100%' }}
+      onChange={onChange}
+    />
   );
 }
+
+const FORECAST_QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 
 type PastelTone = 'emerald' | 'blue' | 'amber' | 'rose' | 'purple' | 'slate';
 
@@ -456,6 +444,29 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       })),
     [columns],
   );
+
+  const pipelineOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      initialBoard.availablePipelines.map((p) => ({
+        value: p.slug,
+        label: p.name,
+        hint: p.is_default ? 'Default' : undefined,
+      })),
+    [initialBoard.availablePipelines],
+  );
+
+  const stageSelectOptions = useMemo<CrmSelectOption[]>(
+    () => stageList.map((s) => ({ value: s.slug, label: s.name })),
+    [stageList],
+  );
+
+  const forecastQuarterOptions = useMemo<CrmSelectOption[]>(() => {
+    const quarters: string[] = [...FORECAST_QUARTERS];
+    if (forecastQuarter && !quarters.includes(forecastQuarter)) {
+      quarters.unshift(forecastQuarter);
+    }
+    return quarters.map((q) => ({ value: q, label: q }));
+  }, [forecastQuarter]);
 
   const dialogStageList = useMemo(() => {
     if (!createTargetStage) return stageList;
@@ -741,19 +752,14 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       {/* Single-row pipeline toolbar */}
       <div className="crm-pipeline-toolbar">
         <div className="crm-pipeline-toolbar-left">
-          <select
-            aria-label="Select pipeline"
-            className="crm-select"
-            style={{ minHeight: '2rem', fontSize: '0.8125rem', fontWeight: 600 }}
+          <CrmSelect
+            ariaLabel="Select pipeline"
+            size="sm"
             value={String(initialBoard.pipeline.slug)}
-            onChange={(e) => router.push(`/pipeline?pipeline=${encodeURIComponent(e.target.value)}`)}
-          >
-            {initialBoard.availablePipelines.map((p) => (
-              <option key={p.slug} value={p.slug}>
-                {p.name}
-              </option>
-            ))}
-          </select>
+            options={pipelineOptions}
+            style={{ fontSize: '0.8125rem', fontWeight: 600, minWidth: '10.5rem' }}
+            onChange={(val) => router.push(`/pipeline?pipeline=${encodeURIComponent(val)}`)}
+          />
 
           <button
             type="button"
@@ -1078,15 +1084,20 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               >
                 {missingFields.map((field) => {
                   const meta = fieldInputMeta(field);
+                  const inputId = `gate-remediate-${feedback.dealId}-${field}`;
                   return (
-                    <label
+                    <div
                       key={field}
-                      style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem', fontWeight: 500, minWidth: '11rem' }}
+                      className="crm-form-field"
+                      style={{ minWidth: '11rem', flex: '0 1 13rem' }}
                     >
-                      <span>{meta.label}</span>
+                      <label htmlFor={inputId} className="crm-form-label" style={{ color: 'var(--ds-foreground)' }}>
+                        {meta.label}
+                      </label>
                       <input
-                        className="crm-input"
-                        style={{ minHeight: '2rem', fontSize: '0.8125rem', backgroundColor: 'var(--ds-card)' }}
+                        id={inputId}
+                        className={`crm-input${meta.type === 'date' || meta.type === 'currency' || meta.type === 'percent' ? ' crm-num' : ''}`}
+                        style={{ minHeight: 'var(--crm-ctrl-sm)', fontSize: '0.8125rem', backgroundColor: 'var(--ds-card)' }}
                         type={meta.type === 'date' ? 'date' : meta.type === 'currency' || meta.type === 'percent' ? 'number' : 'text'}
                         min={meta.type === 'currency' || meta.type === 'percent' ? 0 : undefined}
                         max={meta.type === 'percent' ? 100 : undefined}
@@ -1101,13 +1112,12 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                           }))
                         }
                       />
-                    </label>
+                    </div>
                   );
                 })}
                 <button
                   type="submit"
                   className="crm-btn crm-btn-primary crm-btn-sm"
-                  style={{ minHeight: '2rem' }}
                   disabled={remediating}
                 >
                   <Check size={13} />
@@ -1493,18 +1503,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
               Quarterly Commit, Best Case, Rep Quota Attainment &amp; Multi-Touch Attribution
             </span>
-            <select
-              aria-label="Select fiscal quarter"
-              className="crm-select"
+            <CrmSelect
+              ariaLabel="Select fiscal quarter"
+              size="sm"
+              mono
+              align="right"
               value={forecastQuarter}
-              onChange={(e) => setForecastQuarter(e.target.value)}
-            >
-              <option value="2026-Q4">2026-Q4</option>
-              <option value="2027-Q1">2027-Q1</option>
-              <option value="2027-Q2">2027-Q2</option>
-              <option value="2027-Q3">2027-Q3</option>
-              <option value="2027-Q4">2027-Q4</option>
-            </select>
+              options={forecastQuarterOptions}
+              style={{ minWidth: '7.25rem' }}
+              onChange={setForecastQuarter}
+            />
           </div>
           {loadingForecast && !forecast ? (
             <div className="crm-card" style={{ padding: '1.5rem', textAlign: 'center' }}>
@@ -1518,7 +1526,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   <div className="crm-kpi-value">
                     {formatCurrencyCents(forecast?.totals.closed_won_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
                   </div>
-                  <div className="crm-kpi-sub">
+                  <div className="crm-kpi-sub crm-num">
                     {forecast?.totals.attainment_bps !== null && forecast?.totals.attainment_bps !== undefined
                       ? `${(forecast.totals.attainment_bps / 100).toFixed(1)}% of team quota`
                       : 'No team quota set for this quarter'}
@@ -1529,7 +1537,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   <div className="crm-kpi-value">
                     {formatCurrencyCents(forecast?.totals.commit_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
                   </div>
-                  <div className="crm-kpi-sub">
+                  <div className="crm-kpi-sub crm-num">
                     Manager call: {formatCurrencyCents(forecast?.totals.manager_commit_cents ?? 0, forecast?.currency ?? initialBoard.totals.currency)}
                   </div>
                 </div>
@@ -1547,7 +1555,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   <div className="crm-kpi-value">
                     {formatCurrencyCents(forecast?.totals.weighted_pipeline_cents ?? liveWeightedCents, forecast?.currency ?? initialBoard.totals.currency)}
                   </div>
-                  <div className="crm-kpi-sub">
+                  <div className="crm-kpi-sub crm-num">
                     Raw: {formatCurrencyCents(forecast?.totals.pipeline_cents ?? liveRawCents, forecast?.currency ?? initialBoard.totals.currency)}
                   </div>
                 </div>
@@ -1577,22 +1585,30 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       (forecast?.reps ?? []).map((rep) => (
                         <tr key={rep.owner_id}>
                           <td style={{ fontWeight: 600 }}>{rep.owner_id}</td>
-                          <td className="crm-num" style={{ textAlign: 'right' }}>{rep.deal_count}</td>
-                          <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                          <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{rep.deal_count}</td>
+                          <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                             {formatCurrencyCents(rep.quota_cents, forecast?.currency ?? 'USD')}
                           </td>
-                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
                             {formatCurrencyCents(rep.closed_won_cents, forecast?.currency ?? 'USD')}
                           </td>
-                          <td className="crm-num" style={{ textAlign: 'right' }}>
+                          <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                             {formatCurrencyCents(rep.commit_cents, forecast?.currency ?? 'USD')}
                           </td>
-                          <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+                          <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                             {formatCurrencyCents(rep.best_case_cents, forecast?.currency ?? 'USD')}
                           </td>
-                          <td className="crm-num" style={{ textAlign: 'right' }}>
+                          <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                             {rep.commit_attainment_bps !== null ? (
-                              <span className={`crm-pill ${rep.commit_attainment_bps >= 10000 ? 'crm-pill-ok' : ''}`}>
+                              <span
+                                className={`crm-pill crm-num ${
+                                  rep.commit_attainment_bps >= 10000
+                                    ? 'crm-pill-ok'
+                                    : rep.commit_attainment_bps < 7000
+                                      ? 'crm-pill-warn'
+                                      : ''
+                                }`}
+                              >
                                 {(rep.commit_attainment_bps / 100).toFixed(1)}%
                               </span>
                             ) : (
@@ -1617,19 +1633,20 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         key={row.channel}
                         style={{
                           display: 'flex',
+                          flexWrap: 'wrap',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          gap: '0.75rem',
+                          gap: '0.5rem 0.75rem',
                           fontSize: '0.8125rem',
                         }}
                       >
                         <span style={{ fontWeight: 600 }}>
                           {formatHumanLabel(row.channel)}{' '}
-                          <span className="crm-dim crm-mono" style={{ fontWeight: 400 }}>
+                          <span className="crm-dim crm-num" style={{ fontWeight: 400 }}>
                             ({row.deal_count} deals · {row.touch_count} touches)
                           </span>
                         </span>
-                        <span className="crm-num">
+                        <span className="crm-num" style={{ whiteSpace: 'nowrap' }}>
                           Won <strong>{formatCurrencyCents(row.closed_won_credit_cents, forecast?.currency ?? 'USD')}</strong> · Pipeline{' '}
                           {formatCurrencyCents(row.open_pipeline_credit_cents, forecast?.currency ?? 'USD')}
                         </span>
@@ -1843,20 +1860,16 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   </div>
 
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                    <select
-                      aria-label={`Change stage for ${dealTitle}`}
-                      className="crm-select"
-                      style={{ minHeight: '2rem', fontSize: '0.75rem', fontWeight: 500 }}
+                    <CrmSelect
+                      ariaLabel={`Change stage for ${dealTitle}`}
+                      size="sm"
+                      align="right"
                       disabled={busyDealId === dealId}
                       value={stageSlug}
-                      onChange={(e) => handleStageChange(selectedDeal, e.target.value)}
-                    >
-                      {stageList.map((s) => (
-                        <option key={s.slug} value={s.slug}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
+                      options={stageSelectOptions}
+                      style={{ fontWeight: 500, minWidth: '9.5rem' }}
+                      onChange={(val) => handleStageChange(selectedDeal, val)}
+                    />
                     <Link href={`/records/deal/${encodeURIComponent(dealId)}`} className="crm-btn crm-btn-sm">
                       Open Deal 360 →
                     </Link>

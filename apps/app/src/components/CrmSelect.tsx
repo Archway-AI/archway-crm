@@ -5,13 +5,15 @@ import {
   useEffect,
   useId,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
   type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, ChevronDown } from 'lucide-react';
+import { Check, ChevronDown, Search } from 'lucide-react';
 
 export interface CrmSelectOption {
   value: string;
@@ -28,7 +30,13 @@ export interface CrmSelectProps {
   ariaLabel?: string;
   id?: string;
   disabled?: boolean;
-  size?: 'md' | 'sm';
+  size?: 'md' | 'sm' | 'xs';
+  variant?: 'default' | 'subtle' | 'pill';
+  align?: 'left' | 'right';
+  searchable?: boolean;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  stopPropagation?: boolean;
   mono?: boolean;
   className?: string;
   style?: CSSProperties;
@@ -44,7 +52,7 @@ interface MenuCoords {
 
 const VIEWPORT_MARGIN = 10;
 const MENU_GAP = 5;
-const MAX_MENU_HEIGHT = 280;
+const MAX_MENU_HEIGHT = 288;
 
 export function CrmSelect({
   value,
@@ -55,6 +63,12 @@ export function CrmSelect({
   id,
   disabled = false,
   size = 'md',
+  variant = 'default',
+  align = 'left',
+  searchable,
+  defaultOpen = false,
+  onOpenChange,
+  stopPropagation = false,
   mono = false,
   className,
   style,
@@ -63,12 +77,41 @@ export function CrmSelect({
   const listboxId = `${generatedId}-listbox`;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const [open, setOpen] = useState(false);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  const onOpenChangeRef = useRef(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+
+  const [open, setOpenState] = useState(defaultOpen && !disabled);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
   const [activeIndex, setActiveIndex] = useState<number>(-1);
+  const [query, setQuery] = useState('');
 
-  const selectedIndex = options.findIndex((opt) => opt.value === value);
-  const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : null;
+  const showSearch = searchable ?? options.length >= 10;
+
+  const setOpen = useCallback((next: boolean) => {
+    setOpenState((prev) => {
+      if (prev === next) return prev;
+      onOpenChangeRef.current?.(next);
+      return next;
+    });
+    if (!next) setQuery('');
+  }, []);
+
+  const filteredOptions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter(
+      (opt) =>
+        opt.label.toLowerCase().includes(q) ||
+        opt.value.toLowerCase().includes(q) ||
+        (opt.hint && opt.hint.toLowerCase().includes(q)),
+    );
+  }, [options, query]);
+
+  const selectedOption = useMemo(
+    () => options.find((opt) => opt.value === value) ?? null,
+    [options, value],
+  );
 
   const updateCoords = useCallback(() => {
     const trigger = triggerRef.current;
@@ -78,15 +121,20 @@ export function CrmSelect({
     const vh = window.innerHeight;
     const spaceBelow = vh - rect.bottom - VIEWPORT_MARGIN - MENU_GAP;
     const spaceAbove = rect.top - VIEWPORT_MARGIN - MENU_GAP;
-    const desiredHeight = Math.min(MAX_MENU_HEIGHT, Math.max(44, options.length * 36 + 12));
+    const searchExtra = showSearch ? 42 : 0;
+    const desiredHeight = Math.min(MAX_MENU_HEIGHT, Math.max(44, filteredOptions.length * 34 + 12 + searchExtra));
     const flipped = spaceBelow < Math.min(desiredHeight, 160) && spaceAbove > spaceBelow;
     const avail = flipped ? spaceAbove : spaceBelow;
-    const maxHeight = Math.max(110, Math.min(MAX_MENU_HEIGHT, avail));
-    const width = Math.min(Math.max(rect.width, 168), vw - VIEWPORT_MARGIN * 2);
-    const left = Math.max(VIEWPORT_MARGIN, Math.min(rect.left, vw - width - VIEWPORT_MARGIN));
-    const top = flipped ? Math.max(VIEWPORT_MARGIN, rect.top - Math.min(desiredHeight, maxHeight) - MENU_GAP) : rect.bottom + MENU_GAP;
+    const maxHeight = Math.max(120, Math.min(MAX_MENU_HEIGHT, avail));
+    const minW = size === 'xs' ? 156 : 176;
+    const width = Math.min(Math.max(rect.width, minW), vw - VIEWPORT_MARGIN * 2);
+    const rawLeft = align === 'right' ? rect.right - width : rect.left;
+    const left = Math.max(VIEWPORT_MARGIN, Math.min(rawLeft, vw - width - VIEWPORT_MARGIN));
+    const top = flipped
+      ? Math.max(VIEWPORT_MARGIN, rect.top - Math.min(desiredHeight, maxHeight) - MENU_GAP)
+      : rect.bottom + MENU_GAP;
     setCoords({ top, left, width, maxHeight, flipped });
-  }, [options.length]);
+  }, [align, filteredOptions.length, showSearch, size]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -94,11 +142,15 @@ export function CrmSelect({
     const raf = window.requestAnimationFrame(() => {
       const menu = menuRef.current;
       const trigger = triggerRef.current;
+      if (showSearch) searchRef.current?.focus();
       if (!menu || !trigger) return;
       const rect = trigger.getBoundingClientRect();
       const menuRect = menu.getBoundingClientRect();
       const vh = window.innerHeight;
-      if (rect.bottom + MENU_GAP + menuRect.height > vh - VIEWPORT_MARGIN && rect.top - MENU_GAP - menuRect.height >= VIEWPORT_MARGIN) {
+      if (
+        rect.bottom + MENU_GAP + menuRect.height > vh - VIEWPORT_MARGIN &&
+        rect.top - MENU_GAP - menuRect.height >= VIEWPORT_MARGIN
+      ) {
         setCoords((prev) =>
           prev
             ? { ...prev, top: Math.max(VIEWPORT_MARGIN, rect.top - menuRect.height - MENU_GAP), flipped: true }
@@ -107,7 +159,7 @@ export function CrmSelect({
       }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [open, updateCoords]);
+  }, [open, showSearch, updateCoords]);
 
   useEffect(() => {
     if (!open) return;
@@ -120,80 +172,105 @@ export function CrmSelect({
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
     };
     const onScrollOrResize = () => updateCoords();
-    document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('mousedown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('resize', onScrollOrResize);
     window.addEventListener('scroll', onScrollOrResize, true);
     return () => {
-      document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('mousedown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('resize', onScrollOrResize);
       window.removeEventListener('scroll', onScrollOrResize, true);
     };
-  }, [open, updateCoords]);
+  }, [open, setOpen, updateCoords]);
 
-  const findNextEnabled = (start: number, delta: 1 | -1): number => {
-    if (options.length === 0) return -1;
+  const findNextEnabled = (list: readonly CrmSelectOption[], start: number, delta: 1 | -1): number => {
+    if (list.length === 0) return -1;
     let idx = start;
-    for (let i = 0; i < options.length; i++) {
-      idx = (idx + delta + options.length) % options.length;
-      if (!options[idx]?.disabled) return idx;
+    for (let i = 0; i < list.length; i++) {
+      idx = (idx + delta + list.length) % list.length;
+      if (!list[idx]?.disabled) return idx;
     }
     return -1;
   };
 
   const openMenu = () => {
     if (disabled) return;
-    const initial = selectedIndex >= 0 && !options[selectedIndex]?.disabled ? selectedIndex : findNextEnabled(-1, 1);
-    setActiveIndex(initial);
+    const selIdx = options.findIndex((o) => o.value === value && !o.disabled);
+    setActiveIndex(selIdx >= 0 ? selIdx : findNextEnabled(options, -1, 1));
     setOpen(true);
   };
 
-  const selectIndex = (idx: number) => {
-    const opt = options[idx];
+  const selectOption = (opt: CrmSelectOption | undefined) => {
     if (!opt || opt.disabled) return;
     onChange(opt.value);
     setOpen(false);
     triggerRef.current?.focus();
   };
 
-  const handleTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+  const handleListKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (disabled) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
       if (!open) {
         openMenu();
       } else {
-        setActiveIndex((cur) => findNextEnabled(cur < 0 ? (selectedIndex >= 0 ? selectedIndex : 0) : cur, e.key === 'ArrowDown' ? 1 : -1));
+        setActiveIndex((cur) =>
+          findNextEnabled(
+            filteredOptions,
+            cur < 0 ? 0 : cur,
+            e.key === 'ArrowDown' ? 1 : -1,
+          ),
+        );
       }
     } else if (e.key === 'Home' && open) {
       e.preventDefault();
-      setActiveIndex(findNextEnabled(-1, 1));
+      setActiveIndex(findNextEnabled(filteredOptions, -1, 1));
     } else if (e.key === 'End' && open) {
       e.preventDefault();
-      setActiveIndex(findNextEnabled(0, -1));
-    } else if ((e.key === 'Enter' || e.key === ' ') && open) {
+      setActiveIndex(findNextEnabled(filteredOptions, 0, -1));
+    } else if (e.key === 'Enter' && open) {
       e.preventDefault();
-      if (activeIndex >= 0) selectIndex(activeIndex);
-      else setOpen(false);
+      if (activeIndex >= 0 && filteredOptions[activeIndex]) {
+        selectOption(filteredOptions[activeIndex]);
+      } else if (filteredOptions.length === 1) {
+        selectOption(filteredOptions[0]);
+      } else {
+        setOpen(false);
+      }
+    } else if (e.key === ' ' && open && e.currentTarget.tagName !== 'INPUT') {
+      e.preventDefault();
+      if (activeIndex >= 0 && filteredOptions[activeIndex]) {
+        selectOption(filteredOptions[activeIndex]);
+      }
     } else if (e.key === 'Tab' && open) {
       setOpen(false);
     }
   };
 
+  const handleTriggerClick = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    if (stopPropagation) e.stopPropagation();
+    if (open) setOpen(false);
+    else openMenu();
+  };
+
   const triggerClasses = [
     'crm-cselect-trigger',
-    size === 'sm' ? 'crm-cselect-sm' : '',
+    size === 'sm' ? 'crm-cselect-sm' : size === 'xs' ? 'crm-cselect-xs' : '',
+    variant === 'subtle' ? 'crm-cselect-subtle' : variant === 'pill' ? 'crm-cselect-pill' : '',
     mono ? 'crm-mono' : '',
     className ?? '',
   ]
     .filter(Boolean)
     .join(' ');
+
+  const chevronSize = size === 'xs' ? 12 : size === 'sm' ? 13 : 14;
 
   return (
     <>
@@ -207,16 +284,19 @@ export function CrmSelect({
         aria-expanded={open}
         aria-controls={open ? listboxId : undefined}
         data-open={open ? 'true' : undefined}
+        data-value={value}
         disabled={disabled}
         className={triggerClasses}
         style={style}
-        onClick={() => (open ? setOpen(false) : openMenu())}
-        onKeyDown={handleTriggerKeyDown}
+        onClick={handleTriggerClick}
+        onMouseDown={stopPropagation ? (e) => e.stopPropagation() : undefined}
+        onPointerDown={stopPropagation ? (e) => e.stopPropagation() : undefined}
+        onKeyDown={handleListKeyDown}
       >
         <span className={`crm-cselect-value ${selectedOption ? '' : 'crm-cselect-placeholder'}`}>
           {selectedOption ? selectedOption.label : placeholder}
         </span>
-        <ChevronDown size={size === 'sm' ? 13 : 14} className="crm-cselect-chevron" aria-hidden="true" />
+        <ChevronDown size={chevronSize} className="crm-cselect-chevron" aria-hidden="true" />
       </button>
 
       {open &&
@@ -235,34 +315,64 @@ export function CrmSelect({
               width: coords.width,
               maxHeight: coords.maxHeight,
             }}
+            onMouseDown={(e) => {
+              if (stopPropagation) e.stopPropagation();
+            }}
+            onClick={(e) => {
+              if (stopPropagation) e.stopPropagation();
+            }}
           >
-            {options.map((opt, idx) => {
-              const isSelected = opt.value === value;
-              const isActive = idx === activeIndex;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="option"
-                  aria-selected={isSelected}
-                  disabled={opt.disabled}
-                  data-selected={isSelected ? 'true' : undefined}
-                  data-active={isActive ? 'true' : undefined}
-                  className="crm-cselect-option"
-                  onMouseEnter={() => setActiveIndex(idx)}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => selectIndex(idx)}
-                >
-                  <span className="crm-cselect-option-body">
-                    <span className="crm-cselect-option-label">{opt.label}</span>
-                    {opt.hint && <span className="crm-cselect-option-hint">{opt.hint}</span>}
-                  </span>
-                  <span className="crm-cselect-option-check" aria-hidden="true">
-                    {isSelected ? <Check size={13} /> : null}
-                  </span>
-                </button>
-              );
-            })}
+            {showSearch && (
+              <div className="crm-cselect-search-wrap">
+                <Search size={12} className="crm-cselect-search-icon" aria-hidden="true" />
+                <input
+                  ref={searchRef}
+                  type="text"
+                  className="crm-cselect-search-input"
+                  placeholder="Filter options..."
+                  aria-label="Filter options"
+                  value={query}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setActiveIndex(0);
+                  }}
+                  onKeyDown={handleListKeyDown}
+                />
+              </div>
+            )}
+            <div className="crm-cselect-options">
+              {filteredOptions.length === 0 ? (
+                <div className="crm-cselect-empty">No matching options</div>
+              ) : (
+                filteredOptions.map((opt, idx) => {
+                  const isSelected = opt.value === value;
+                  const isActive = idx === activeIndex;
+                  return (
+                    <button
+                      key={`${opt.value}-${idx}`}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      disabled={opt.disabled}
+                      data-selected={isSelected ? 'true' : undefined}
+                      data-active={isActive ? 'true' : undefined}
+                      className="crm-cselect-option"
+                      onMouseEnter={() => setActiveIndex(idx)}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => selectOption(opt)}
+                    >
+                      <span className="crm-cselect-option-body">
+                        <span className="crm-cselect-option-label">{opt.label}</span>
+                        {opt.hint && <span className="crm-cselect-option-hint">{opt.hint}</span>}
+                      </span>
+                      <span className="crm-cselect-option-check" aria-hidden="true">
+                        {isSelected ? <Check size={13} /> : null}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
           </div>,
           document.body,
         )}

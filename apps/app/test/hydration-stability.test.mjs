@@ -225,7 +225,7 @@ describe('React 19 hydration and render-loop guards', () => {
     assert.deepEqual(directEventSourceFiles, []);
   });
 
-  it('enforces polished select controls and valid design tokens across components', () => {
+  it('enforces polished CrmSelect controls and valid design tokens across components', () => {
     const files = readdirSync(COMPONENTS_DIR)
       .filter((f) => f.endsWith('.tsx'))
       .map((f) => path.join(COMPONENTS_DIR, f));
@@ -235,10 +235,8 @@ describe('React 19 hydration and render-loop guards', () => {
       const base = path.basename(file);
       const selectMatches = src.matchAll(/<select\b[^>]*>/gs);
       for (const m of selectMatches) {
-        if (/\bcrm-input\b/.test(m[0])) {
-          const line = src.slice(0, m.index).split('\n').length;
-          violations.push(`${base}:${line} uses crm-input on <select>; use CrmSelect or crm-select`);
-        }
+        const line = src.slice(0, m.index).split('\n').length;
+        violations.push(`${base}:${line} uses raw <select>; use CrmSelect`);
       }
       if (/--ds-border\b/.test(src)) {
         violations.push(`${base} references undefined --ds-border token; use --ds-line`);

@@ -65,6 +65,7 @@ import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReasoningCell';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { CsvImportDialog } from './CsvImportDialog';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
 import { DirectoryFilterBuilder } from './DirectoryFilterBuilder';
@@ -388,6 +389,25 @@ const GROUP_KEYS: Record<string, string[]> = {
   person: ['consent_state', 'title'],
 };
 
+const BULK_LIFECYCLE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'prospect', label: 'Prospect' },
+  { value: 'customer', label: 'Customer' },
+  { value: 'partner', label: 'Partner' },
+  { value: 'churned', label: 'Churned' },
+];
+
+const BULK_CONSENT_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'granted', label: 'Granted' },
+  { value: 'unknown', label: 'Unknown' },
+  { value: 'withdrawn', label: 'Withdrawn' },
+];
+
+const BULK_DEAL_STATUS_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'open', label: 'Open' },
+  { value: 'won', label: 'Won' },
+  { value: 'lost', label: 'Lost' },
+];
+
 function recordLimit(viewMode: ViewMode, groupBy: string): number {
   return viewMode === 'calendar' || groupBy ? SUMMARY_LIMIT : TABLE_LIMIT;
 }
@@ -631,7 +651,7 @@ export function DirectoryView({
       ...customFields.slice(0, 6).map((f) => ({
         key: `custom:${String(f.slug)}`,
         label: String(f.label ?? f.slug),
-        align: (f.field_type === 'money' ? 'right' : 'left') as 'left' | 'right',
+        align: (f.field_type === 'money' || f.field_type === 'number' ? 'right' : 'left') as 'left' | 'right',
         money: f.field_type === 'money',
         fieldType: String(f.field_type ?? 'text'),
       })),
@@ -687,7 +707,14 @@ export function DirectoryView({
 
   const handleGridKeyDown = (e: React.KeyboardEvent<HTMLTableElement>) => {
     const target = e.target as HTMLElement;
-    if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA') return;
+    if (
+      target.tagName === 'INPUT' ||
+      target.tagName === 'SELECT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.closest('[role="combobox"]')
+    ) {
+      return;
+    }
     const cell = target.closest('td, th') as HTMLTableCellElement | null;
     const row = cell?.parentElement as HTMLTableRowElement | null;
     if (!cell || !row) return;
@@ -819,6 +846,41 @@ export function DirectoryView({
   }, [activeSlug, allColumns, customFields, filterFields]);
 
   const activeGroupField = viewMode === 'table' ? groupFields.find((f) => f.key === groupBy) : undefined;
+
+  const groupByOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'None' },
+      ...groupFields.map((f) => ({ value: f.key, label: f.label })),
+    ],
+    [groupFields],
+  );
+
+  const sequenceTemplateOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'Saved sequence (optional)' },
+      ...sequenceTemplates.map((t) => ({
+        value: t.slug,
+        label: t.name,
+        hint: `${t.steps_json.length} step${t.steps_json.length === 1 ? '' : 's'}`,
+      })),
+    ],
+    [sequenceTemplates],
+  );
+
+  const mailboxOptions = useMemo<CrmSelectOption[]>(
+    () => mailboxes.map((m) => ({ value: m.id, label: m.email_address })),
+    [mailboxes],
+  );
+
+  const eligibleLists = useMemo(
+    () => lists.filter((l) => String(l.target_object_slug ?? '') === activeSlug),
+    [lists, activeSlug],
+  );
+
+  const eligibleListOptions = useMemo<CrmSelectOption[]>(
+    () => eligibleLists.map((l) => ({ value: String(l.slug), label: String(l.name) })),
+    [eligibleLists],
+  );
 
   const recordGroups = useMemo(() => {
     if (!activeGroupField) return null;
@@ -1221,7 +1283,6 @@ export function DirectoryView({
   const activeListColumns = (activeList?.columns as string[] | undefined) ?? [];
   const activeListEntries = (activeList?.entries as CuratedListEntry[] | undefined) ?? [];
   const activeListTarget = activeList ? String(activeList.target_object_slug ?? 'company') : 'company';
-  const eligibleLists = lists.filter((l) => String(l.target_object_slug ?? '') === activeSlug);
   const allVisibleIds = (
     recordGroups?.filter((g) => !collapsedGroups.includes(g.value)).flatMap((g) => g.rows) ?? sortedRows
   ).map((r) => String(r.id));
@@ -1560,28 +1621,23 @@ export function DirectoryView({
     ) => {
       const isEditing = editingCell?.recordId === id && editingCell.field === field;
       if (isEditing) {
+        const selectOptions: CrmSelectOption[] = options.some((o) => o.value === currentVal)
+          ? options
+          : [{ value: currentVal, label: formatHumanLabel(currentVal) }, ...options];
         return (
-          <select
-            aria-label={`Edit ${field}`}
-            className="crm-select crm-select-sm"
-            style={{ minHeight: '1.875rem', paddingRight: '2.125rem' }}
+          <CrmSelect
+            ariaLabel={`Edit ${field}`}
+            size="xs"
+            defaultOpen
+            stopPropagation
             value={editingCell.value}
-            autoFocus
-            onChange={(e) => commitInlineEdit(e.target.value)}
-            onBlur={() => setEditingCell(null)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setEditingCell(null);
+            options={selectOptions}
+            style={{ minWidth: '6.5rem' }}
+            onChange={(val) => commitInlineEdit(val)}
+            onOpenChange={(open) => {
+              if (!open) setEditingCell(null);
             }}
-          >
-            {!options.some((o) => o.value === currentVal) && (
-              <option value={currentVal}>{formatHumanLabel(currentVal)}</option>
-            )}
-            {options.map((o) => (
-              <option key={o.value} value={o.value}>
-                {o.label}
-              </option>
-            ))}
-          </select>
+          />
         );
       }
       return (
@@ -1676,7 +1732,7 @@ export function DirectoryView({
             </td>
           )}
           {isColVisible('amount_cents') && (
-            <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+            <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
               {renderInlineText(
                 'amount_cents',
                 formatCurrencyCents(amountCents, String(row.currency ?? 'USD')),
@@ -1685,7 +1741,7 @@ export function DirectoryView({
             </td>
           )}
           {isColVisible('close_date') && (
-            <td className="crm-num crm-muted" style={{ textAlign: 'right' }}>
+            <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
               {renderInlineText(
                 'close_date',
                 formatShortDate(row.close_date ? String(row.close_date) : null),
@@ -1755,7 +1811,7 @@ export function DirectoryView({
             </td>
           )}
           {isColVisible('arr_cents') && (
-            <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+            <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
               {renderInlineText(
                 'arr_cents',
                 row.arr_cents ? formatCurrencyCents(arrCents, String(row.currency ?? 'USD')) : '—',
@@ -1883,6 +1939,8 @@ export function DirectoryView({
           if (!isColVisible(`custom:${fSlug}`)) return null;
           const v = vals[fSlug];
           const isMoney = f.field_type === 'money';
+          const isNumber = f.field_type === 'number';
+          const isDate = f.field_type === 'date' || f.field_type === 'timestamptz';
           const isSelect = f.field_type === 'select';
           const formatted =
             isMoney && typeof v === 'number'
@@ -1895,8 +1953,16 @@ export function DirectoryView({
           return (
             <td
               key={fSlug}
-              className={isMoney || f.field_type === 'date' ? 'crm-num' : ''}
-              style={isMoney ? { textAlign: 'right', fontWeight: 600 } : undefined}
+              className={isMoney || isNumber || isDate ? 'crm-num' : ''}
+              style={
+                isMoney
+                  ? { textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }
+                  : isNumber
+                    ? { textAlign: 'right', whiteSpace: 'nowrap' }
+                    : isDate
+                      ? { whiteSpace: 'nowrap' }
+                      : undefined
+              }
             >
               {renderInlineText(fSlug, formatted, {
                 type: isMoney ? 'money' : f.field_type === 'date' ? 'date' : 'text',
@@ -2189,7 +2255,7 @@ export function DirectoryView({
       )}
 
       {(activeSlug === 'person' || activeSlug === 'company') && (
-        <AutoCaptureQueueCard onAccepted={() => void runQuery(filterAst)} />
+        <AutoCaptureQueueCard compact onAccepted={() => void runQuery(filterAst)} />
       )}
 
       {activeSlug === 'lists' ? (
@@ -2305,12 +2371,12 @@ export function DirectoryView({
                               mode="score"
                             />
                           ) : (
-                            '—'
+                            <span className="crm-dim">—</span>
                           )}
                         </td>
                         {activeListTarget === 'company' && (
-                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                            {entry.arr_cents ? formatCurrencyCents(entry.arr_cents) : '—'}
+                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                            {entry.arr_cents ? formatCurrencyCents(entry.arr_cents) : <span className="crm-dim">—</span>}
                           </td>
                         )}
                       </tr>
@@ -2411,7 +2477,7 @@ export function DirectoryView({
                     <input
                       aria-label="New saved view name"
                       className="crm-input"
-                      style={{ minHeight: '1.875rem', width: '10.5rem', fontSize: '0.75rem' }}
+                      style={{ minHeight: 'var(--crm-ctrl-sm)', width: '10.5rem', fontSize: '0.75rem' }}
                       placeholder="View name..."
                       value={newViewName}
                       onChange={(e) => setNewViewName(e.target.value)}
@@ -2437,17 +2503,18 @@ export function DirectoryView({
 
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                 {viewMode === 'table' && (
-                  <label className="crm-group-picker">
-                    <span className="crm-dim">Group by</span>
-                    <select className="crm-select" value={groupBy} onChange={(e) => changeGroupBy(e.target.value)}>
-                      <option value="">None</option>
-                      {groupFields.map((f) => (
-                        <option key={f.key} value={f.key}>
-                          {f.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <div className="crm-group-picker">
+                    <span className="crm-form-label">Group by</span>
+                    <CrmSelect
+                      ariaLabel="Group by"
+                      size="sm"
+                      align="right"
+                      value={groupBy}
+                      options={groupByOptions}
+                      style={{ minWidth: '7.5rem' }}
+                      onChange={changeGroupBy}
+                    />
+                  </div>
                 )}
                 <button
                   type="button"
@@ -2503,6 +2570,7 @@ export function DirectoryView({
                 style={{
                   flex: 1,
                   minWidth: '16rem',
+                  minHeight: 'var(--crm-ctrl-sm)',
                   display: 'flex',
                   alignItems: 'center',
                   gap: '0.5rem',
@@ -2519,12 +2587,12 @@ export function DirectoryView({
                   placeholder={placeholderBySlug[activeSlug] ?? `Filter ${activeSlug} (e.g. tier:enterprise)`}
                   style={{
                     width: '100%',
-                    minHeight: '2rem',
+                    minHeight: 'calc(var(--crm-ctrl-sm) - 2px)',
                     border: 0,
                     outline: 'none',
                     background: 'transparent',
                     color: 'var(--ds-foreground)',
-                    fontSize: '0.875rem',
+                    fontSize: '0.8125rem',
                   }}
                 />
               </div>
@@ -2608,7 +2676,7 @@ export function DirectoryView({
                 >
                   <input
                     className="crm-input"
-                    style={{ minHeight: '1.875rem', width: '8.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                    style={{ minHeight: 'var(--crm-ctrl-sm)', width: '8.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
                     placeholder="Owner ID..."
                     value={bulkOwner}
                     onChange={(e) => setBulkOwner(e.target.value)}
@@ -2626,19 +2694,15 @@ export function DirectoryView({
 
                 {activeSlug === 'company' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <select
-                      aria-label="Bulk lifecycle stage"
-                      className="crm-select"
-                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                    <CrmSelect
+                      ariaLabel="Bulk lifecycle stage"
+                      size="sm"
+                      placeholder="Lifecycle..."
                       value={bulkStatusVal}
-                      onChange={(e) => setBulkStatusVal(e.target.value)}
-                    >
-                      <option value="">Lifecycle...</option>
-                      <option value="prospect">Prospect</option>
-                      <option value="customer">Customer</option>
-                      <option value="partner">Partner</option>
-                      <option value="churned">Churned</option>
-                    </select>
+                      options={BULK_LIFECYCLE_OPTIONS}
+                      style={{ minWidth: '8.25rem' }}
+                      onChange={setBulkStatusVal}
+                    />
                     <button
                       type="button"
                       className="crm-btn crm-btn-sm"
@@ -2652,18 +2716,15 @@ export function DirectoryView({
 
                 {activeSlug === 'person' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <select
-                      aria-label="Bulk consent state"
-                      className="crm-select"
-                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                    <CrmSelect
+                      ariaLabel="Bulk consent state"
+                      size="sm"
+                      placeholder="Consent..."
                       value={bulkStatusVal}
-                      onChange={(e) => setBulkStatusVal(e.target.value)}
-                    >
-                      <option value="">Consent...</option>
-                      <option value="granted">Granted</option>
-                      <option value="unknown">Unknown</option>
-                      <option value="withdrawn">Withdrawn</option>
-                    </select>
+                      options={BULK_CONSENT_OPTIONS}
+                      style={{ minWidth: '8rem' }}
+                      onChange={setBulkStatusVal}
+                    />
                     <button
                       type="button"
                       className="crm-btn crm-btn-sm"
@@ -2684,26 +2745,20 @@ export function DirectoryView({
                     }}
                   >
                     {sequenceTemplates.length > 0 && (
-                      <select
-                        aria-label="Saved sequence template"
-                        className="crm-select"
-                        style={{ minHeight: '1.875rem', maxWidth: '14rem', fontSize: '0.75rem' }}
+                      <CrmSelect
+                        ariaLabel="Saved sequence template"
+                        size="sm"
                         value={sequenceTemplate?.slug ?? ''}
-                        onChange={(e) => setSequenceSlug(e.target.value)}
-                      >
-                        <option value="">Saved sequence (optional)</option>
-                        {sequenceTemplates.map((t) => (
-                          <option key={t.slug} value={t.slug}>
-                            {t.name} ({t.steps_json.length} step{t.steps_json.length === 1 ? '' : 's'})
-                          </option>
-                        ))}
-                      </select>
+                        options={sequenceTemplateOptions}
+                        style={{ minWidth: '11.5rem', maxWidth: '15rem' }}
+                        onChange={setSequenceSlug}
+                      />
                     )}
                     {!sequenceTemplate && (
                       <input
                         aria-label="Cadence name"
                         className="crm-input"
-                        style={{ minHeight: '1.875rem', width: '10.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
+                        style={{ minHeight: 'var(--crm-ctrl-sm)', width: '10.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
                         placeholder="Cadence name..."
                         list="crm-bulk-cadences"
                         value={cadenceName}
@@ -2716,19 +2771,14 @@ export function DirectoryView({
                       ))}
                     </datalist>
                     {mailboxes.length > 1 && (
-                      <select
-                        aria-label="Send from mailbox"
-                        className="crm-select"
-                        style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                      <CrmSelect
+                        ariaLabel="Send from mailbox"
+                        size="sm"
                         value={mailboxId || mailboxes[0]!.id}
-                        onChange={(e) => setMailboxId(e.target.value)}
-                      >
-                        {mailboxes.map((m) => (
-                          <option key={m.id} value={m.id}>
-                            {m.email_address}
-                          </option>
-                        ))}
-                      </select>
+                        options={mailboxOptions}
+                        style={{ minWidth: '11rem', maxWidth: '15rem' }}
+                        onChange={setMailboxId}
+                      />
                     )}
                     <button type="submit" className="crm-btn crm-btn-sm" disabled={bulkBusy || cadenceSlug.length < 2}>
                       <Send size={12} /> Enroll in Cadence
@@ -2751,18 +2801,15 @@ export function DirectoryView({
 
                 {activeSlug === 'deal' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <select
-                      aria-label="Bulk deal status"
-                      className="crm-select"
-                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                    <CrmSelect
+                      ariaLabel="Bulk deal status"
+                      size="sm"
+                      placeholder="Status..."
                       value={bulkStatusVal}
-                      onChange={(e) => setBulkStatusVal(e.target.value)}
-                    >
-                      <option value="">Status...</option>
-                      <option value="open">Open</option>
-                      <option value="won">Won</option>
-                      <option value="lost">Lost</option>
-                    </select>
+                      options={BULK_DEAL_STATUS_OPTIONS}
+                      style={{ minWidth: '7.25rem' }}
+                      onChange={setBulkStatusVal}
+                    />
                     <button
                       type="button"
                       className="crm-btn crm-btn-sm"
@@ -2776,19 +2823,14 @@ export function DirectoryView({
 
                 {eligibleLists.length > 0 && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <select
-                      aria-label="Target curated list"
-                      className="crm-select"
-                      style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+                    <CrmSelect
+                      ariaLabel="Target curated list"
+                      size="sm"
                       value={bulkListSlug || String(eligibleLists[0]!.slug)}
-                      onChange={(e) => setBulkListSlug(e.target.value)}
-                    >
-                      {eligibleLists.map((l) => (
-                        <option key={String(l.slug)} value={String(l.slug)}>
-                          {String(l.name)}
-                        </option>
-                      ))}
-                    </select>
+                      options={eligibleListOptions}
+                      style={{ minWidth: '10rem', maxWidth: '15rem' }}
+                      onChange={setBulkListSlug}
+                    />
                     <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkAddToList}>
                       <ListPlus size={12} /> Add to List
                     </button>

@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 export type RecordLayoutColumn = 'left' | 'center' | 'right';
 
@@ -48,6 +49,22 @@ const VALID_DEFAULT_TABS = new Set([
   'tasks',
   'history',
 ]);
+
+const DEAL_TAB_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'timeline', label: 'Timeline' },
+  { value: 'quotes', label: 'Quotes' },
+  { value: 'deal_room', label: 'Deal Room' },
+  { value: 'documents', label: 'Documents' },
+  { value: 'tasks', label: 'Tasks' },
+  { value: 'history', label: 'History & Audit' },
+];
+
+const STANDARD_TAB_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'timeline', label: 'Timeline' },
+  { value: 'documents', label: 'Documents' },
+  { value: 'tasks', label: 'Tasks' },
+  { value: 'history', label: 'History & Audit' },
+];
 
 const COLUMNS: Array<{ key: RecordLayoutColumn; label: string }> = [
   { key: 'left', label: 'Left Column' },
@@ -517,22 +534,7 @@ export function RecordLayoutEditorDrawer({
   };
 
   const visibleCount = sections.filter((s) => s.visible).length;
-  const tabOptions =
-    objectSlug === 'deal'
-      ? [
-          { value: 'timeline', label: 'Timeline' },
-          { value: 'quotes', label: 'Quotes' },
-          { value: 'deal_room', label: 'Deal Room' },
-          { value: 'documents', label: 'Documents' },
-          { value: 'tasks', label: 'Tasks' },
-          { value: 'history', label: 'History & Audit' },
-        ]
-      : [
-          { value: 'timeline', label: 'Timeline' },
-          { value: 'documents', label: 'Documents' },
-          { value: 'tasks', label: 'Tasks' },
-          { value: 'history', label: 'History & Audit' },
-        ];
+  const tabOptions = objectSlug === 'deal' ? DEAL_TAB_OPTIONS : STANDARD_TAB_OPTIONS;
 
   return (
     <div
@@ -658,7 +660,7 @@ export function RecordLayoutEditorDrawer({
               />
             </label>
 
-            <label
+            <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -668,23 +670,23 @@ export function RecordLayoutEditorDrawer({
                 borderTop: '1px solid var(--ds-line)',
               }}
             >
-              <span style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--ds-foreground)' }}>
-                Default center tab
-              </span>
-              <select
-                aria-label="Default center tab"
-                className="crm-select"
-                style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
-                value={defaultTab}
-                onChange={(e) => setDefaultTab(e.target.value)}
+              <label
+                htmlFor={`${titleId}-default-tab`}
+                style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--ds-foreground)' }}
               >
-                {tabOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+                Default center tab
+              </label>
+              <CrmSelect
+                id={`${titleId}-default-tab`}
+                ariaLabel="Default center tab"
+                size="sm"
+                align="right"
+                value={defaultTab}
+                options={tabOptions}
+                onChange={setDefaultTab}
+                style={{ minWidth: '10.5rem' }}
+              />
+            </div>
           </section>
 
           {/* Column sections */}

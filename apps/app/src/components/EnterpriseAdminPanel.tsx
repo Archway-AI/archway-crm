@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   Blocks,
   Building2,
@@ -24,12 +24,12 @@ import type {
   TerritoryRuleUpsert,
 } from '@archwayai/crm-contracts';
 import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/components/RevenueAgentDrawer';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 import {
   CARD,
   ConfirmButton,
   FORM_GRID,
-  FULL_WIDTH,
   Field,
   LIST,
   PanelHeading,
@@ -65,6 +65,30 @@ const SCIM_SCOPES: ReadonlyArray<{ id: ScimScope; label: string }> = [
   { id: 'users:write', label: 'users:write' },
   { id: 'groups:read', label: 'groups:read' },
   { id: 'groups:write', label: 'groups:write' },
+];
+
+const MEMBER_ROLE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'member', label: 'Member' },
+  { value: 'lead', label: 'Lead' },
+  { value: 'manager', label: 'Manager' },
+];
+
+const TERRITORY_OBJECT_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'company', label: 'Company' },
+  { value: 'person', label: 'Person' },
+  { value: 'deal', label: 'Deal' },
+];
+
+const SSO_PROTOCOL_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'saml', label: 'SAML 2.0', hint: 'XML assertions & SHA-256 fingerprint' },
+  { value: 'oidc', label: 'OIDC', hint: 'OAuth 2.0 / OpenID Connect client' },
+];
+
+const SSO_ROLE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'rep', label: 'Rep' },
+  { value: 'manager', label: 'Manager' },
+  { value: 'admin', label: 'Admin' },
+  { value: 'read_only', label: 'Read Only' },
 ];
 
 const CLIPPER_SURFACES = [
@@ -873,6 +897,14 @@ export function EnterpriseAdminPanel({
       return `Revoked SCIM token "${token.label}".`;
     });
 
+  const teamAssignOptions = useMemo<readonly CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'No team assignment' },
+      ...teams.map((t) => ({ value: t.id, label: t.name, hint: t.slug })),
+    ],
+    [teams],
+  );
+
   const teamNameById = (teamId: string | null): string => {
     if (!teamId) return 'Unassigned';
     return teams.find((t) => t.id === teamId)?.name ?? teamId;
@@ -925,41 +957,41 @@ export function EnterpriseAdminPanel({
               <span className="crm-dim crm-num">{teams.length} teams</span>
             </div>
 
-            <form onSubmit={createTeam} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
-              <div style={FORM_GRID}>
-                <Field label="Team Slug">
+            <form onSubmit={createTeam} className="crm-form-panel">
+              <div className="crm-form-grid">
+                <Field label="Team Slug" htmlFor="ea-team-slug">
                   <input
+                    id="ea-team-slug"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     required
                     placeholder="enterprise_west"
                     value={teamDraft.slug}
                     onChange={(e) => setTeamDraft((prev) => ({ ...prev, slug: e.target.value }))}
                   />
                 </Field>
-                <Field label="Team Name">
+                <Field label="Team Name" htmlFor="ea-team-name">
                   <input
+                    id="ea-team-name"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     required
                     placeholder="Enterprise West"
                     value={teamDraft.name}
                     onChange={(e) => setTeamDraft((prev) => ({ ...prev, name: e.target.value }))}
                   />
                 </Field>
-                <Field label="Manager Actor ID">
+                <Field label="Manager Actor ID" htmlFor="ea-team-manager">
                   <input
+                    id="ea-team-manager"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder="manager_sara"
                     value={teamDraft.manager_actor_id}
                     onChange={(e) => setTeamDraft((prev) => ({ ...prev, manager_actor_id: e.target.value }))}
                   />
                 </Field>
-                <Field label="Description">
+                <Field label="Description" htmlFor="ea-team-desc">
                   <input
+                    id="ea-team-desc"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     placeholder="North America strategic accounts"
                     value={teamDraft.description}
                     onChange={(e) => setTeamDraft((prev) => ({ ...prev, description: e.target.value }))}
@@ -967,41 +999,34 @@ export function EnterpriseAdminPanel({
                 </Field>
               </div>
 
-              <div style={FORM_GRID}>
-                <Field label="Add Member User ID">
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(min(100%, 11rem), 1fr) minmax(min(100%, 10rem), 0.9fr) auto' }}>
+                <Field label="Add Member User ID" htmlFor="ea-member-user">
                   <input
+                    id="ea-member-user"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder="rep_alex"
                     value={memberInput.user_id}
                     onChange={(e) => setMemberInput((prev) => ({ ...prev, user_id: e.target.value }))}
                   />
                 </Field>
-                <Field label="Member Role">
-                  <select
-                    className="crm-select"
-                    style={FULL_WIDTH}
+                <Field label="Member Role" htmlFor="ea-member-role">
+                  <CrmSelect
+                    id="ea-member-role"
+                    ariaLabel="Member role"
                     value={memberInput.member_role}
-                    onChange={(e) =>
+                    options={MEMBER_ROLE_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) =>
                       setMemberInput((prev) => ({
                         ...prev,
-                        member_role: e.target.value as 'member' | 'lead' | 'manager',
+                        member_role: value as 'member' | 'lead' | 'manager',
                       }))
                     }
-                  >
-                    <option value="member">Member</option>
-                    <option value="lead">Lead</option>
-                    <option value="manager">Manager</option>
-                  </select>
+                  />
                 </Field>
-                <div style={{ display: 'flex', alignItems: 'end', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <button type="button" className="crm-btn crm-btn-sm" onClick={addDraftMember}>
-                    <Plus size={12} aria-hidden="true" /> Add Member
-                  </button>
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
-                    {busy === 'create_team' ? 'Saving...' : 'Save Team'}
-                  </button>
-                </div>
+                <button type="button" className="crm-btn" disabled={busy !== null} onClick={addDraftMember}>
+                  <Plus size={13} aria-hidden="true" /> Add Member
+                </button>
               </div>
 
               {teamDraft.members.length > 0 && (
@@ -1026,6 +1051,13 @@ export function EnterpriseAdminPanel({
                   ))}
                 </div>
               )}
+
+              <div className="crm-form-footer">
+                <span className="crm-dim">Slug must start with a lowercase letter and use letters, numbers, or underscores.</span>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
+                  {busy === 'create_team' ? 'Saving...' : 'Save Team'}
+                </button>
+              </div>
             </form>
 
             {teams.length === 0 ? (
@@ -1080,32 +1112,32 @@ export function EnterpriseAdminPanel({
               <span className="crm-dim crm-num">{territories.length} rules · lowest priority wins</span>
             </div>
 
-            <form onSubmit={createTerritory} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
-              <div style={FORM_GRID}>
-                <Field label="Rule Slug">
+            <form onSubmit={createTerritory} className="crm-form-panel">
+              <div className="crm-form-grid">
+                <Field label="Rule Slug" htmlFor="ea-rule-slug">
                   <input
+                    id="ea-rule-slug"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     required
                     placeholder="emea-enterprise"
                     value={ruleDraft.slug}
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, slug: e.target.value }))}
                   />
                 </Field>
-                <Field label="Rule Name">
+                <Field label="Rule Name" htmlFor="ea-rule-name">
                   <input
+                    id="ea-rule-name"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     required
                     placeholder="EMEA Enterprise SaaS"
                     value={ruleDraft.name}
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, name: e.target.value }))}
                   />
                 </Field>
-                <Field label="Priority (1–10000)">
+                <Field label="Priority (1–10000)" htmlFor="ea-rule-priority">
                   <input
+                    id="ea-rule-priority"
                     className="crm-input crm-num"
-                    style={FULL_WIDTH}
                     type="number"
                     min={1}
                     max={10000}
@@ -1118,48 +1150,46 @@ export function EnterpriseAdminPanel({
                     }
                   />
                 </Field>
-                <Field label="Object">
-                  <select
-                    className="crm-select"
-                    style={FULL_WIDTH}
+                <Field label="Object" htmlFor="ea-rule-object">
+                  <CrmSelect
+                    id="ea-rule-object"
+                    ariaLabel="Territory object"
                     value={ruleDraft.object_slug}
-                    onChange={(e) =>
+                    options={TERRITORY_OBJECT_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) =>
                       setRuleDraft((prev) => ({
                         ...prev,
-                        object_slug: e.target.value as 'company' | 'person' | 'deal',
+                        object_slug: value as 'company' | 'person' | 'deal',
                       }))
                     }
-                  >
-                    <option value="company">Company</option>
-                    <option value="person">Person</option>
-                    <option value="deal">Deal</option>
-                  </select>
+                  />
                 </Field>
               </div>
 
-              <div style={FORM_GRID}>
-                <Field label="Industries (comma-separated)">
+              <div className="crm-form-grid">
+                <Field label="Industries (comma-separated)" htmlFor="ea-rule-industries">
                   <input
+                    id="ea-rule-industries"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     placeholder="fintech, saas, logistics"
                     value={ruleDraft.industries}
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, industries: e.target.value }))}
                   />
                 </Field>
-                <Field label="Domain Suffixes (comma-separated)">
+                <Field label="Domain Suffixes (comma-separated)" htmlFor="ea-rule-domains">
                   <input
+                    id="ea-rule-domains"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder=".co.uk, .de, .eu"
                     value={ruleDraft.domains_suffix}
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, domains_suffix: e.target.value }))}
                   />
                 </Field>
-                <Field label="Min ARR (USD)">
+                <Field label="Min ARR (USD)" htmlFor="ea-rule-arr">
                   <input
+                    id="ea-rule-arr"
                     className="crm-input crm-num"
-                    style={FULL_WIDTH}
                     type="number"
                     min={0}
                     step={1000}
@@ -1168,55 +1198,51 @@ export function EnterpriseAdminPanel({
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, min_arr_dollars: e.target.value }))}
                   />
                 </Field>
-                <Field label="Assign Team (optional)">
-                  <select
-                    className="crm-select"
-                    style={FULL_WIDTH}
+                <Field label="Assign Team (optional)" htmlFor="ea-rule-team">
+                  <CrmSelect
+                    id="ea-rule-team"
+                    ariaLabel="Assign team"
                     value={ruleDraft.assign_team_id}
-                    onChange={(e) => setRuleDraft((prev) => ({ ...prev, assign_team_id: e.target.value }))}
-                  >
-                    <option value="">No team assignment</option>
-                    {teams.map((t) => (
-                      <option key={t.id} value={t.id}>
-                        {t.name}
-                      </option>
-                    ))}
-                  </select>
+                    options={teamAssignOptions}
+                    disabled={busy !== null}
+                    onChange={(value) => setRuleDraft((prev) => ({ ...prev, assign_team_id: value }))}
+                  />
                 </Field>
               </div>
 
-              <div style={FORM_GRID}>
-                <Field label="Round-Robin Actors (comma-separated)">
+              <div className="crm-form-grid">
+                <Field label="Round-Robin Actors (comma-separated)" htmlFor="ea-rule-rr">
                   <input
+                    id="ea-rule-rr"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder="rep_alice, rep_bob, rep_carol"
                     value={ruleDraft.round_robin_actors}
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, round_robin_actors: e.target.value }))}
                   />
                 </Field>
-                <Field label="Fixed Owner Override (optional)">
+                <Field label="Fixed Owner Override (optional)" htmlFor="ea-rule-owner">
                   <input
+                    id="ea-rule-owner"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder="Leaves round-robin active when blank"
                     value={ruleDraft.assign_owner_id}
                     onChange={(e) => setRuleDraft((prev) => ({ ...prev, assign_owner_id: e.target.value }))}
                   />
                 </Field>
-                <div style={{ display: 'flex', alignItems: 'end', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
-                    <input
-                      type="checkbox"
-                      checked={ruleDraft.enabled}
-                      onChange={(e) => setRuleDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
-                    />
-                    Enabled
-                  </label>
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
-                    {busy === 'create_territory' ? 'Saving...' : 'Save Rule'}
-                  </button>
-                </div>
+              </div>
+
+              <div className="crm-form-footer">
+                <label className="crm-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={ruleDraft.enabled}
+                    onChange={(e) => setRuleDraft((prev) => ({ ...prev, enabled: e.target.checked }))}
+                  />
+                  Enabled
+                </label>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
+                  {busy === 'create_territory' ? 'Saving...' : 'Save Rule'}
+                </button>
               </div>
             </form>
 
@@ -1288,47 +1314,45 @@ export function EnterpriseAdminPanel({
               <span className="crm-dim">Zero-write evaluation · round-robin cursor unchanged</span>
             </div>
 
-            <form onSubmit={runTerritorySimulator} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
-              <div style={FORM_GRID}>
-                <Field label="Object">
-                  <select
-                    className="crm-select"
-                    style={FULL_WIDTH}
+            <form onSubmit={runTerritorySimulator} className="crm-form-panel">
+              <div className="crm-form-grid">
+                <Field label="Object" htmlFor="ea-sim-object">
+                  <CrmSelect
+                    id="ea-sim-object"
+                    ariaLabel="Simulator object"
                     value={simDraft.object_slug}
-                    onChange={(e) =>
+                    options={TERRITORY_OBJECT_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) =>
                       setSimDraft((prev) => ({
                         ...prev,
-                        object_slug: e.target.value as 'company' | 'person' | 'deal',
+                        object_slug: value as 'company' | 'person' | 'deal',
                       }))
                     }
-                  >
-                    <option value="company">Company</option>
-                    <option value="person">Person</option>
-                    <option value="deal">Deal</option>
-                  </select>
+                  />
                 </Field>
-                <Field label="Industry">
+                <Field label="Industry" htmlFor="ea-sim-industry">
                   <input
+                    id="ea-sim-industry"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     placeholder="fintech"
                     value={simDraft.industry}
                     onChange={(e) => setSimDraft((prev) => ({ ...prev, industry: e.target.value }))}
                   />
                 </Field>
-                <Field label="Domain">
+                <Field label="Domain" htmlFor="ea-sim-domain">
                   <input
+                    id="ea-sim-domain"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder="acme.co.uk"
                     value={simDraft.domain}
                     onChange={(e) => setSimDraft((prev) => ({ ...prev, domain: e.target.value }))}
                   />
                 </Field>
-                <Field label="ARR / Amount (USD)">
+                <Field label="ARR / Amount (USD)" htmlFor="ea-sim-arr">
                   <input
+                    id="ea-sim-arr"
                     className="crm-input crm-num"
-                    style={FULL_WIDTH}
                     type="number"
                     min={0}
                     placeholder="120000"
@@ -1336,19 +1360,20 @@ export function EnterpriseAdminPanel({
                     onChange={(e) => setSimDraft((prev) => ({ ...prev, arr_dollars: e.target.value }))}
                   />
                 </Field>
-                <Field label="Region">
+                <Field label="Region" htmlFor="ea-sim-region">
                   <input
+                    id="ea-sim-region"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     placeholder="EMEA"
                     value={simDraft.region}
                     onChange={(e) => setSimDraft((prev) => ({ ...prev, region: e.target.value }))}
                   />
                 </Field>
               </div>
-              <div>
-                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
-                  <Play size={12} aria-hidden="true" />{' '}
+              <div className="crm-form-footer">
+                <span className="crm-dim">Tests matching rules without advancing the live round-robin cursor.</span>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
+                  <Play size={13} aria-hidden="true" />{' '}
                   {busy === 'simulate_territory' ? 'Evaluating...' : 'Test Territory Routing'}
                 </button>
               </div>
@@ -1394,66 +1419,62 @@ export function EnterpriseAdminPanel({
               <span className="crm-dim crm-num">{ssoProviders.length} configured</span>
             </div>
 
-            <form onSubmit={createSsoProvider} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
-              <div style={FORM_GRID}>
-                <Field label="Slug">
+            <form onSubmit={createSsoProvider} className="crm-form-panel">
+              <div className="crm-form-grid">
+                <Field label="Slug" htmlFor="ea-sso-slug">
                   <input
+                    id="ea-sso-slug"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     required
                     placeholder="okta-prod"
                     value={ssoDraft.slug}
                     onChange={(e) => setSsoDraft((prev) => ({ ...prev, slug: e.target.value }))}
                   />
                 </Field>
-                <Field label="Protocol">
-                  <select
-                    className="crm-select"
-                    style={FULL_WIDTH}
+                <Field label="Protocol" htmlFor="ea-sso-protocol">
+                  <CrmSelect
+                    id="ea-sso-protocol"
+                    ariaLabel="SSO protocol"
                     value={ssoDraft.protocol}
-                    onChange={(e) =>
-                      setSsoDraft((prev) => ({ ...prev, protocol: e.target.value as 'saml' | 'oidc' }))
+                    options={SSO_PROTOCOL_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) =>
+                      setSsoDraft((prev) => ({ ...prev, protocol: value as 'saml' | 'oidc' }))
                     }
-                  >
-                    <option value="saml">SAML 2.0</option>
-                    <option value="oidc">OIDC</option>
-                  </select>
+                  />
                 </Field>
-                <Field label="Display Name">
+                <Field label="Display Name" htmlFor="ea-sso-name">
                   <input
+                    id="ea-sso-name"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     required
                     placeholder="Okta Workforce SSO"
                     value={ssoDraft.display_name}
                     onChange={(e) => setSsoDraft((prev) => ({ ...prev, display_name: e.target.value }))}
                   />
                 </Field>
-                <Field label="Default Role">
-                  <select
-                    className="crm-select"
-                    style={FULL_WIDTH}
+                <Field label="Default Role" htmlFor="ea-sso-role">
+                  <CrmSelect
+                    id="ea-sso-role"
+                    ariaLabel="Default role"
                     value={ssoDraft.default_role}
-                    onChange={(e) =>
+                    options={SSO_ROLE_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) =>
                       setSsoDraft((prev) => ({
                         ...prev,
-                        default_role: e.target.value as SsoProviderItem['default_role'],
+                        default_role: value as SsoProviderItem['default_role'],
                       }))
                     }
-                  >
-                    <option value="rep">Rep</option>
-                    <option value="manager">Manager</option>
-                    <option value="admin">Admin</option>
-                    <option value="read_only">Read Only</option>
-                  </select>
+                  />
                 </Field>
               </div>
 
-              <div style={FORM_GRID}>
-                <Field label="Issuer URL (https://)">
+              <div className="crm-form-grid">
+                <Field label="Issuer URL (https://)" htmlFor="ea-sso-issuer">
                   <input
+                    id="ea-sso-issuer"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     type="url"
                     required
                     placeholder="https://acme.okta.com/oauth2/default"
@@ -1461,10 +1482,10 @@ export function EnterpriseAdminPanel({
                     onChange={(e) => setSsoDraft((prev) => ({ ...prev, issuer_url: e.target.value }))}
                   />
                 </Field>
-                <Field label="SSO Endpoint URL (https://)">
+                <Field label="SSO Endpoint URL (https://)" htmlFor="ea-sso-url">
                   <input
+                    id="ea-sso-url"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     type="url"
                     required
                     placeholder="https://acme.okta.com/app/archway/sso/saml"
@@ -1472,10 +1493,10 @@ export function EnterpriseAdminPanel({
                     onChange={(e) => setSsoDraft((prev) => ({ ...prev, sso_url: e.target.value }))}
                   />
                 </Field>
-                <Field label="Verified Email Domains (comma-separated)">
+                <Field label="Verified Email Domains (comma-separated)" htmlFor="ea-sso-domains">
                   <input
+                    id="ea-sso-domains"
                     className="crm-input crm-mono"
-                    style={FULL_WIDTH}
                     placeholder="acme.com, acme.io"
                     value={ssoDraft.domains}
                     onChange={(e) => setSsoDraft((prev) => ({ ...prev, domains: e.target.value }))}
@@ -1483,22 +1504,22 @@ export function EnterpriseAdminPanel({
                 </Field>
               </div>
 
-              <div style={FORM_GRID}>
+              <div className="crm-form-grid">
                 {ssoDraft.protocol === 'oidc' ? (
                   <>
-                    <Field label="OIDC Client ID">
+                    <Field label="OIDC Client ID" htmlFor="ea-sso-client-id">
                       <input
+                        id="ea-sso-client-id"
                         className="crm-input crm-mono"
-                        style={FULL_WIDTH}
                         placeholder="0oa1bc2def3..."
                         value={ssoDraft.client_id}
                         onChange={(e) => setSsoDraft((prev) => ({ ...prev, client_id: e.target.value }))}
                       />
                     </Field>
-                    <Field label="Client Secret Ref ($secretRef)">
+                    <Field label="Client Secret Ref ($secretRef)" htmlFor="ea-sso-secret-ref">
                       <input
+                        id="ea-sso-secret-ref"
                         className="crm-input crm-mono"
-                        style={FULL_WIDTH}
                         autoComplete="off"
                         placeholder="env:OKTA_OIDC_SECRET"
                         value={ssoDraft.client_credential_ref}
@@ -1507,10 +1528,10 @@ export function EnterpriseAdminPanel({
                     </Field>
                   </>
                 ) : (
-                  <Field label="SAML Certificate SHA-256 Fingerprint">
+                  <Field label="SAML Certificate SHA-256 Fingerprint" htmlFor="ea-sso-fingerprint">
                     <input
+                      id="ea-sso-fingerprint"
                       className="crm-input crm-mono"
-                      style={FULL_WIDTH}
                       placeholder="AA:BB:CC:DD:... (64 hex chars)"
                       value={ssoDraft.certificate_fingerprint_sha256}
                       onChange={(e) =>
@@ -1519,9 +1540,11 @@ export function EnterpriseAdminPanel({
                     />
                   </Field>
                 )}
+              </div>
 
-                <div style={{ display: 'flex', alignItems: 'end', gap: '0.75rem', flexWrap: 'wrap' }}>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
+              <div className="crm-form-footer">
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '1rem' }}>
+                  <label className="crm-checkbox-label">
                     <input
                       type="checkbox"
                       checked={ssoDraft.jit_provisioning}
@@ -1529,7 +1552,7 @@ export function EnterpriseAdminPanel({
                     />
                     JIT Provisioning
                   </label>
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
+                  <label className="crm-checkbox-label">
                     <input
                       type="checkbox"
                       checked={ssoDraft.enabled}
@@ -1537,10 +1560,10 @@ export function EnterpriseAdminPanel({
                     />
                     Enabled
                   </label>
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
-                    {busy === 'create_sso' ? 'Saving...' : 'Save SSO Provider'}
-                  </button>
                 </div>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
+                  {busy === 'create_sso' ? 'Saving...' : 'Save SSO Provider'}
+                </button>
               </div>
             </form>
 
@@ -1637,41 +1660,39 @@ export function EnterpriseAdminPanel({
               </div>
             )}
 
-            <form onSubmit={mintScimToken} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
-              <div style={FORM_GRID}>
-                <Field label="Token Label">
+            <form onSubmit={mintScimToken} className="crm-form-panel">
+              <div className="crm-form-grid">
+                <Field label="Token Label" htmlFor="ea-scim-label">
                   <input
+                    id="ea-scim-label"
                     className="crm-input"
-                    style={FULL_WIDTH}
                     required
                     placeholder="Okta SCIM Directory Sync"
                     value={scimLabel}
                     onChange={(e) => setScimLabel(e.target.value)}
                   />
                 </Field>
-                <div style={{ display: 'grid', gap: '0.25rem', alignContent: 'start', minWidth: 0 }}>
-                  <span className="crm-kpi-label">Scopes</span>
-                  <div style={WRAP_ROW}>
+                <div className="crm-form-field">
+                  <span className="crm-form-label">Scopes</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.75rem', minHeight: 'var(--crm-ctrl-md)' }}>
                     {SCIM_SCOPES.map((s) => (
-                      <label
-                        key={s.id}
-                        style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', fontSize: '0.75rem' }}
-                      >
+                      <label key={s.id} className="crm-checkbox-label">
                         <input
                           type="checkbox"
                           checked={scimScopes.includes(s.id)}
                           onChange={() => toggleScimScope(s.id)}
                         />
-                        <span className="crm-mono">{s.label}</span>
+                        <span className="crm-mono" style={{ fontSize: '0.75rem' }}>{s.label}</span>
                       </label>
                     ))}
                   </div>
                 </div>
-                <div style={{ display: 'flex', alignItems: 'end' }}>
-                  <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
-                    <KeyRound size={12} aria-hidden="true" /> {busy === 'mint_scim' ? 'Minting...' : 'Mint SCIM Token'}
-                  </button>
-                </div>
+              </div>
+              <div className="crm-form-footer">
+                <span className="crm-dim">Select at least one directory scope. Raw tokens are shown once after minting.</span>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
+                  <KeyRound size={13} aria-hidden="true" /> {busy === 'mint_scim' ? 'Minting...' : 'Mint SCIM Token'}
+                </button>
               </div>
             </form>
 
@@ -1729,15 +1750,15 @@ export function EnterpriseAdminPanel({
                 No SCIM-provisioned users synced yet. Point your IdP to <code className="crm-mono">/v1/scim/v2/Users</code>.
               </p>
             ) : (
-              <div className="crm-table-wrap">
+              <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
                 <table className="crm-table" aria-label="Provisioned SCIM users">
                   <thead>
                     <tr>
                       <th>User</th>
                       <th>Role</th>
                       <th>Status</th>
-                      <th>Groups</th>
-                      <th>Updated</th>
+                      <th style={{ textAlign: 'right' }}>Groups</th>
+                      <th style={{ textAlign: 'right' }}>Updated</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1754,12 +1775,19 @@ export function EnterpriseAdminPanel({
                         </td>
                         <td>
                           <span className={`crm-pill ${u.active ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+                            <span className="crm-pill-dot" aria-hidden="true" />
                             {u.active ? 'Active' : 'Suspended'}
                           </span>
                         </td>
-                        <td className="crm-num">{u.group_count}</td>
-                        <td className="crm-dim crm-num" style={{ whiteSpace: 'nowrap' }}>
-                          {formatRelativeTime(u.updated_at)}
+                        <td className="crm-num" style={{ textAlign: 'right', fontWeight: 500 }}>
+                          {u.group_count.toLocaleString()}
+                        </td>
+                        <td
+                          className="crm-dim crm-num"
+                          style={{ textAlign: 'right', whiteSpace: 'nowrap' }}
+                          title={u.updated_at || undefined}
+                        >
+                          {u.updated_at ? formatRelativeTime(u.updated_at) : '—'}
                         </td>
                       </tr>
                     ))}

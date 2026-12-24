@@ -532,7 +532,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       )}
 
       {/* Calm integer-cents summary strip */}
-      <section className="crm-kpi-strip" aria-label="Pipeline summary">
+      <section className="crm-kpi-strip-compact" aria-label="Pipeline summary">
         <div className="crm-kpi-card">
           <span className="crm-kpi-label">Open pipeline</span>
           <span className="crm-kpi-value">

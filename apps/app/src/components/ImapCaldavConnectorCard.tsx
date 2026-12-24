@@ -2,6 +2,7 @@
 
 import { useId, useState, type FormEvent, type InputHTMLAttributes } from 'react';
 import { Lock, Mail } from 'lucide-react';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   IMAP_PROVIDER_PRESETS,
   buildImapConnectRequest,
@@ -12,10 +13,10 @@ import {
   type MailboxPrivacyTier,
 } from '@/lib/connector-presets';
 
-const PRIVACY_TIERS: Array<[MailboxPrivacyTier, string]> = [
-  ['metadata_only', 'Metadata only'],
-  ['subject_and_metadata', 'Subject and metadata'],
-  ['full_content', 'Full content'],
+const PRIVACY_TIER_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'metadata_only', label: 'Metadata only', hint: 'Headers and timestamps only' },
+  { value: 'subject_and_metadata', label: 'Subject and metadata', hint: 'Includes email subjects' },
+  { value: 'full_content', label: 'Full content', hint: 'Full message body sync' },
 ];
 
 const serverFields = ({ imapHost, imapPort, smtpHost, smtpPort, caldavUrl }: ImapProviderPreset) => ({
@@ -31,13 +32,14 @@ function Field({
   error,
   ...input
 }: { label: string; error?: string } & InputHTMLAttributes<HTMLInputElement>) {
+  const inputId = useId();
   const errorId = useId();
   return (
-    <label style={{ display: 'grid', alignContent: 'start', gap: '0.25rem', minWidth: 0 }}>
-      <span className="crm-kpi-label">{label}</span>
+    <div className="crm-form-field" style={{ alignContent: 'start' }}>
+      <label htmlFor={inputId} className="crm-form-label">{label}</label>
       <input
+        id={inputId}
         className="crm-input"
-        style={{ width: '100%', minWidth: 0 }}
         aria-invalid={error ? true : undefined}
         aria-describedby={error ? errorId : undefined}
         {...input}
@@ -47,16 +49,11 @@ function Field({
           {error}
         </span>
       )}
-    </label>
+    </div>
   );
 }
 
-const FIELD_GRID = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))',
-  gap: '0.625rem',
-} as const;
-const HOST_PORT_GRID = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 5.5rem', gap: '0.375rem' } as const;
+const HOST_PORT_GRID = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 5.5rem', gap: '0.5rem', alignItems: 'start' } as const;
 
 export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => void }) {
   const [preset, setPreset] = useState<ImapProviderPreset>(IMAP_PROVIDER_PRESETS[0]!);
@@ -173,8 +170,8 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
         </div>
       )}
 
-      <form onSubmit={handleSubmit} noValidate style={{ display: 'grid', gap: '0.75rem' }}>
-        <div style={FIELD_GRID}>
+      <form onSubmit={handleSubmit} noValidate className="crm-form-panel">
+        <div className="crm-form-grid" style={{ alignItems: 'start' }}>
           <Field label="Email address" type="email" autoComplete="email" placeholder="rep@company.com" {...bind('emailAddress')} />
           <Field
             label="Username"
@@ -187,7 +184,7 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
         </div>
         <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>{preset.passwordHint}</p>
 
-        <div style={FIELD_GRID}>
+        <div className="crm-form-grid" style={{ alignItems: 'start' }}>
           <div style={HOST_PORT_GRID}>
             <Field label="IMAP host" type="text" placeholder="imap.example.com" {...bind('imapHost')} />
             <Field label="Port" aria-label="IMAP port" type="text" inputMode="numeric" {...bind('imapPort')} />
@@ -198,30 +195,28 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
           </div>
         </div>
 
-        <div style={FIELD_GRID}>
+        <div className="crm-form-grid" style={{ alignItems: 'start' }}>
           <Field label="CalDAV URL (optional)" type="url" placeholder="https://caldav.example.com" {...bind('caldavUrl')} />
-          <label style={{ display: 'grid', alignContent: 'start', gap: '0.25rem', minWidth: 0 }}>
-            <span className="crm-kpi-label">Privacy tier</span>
-            <select
-              className="crm-select"
-              style={{ width: '100%', minWidth: 0 }}
+          <div className="crm-form-field">
+            <label htmlFor="imap-privacy-tier" className="crm-form-label">Privacy tier</label>
+            <CrmSelect
+              id="imap-privacy-tier"
+              ariaLabel="Privacy tier"
               value={draft.privacyTier}
+              options={PRIVACY_TIER_OPTIONS}
               disabled={busy}
-              onChange={(e) => update({ privacyTier: e.target.value as MailboxPrivacyTier })}
-            >
-              {PRIVACY_TIERS.map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
+              onChange={(value) => update({ privacyTier: value as MailboxPrivacyTier })}
+            />
+          </div>
           <Field label="Daily send cap" type="number" min={1} max={500} {...bind('dailySendCap')} />
         </div>
 
-        <button type="submit" className="crm-btn crm-btn-primary" style={{ justifySelf: 'start' }} disabled={busy}>
-          {busy ? 'Connecting...' : 'Connect Mailbox'}
-        </button>
+        <div className="crm-form-footer">
+          <span className="crm-dim">Credentials are encrypted at rest using AES-256-GCM.</span>
+          <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
+            {busy ? 'Connecting...' : 'Connect Mailbox'}
+          </button>
+        </div>
       </form>
     </section>
   );
