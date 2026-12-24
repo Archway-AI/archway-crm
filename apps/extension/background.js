@@ -149,12 +149,10 @@ if (chrome?.runtime?.onMessage) {
         case 'ARCHWAY_CLIP_UPSERT': {
           const config = await loadConfig();
           if (!config.bearerToken) {
-            return { ok: false, error: 'Configure your Archway CRM bearer token in Settings first.' };
+            return { ok: false, error: 'Add your Archway CRM agent key in Settings first.' };
           }
           const client = new ArchwayCrmExtensionClient(config);
-          const result = await client.upsertClip(message.payload, {
-            idempotencyKey: message.idempotencyKey,
-          });
+          const result = await client.upsertClip(message.payload);
           return { ok: true, result };
         }
 

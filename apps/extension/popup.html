@@ -37,14 +37,15 @@
             <input id="cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
           </label>
           <label class="field field-full">
-            <span class="field-label">Bearer Token</span>
-            <input id="cfg-bearer-token" type="password" class="input" placeholder="Paste API or console token" autocomplete="off" />
+            <span class="field-label">Agent Key</span>
+            <input id="cfg-bearer-token" type="password" class="input" placeholder="acrm_ag.…" autocomplete="off" />
           </label>
           <label class="field field-full">
             <span class="field-label">Org ID (optional)</span>
             <input id="cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
           </label>
         </div>
+        <p class="empty-copy">Use an agent key from Governance that names <code>crm_clip_upsert</code>, <code>crm_hybrid_search</code> and <code>crm_log_activity</code>. Add <code>crm_ask_revenue_agent</code> only for Ask. Your own sign-in token also works.</p>
         <div class="row-between">
           <span id="settings-status" class="empty-copy"></span>
           <button id="save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
@@ -117,13 +118,13 @@
 
         <label class="checkbox-row">
           <input id="auto-enrich" type="checkbox" checked />
-          <span>Auto-enrich record after saving</span>
+          <span>Request enrichment</span>
         </label>
 
         <div id="submit-status" class="status-banner hidden" role="status" aria-live="polite"></div>
 
         <button id="save-clip-btn" type="submit" class="btn btn-primary btn-block">
-          Save &amp; Enrich to Archway CRM
+          Save to Archway CRM
         </button>
       </form>
     </main>

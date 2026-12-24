@@ -3,7 +3,7 @@
  */
 
 import { buildClipperPayload, detectPageContext, splitPersonName } from './src/extractors.js';
-import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
+import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
 
@@ -192,7 +192,7 @@ async function runDuplicateLookup() {
       banner,
       'is-warn',
       'Not connected to Archway CRM',
-      'Open Settings to configure your API URL and bearer token.',
+      'Open Settings to add your API URL and agent key.',
     );
     return;
   }
@@ -228,7 +228,7 @@ async function runDuplicateLookup() {
       setBanner(
         banner,
         'is-warn',
-        'Existing CRM record found — will update & enrich',
+        'Possible existing record. A matching email or domain is updated.',
         labels.join(' • '),
       );
     } else {
@@ -236,7 +236,7 @@ async function runDuplicateLookup() {
         banner,
         'is-success',
         'No duplicate found',
-        'Ready to create and enrich in Archway CRM.',
+        'Ready to save to Archway CRM.',
       );
     }
   } catch (err) {
@@ -254,7 +254,7 @@ async function handleClipSubmit(event) {
   const submitBtn = $('save-clip-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your bearer token in Settings before saving.');
+    setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your agent key in Settings before saving.');
     $('settings-panel').classList.remove('hidden');
     $('settings-toggle-btn').setAttribute('aria-expanded', 'true');
     return;
@@ -267,19 +267,13 @@ async function handleClipSubmit(event) {
   }
 
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Saving & Enriching…';
+  submitBtn.textContent = 'Saving…';
   submitBanner.classList.add('hidden');
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const res = await client.upsertClip(payload);
-    const createdParts = [];
-    if (res?.person?.id || res?.person_id) createdParts.push(`Person ${res.person?.id ?? res.person_id}`);
-    if (res?.company?.id || res?.company_id) createdParts.push(`Company ${res.company?.id ?? res.company_id}`);
-    const detail = createdParts.length > 0
-      ? `${createdParts.join(' • ')}${payload.auto_enrich ? ' (enrichment queued)' : ''}`
-      : 'Saved to Archway CRM.';
-    setBanner(submitBanner, 'is-success', 'Clipped to Archway CRM', detail);
+    const outcome = describeClipResult(await client.upsertClip(payload));
+    setBanner(submitBanner, outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
     scheduleDuplicateLookup(150);
   } catch (err) {
     const detail = err instanceof ArchwayApiError
@@ -288,7 +282,7 @@ async function handleClipSubmit(event) {
     setBanner(submitBanner, 'is-error', 'Save failed', detail);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Save & Enrich to Archway CRM';
+    submitBtn.textContent = 'Save to Archway CRM';
   }
 }
 

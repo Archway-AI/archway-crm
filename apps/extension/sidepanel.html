@@ -35,14 +35,15 @@
             <input id="sp-cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
           </label>
           <label class="field field-full">
-            <span class="field-label">Bearer Token</span>
-            <input id="sp-cfg-bearer-token" type="password" class="input" placeholder="Paste API or console token" autocomplete="off" />
+            <span class="field-label">Agent Key</span>
+            <input id="sp-cfg-bearer-token" type="password" class="input" placeholder="acrm_ag.…" autocomplete="off" />
           </label>
           <label class="field field-full">
             <span class="field-label">Org ID (optional)</span>
             <input id="sp-cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
           </label>
         </div>
+        <p class="empty-copy">Use an agent key from Governance that names <code>crm_clip_upsert</code>, <code>crm_hybrid_search</code> and <code>crm_log_activity</code>. Add <code>crm_ask_revenue_agent</code> only for Ask. Your own sign-in token also works.</p>
         <div class="row-between">
           <span id="sp-settings-status" class="empty-copy"></span>
           <button id="sp-save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
@@ -105,9 +106,11 @@
           <ul id="sp-timeline-list" class="list-stack"></ul>
         </div>
 
+        <div id="sp-clip-status" class="status-banner hidden" role="status" aria-live="polite"></div>
+
         <div id="sp-unmatched-actions" class="hidden">
           <button id="sp-quick-clip-btn" type="button" class="btn btn-primary btn-block">
-            Save &amp; Enrich Current Page to Archway CRM
+            Save Current Page to Archway CRM
           </button>
         </div>
       </section>

@@ -3,7 +3,7 @@
  */
 
 import { detectPageContext } from './src/extractors.js';
-import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
+import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
 
@@ -237,7 +237,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   if (!state.config.bearerToken) {
     clearActiveRecord(
       'Connect Archway CRM',
-      'Open Settings to add your API URL and bearer token.',
+      'Open Settings to add your API URL and agent key.',
       'is-warn',
     );
     return;
@@ -259,7 +259,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     if (!primary || !primary.record_id) {
       clearActiveRecord(
         'Not in Archway CRM yet',
-        'Clip this page in one click to create and enrich the record.',
+        'Clip this page in one click to save the record.',
         '',
       );
       return;
@@ -286,6 +286,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
 
 async function syncActiveTab() {
   let detected = null;
+  $('sp-clip-status').classList.add('hidden');
 
   if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -325,18 +326,20 @@ async function handleQuickClip() {
   if (!state.detectedContext || !state.config.bearerToken) return;
   const btn = $('sp-quick-clip-btn');
   btn.disabled = true;
-  btn.textContent = 'Saving & Enriching…';
+  btn.textContent = 'Saving…';
+  $('sp-clip-status').classList.add('hidden');
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    await client.upsertClip(state.detectedContext);
+    const outcome = describeClipResult(await client.upsertClip(state.detectedContext));
     await syncActiveTab();
+    setBanner($('sp-clip-status'), outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
   } catch (err) {
     const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Clip failed');
-    setBanner($('sp-record-status'), 'is-error', 'Quick clip failed', detail);
+    setBanner($('sp-clip-status'), 'is-error', 'Quick clip failed', detail);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Save & Enrich Current Page to Archway CRM';
+    btn.textContent = 'Save Current Page to Archway CRM';
   }
 }
 
@@ -346,7 +349,7 @@ async function handleLogNote(event) {
   const submitBtn = $('sp-note-submit-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(statusEl, 'is-warn', 'Connection required', 'Configure your API token in Settings first.');
+    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your agent key in Settings first.');
     return;
   }
   if (!state.activeRecord) {
@@ -394,7 +397,7 @@ async function handleAskSubmit(event) {
   const submitBtn = $('sp-ask-submit-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(statusEl, 'is-warn', 'Connection required', 'Configure your API token in Settings first.');
+    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your agent key in Settings first.');
     return;
   }
 
