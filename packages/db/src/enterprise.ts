@@ -1,6 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
+import { allowedToolsSchema } from '@archwayai/crm-contracts';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
@@ -953,7 +954,7 @@ export class CrmEnterpriseRepository {
           minted.keyHash,
           minted.keyPrefix,
           input.autonomy_rung ?? 'human_approved',
-          JSON.stringify(input.allowed_tools ?? ['*']),
+          JSON.stringify(input.allowed_tools ?? []),
           input.max_mutations_per_hour ?? 120,
           input.max_auto_deal_cents ?? 0,
           ctx.actorId,
@@ -970,7 +971,7 @@ export class CrmEnterpriseRepository {
           ctx.sourceKind,
           ctx.actorKind,
           ctx.actorId,
-          JSON.stringify({ slug: input.slug, autonomy_rung: principal.autonomy_rung, allowed_tools: input.allowed_tools ?? ['*'] }),
+          JSON.stringify({ slug: input.slug, autonomy_rung: principal.autonomy_rung, allowed_tools: input.allowed_tools ?? [] }),
         ],
       );
       return { principal, api_key: minted.rawKey };
@@ -1329,7 +1330,9 @@ export class CrmEnterpriseRepository {
 
     this.touchAgentLastSeenAsync(orgId, row.id);
 
-    const allowedTools = Array.isArray(row.allowed_tools_json) ? row.allowed_tools_json.map(String) : ['*'];
+    // Anything other than a valid list of exact names grants nothing.
+    const storedTools = allowedToolsSchema.safeParse(row.allowed_tools_json);
+    const allowedTools = storedTools.success ? storedTools.data : [];
     const actor: ActorContext = {
       orgId: row.org_id,
       actorId: `agent:${row.slug}`,

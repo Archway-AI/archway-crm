@@ -600,6 +600,7 @@ export * from './nl-filter.js';
 export * from './csv.js';
 export * from './importers.js';
 export * from './enterprise.js';
+export * from './allowed-tools.js';
 export * from './rbac.js';
 export * from './rbac-surfaces.js';
 export * from './v23-rules-formulas.js';

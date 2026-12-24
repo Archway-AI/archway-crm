@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { allowedToolsSchema } from './allowed-tools.js';
 
 const slugRe = /^[a-z][a-z0-9_]{1,62}$/;
 const agentSlugRe = /^[a-z][a-z0-9_-]{1,62}$/;
@@ -23,7 +24,7 @@ export const createAgentPrincipalSchema = z.object({
   role: z.enum(['read_only', 'rep', 'admin']).default('rep'),
   agent_profile: z.enum(['general', 'enrichment', 'sdr', 'deal_desk', 'analyst']).default('general'),
   autonomy_rung: z.enum(['shadow_mode', 'human_approved', 'bounded_autonomous']).default('human_approved'),
-  allowed_tools: z.array(z.string().min(1).max(128)).min(1).max(50).default(['*']),
+  allowed_tools: allowedToolsSchema,
   max_mutations_per_hour: z.number().int().min(0).max(100_000).default(120),
   max_auto_deal_cents: z.number().int().min(0).default(0),
 }).strict();
@@ -31,7 +32,7 @@ export const createAgentPrincipalSchema = z.object({
 export const updateAgentPrincipalSchema = z.object({
   display_name: z.string().min(1).max(160).optional(),
   autonomy_rung: z.enum(['shadow_mode', 'human_approved', 'bounded_autonomous']).optional(),
-  allowed_tools: z.array(z.string().min(1).max(128)).min(1).max(50).optional(),
+  allowed_tools: allowedToolsSchema.optional(),
   max_mutations_per_hour: z.number().int().min(0).max(100_000).optional(),
   max_auto_deal_cents: z.number().int().min(0).optional(),
   status: z.enum(['active', 'paused', 'killed']).optional(),
