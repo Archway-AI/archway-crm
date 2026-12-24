@@ -398,6 +398,8 @@ export function DirectoryView({
   }, [activeSlug, customFields]);
 
   const [hiddenCols, setHiddenCols] = useState<string[]>([]);
+  const [colWidths, setColWidths] = useState<Record<string, number>>({});
+  const [pinnedCols, setPinnedCols] = useState<string[]>(['title', 'name']);
   const [colsOpen, setColsOpen] = useState(false);
   const [sortField, setSortField] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
@@ -408,6 +410,74 @@ export function DirectoryView({
   const setEditingCell = (cell: EditingCell | null) => {
     editingRef.current = cell;
     setEditingCellState(cell);
+  };
+
+  const startResizeColumn = (key: string, startX: number, initialWidth: number) => {
+    const onMove = (ev: MouseEvent) => {
+      const nextWidth = Math.max(96, Math.min(520, initialWidth + (ev.clientX - startX)));
+      setColWidths((prev) => ({ ...prev, [key]: nextWidth }));
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const persistViewColumns = async () => {
+    if (!activeViewSlug) return;
+    await fetch(`/api/crm/views/${encodeURIComponent(activeViewSlug)}/columns`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        columns: allColumns.map((c) => ({
+          key: c.key,
+          label: c.label,
+          visible: c.locked || !hiddenCols.includes(c.key),
+          width: colWidths[c.key],
+          pinned: Boolean(c.locked || pinnedCols.includes(c.key)),
+        })),
+      }),
+    }).catch(() => null);
+  };
+
+  const handleGridKeyDown = (e: React.KeyboardEvent<HTMLTableElement>) => {
+    const target = e.target as HTMLElement;
+    if (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA') return;
+    const cell = target.closest('td, th') as HTMLTableCellElement | null;
+    const row = cell?.parentElement as HTMLTableRowElement | null;
+    if (!cell || !row) return;
+    const colIdx = cell.cellIndex;
+    const tbody = row.parentElement;
+    if (!tbody) return;
+    const allRows = Array.from(tbody.querySelectorAll('tr'));
+    const rowIdx = allRows.indexOf(row);
+    const focusCell = (nextCell: HTMLTableCellElement | undefined) => {
+      if (!nextCell) return;
+      const focusable = nextCell.querySelector<HTMLElement>('a, button, input') ?? nextCell;
+      focusable.tabIndex = focusable.tabIndex < 0 ? 0 : focusable.tabIndex;
+      focusable.focus();
+    };
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      focusCell(row.cells[colIdx + 1]);
+    } else if (e.key === 'ArrowLeft' && colIdx > 0) {
+      e.preventDefault();
+      focusCell(row.cells[colIdx - 1]);
+    } else if (e.key === 'ArrowDown' && rowIdx >= 0 && rowIdx + 1 < allRows.length) {
+      e.preventDefault();
+      focusCell(allRows[rowIdx + 1]?.cells[colIdx]);
+    } else if (e.key === 'ArrowUp' && rowIdx > 0) {
+      e.preventDefault();
+      focusCell(allRows[rowIdx - 1]?.cells[colIdx]);
+    } else if (e.key === 'Enter' && target.tagName !== 'A' && target.tagName !== 'BUTTON') {
+      const editBtn = cell.querySelector<HTMLButtonElement>('[data-inline-edit]');
+      if (editBtn) {
+        e.preventDefault();
+        editBtn.click();
+      }
+    }
   };
 
   const visibleColumns = useMemo(
@@ -1423,12 +1493,47 @@ export function DirectoryView({
 
   const renderSortHeader = (col: ColumnDef) => {
     const active = sortField === col.key;
+    const isPinned = Boolean(col.locked || pinnedCols.includes(col.key));
+    const widthPx = colWidths[col.key];
     return (
-      <th key={col.key} style={col.align === 'right' ? { textAlign: 'right' } : undefined}>
-        <button type="button" className="crm-sort-btn" onClick={() => toggleSort(col.key)}>
-          <span>{col.label}</span>
-          {active && <span className="crm-mono" style={{ fontSize: '0.6875rem' }}>{sortDir === 'asc' ? '▲' : '▼'}</span>}
-        </button>
+      <th
+        key={col.key}
+        style={{
+          ...(col.align === 'right' ? { textAlign: 'right' } : {}),
+          ...(widthPx ? { width: `${widthPx}px`, minWidth: `${widthPx}px` } : {}),
+          ...(isPinned ? { position: 'sticky', left: 0, backgroundColor: 'var(--ds-card)', zIndex: 2 } : {}),
+          position: isPinned ? 'sticky' : 'relative',
+        }}
+      >
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', maxWidth: '100%' }}>
+          <button type="button" className="crm-sort-btn" onClick={() => toggleSort(col.key)}>
+            <span>{col.label}</span>
+            {active && <span className="crm-mono" style={{ fontSize: '0.6875rem' }}>{sortDir === 'asc' ? '▲' : '▼'}</span>}
+          </button>
+          <span
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={`Resize ${col.label} column`}
+            title="Drag to resize column"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              const th = (e.currentTarget as HTMLElement).closest('th');
+              startResizeColumn(col.key, e.clientX, th ? th.getBoundingClientRect().width : 160);
+            }}
+            onMouseUp={() => void persistViewColumns()}
+            style={{
+              position: 'absolute',
+              right: 0,
+              top: '20%',
+              bottom: '20%',
+              width: '5px',
+              cursor: 'col-resize',
+              opacity: 0.35,
+              borderRight: '1px solid var(--ds-line)',
+            }}
+          />
+        </div>
       </th>
     );
   };
@@ -2231,6 +2336,7 @@ export function DirectoryView({
             <div className="crm-table-wrap">
               <table
                 className="crm-table"
+                onKeyDown={handleGridKeyDown}
                 onDoubleClick={(e) => {
                   // The trigger covers only the text, so a double-click on cell padding opens it too.
                   const target = e.target as HTMLElement;

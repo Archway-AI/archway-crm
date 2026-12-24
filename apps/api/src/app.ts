@@ -176,15 +176,20 @@ import {
   type JsonRpcRequest,
 } from '@archwayai/crm-mcp';
 import {
+  applyFieldBackfillProposals,
   advanceRepCadenceStep,
   ArchwayKbBridge,
   askRevenueAgent,
   assembleMeetingBrief,
+  buildApprovalCardSlackBlocks,
+  buildDealAlertSlackBlocks,
+  buildMeetingPrepSlackBlocks,
   cancelRepCadenceRun,
   CRM_BUILTIN_PLAYBOOKS,
   CRM_WORKFLOW_SPECS,
   deriveOrgTranscriptWebhookSecret,
   discoverExternalMcpTools,
+  dispatchSlackMessage,
   draftInboxCopilotReply,
   embedTexts,
   enrichRecordWaterfall,
@@ -195,6 +200,7 @@ import {
   evaluateTerritoryRules,
   extractMeddpiccSignals,
   generateMeetingPrepBrief,
+  indexOrgSemanticCorpus,
   indexSingleContentChunk,
   invokeExternalMcpTool,
   listCadenceRuns,
@@ -205,10 +211,14 @@ import {
   processInboundReplyIntent,
   processProviderTranscript,
   processTranscriptToCrm,
+  recomputeOrgRelationshipScores,
   resolveEnrichmentProvidersFromPolicy,
   resolveTranscriptTargetDeal,
   resumeRepCadenceRun,
+  runAskV24,
+  runBatchEnrichment,
   runChunkedCsvIngest,
+  runFieldBackfillJob,
   runPricingObjectionAutopilot,
   runReplyIntentShadowEval,
   runRottingDealSweep,
@@ -217,6 +227,7 @@ import {
   sendViaSealedImapSmtp,
   syncSealedImapMailbox,
   TRANSCRIPT_PROVIDERS,
+  validateSsoProviderUrls,
   verifyPublicTranscriptWebhook,
   verifyTranscriptWebhookSignature,
   type AskProposedAction,
@@ -1393,6 +1404,231 @@ export function createCrmApp(cfg: CrmApiConfig) {
       focusedRecord,
     };
   };
+
+  const appPublicUrlForMcp = (process.env.CRM_APP_PUBLIC_URL ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
+  Object.assign(mcpRuntime, {
+    askV2: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['askV2']>>[1]) => {
+      const startedAt = performance.now();
+      const [snapshot, existing] = await Promise.all([
+        buildAskSnapshotForActor(ctx, {
+          question: input.question,
+          route_context: input.route_context,
+          record_object_slug: input.record_object_slug,
+          record_id: input.record_id,
+        }),
+        input.thread_id ? v24.getAskThreadWithTurns(ctx, input.thread_id) : Promise.resolve(null),
+      ]);
+      const result = await runAskV24({ pool: cfg.repo.pool, aiClient: cfg.ai }, ctx, {
+        question: input.question,
+        thread_id: input.thread_id,
+        route_context: input.route_context ?? '/ask',
+        record_object_slug: input.record_object_slug,
+        record_id: input.record_id,
+        snapshot,
+        priorTurns: (existing?.turns ?? []).map((t) => ({ question: t.question, answer_markdown: t.answer_markdown })),
+        enableTools: input.enable_tools,
+      });
+      const saved = await v24.createOrAppendAskTurn(ctx, {
+        thread_id: input.thread_id,
+        question: input.question,
+        route_context: input.route_context ?? '/ask',
+        record_object_slug: input.record_object_slug,
+        record_id: input.record_id,
+        answer_markdown: result.answer_markdown,
+        citations: result.citations,
+        proposed_actions: result.proposed_actions,
+        tool_calls: result.tool_calls,
+        artifacts: result.artifacts,
+        schema_proposals: result.schema_proposals,
+        ai_provider: result.ai_meta.provider,
+        ai_model: result.ai_meta.model,
+        latency_ms: Math.round(performance.now() - startedAt),
+      });
+      return { session_id: saved.turn.id, thread: saved.thread, ...result };
+    },
+    listAskThreads: async (ctx: ActorContext, opts: { limit?: number }) => ({
+      threads: await v24.listAskThreads(ctx, opts.limit ?? 25),
+    }),
+    applySchemaField: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['applySchemaField']>>[1]) => {
+      const current = await cfg.repo.getLatestConfig(ctx.orgId);
+      if (!current) throw new CrmDomainError(404, 'CONFIG_NOT_FOUND', 'Workspace config pack is not initialized');
+      const pack = structuredClone(current.pack) as Record<string, unknown>;
+      const objects = Array.isArray(pack.objects) ? (pack.objects as Array<Record<string, unknown>>) : [];
+      const targetObj = objects.find((o) => o.slug === input.object_slug);
+      if (!targetObj) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Object '${input.object_slug}' not found`);
+      const fields = Array.isArray(targetObj.fields) ? (targetObj.fields as Array<Record<string, unknown>>) : [];
+      const exists = fields.some((f) => f.slug === input.field_slug);
+      if (!exists) {
+        fields.push({
+          slug: input.field_slug,
+          label: input.label,
+          field_type: input.field_type,
+          is_required: false,
+          is_unique: false,
+          is_indexed: true,
+          pii_class: 'none',
+          ...(input.options?.length ? { options: input.options } : {}),
+        });
+        targetObj.fields = fields;
+      }
+      const applied = exists
+        ? { revision: current.revision, planHash: current.content_sha256, already_exists: true }
+        : { ...(await cfg.repo.applyConfigPack(ctx, pack)), already_exists: false };
+      let backfill_job = null;
+      if (input.run_backfill) {
+        backfill_job = await runFieldBackfillJob({ pool: cfg.repo.pool, repo: cfg.repo, v24, aiClient: cfg.ai }, ctx, {
+          object_slug: input.object_slug,
+          field_slug: input.field_slug,
+          prompt: input.backfill_prompt || `Extract ${input.label}`,
+          mode: 'propose',
+          max_records: 50,
+        });
+      }
+      return { object_slug: input.object_slug, field_slug: input.field_slug, applied, backfill_job };
+    },
+    runFieldBackfill: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['runFieldBackfill']>>[1]) => ({
+      job: await runFieldBackfillJob({ pool: cfg.repo.pool, repo: cfg.repo, v24, aiClient: cfg.ai }, ctx, input),
+    }),
+    applyFieldBackfill: async (ctx: ActorContext, jobId: string, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['applyFieldBackfill']>>[2]) => ({
+      job: await applyFieldBackfillProposals({ repo: cfg.repo, v24 }, ctx, jobId, input),
+    }),
+    searchSemantic: async (ctx: ActorContext, input: { query: string; source_kinds?: string[]; object_slug?: string; limit?: number }) => {
+      const emb = await embedTexts([input.query]);
+      const hits = await v24.searchSemanticEmbeddings(ctx, emb.vectors[0]!, {
+        sourceKinds: input.source_kinds,
+        objectSlug: input.object_slug,
+        limit: input.limit ?? 15,
+      });
+      return { query: input.query, model: emb.model, dimensions: emb.dimensions, hits };
+    },
+    reindexEmbeddings: async (ctx: ActorContext, input: { source_kinds?: string[]; limit: number }) =>
+      indexOrgSemanticCorpus(cfg.repo.pool, ctx, { sourceKinds: input.source_kinds, limit: input.limit }),
+    sendSlackNotification: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['sendSlackNotification']>>[1]) => {
+      const blocks =
+        input.event_kind === 'approval_card' && input.proposal_id
+          ? buildApprovalCardSlackBlocks({
+              id: input.proposal_id,
+              headline: input.headline,
+              rationale: input.body_markdown,
+              object_slug: input.related_object_slug,
+              record_id: input.related_record_id,
+              appBaseUrl: appPublicUrlForMcp,
+            })
+          : buildDealAlertSlackBlocks({
+              headline: input.headline,
+              body_markdown: input.body_markdown,
+              object_slug: input.related_object_slug,
+              record_id: input.related_record_id,
+              appBaseUrl: appPublicUrlForMcp,
+            });
+      const delivery = await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, ctx, {
+        event_kind: input.event_kind,
+        channel_id: input.channel_id,
+        text: `${input.headline} — ${input.body_markdown.slice(0, 180)}`,
+        blocks,
+        related_object_slug: input.related_object_slug,
+        related_record_id: input.related_record_id,
+        dedupe_key: input.dedupe_key,
+      });
+      return { delivery };
+    },
+    sendMeetingPrepSlack: async (ctx: ActorContext, prepId: string) => {
+      const preps = await v23.listMeetingPreps(ctx, {});
+      const prep = preps.find((p) => p.id === prepId);
+      if (!prep) throw new CrmDomainError(404, 'MEETING_PREP_NOT_FOUND', 'Meeting Prep brief not found');
+      const delivery = await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, ctx, {
+        event_kind: 'meeting_prep',
+        text: `Meeting Prep: ${prep.title}`,
+        blocks: buildMeetingPrepSlackBlocks({
+          id: prep.id,
+          title: prep.title,
+          summary: prep.brief_markdown,
+          talking_points: Array.isArray(prep.talking_points_json) ? prep.talking_points_json.map(String) : [],
+          risk_flags: Array.isArray(prep.risk_flags_json) ? prep.risk_flags_json.map(String) : [],
+          object_slug: prep.object_slug,
+          record_id: prep.record_id,
+          appBaseUrl: appPublicUrlForMcp,
+        }),
+        related_object_slug: prep.object_slug,
+        related_record_id: prep.record_id,
+        dedupe_key: `meeting_prep:${prep.id}`,
+      });
+      return { delivery };
+    },
+    manageEnrichmentPolicy: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['manageEnrichmentPolicy']>>[1]) => {
+      if (input.action === 'get') return { policy: await v24.getEnrichmentPolicy(ctx) };
+      return { policy: await v24.upsertEnrichmentPolicy(ctx, input.policy) };
+    },
+    enrichBatch: async (ctx: ActorContext, objectSlug: string, input: { record_ids: string[]; apply_fields: boolean }) =>
+      runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, { applyFields: input.apply_fields }),
+    getRelationships: async (ctx: ActorContext, input: { object_slug?: 'company' | 'person'; record_id?: string; limit?: number }) => {
+      if (input.object_slug && input.record_id) {
+        return { relationship: await v24.getRelationshipScore(ctx, input.object_slug, input.record_id) };
+      }
+      return { scores: await v24.listRelationshipScores(ctx, { object_slug: input.object_slug, limit: input.limit ?? 100 }) };
+    },
+    recomputeRelationships: async (ctx: ActorContext) => recomputeOrgRelationshipScores(cfg.repo.pool, v24, ctx),
+    clipUpsert: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['clipUpsert']>>[1]) => {
+      let company: Record<string, unknown> | null = null;
+      let person: Record<string, unknown> | null = null;
+      if (input.company) {
+        const domain = input.company.domain?.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
+        company = domain && domain.includes('.')
+          ? (await cfg.repo.upsertByUniqueField(ctx, 'company', 'domain_norm', domain, { name: input.company.name, domain })).record
+          : await cfg.repo.createRecord(ctx, 'company', { name: input.company.name });
+      }
+      if (input.person) {
+        const email = input.person.email?.trim().toLowerCase();
+        const parts = (input.person.full_name ?? '').trim().split(/\s+/).filter(Boolean);
+        const fields = {
+          first_name: input.person.first_name ?? parts[0] ?? 'Contact',
+          last_name: input.person.last_name ?? parts.slice(1).join(' '),
+          ...(input.person.title ? { title: input.person.title } : {}),
+          ...(company?.id ? { company_id: String(company.id) } : {}),
+        };
+        person = email
+          ? (await cfg.repo.upsertByUniqueField(ctx, 'person', 'primary_email_norm', email, { ...fields, primary_email: email })).record
+          : await cfg.repo.createRecord(ctx, 'person', fields);
+      }
+      return { company, person };
+    },
+    manageTerritories: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['manageTerritories']>>[1]) => {
+      if (input.action === 'list') return { rules: await v24.listTerritoryRules(ctx, input.object_slug) };
+      if (input.action === 'upsert') return { rule: await v24.upsertTerritoryRule(ctx, input.rule) };
+      if (input.action === 'delete') return { deleted: await v24.deleteTerritoryRule(ctx, input.slug) };
+      const rules = await v24.listTerritoryRules(ctx, input.object_slug);
+      const evaluation = evaluateTerritoryRules(rules, input.record);
+      if (input.commit_cursor && evaluation.matched_rule && evaluation.next_round_robin_cursor !== null) {
+        await v24.advanceTerritoryCursor(ctx, evaluation.matched_rule.id, evaluation.next_round_robin_cursor);
+      }
+      return { evaluation };
+    },
+    manageTeamsSsoScim: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['manageTeamsSsoScim']>>[1]) => {
+      switch (input.action) {
+        case 'list_teams':
+          return { teams: await v24.listTeams(ctx) };
+        case 'upsert_team':
+          return { team: await v24.upsertTeam(ctx, input.team) };
+        case 'delete_team':
+          return { deleted: await v24.deleteTeam(ctx, input.slug) };
+        case 'list_sso_providers':
+          return { providers: await v24.listSsoProviders(ctx) };
+        case 'upsert_sso_provider': {
+          const check = validateSsoProviderUrls({ issuer_url: input.provider.issuer_url, sso_url: input.provider.sso_url });
+          if (!check.valid) throw new CrmDomainError(422, 'INVALID_SSO_URL', check.reason ?? 'Invalid SSO URL');
+          return { provider: await v24.upsertSsoProvider(ctx, input.provider) };
+        }
+        case 'delete_sso_provider':
+          return { deleted: await v24.deleteSsoProvider(ctx, input.slug) };
+        case 'list_scim_tokens':
+          return { tokens: await v24.listScimTokens(ctx) };
+        case 'revoke_scim_token':
+          return { revoked: await v24.revokeScimToken(ctx, input.token_id) };
+        case 'list_scim_users':
+          return { users: await v24.listScimUsers(ctx) };
+      }
+    },
+  });
 
   const runGroundedAskForActor = async (
     ctx: ActorContext,

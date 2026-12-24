@@ -51,6 +51,7 @@ interface CustomObjectLink {
 }
 
 function pageMeta(pathname: string): { title: string; currentId: string } {
+  if (pathname.startsWith('/ask')) return { title: 'Ask & Act', currentId: 'ask' };
   if (pathname.startsWith('/pipeline')) return { title: 'Pipeline', currentId: 'pipeline' };
   if (pathname.startsWith('/inbox')) return { title: 'Inbox', currentId: 'inbox' };
   if (pathname.startsWith('/reports')) return { title: 'Reports', currentId: 'reports' };
@@ -169,6 +170,12 @@ export function CrmAppFrame({
               href: '/today',
               icon: 'inbox',
               count: pendingDecisions > 0 ? pendingDecisions : undefined,
+            },
+            {
+              id: 'ask',
+              label: 'Ask & Act',
+              href: '/ask',
+              icon: 'grid',
             },
             {
               id: 'pipeline',

@@ -46,6 +46,8 @@ import { EstateSignalsCard, type EstateSignalsPayload } from './EstateSignalsCar
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
+import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
+import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -66,6 +68,8 @@ interface RecordContextData {
   memories?: Array<Record<string, unknown>>;
   documents?: Array<Record<string, unknown>>;
   meetingPreps?: Array<Record<string, unknown>>;
+  relationship?: RelationshipScoreData | null;
+  record_layout?: RecordLayoutConfig | null;
   relationshipBreakdown: { score: number; band: string } | null;
 }
 
@@ -87,6 +91,14 @@ export function Record360View({
   const [related, setRelated] = useState(initialContext.related);
   const [links, setLinks] = useState(initialContext.links);
   const [editOpen, setEditOpen] = useState(false);
+  const [layoutOpen, setLayoutOpen] = useState(false);
+  const [recordLayout, setRecordLayout] = useState<RecordLayoutConfig>(
+    () => initialContext.record_layout ?? getDefaultRecordLayout(slug),
+  );
+  const isSectionVisible = (sectionId: string) => {
+    const found = recordLayout.sections.find((s) => s.id === sectionId);
+    return found ? found.visible : true;
+  };
   const [linkOpen, setLinkOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -692,6 +704,9 @@ export function Record360View({
                 compact
               />
             )}
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setLayoutOpen(true)}>
+              Customize Layout
+            </button>
             <button type="button" className="crm-btn crm-btn-sm" onClick={() => setEditOpen(true)}>
               <Pencil size={13} /> Edit
             </button>
@@ -1642,17 +1657,29 @@ export function Record360View({
           )}
         </section>
 
-        {/* Right Rail: Live Estate Signals + Pre-Meeting Brief + Transcript -> CRM */}
+        {/* Right Rail: Relationship Health + Live Estate Signals + Pre-Meeting Brief + Transcript -> CRM */}
         {!isCustom && (
           <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
-            <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
+            {(slug === 'company' || slug === 'person') && isSectionVisible('relationship_health') && (
+              <RelationshipHealthCard
+                objectSlug={slug}
+                recordId={recordId}
+                initialScore={initialContext.relationship ?? null}
+              />
+            )}
 
-            <MeetingPrepPanel
-              objectSlug={slug}
-              recordId={recordId}
-              compact={true}
-              initialPreps={initialContext.meetingPreps}
-            />
+            {isSectionVisible('estate_signals') && (
+              <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
+            )}
+
+            {isSectionVisible('meeting_prep') && (
+              <MeetingPrepPanel
+                objectSlug={slug}
+                recordId={recordId}
+                compact={true}
+                initialPreps={initialContext.meetingPreps}
+              />
+            )}
 
             <section className="crm-card crm-card-agent">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
@@ -1890,6 +1917,16 @@ export function Record360View({
           </div>
         </div>
       )}
+      <RecordLayoutEditorDrawer
+        open={layoutOpen}
+        objectSlug={slug}
+        initialLayout={recordLayout}
+        onClose={() => setLayoutOpen(false)}
+        onSaved={(next) => {
+          setRecordLayout(next);
+          setLayoutOpen(false);
+        }}
+      />
     </div>
   );
 }

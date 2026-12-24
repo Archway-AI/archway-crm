@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import dynamic from 'next/dynamic';
 import {
   Activity,
   ArrowRightLeft,
@@ -25,6 +26,19 @@ import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
 import { GovernancePoliciesPanel } from './GovernancePoliciesPanel';
 import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
 import { WorkerHealthCard } from './WorkerHealthCard';
+
+const SlackConnectorPanel = dynamic(
+  () => import('./SlackConnectorPanel').then((m) => m.SlackConnectorPanel),
+  { ssr: false },
+);
+const EnrichmentProvidersPanel = dynamic(
+  () => import('./EnrichmentProvidersPanel').then((m) => m.EnrichmentProvidersPanel),
+  { ssr: false },
+);
+const EnterpriseAdminPanel = dynamic(
+  () => import('./EnterpriseAdminPanel').then((m) => m.EnterpriseAdminPanel),
+  { ssr: false },
+);
 
 interface AgentPrincipalRow {
   id: string;
@@ -215,6 +229,7 @@ export function GovernanceView({
         }
       : { loaded: false },
   );
+  const [v24Tab, setV24Tab] = useState<'none' | 'slack' | 'enrichment' | 'enterprise'>('none');
 
   const loadAll = async () => {
     setLoading(true);
@@ -1357,6 +1372,40 @@ export function GovernanceView({
           )}
         </section>
       </div>
+
+      <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
+              v2.4 Platform Connectors, Enrichment &amp; Enterprise Administration
+            </h2>
+            <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.8125rem' }}>
+              Configure native Slack briefs and approvals, commercial enrichment waterfalls, relationship intelligence, sales teams, territory routing, SAML/OIDC SSO, SCIM 2.0, and the browser clipper.
+            </p>
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Platform and enterprise controls">
+            {([
+              ['slack', 'Slack Briefs & Approvals'],
+              ['enrichment', 'Enrichment & Embeddings'],
+              ['enterprise', 'Teams, Territories, SSO & SCIM'],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={v24Tab === key}
+                className={`crm-btn crm-btn-sm ${v24Tab === key ? 'crm-btn-primary' : 'crm-btn-secondary'}`}
+                onClick={() => setV24Tab((prev) => (prev === key ? 'none' : key))}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {v24Tab === 'slack' && <SlackConnectorPanel deferLoad={false} />}
+        {v24Tab === 'enrichment' && <EnrichmentProvidersPanel deferLoad={false} />}
+        {v24Tab === 'enterprise' && <EnterpriseAdminPanel apiBaseUrl={apiBaseUrl} deferLoad={false} />}
+      </section>
     </div>
   );
 }

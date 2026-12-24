@@ -1,21 +1,38 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, Plus, Trash2 } from 'lucide-react';
+import { BarChart3, Plus, Send, Trash2 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
 
 interface ReportWidget {
   slug: string;
   title: string;
-  widget_type: 'kpi' | 'bar' | 'funnel' | 'table';
+  dashboard_slug?: string;
+  widget_type: 'kpi' | 'bar' | 'stacked_bar' | 'line' | 'area' | 'funnel' | 'table' | 'pivot';
   object_slug: string;
-  metric: 'count' | 'sum_amount_cents' | 'avg_amount_cents' | 'sum_arr_cents';
+  metric: 'count' | 'sum_amount_cents' | 'avg_amount_cents' | 'sum_arr_cents' | 'win_rate';
   group_by: string | null;
+  time_bucket?: 'day' | 'week' | 'month' | 'quarter' | null;
+  time_field?: 'created_at' | 'close_date' | 'updated_at' | null;
+  join_object?: 'company' | null;
+  join_field?: 'industry' | 'lifecycle_stage' | 'currency' | 'owner_id' | 'domain_norm' | null;
   filter_json?: Record<string, unknown> | null;
+}
+
+interface ReportDashboard {
+  slug: string;
+  name: string;
+  description?: string | null;
+  digest_schedule?: 'off' | 'daily' | 'weekly';
+  digest_channel?: 'slack' | 'email' | 'webhook';
+  digest_target?: string | null;
+  last_digest_at?: string | null;
 }
 
 interface AnalyticsRow {
   group_key: string | null;
+  series_key?: string | null;
   value: number;
   record_count: number;
   currencies: string[];
@@ -37,6 +54,8 @@ const GROUP_OPTIONS: Record<string, string[]> = {
   company: ['industry', 'lifecycle_stage', 'owner_id', 'currency'],
   person: ['title', 'owner_id'],
 };
+
+const JOIN_COMPANY_FIELDS = ['industry', 'lifecycle_stage', 'currency', 'owner_id'] as const;
 
 export function CustomWidgetsSection({
   initialWidgets,
@@ -60,19 +79,30 @@ export function CustomWidgetsSection({
           { slug: 'person', plural_name: 'People' },
         ],
   );
+  const [dashboards, setDashboards] = useState<ReportDashboard[]>([
+    { slug: 'overview', name: 'Overview', digest_schedule: 'off', digest_channel: 'slack' },
+  ]);
+  const [activeDashboard, setActiveDashboard] = useState('overview');
+  const [showDashForm, setShowDashForm] = useState(false);
+  const [newDashName, setNewDashName] = useState('');
+  const [newDashSchedule, setNewDashSchedule] = useState<'off' | 'daily' | 'weekly'>('weekly');
   const [showBuilder, setShowBuilder] = useState(false);
   const [title, setTitle] = useState('');
-  const [widgetType, setWidgetType] = useState<'kpi' | 'bar' | 'funnel' | 'table'>('bar');
+  const [widgetType, setWidgetType] = useState<ReportWidget['widget_type']>('bar');
   const [objectSlug, setObjectSlug] = useState('deal');
-  const [metric, setMetric] = useState<'count' | 'sum_amount_cents' | 'avg_amount_cents' | 'sum_arr_cents'>('sum_amount_cents');
+  const [metric, setMetric] = useState<ReportWidget['metric']>('sum_amount_cents');
   const [groupBy, setGroupBy] = useState('stage_slug');
+  const [timeBucket, setTimeBucket] = useState<'' | 'day' | 'week' | 'month' | 'quarter'>('');
+  const [joinField, setJoinField] = useState<'' | 'industry' | 'lifecycle_stage' | 'currency' | 'owner_id'>('');
   const [saving, setSaving] = useState(false);
+  const [sendingDigest, setSendingDigest] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadWidgets = useCallback(async () => {
-    const [wRes, mRes] = await Promise.all([
+    const [wRes, mRes, dRes] = await Promise.all([
       fetch('/api/crm/reports/widgets').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       fetch('/api/crm/metadata').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      fetch('/api/crm/reports/dashboards').then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
     if (Array.isArray(mRes?.objects) && mRes.objects.length > 0) {
       setObjects(
@@ -80,6 +110,14 @@ export function CustomWidgetsSection({
           slug: String(o.slug),
           plural_name: String(o.plural_name ?? o.slug),
         })),
+      );
+    }
+    if (Array.isArray(dRes?.dashboards) && dRes.dashboards.length > 0) {
+      const hasOverview = dRes.dashboards.some((d: ReportDashboard) => d.slug === 'overview');
+      setDashboards(
+        hasOverview
+          ? dRes.dashboards
+          : [{ slug: 'overview', name: 'Overview', digest_schedule: 'off', digest_channel: 'slack' }, ...dRes.dashboards],
       );
     }
     const list: ReportWidget[] = Array.isArray(wRes?.widgets) ? wRes.widgets : [];
@@ -95,8 +133,12 @@ export function CustomWidgetsSection({
             object_slug: w.object_slug,
             metric: w.metric,
             group_by: w.group_by,
+            time_bucket: w.time_bucket ?? null,
+            time_field: w.time_field ?? null,
+            join_object: w.join_object ?? null,
+            join_field: w.join_field ?? null,
             filter_json: w.filter_json ?? null,
-            limit: 12,
+            limit: 24,
           }),
         })
           .then((r) => (r.ok ? r.json() : null))
@@ -118,6 +160,50 @@ export function CustomWidgetsSection({
     void loadWidgets();
   }, [loadWidgets, initialWidgets, initialResults, initialObjects, deferLoad]);
 
+  const handleCreateDashboard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const slug = slugify(newDashName);
+    if (!slug) return;
+    setSaving(true);
+    try {
+      const res = await fetch('/api/crm/reports/dashboards', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          slug,
+          name: newDashName.trim(),
+          digest_schedule: newDashSchedule,
+          digest_channel: 'slack',
+        }),
+      });
+      if (res.ok) {
+        setNewDashName('');
+        setShowDashForm(false);
+        setActiveDashboard(slug);
+        setNotice(`Created dashboard tab "${newDashName.trim()}".`);
+        await loadWidgets();
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSendDigest = async () => {
+    setSendingDigest(true);
+    setNotice(null);
+    try {
+      const res = await fetch(`/api/crm/reports/dashboards/${encodeURIComponent(activeDashboard)}/send-digest`, {
+        method: 'POST',
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setNotice(`Dispatched "${activeDashboard}" digest (${json.widget_count ?? 0} widgets, status: ${json.delivery?.status ?? 'sent'}).`);
+      }
+    } finally {
+      setSendingDigest(false);
+    }
+  };
+
   const handleCreateWidget = async (e: React.FormEvent) => {
     e.preventDefault();
     const slug = slugify(title);
@@ -125,16 +211,22 @@ export function CustomWidgetsSection({
     setSaving(true);
     setNotice(null);
     try {
+      const canJoinCompany = objectSlug === 'deal' || objectSlug === 'person';
       const res = await fetch('/api/crm/reports/widgets', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           slug,
           title: title.trim(),
+          dashboard_slug: activeDashboard,
           widget_type: widgetType,
           object_slug: objectSlug,
           metric,
           group_by: widgetType === 'kpi' ? null : groupBy || null,
+          time_bucket: widgetType === 'kpi' ? null : timeBucket || null,
+          time_field: timeBucket ? (objectSlug === 'deal' ? 'close_date' : 'created_at') : null,
+          join_object: canJoinCompany && joinField ? 'company' : null,
+          join_field: canJoinCompany && joinField ? joinField : null,
           filter_json: null,
         }),
       });
@@ -156,30 +248,99 @@ export function CustomWidgetsSection({
 
   const formatMetricVal = (m: ReportWidget['metric'], val: number, currencies: string[]) => {
     if (m === 'count') return val.toLocaleString();
+    if (m === 'win_rate') return `${val}%`;
     return formatCurrencyCents(val, currencies[0] || 'USD');
   };
 
   const groupChoices = GROUP_OPTIONS[objectSlug] ?? ['owner_id'];
+  const visibleWidgets = widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard);
 
   return (
     <div className="crm-card" style={{ gap: '0.875rem' }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
         <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-          <BarChart3 size={15} /> Custom Object &amp; Metric Widgets
+          <BarChart3 size={15} /> Interactive Dashboards &amp; Cross-Object Charts
         </h2>
-        <button
-          type="button"
-          className="crm-btn crm-btn-secondary crm-btn-sm"
-          onClick={() => setShowBuilder((v) => !v)}
-        >
-          <Plus size={13} /> {showBuilder ? 'Close Builder' : 'Add Custom Widget'}
-        </button>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-secondary crm-btn-sm"
+            disabled={sendingDigest}
+            onClick={() => void handleSendDigest()}
+          >
+            <Send size={12} /> {sendingDigest ? 'Sending...' : 'Send Digest'}
+          </button>
+          <button
+            type="button"
+            className="crm-btn crm-btn-secondary crm-btn-sm"
+            onClick={() => setShowDashForm((v) => !v)}
+          >
+            <Plus size={12} /> New Tab
+          </button>
+          <button
+            type="button"
+            className="crm-btn crm-btn-primary crm-btn-sm"
+            onClick={() => setShowBuilder((v) => !v)}
+          >
+            <Plus size={13} /> {showBuilder ? 'Close Builder' : 'Add Chart Widget'}
+          </button>
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', borderBottom: '1px solid var(--ds-line)', paddingBottom: '0.5rem' }} role="tablist" aria-label="Report dashboard tabs">
+        {dashboards.map((d) => (
+          <button
+            key={d.slug}
+            type="button"
+            role="tab"
+            aria-selected={activeDashboard === d.slug}
+            className={`crm-btn crm-btn-sm ${activeDashboard === d.slug ? 'crm-btn-primary' : 'crm-btn-ghost'}`}
+            onClick={() => setActiveDashboard(d.slug)}
+          >
+            {d.name}
+          </button>
+        ))}
       </div>
 
       {notice && (
         <div className="crm-pill crm-pill-ok" style={{ width: 'fit-content' }}>
           {notice}
         </div>
+      )}
+
+      {showDashForm && (
+        <form
+          onSubmit={handleCreateDashboard}
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))',
+            gap: '0.5rem',
+            padding: '0.75rem',
+            borderRadius: '0.5rem',
+            backgroundColor: 'var(--ds-subtle)',
+          }}
+        >
+          <input
+            className="crm-input"
+            required
+            placeholder="Dashboard name (e.g. Q1 Board Deck)"
+            value={newDashName}
+            onChange={(e) => setNewDashName(e.target.value)}
+          />
+          <select
+            aria-label="Digest schedule"
+            className="crm-input"
+            value={newDashSchedule}
+            onChange={(e) => setNewDashSchedule(e.target.value as 'off' | 'daily' | 'weekly')}
+          >
+            <option value="off">No scheduled digest</option>
+            <option value="daily">Daily Slack digest</option>
+            <option value="weekly">Weekly Slack digest</option>
+          </select>
+          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving}>
+            Save Dashboard Tab
+          </button>
+        </form>
       )}
 
       {showBuilder && (
@@ -197,7 +358,7 @@ export function CustomWidgetsSection({
           <input
             className="crm-input"
             required
-            placeholder="Widget title (e.g. ARR by Industry)"
+            placeholder="Widget title (e.g. Deals by Company Industry)"
             value={title}
             onChange={(e) => setTitle(e.target.value)}
           />
@@ -207,9 +368,13 @@ export function CustomWidgetsSection({
             value={widgetType}
             onChange={(e) => setWidgetType(e.target.value as ReportWidget['widget_type'])}
           >
-            <option value="bar">Bar Chart</option>
+            <option value="bar">Bar Chart (SVG)</option>
+            <option value="stacked_bar">Stacked Bar (Cohort)</option>
+            <option value="line">Line Chart (Time Series)</option>
+            <option value="area">Area Chart (Time Series)</option>
+            <option value="funnel">Conversion Funnel (SVG)</option>
+            <option value="pivot">Cross-Object Pivot Table</option>
             <option value="kpi">KPI Metric Tile</option>
-            <option value="funnel">Funnel</option>
             <option value="table">Summary Table</option>
           </select>
           <select
@@ -220,8 +385,10 @@ export function CustomWidgetsSection({
               const nextObj = e.target.value;
               setObjectSlug(nextObj);
               setGroupBy((GROUP_OPTIONS[nextObj] ?? ['owner_id'])[0] ?? 'owner_id');
-              if (nextObj === 'company') setMetric('sum_arr_cents');
-              else if (nextObj === 'deal') setMetric('sum_amount_cents');
+              if (nextObj === 'company') {
+                setMetric('sum_arr_cents');
+                setJoinField('');
+              } else if (nextObj === 'deal') setMetric('sum_amount_cents');
               else setMetric('count');
             }}
           >
@@ -241,20 +408,50 @@ export function CustomWidgetsSection({
             <option value="sum_amount_cents">Sum Deal Value</option>
             <option value="avg_amount_cents">Avg Deal Value</option>
             <option value="sum_arr_cents">Sum Company ARR</option>
+            {objectSlug === 'deal' && <option value="win_rate">Win Rate (%)</option>}
           </select>
           {widgetType !== 'kpi' && (
-            <select
-              aria-label="Group by field"
-              className="crm-input"
-              value={groupBy}
-              onChange={(e) => setGroupBy(e.target.value)}
-            >
-              {groupChoices.map((g) => (
-                <option key={g} value={g}>
-                  Group by {formatHumanLabel(g)}
-                </option>
-              ))}
-            </select>
+            <>
+              <select
+                aria-label="Time bucket"
+                className="crm-input"
+                value={timeBucket}
+                onChange={(e) => setTimeBucket(e.target.value as typeof timeBucket)}
+              >
+                <option value="">No time bucket</option>
+                <option value="day">By Day</option>
+                <option value="week">By Week</option>
+                <option value="month">By Month</option>
+                <option value="quarter">By Quarter</option>
+              </select>
+              <select
+                aria-label="Group by field"
+                className="crm-input"
+                value={groupBy}
+                onChange={(e) => setGroupBy(e.target.value)}
+              >
+                {groupChoices.map((g) => (
+                  <option key={g} value={g}>
+                    Group by {formatHumanLabel(g)}
+                  </option>
+                ))}
+              </select>
+              {(objectSlug === 'deal' || objectSlug === 'person') && (
+                <select
+                  aria-label="Cross-object company join"
+                  className="crm-input"
+                  value={joinField}
+                  onChange={(e) => setJoinField(e.target.value as typeof joinField)}
+                >
+                  <option value="">No company join</option>
+                  {JOIN_COMPANY_FIELDS.map((jf) => (
+                    <option key={jf} value={jf}>
+                      Join Company.{formatHumanLabel(jf)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </>
           )}
           <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving}>
             {saving ? 'Saving...' : 'Save Widget'}
@@ -262,31 +459,33 @@ export function CustomWidgetsSection({
         </form>
       )}
 
-      {widgets.length === 0 ? (
+      {visibleWidgets.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-          No custom widgets saved yet. Add a KPI tile, grouped bar chart, or summary table over any standard or custom CRM object using bounded crm-kernel analytics queries.
+          No custom widgets on this tab yet. Add an interactive SVG time-series chart, stacked cohort bar, funnel, or cross-object pivot powered by bounded crm-kernel analytics.
         </p>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(17rem, 1fr))', gap: '0.75rem' }}>
-          {widgets.map((w) => {
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.75rem' }}>
+          {visibleWidgets.map((w) => {
             const rows = results[w.slug] ?? [];
-            const maxVal = Math.max(1, ...rows.map((r) => r.value));
             return (
               <div
                 key={w.slug}
                 style={{
-                  border: '1px solid var(--ds-border)',
+                  border: '1px solid var(--ds-line)',
                   borderRadius: '0.5rem',
                   padding: '0.75rem',
                   display: 'grid',
                   gap: '0.5rem',
+                  minWidth: 0,
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                  <div>
+                  <div style={{ minWidth: 0 }}>
                     <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
                     <div className="crm-dim crm-mono" style={{ fontSize: '0.6875rem' }}>
-                      {w.object_slug} · {w.metric}{w.group_by ? ` · by ${w.group_by}` : ''}
+                      {w.object_slug} · {w.metric}
+                      {w.time_bucket ? ` · ${w.time_bucket}` : ''}
+                      {w.join_field ? ` · company.${w.join_field}` : w.group_by ? ` · by ${w.group_by}` : ''}
                     </div>
                   </div>
                   <button
@@ -305,25 +504,34 @@ export function CustomWidgetsSection({
                   <div className="crm-num" style={{ fontSize: '1.375rem', fontWeight: 700 }}>
                     {formatMetricVal(w.metric, rows[0]!.value, rows[0]!.currencies)}
                   </div>
-                ) : (
-                  <div style={{ display: 'grid', gap: '0.375rem' }}>
-                    {rows.slice(0, 6).map((row, idx) => {
-                      const pct = Math.max(4, Math.round((row.value / maxVal) * 100));
-                      return (
-                        <div key={`${row.group_key ?? 'none'}-${idx}`} style={{ display: 'grid', gap: '0.1875rem' }}>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}>
-                            <span>{row.group_key ? formatHumanLabel(row.group_key) : 'Unassigned'}</span>
-                            <span className="crm-num">
-                              {formatMetricVal(w.metric, row.value, row.currencies)} ({row.record_count})
-                            </span>
-                          </div>
-                          <div style={{ height: '0.375rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>
-                            <div style={{ width: `${pct}%`, height: '100%', backgroundColor: 'var(--ds-brand)' }} />
-                          </div>
-                        </div>
-                      );
-                    })}
+                ) : w.widget_type === 'table' ? (
+                  <div className="crm-table-wrap">
+                    <table className="crm-table">
+                      <thead>
+                        <tr>
+                          <th>Group</th>
+                          <th style={{ textAlign: 'right' }}>Value</th>
+                          <th style={{ textAlign: 'right' }}>Records</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {rows.slice(0, 12).map((row, idx) => (
+                          <tr key={`${row.group_key ?? 'none'}-${idx}`}>
+                            <td>{row.group_key ? formatHumanLabel(row.group_key) : 'Unassigned'}</td>
+                            <td className="crm-num" style={{ textAlign: 'right' }}>{formatMetricVal(w.metric, row.value, row.currencies)}</td>
+                            <td className="crm-num" style={{ textAlign: 'right' }}>{row.record_count}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
+                ) : (
+                  <InteractiveSvgChart
+                    chartType={w.widget_type as InteractiveChartType}
+                    rows={rows}
+                    metric={w.metric}
+                    title={w.title}
+                  />
                 )}
               </div>
             );

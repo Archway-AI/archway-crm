@@ -9,6 +9,21 @@ export interface SequenceStepDraft {
   delay_days: number;
   subject: string;
   body_template: string;
+  variant_b_subject?: string;
+  variant_b_body?: string;
+}
+
+interface EmailTrackingStat {
+  template_slug: string;
+  variant_key: 'A' | 'B';
+  sent: number;
+  opens: number;
+  clicks: number;
+  replies: number;
+  bounces: number;
+  open_rate_pct: number;
+  click_rate_pct: number;
+  reply_rate_pct: number;
 }
 
 export interface SequenceDraft {
@@ -141,6 +156,20 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
   const [notice, setNotice] = useState<string | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
+  const [trackingStats, setTrackingStats] = useState<EmailTrackingStat[] | null>(null);
+  const [loadingStats, setLoadingStats] = useState(false);
+
+  const loadTrackingStats = async () => {
+    setLoadingStats(true);
+    try {
+      const json = await requestJson<{ stats?: EmailTrackingStat[] }>('/api/crm/email-tracking/stats');
+      setTrackingStats(Array.isArray(json.stats) ? json.stats : []);
+    } catch {
+      setTrackingStats([]);
+    } finally {
+      setLoadingStats(false);
+    }
+  };
 
   const load = useCallback(async () => {
     try {
@@ -183,14 +212,24 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
         <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
           <ListOrdered size={16} /> Sequence Templates
         </h2>
-        <button
-          type="button"
-          className="crm-btn crm-btn-sm"
-          aria-expanded={builderOpen}
-          onClick={() => setBuilderOpen((open) => !open)}
-        >
-          {builderOpen ? <ChevronUp size={12} /> : <Plus size={12} />} New Sequence Template
-        </button>
+        <div style={ROW}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-secondary crm-btn-sm"
+            disabled={loadingStats}
+            onClick={() => void loadTrackingStats()}
+          >
+            <RefreshCw size={12} /> {loadingStats ? 'Loading stats...' : 'A/B Open & Click Stats'}
+          </button>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            aria-expanded={builderOpen}
+            onClick={() => setBuilderOpen((open) => !open)}
+          >
+            {builderOpen ? <ChevronUp size={12} /> : <Plus size={12} />} New Sequence Template
+          </button>
+        </div>
       </div>
 
       {notice && (
@@ -201,6 +240,44 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
       {failure && (
         <div className="crm-subtle-banner" role="alert" style={{ borderColor: 'var(--ds-danger)' }}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{failure}</span>
+        </div>
+      )}
+
+      {trackingStats && (
+        <div style={{ padding: '0.625rem 0.75rem', border: '1px solid var(--ds-line)', borderRadius: '0.5rem', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.375rem' }}>
+          <div style={{ fontSize: '0.75rem', fontWeight: 600 }}>Opt-In A/B Email Engagement Stats</div>
+          {trackingStats.length === 0 ? (
+            <span className="crm-dim" style={{ fontSize: '0.75rem' }}>No tracked open or click events recorded yet. Enable opt-in tracking on a connected mailbox to measure A/B lift.</span>
+          ) : (
+            <div className="crm-table-wrap">
+              <table className="crm-table">
+                <thead>
+                  <tr>
+                    <th>Template</th>
+                    <th>Variant</th>
+                    <th style={{ textAlign: 'right' }}>Sent</th>
+                    <th style={{ textAlign: 'right' }}>Open %</th>
+                    <th style={{ textAlign: 'right' }}>Click %</th>
+                    <th style={{ textAlign: 'right' }}>Reply %</th>
+                    <th style={{ textAlign: 'right' }}>Bounces</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trackingStats.map((st) => (
+                    <tr key={`${st.template_slug}:${st.variant_key}`}>
+                      <td className="crm-mono">{st.template_slug}</td>
+                      <td><span className="crm-pill">{st.variant_key}</span></td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.sent}</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.open_rate_pct}%</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.click_rate_pct}%</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.reply_rate_pct}%</td>
+                      <td className="crm-num" style={{ textAlign: 'right' }}>{st.bounces}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 
@@ -585,6 +662,24 @@ function StepEditor({
           onChange={(e) => onChange({ body_template: e.target.value })}
         />
       </Labeled>
+      <details style={{ fontSize: '0.75rem' }}>
+        <summary className="crm-dim" style={{ cursor: 'pointer' }}>Optional A/B Test Variant B</summary>
+        <div style={{ display: 'grid', gap: '0.5rem', marginTop: '0.5rem' }}>
+          <input
+            className="crm-input"
+            placeholder="Variant B subject line (optional)"
+            value={step.variant_b_subject ?? ''}
+            onChange={(e) => onChange({ variant_b_subject: e.target.value })}
+          />
+          <textarea
+            className="crm-textarea"
+            rows={3}
+            placeholder="Variant B body template (optional)"
+            value={step.variant_b_body ?? ''}
+            onChange={(e) => onChange({ variant_b_body: e.target.value })}
+          />
+        </div>
+      </details>
       <div style={ROW}>
         {VARIABLES.map((variable) => (
           <button

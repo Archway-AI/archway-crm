@@ -24,6 +24,11 @@ import {
 } from '@archwayai/crm-contracts';
 import { mintSignedPortalToken } from '@archwayai/crm-contracts/server';
 import {
+  CRM_V24_MCP_TOOLS,
+  handleV24McpTool,
+  type CrmMcpV24Runtime,
+} from './v24-tools.js';
+import {
   CrmDomainError,
   type ActorContext,
   type CrmPhase2Repository,
@@ -1148,6 +1153,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
       required: ['object', 'winner_id', 'loser_id'],
     },
   },
+  ...CRM_V24_MCP_TOOLS,
 ];
 
 export interface McpResourceDefinition {
@@ -1231,7 +1237,7 @@ export const CRM_MCP_PROMPTS: McpPromptDefinition[] = [
   },
 ];
 
-export interface CrmMcpRuntime {
+export interface CrmMcpRuntime extends CrmMcpV24Runtime {
   repo: CrmRepository;
   phase2?: CrmPhase2Repository;
   mail: TransactionalMailTransport;
@@ -2845,8 +2851,15 @@ async function dispatchTool(
     return { ...merged, ledgerActionId: verified.actionId, ledgerReceiptId: completion.receiptId };
   }
 
+  const v24Handled = await handleV24McpTool(runtime, ctx, name, args);
+  if (v24Handled.handled) {
+    return v24Handled.result;
+  }
+
   throw new CrmDomainError(404, 'UNKNOWN_TOOL', `Unknown MCP tool '${name}'`);
 }
+
+export * from './v24-tools.js';
 
 export async function executeGovernedQuoteSend(
   runtime: CrmMcpRuntime,
