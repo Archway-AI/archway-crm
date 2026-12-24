@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { viewColumnsConfigSchema } from './v24.js';
 
 export const CRM_CONFIG_SCHEMA = 'archway.crm.config.v1' as const;
 export const CRM_EVENT_SCHEMA = 'archway.event.v1' as const;
@@ -210,6 +211,7 @@ export const createSavedViewSchema = z.object({
     })
     .nullable()
     .optional(),
+  columns_config: viewColumnsConfigSchema.nullable().optional(),
   visibility: z.enum(['private', 'team', 'workspace']).default('workspace'),
 }).strict();
 

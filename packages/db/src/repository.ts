@@ -2324,7 +2324,7 @@ export class CrmRepository {
       ? await withOrgReadQuery<Record<string, unknown>>(
           this.pool,
           ctx.orgId,
-          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility, created_at, updated_at
            FROM public.crm_views
            WHERE object_slug = $1
            ORDER BY name ASC`,
@@ -2333,7 +2333,7 @@ export class CrmRepository {
       : await withOrgReadQuery<Record<string, unknown>>(
           this.pool,
           ctx.orgId,
-          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility, created_at, updated_at
            FROM public.crm_views
            ORDER BY object_slug ASC, name ASC`,
         );
@@ -2349,22 +2349,25 @@ export class CrmRepository {
       view_type?: 'table' | 'kanban' | 'calendar';
       filter_ast_json?: unknown;
       sort_json?: unknown;
+      columns_config_json?: unknown;
       visibility?: 'private' | 'team' | 'workspace';
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const hasColumnsConfig = input.columns_config_json !== undefined;
       const res = await client.query<Record<string, unknown>>(
-        `INSERT INTO public.crm_views (org_id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
+        `INSERT INTO public.crm_views (org_id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9)
          ON CONFLICT (org_id, slug) DO UPDATE SET
            name = EXCLUDED.name,
            object_slug = EXCLUDED.object_slug,
            view_type = EXCLUDED.view_type,
            filter_ast_json = EXCLUDED.filter_ast_json,
            sort_json = EXCLUDED.sort_json,
+           columns_config_json = CASE WHEN $10::boolean THEN EXCLUDED.columns_config_json ELSE public.crm_views.columns_config_json END,
            visibility = EXCLUDED.visibility,
            updated_at = now()
-         RETURNING id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at`,
+         RETURNING id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility, created_at, updated_at`,
         [
           ctx.orgId,
           input.slug,
@@ -2373,7 +2376,9 @@ export class CrmRepository {
           input.view_type ?? 'table',
           input.filter_ast_json ? JSON.stringify(input.filter_ast_json) : null,
           input.sort_json ? JSON.stringify(input.sort_json) : null,
+          input.columns_config_json ? JSON.stringify(input.columns_config_json) : null,
           input.visibility ?? 'workspace',
+          hasColumnsConfig,
         ],
       );
       return res.rows[0]!;

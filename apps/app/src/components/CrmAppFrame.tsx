@@ -500,7 +500,11 @@ export function CrmAppFrame({
   );
 
   const hasContextualPageCreate =
-    pathname.startsWith('/pipeline') || pathname.startsWith('/directory') || pathname.startsWith('/records/');
+    pathname.startsWith('/pipeline') ||
+    pathname.startsWith('/directory') ||
+    pathname.startsWith('/records/') ||
+    pathname.startsWith('/catalog') ||
+    pathname.startsWith('/governance');
 
   const actions: FrameActions = useMemo(
     () =>

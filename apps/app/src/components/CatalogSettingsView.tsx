@@ -630,7 +630,7 @@ export function CatalogSettingsView({
           <form className="crm-card" onSubmit={handleCreateProduct} style={{ display: 'grid', gap: '0.875rem' }}>
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Add Catalog SKU</h2>
             <div className="crm-form-panel">
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(10rem, 1.1fr) minmax(12rem, 1.4fr) minmax(8.5rem, 0.9fr) minmax(7.5rem, 0.8fr) minmax(6.5rem, 0.7fr)' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="cat-sku" className="crm-form-label">SKU</label>
                   <input
@@ -899,7 +899,7 @@ export function CatalogSettingsView({
               </p>
             </div>
             <div className="crm-form-panel">
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr)) auto' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="fx-from" className="crm-form-label">From currency</label>
                   <CrmSelect
@@ -1056,7 +1056,7 @@ export function CatalogSettingsView({
                 </div>
               </div>
 
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(8.5rem, 1fr))' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="cal-start" className="crm-form-label">Start hour (0-23)</label>
                   <input
@@ -1109,7 +1109,7 @@ export function CatalogSettingsView({
                 </div>
               </div>
 
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(16rem, 1fr) auto' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="cal-link" className="crm-form-label">Meeting link template</label>
                   <input

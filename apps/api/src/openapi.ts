@@ -713,6 +713,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Saved report widget'),
         },
       },
+      '/v1/reports/widgets/reorder': {
+        put: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Persist shared display_order for custom report widgets on a dashboard tab',
+          requestBody: jsonBody('Widget order', { type: 'object', required: ['slugs'] }),
+          responses: okResponse('Reordered report widgets'),
+        },
+      },
       '/v1/analytics/query': {
         post: {
           tags: ['Analytics'],

@@ -347,7 +347,7 @@ export function AgentEvalBenchPanel({
           <div className="crm-form-panel" style={{ padding: '0.75rem 0.875rem' }}>
             <div
               className="crm-form-grid"
-              style={{ gridTemplateColumns: 'minmax(min(100%, 12rem), 1.3fr) minmax(min(100%, 10rem), 1fr) auto' }}
+              style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))' }}
             >
               <div className="crm-form-field">
                 <label htmlFor="eval-target-agent" className="crm-form-label">Agent</label>

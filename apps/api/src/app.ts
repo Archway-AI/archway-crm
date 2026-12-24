@@ -3472,6 +3472,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       view_type: parsed.view_type,
       filter_ast_json: parsed.filter_ast ?? null,
       sort_json: parsed.sort ?? null,
+      ...(parsed.columns_config !== undefined ? { columns_config_json: parsed.columns_config } : {}),
       visibility: parsed.visibility,
     });
     return c.json({ ok: true, view }, 201);
@@ -6523,6 +6524,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const widget = await v17.upsertReportWidget(actor, await c.req.json());
     return c.json({ ok: true, widget }, 201);
+  });
+
+  app.put('/v1/reports/widgets/reorder', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot reorder widgets');
+    const out = await v17.reorderReportWidgets(actor, await c.req.json());
+    return c.json({ ok: true, ...out });
   });
 
   app.delete('/v1/reports/widgets/:slug', async (c) => {

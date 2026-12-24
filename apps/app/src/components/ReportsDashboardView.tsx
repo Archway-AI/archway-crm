@@ -264,7 +264,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         </div>
       )}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12.5rem, 1fr))', gap: '0.875rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr))', gap: '0.875rem' }}>
         <div className="crm-card" style={{ gap: '0.25rem' }}>
           <span className="crm-dim">Open Pipeline</span>
           <strong className="crm-num" style={{ fontSize: '1.375rem', letterSpacing: '-0.02em' }}>
@@ -306,7 +306,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         </div>
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(20rem, 1fr))', gap: '1rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '1rem' }}>
         <div className="crm-card" style={{ gap: '0.875rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>

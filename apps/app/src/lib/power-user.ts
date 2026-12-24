@@ -4,6 +4,18 @@ export interface ColumnLayoutState {
   hidden: string[];
 }
 
+export interface SavedViewColumnItem {
+  key: string;
+  label?: string;
+  visible?: boolean;
+  width?: number;
+  pinned?: boolean;
+}
+
+export interface SavedViewColumnsConfig {
+  columns: SavedViewColumnItem[];
+}
+
 export interface GoShortcutDef {
   key: string;
   label: string;
@@ -174,4 +186,61 @@ export function isTypingTarget(target: EventTarget | null): boolean {
 export function hasOpenModalDialog(): boolean {
   if (typeof document === 'undefined') return false;
   return Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'));
+}
+
+export function buildViewColumnsPayload<T extends { key: string; label: string; locked?: boolean }>(
+  rawColumns: readonly T[],
+  layout: ColumnLayoutState,
+  pinnedCols: readonly string[] = [],
+): SavedViewColumnsConfig {
+  const ordered = applyColumnOrder(rawColumns, layout.order);
+  const pinnedSet = new Set(pinnedCols);
+  return {
+    columns: ordered.map((c) => {
+      const width = layout.widths[c.key];
+      return {
+        key: c.key,
+        label: c.label,
+        visible: Boolean(c.locked || !layout.hidden.includes(c.key)),
+        ...(typeof width === 'number' && Number.isFinite(width) ? { width: clampColumnWidth(width) } : {}),
+        pinned: Boolean(c.locked || pinnedSet.has(c.key)),
+      };
+    }),
+  };
+}
+
+export function extractSavedViewColumnLayout<T extends { key: string; locked?: boolean }>(
+  columnsConfig: SavedViewColumnsConfig | null | undefined,
+  rawColumns: readonly T[],
+): ColumnLayoutState | null {
+  const items = columnsConfig?.columns;
+  if (!Array.isArray(items) || items.length === 0) return null;
+  const knownKeys = new Set(rawColumns.map((c) => c.key));
+  const lockedKeys = new Set(rawColumns.filter((c) => c.locked).map((c) => c.key));
+  const order: string[] = [];
+  const hidden: string[] = [];
+  const widths: Record<string, number> = {};
+  const seen = new Set<string>();
+
+  for (const item of items) {
+    if (!item || typeof item.key !== 'string' || !knownKeys.has(item.key) || seen.has(item.key)) {
+      continue;
+    }
+    seen.add(item.key);
+    if (!lockedKeys.has(item.key)) {
+      order.push(item.key);
+      if (item.visible === false) {
+        hidden.push(item.key);
+      }
+    }
+    if (typeof item.width === 'number' && Number.isFinite(item.width)) {
+      widths[item.key] = clampColumnWidth(item.width);
+    }
+  }
+
+  return { order, widths, hidden };
+}
+
+export function hasServerWidgetOrder(widgets: ReadonlyArray<{ display_order?: number | null }>): boolean {
+  return widgets.some((w) => typeof w.display_order === 'number' && w.display_order > 0);
 }

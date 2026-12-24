@@ -204,6 +204,11 @@ export const reportDashboardUpsertSchema = z.object({
   display_order: z.number().int().min(0).max(500).default(0),
 }).strict();
 
+export const reorderReportWidgetsSchema = z.object({
+  dashboard_slug: z.string().regex(slugRegex).default('overview'),
+  slugs: z.array(z.string().regex(/^[a-z][a-z0-9_]{1,62}$/)).max(60),
+}).strict();
+
 export const reportWidgetV24UpsertSchema = z.object({
   slug: z.string().regex(/^[a-z][a-z0-9_]{1,62}$/),
   title: z.string().min(1).max(120),
@@ -351,6 +356,7 @@ export type RelationshipTier = z.infer<typeof relationshipTierSchema>;
 export type ViewColumnsConfig = z.infer<typeof viewColumnsConfigSchema>;
 export type RecordLayoutUpsert = z.infer<typeof recordLayoutUpsertSchema>;
 export type ReportDashboardUpsert = z.infer<typeof reportDashboardUpsertSchema>;
+export type ReorderReportWidgetsInput = z.input<typeof reorderReportWidgetsSchema>;
 export type ReportWidgetV24Upsert = z.infer<typeof reportWidgetV24UpsertSchema>;
 export type AnalyticsQueryV24 = z.infer<typeof analyticsQueryV24Schema>;
 export type MailboxLimitsUpdate = z.infer<typeof mailboxLimitsUpdateSchema>;

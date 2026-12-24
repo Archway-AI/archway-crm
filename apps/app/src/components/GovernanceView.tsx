@@ -777,7 +777,7 @@ export function GovernanceView({
         </div>
 
         <form onSubmit={handleMintAgent} className="crm-form-panel">
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 1fr) minmax(13rem, 1.2fr) minmax(14rem, 1.3fr) auto' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
             <div className="crm-form-field">
               <label htmlFor="gov-agent-slug" className="crm-form-label">Agent slug</label>
               <input
@@ -989,7 +989,7 @@ export function GovernanceView({
         </div>
 
         <form onSubmit={handleCreateWebhook} className="crm-form-panel">
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 1fr) minmax(15rem, 1.4fr) minmax(11rem, 1fr) auto' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
             <div className="crm-form-field">
               <label htmlFor="gov-wh-name" className="crm-form-label">Subscription name</label>
               <input
@@ -1103,7 +1103,7 @@ export function GovernanceView({
         )}
       </section>
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(22rem, 1fr))', gap: '0.875rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.875rem' }}>
         <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
@@ -1272,7 +1272,7 @@ export function GovernanceView({
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(17rem, 1fr))', gap: '0.75rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.75rem' }}>
           <div style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <strong style={{ fontSize: '0.875rem' }}>Google Workspace</strong>
@@ -1385,7 +1385,7 @@ export function GovernanceView({
           </div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(20rem, 1fr))', gap: '0.75rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '0.75rem' }}>
           <div style={{ display: 'grid', gap: '0.5rem' }}>
             <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Connected Mailboxes ({integrations?.mailboxes.length ?? 0})</div>
             {(integrations?.mailboxes.length ?? 0) === 0 ? (

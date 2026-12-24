@@ -29,6 +29,8 @@
   background-color: color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card)) !important;
   color: var(--ds-foreground) !important;
   font-weight: 500 !important;
+  white-space: nowrap !important;
+  flex-shrink: 0 !important;
   box-shadow: 0 1px 2px rgb(28 25 23 / 0.04) !important;
 }
 
@@ -91,7 +93,9 @@
   margin: 0 auto;
   padding: 0 0 4.75rem;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--crm-page-gap);
+  min-width: 0;
 }
 
 .crm-page-wide {
@@ -239,13 +243,20 @@
 
 .crm-card {
   min-width: 0;
+  max-width: 100%;
   padding: 1rem 1.125rem;
   border: 1px solid var(--ds-line);
   border-radius: var(--ds-radius-md);
   background-color: var(--ds-card);
   box-shadow: var(--ds-shadow-card);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
+}
+
+.crm-card pre {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .crm-card-agent {
@@ -785,7 +796,10 @@ select.crm-input {
 }
 
 .crm-form-panel {
+  min-width: 0;
+  max-width: 100%;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.875rem;
   padding: 1rem 1.125rem;
   border: 1px solid var(--ds-line);
@@ -794,8 +808,9 @@ select.crm-input {
 }
 
 .crm-form-grid {
+  min-width: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr));
   gap: 0.75rem 0.875rem;
   align-items: end;
 }
@@ -2209,7 +2224,9 @@ select.crm-input {
 
 .crm-settings-body {
   min-width: 0;
+  max-width: 100%;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
 }
 
@@ -2444,4 +2461,43 @@ select.crm-input {
   align-items: center;
   gap: 0.25rem;
   flex-shrink: 0;
+}
+
+/* Wave F: Mobile & Tablet Responsive Hardening */
+.crm-table-wrap,
+.crm-table-bleed {
+  max-width: 100%;
+  min-width: 0;
+}
+
+@container crm-main (max-width: 34rem) {
+  .crm-form-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
+
+@media (max-width: 768px) {
+  .crm-page {
+    padding-bottom: 5.75rem;
+  }
+
+  /* Mobile bottom navigation bar already provides a dedicated Ask Archway action */
+  .crm-context-ask-shell {
+    display: none;
+  }
+
+  .crm-chord-toast {
+    bottom: 4.5rem;
+  }
+}
+
+@media (max-width: 640px) {
+  .crm-kbd-hint-bar {
+    display: none !important;
+  }
+
+  .crm-card,
+  .crm-form-panel {
+    padding: 0.875rem;
+  }
 }

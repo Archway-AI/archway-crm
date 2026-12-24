@@ -2142,7 +2142,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
       {allDeals.length > 0 && (viewMode === 'board' || viewMode === 'list') && (
         <div
-          className="crm-dim"
+          className="crm-dim crm-kbd-hint-bar"
           aria-label="Keyboard shortcuts"
           style={{
             display: 'flex',

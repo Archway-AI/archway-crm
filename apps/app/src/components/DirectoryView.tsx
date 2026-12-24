@@ -75,12 +75,15 @@ import {
 } from '@/lib/format';
 import {
   applyColumnOrder,
+  buildViewColumnsPayload,
   clampColumnWidth,
+  extractSavedViewColumnLayout,
   hasOpenModalDialog,
   isTypingTarget,
   readColumnLayout,
   reorderKeys,
   writeColumnLayout,
+  type SavedViewColumnsConfig,
 } from '@/lib/power-user';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReasoningCell';
@@ -114,6 +117,7 @@ interface SavedViewRow {
     columns?: string[];
     query?: string;
   } | null;
+  columns_config_json?: SavedViewColumnsConfig | null;
   visibility?: string;
 }
 
@@ -920,23 +924,20 @@ export function DirectoryView({
     [activeSlug],
   );
 
-  const persistViewColumns = async () => {
-    if (!activeViewSlug) return;
-    const latest = layoutRef.current;
-    const orderedCols = applyColumnOrder(rawColumns, latest.order);
-    await fetch(`/api/crm/views/${encodeURIComponent(activeViewSlug)}/columns`, {
+  const persistViewColumns = async (targetViewSlug?: string) => {
+    const viewSlug = targetViewSlug ?? activeViewSlug;
+    if (!viewSlug) return;
+    const payload = buildViewColumnsPayload(rawColumns, layoutRef.current, pinnedCols);
+    const res = await fetch(`/api/crm/views/${encodeURIComponent(viewSlug)}/columns`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        columns: orderedCols.map((c) => ({
-          key: c.key,
-          label: c.label,
-          visible: c.locked || !latest.hidden.includes(c.key),
-          width: latest.widths[c.key],
-          pinned: Boolean(c.locked || pinnedCols.includes(c.key)),
-        })),
-      }),
+      body: JSON.stringify(payload),
     }).catch(() => null);
+    if (res && res.ok) {
+      setSavedViews((prev) =>
+        prev.map((v) => (v.slug === viewSlug ? { ...v, columns_config_json: payload } : v)),
+      );
+    }
   };
 
   const resetColumnLayout = () => {
@@ -1683,14 +1684,17 @@ export function DirectoryView({
 
     const savedColumns = view.sort_json?.columns ?? [];
     const columnKeys = savedColumns.filter((c) => !c.startsWith(GROUP_TOKEN));
-    if (columnKeys.length > 0) {
+    const savedColumnLayout = extractSavedViewColumnLayout(view.columns_config_json, rawColumns);
+    if (savedColumnLayout) {
+      commitColumnLayout(savedColumnLayout);
+    } else if (columnKeys.length > 0) {
       const visibleSet = new Set(columnKeys);
       const lockedSet = new Set(rawColumns.filter((c) => c.locked).map((c) => c.key));
       const nextOrder = columnKeys.filter((k) => !lockedSet.has(k));
       const nextHidden = rawColumns.filter((c) => !c.locked && !visibleSet.has(c.key)).map((c) => c.key);
-      commitColumnLayout({ order: nextOrder, hidden: nextHidden });
+      commitColumnLayout({ order: nextOrder, widths: {}, hidden: nextHidden });
     } else {
-      commitColumnLayout({ hidden: [] });
+      commitColumnLayout({ order: [], widths: {}, hidden: [] });
     }
 
     const savedGroup = savedColumns.find((c) => c.startsWith(GROUP_TOKEN))?.slice(GROUP_TOKEN.length);
@@ -1718,6 +1722,7 @@ export function DirectoryView({
     setSavingViewBusy(true);
     setBulkNotice(null);
     try {
+      const columnsConfigPayload = buildViewColumnsPayload(rawColumns, layoutRef.current, pinnedCols);
       const res = await fetch('/api/crm/views', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1732,6 +1737,7 @@ export function DirectoryView({
             columns: [...visibleColumns.map((c) => c.key), ...(groupBy ? [`${GROUP_TOKEN}${groupBy}`] : [])],
             ...(queryText.trim() ? { query: queryText.trim() } : {}),
           },
+          columns_config: columnsConfigPayload,
           visibility: 'workspace',
         }),
       });
@@ -1740,11 +1746,15 @@ export function DirectoryView({
         setBulkNotice(json.error?.message ?? `Could not save view (${res.status}).`);
         return;
       }
-      setSavedViews((prev) => [json.view!, ...prev.filter((v) => v.slug !== json.view!.slug)]);
-      setActiveViewSlug(json.view.slug);
+      const savedViewWithCols: SavedViewRow = {
+        ...json.view,
+        columns_config_json: json.view.columns_config_json ?? columnsConfigPayload,
+      };
+      setSavedViews((prev) => [savedViewWithCols, ...prev.filter((v) => v.slug !== savedViewWithCols.slug)]);
+      setActiveViewSlug(savedViewWithCols.slug);
       setNewViewName('');
       setSavingViewOpen(false);
-      setBulkNotice(`Saved view "${json.view.name}".`);
+      setBulkNotice(`Saved view "${savedViewWithCols.name}" with shared column layout.`);
     } finally {
       setSavingViewBusy(false);
     }
@@ -3120,7 +3130,7 @@ export function DirectoryView({
                 </div>
               </div>
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(18rem, 1fr))', gap: '1rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '1rem' }}>
                 {lists.map((l) => (
                   <div key={String(l.slug)} className="crm-card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -3787,7 +3797,7 @@ export function DirectoryView({
                       ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
                       : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
                 </span>
-                <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                <span className="crm-kbd-hint-bar" style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                   <span>
                     <kbd className="crm-kbd">J</kbd>/<kbd className="crm-kbd">K</kbd> navigate
                   </span>
@@ -3851,7 +3861,7 @@ export function DirectoryView({
                   aria-modal="false"
                   aria-label={`Quick preview: ${pTitle}`}
                   style={{
-                    width: 'min(26rem, 92vw)',
+                    width: 'min(26rem, 100vw)',
                     height: '100%',
                     backgroundColor: 'var(--ds-card)',
                     borderLeft: '1px solid var(--crm-line-control)',
