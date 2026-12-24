@@ -2448,10 +2448,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
-    if (cfg.repo.pool) {
-      const wsPolicy = await v23.getWorkspacePolicy(actor);
-      assertChannelPolicyAllowed(wsPolicy, actor, 'deletion');
-    }
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, slug, 'read');
     const { record, redirectedFrom } = await cfg.repo.getRecord(actor, slug, id);
@@ -2469,10 +2465,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update records');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
-    if (cfg.repo.pool) {
-      const wsPolicy = await v23.getWorkspacePolicy(actor);
-      assertChannelPolicyAllowed(wsPolicy, actor, 'deletion');
-    }
     const policy = await resolveActorPolicy(actor);
     assertObjectAccess(policy, slug, 'update');
     const body = (await c.req.json()) as Record<string, unknown>;
