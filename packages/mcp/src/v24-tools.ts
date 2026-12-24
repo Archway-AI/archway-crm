@@ -292,7 +292,7 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
   // =========================================================================
   {
     name: 'crm_clip_upsert',
-    description: 'Create or update a company, a person, or both from a web page, LinkedIn profile, or email thread, matching on domain and email. Pass at least one of company and person.',
+    description: 'Create or update a company, a person, or both from a web page, LinkedIn profile, or email thread, matching on domain and email. A match keeps its stored names. A note is logged on the person, or on the company when there is no person. Does not enrich (use crm_enrich_record). Pass at least one of company and person.',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: {
       type: 'object',

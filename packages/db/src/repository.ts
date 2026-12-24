@@ -46,6 +46,12 @@ export interface ActorContext {
   agentPrincipal?: AgentPrincipalContext;
 }
 
+/** Turns an upsert's patch into the one to write, given the stored record. */
+export type ReviseUpdate = (
+  stored: Record<string, unknown>,
+  patch: Record<string, unknown>,
+) => Record<string, unknown>;
+
 export class CrmDomainError extends Error {
   readonly status: number;
   readonly code: string;
@@ -1563,9 +1569,10 @@ export class CrmRepository {
     uniqueField: string,
     rawValue: string,
     data: Record<string, unknown>,
+    revise?: ReviseUpdate,
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      return this.upsertByUniqueFieldTx(client, ctx, objectSlug, uniqueField, rawValue, data);
+      return this.upsertByUniqueFieldTx(client, ctx, objectSlug, uniqueField, rawValue, data, revise);
     });
   }
 
@@ -1576,6 +1583,7 @@ export class CrmRepository {
     uniqueField: string,
     rawValue: string,
     data: Record<string, unknown>,
+    revise?: ReviseUpdate,
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
@@ -1584,11 +1592,11 @@ export class CrmRepository {
       const norm = normalizeDomain(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid domain '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateRecordTx(client, ctx, 'company', found.rows[0].id, { ...data, domain_norm: norm });
+        const record = await this.updateMatchTx(client, ctx, 'company', found.rows[0].id, { ...data, domain_norm: norm }, revise);
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'company', { ...data, domain_norm: norm });
@@ -1599,11 +1607,11 @@ export class CrmRepository {
       const norm = normalizeEmail(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid email '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateRecordTx(client, ctx, 'person', found.rows[0].id, { ...data, primary_email_norm: norm });
+        const record = await this.updateMatchTx(client, ctx, 'person', found.rows[0].id, { ...data, primary_email_norm: norm }, revise);
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
@@ -1622,7 +1630,7 @@ export class CrmRepository {
       );
       const mergedData = { ...data, [uniqueField]: rawValue };
       if (found.rows[0]) {
-        const record = await this.updateRecordTx(client, ctx, objectSlug, found.rows[0].record_id, mergedData);
+        const record = await this.updateMatchTx(client, ctx, objectSlug, found.rows[0].record_id, mergedData, revise);
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, objectSlug, mergedData);
@@ -1630,6 +1638,19 @@ export class CrmRepository {
     }
 
     throw new CrmDomainError(422, 'UNSUPPORTED_UPSERT_FIELD', `Cannot upsert '${objectSlug}' by '${uniqueField}'`);
+  }
+
+  private async updateMatchTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    patch: Record<string, unknown>,
+    revise?: ReviseUpdate,
+  ): Promise<Record<string, unknown>> {
+    if (!revise) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
+    const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId);
+    return this.updateRecordTx(client, ctx, objectSlug, recordId, revise(stored, patch), { preloadedExisting: stored });
   }
 
   /**
