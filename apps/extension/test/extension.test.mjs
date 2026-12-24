@@ -169,7 +169,7 @@ describe('Browser Clipper DOM extractors', () => {
     const result = extractLinkedInPerson(doc, url);
     assertMatchesClipperSchema(result);
     assert.equal(result.source_kind, 'linkedin_person');
-    assert.equal(result.auto_enrich, true);
+    assert.equal(result.auto_enrich, false);
     assert.deepEqual(result.person, {
       first_name: 'Maya',
       last_name: 'Patel',
@@ -451,7 +451,7 @@ const FULL_CLIP = {
     linkedin_url: 'https://www.linkedin.com/company/acme-robotics',
   },
   note: 'Met at the Austin summit.',
-  auto_enrich: true,
+  auto_enrich: false,
 };
 
 /** What a server that stores only the core columns returns. */
@@ -479,7 +479,6 @@ const storedClip = (args, { companyName, personName } = {}) => {
       custom_fields: { ...custom_fields, linkedin_url: args.person.linkedin_url },
     },
     note: args.note ? { id: 'act_1' } : null,
-    enrichment: { ran: false, message: 'Enrichment did not run.' },
   });
 };
 
@@ -500,6 +499,14 @@ describe('ArchwayCrmExtensionClient saving', () => {
     assert.deepEqual(call.args, FULL_CLIP);
   });
 
+  it('never asks for enrichment, which is started in the CRM', async () => {
+    const { client, calls } = mcpClient({ crm_clip_upsert: storedClip });
+
+    for (const auto_enrich of [true, undefined]) await client.upsertClip({ ...FULL_CLIP, auto_enrich });
+
+    assert.deepEqual(calls.map((c) => c.args.auto_enrich), [false, false]);
+  });
+
   it('names what an older server did not store, the note included, and sends nothing else', async () => {
     const { client, calls } = mcpClient({ crm_clip_upsert: bareRecords, crm_log_activity: loggedActivity });
 
@@ -509,18 +516,17 @@ describe('ArchwayCrmExtensionClient saving', () => {
     for (const part of ['company industry', 'company LinkedIn URL', 'contact LinkedIn URL', 'page address', 'source type', 'note']) {
       assert.match(outcome.detail, new RegExp(`Not stored:.*${part}`));
     }
-    assert.match(outcome.detail, /Enrichment did not run/);
     assert.deepEqual(calls.map((c) => c.tool), ['crm_clip_upsert']);
   });
 
   it('reports a full save when the server stored every field and the note', async () => {
     const { client } = mcpClient({ crm_clip_upsert: storedClip });
 
-    const outcome = describeClipResult(await client.upsertClip({ ...FULL_CLIP, auto_enrich: false }));
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
 
     assert.equal(outcome.complete, true);
     assert.equal(outcome.title, 'Saved to Archway CRM');
-    assert.doesNotMatch(outcome.detail, /Not stored|did not run|kept/);
+    assert.doesNotMatch(outcome.detail, /Not stored|kept/);
   });
 
   it('says which names the CRM kept', async () => {
@@ -528,7 +534,7 @@ describe('ArchwayCrmExtensionClient saving', () => {
       crm_clip_upsert: (args) => storedClip(args, { companyName: 'Acme Inc', personName: ['Maya', 'Shah'] }),
     });
 
-    const outcome = describeClipResult(await client.upsertClip({ ...FULL_CLIP, auto_enrich: false }));
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
 
     assert.match(outcome.detail, /kept the name it had: Acme Inc, Maya Shah\./);
   });
@@ -539,7 +545,7 @@ describe('ArchwayCrmExtensionClient saving', () => {
         storedClip(args, { personName: [args.person.first_name.toUpperCase(), args.person.last_name.toUpperCase()] }),
     });
 
-    const outcome = describeClipResult(await client.upsertClip({ ...FULL_CLIP, auto_enrich: false }));
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
 
     assert.doesNotMatch(outcome.detail, /kept/);
   });

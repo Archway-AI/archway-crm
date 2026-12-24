@@ -116,13 +116,12 @@ function namesKept({ company, person }, saved) {
 }
 
 /** Turns an `upsertClip` result into the banner text shown after a save. */
-export function describeClipResult({ person, company, notStored, keptNames, enrichmentSkipped }) {
+export function describeClipResult({ person, company, notStored, keptNames }) {
   const lines = [`${[person && `Person ${person.id}`, company && `Company ${company.id}`].filter(Boolean).join(' • ')}.`];
   if (keptNames.length > 0) lines.push(`The CRM kept the name it had: ${keptNames.join(', ')}.`);
   if (notStored.length > 0) lines.push(`Not stored: ${notStored.join(', ')}.`);
-  if (enrichmentSkipped) lines.push('Enrichment did not run.');
   return {
-    complete: !enrichmentSkipped && notStored.length === 0,
+    complete: notStored.length === 0,
     title: 'Saved to Archway CRM',
     detail: lines.join(' '),
   };
@@ -297,7 +296,6 @@ export class ArchwayCrmExtensionClient {
       company: saved.company ?? null,
       notStored: fieldsNotStored(clip, saved),
       keptNames: namesKept(clip, saved),
-      enrichmentSkipped: clip.auto_enrich && !saved.enrichment?.ran,
     };
   }
 

@@ -118,7 +118,6 @@ function populateForm(context) {
   $('company-linkedin').value = context?.company?.linkedin_url || '';
 
   $('clip-note').value = context?.note || '';
-  $('auto-enrich').checked = context?.auto_enrich !== false;
 }
 
 function collectPayloadFromForm() {
@@ -142,7 +141,6 @@ function collectPayloadFromForm() {
       linkedin_url: $('company-linkedin').value.trim(),
     },
     note: $('clip-note').value.trim(),
-    auto_enrich: $('auto-enrich').checked,
   });
 }
 
@@ -168,7 +166,6 @@ async function detectActiveTab() {
     detected = buildClipperPayload({
       source_url: 'https://app.crm.archwayai.com/',
       source_kind: 'webpage',
-      auto_enrich: true,
     });
   }
 

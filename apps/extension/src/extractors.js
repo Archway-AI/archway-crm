@@ -377,7 +377,6 @@ export function buildClipperPayload(input) {
   const person = sanitizePerson(input?.person);
   const company = sanitizeCompany(input?.company);
   const note = cleanText(input?.note, 4000);
-  const auto_enrich = typeof input?.auto_enrich === 'boolean' ? input.auto_enrich : true;
 
   const payload = {
     source_url,
@@ -386,7 +385,8 @@ export function buildClipperPayload(input) {
   if (person) payload.person = person;
   if (company) payload.company = company;
   if (note) payload.note = note;
-  payload.auto_enrich = auto_enrich;
+  // Sent because the contract defaults to true. Enrichment is started in the CRM.
+  payload.auto_enrich = false;
   return payload;
 }
 
@@ -479,7 +479,6 @@ export function extractLinkedInPerson(doc, url) {
     person,
     company,
     note: aboutSnippet,
-    auto_enrich: true,
   });
 }
 
@@ -567,7 +566,6 @@ export function extractLinkedInCompany(doc, url) {
     source_kind: 'linkedin_company',
     company,
     note,
-    auto_enrich: true,
   });
 }
 
@@ -668,7 +666,6 @@ export function extractGmailThread(doc, url) {
     person,
     company,
     note,
-    auto_enrich: true,
   });
 }
 
@@ -752,7 +749,6 @@ export function extractWebpageMetadata(doc, url) {
     person,
     company,
     note,
-    auto_enrich: true,
   });
 }
 
