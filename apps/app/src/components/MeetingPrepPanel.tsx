@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { CalendarClock, Sparkles } from 'lucide-react';
 import { AgentAnswer, asObject, asText, crmRequest, sanitizeCitationHref, type JsonObject } from '@/components/RevenueAgentDrawer';
@@ -96,7 +96,10 @@ export interface MeetingPrepPanelProps {
 
 export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact = false, initialPreps }: MeetingPrepPanelProps) {
   const record = objectSlug && recordId ? { object_slug: objectSlug, record_id: recordId } : null;
-  const initialJson = Array.isArray(initialPreps) ? ({ preps: initialPreps } as JsonObject) : null;
+  const initialJson = useMemo(
+    () => (Array.isArray(initialPreps) ? ({ preps: initialPreps } as JsonObject) : null),
+    [initialPreps],
+  );
   const { data: preps, setData: setPreps, loadError, reload } = useCrmLoad(
     `meetings/prep${record ? `?${new URLSearchParams(record)}` : ''}`,
     parsePreps,

@@ -45,6 +45,15 @@ export function asId(...values: unknown[]): string {
   return id === undefined ? '' : String(id);
 }
 
+export function stableInitialJsonKey(path: string, initialJson: JsonObject | null): string | null {
+  if (!initialJson) return null;
+  try {
+    return `${path}\u0000${JSON.stringify(initialJson)}`;
+  } catch {
+    return `${path}\u0000unserializable`;
+  }
+}
+
 /** Loads one CRM resource. `parse` must keep the same identity between renders. */
 export function useCrmLoad<T>(
   path: string,
@@ -52,10 +61,14 @@ export function useCrmLoad<T>(
   opts?: { initialJson?: JsonObject | null; defer?: boolean },
 ) {
   const initialJson = opts?.initialJson ?? null;
+  const initialKey = stableInitialJsonKey(path, initialJson);
   const defer = opts?.defer === true;
   const [data, setData] = useState<T | null>(() => (initialJson ? parse(initialJson) : null));
   const [loadError, setLoadError] = useState<string | null>(null);
   const latest = useRef(0);
+  const initialJsonRef = useRef<JsonObject | null>(initialJson);
+  initialJsonRef.current = initialJson;
+  const appliedInitialKey = useRef<string | null>(initialKey);
 
   const reload = useCallback(async () => {
     const loadId = ++latest.current;
@@ -70,18 +83,22 @@ export function useCrmLoad<T>(
   }, [path, parse]);
 
   useEffect(() => {
-    if (initialJson) {
-      setData(parse(initialJson));
-      setLoadError(null);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && initialJsonRef.current) {
+        appliedInitialKey.current = initialKey;
+        setData(parse(initialJsonRef.current));
+        setLoadError(null);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (defer) return;
     setData(null);
     void reload();
     return () => {
       latest.current += 1;
     };
-  }, [reload, initialJson, defer, parse]);
+  }, [reload, initialKey, defer, parse]);
 
   return { data, setData, loadError, reload };
 }

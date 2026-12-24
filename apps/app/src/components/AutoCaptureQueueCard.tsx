@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Check, RefreshCw, UserPlus, X } from 'lucide-react';
 import { asObject, asText, crmRequest, errorMessage } from '@/components/RevenueAgentDrawer';
+import { stableInitialJsonKey } from '@/components/KnowledgeSkillsPanel';
 import { formatHumanLabel } from '@/lib/format';
 
 interface CaptureSuggestion {
@@ -78,6 +79,12 @@ export function AutoCaptureQueueCard({
   initialPendingCount?: number;
 }) {
   const hasInitial = Array.isArray(initialSuggestions);
+  const initialKey = hasInitial
+    ? stableInitialJsonKey('capture/suggestions', {
+        suggestions: initialSuggestions,
+        pending: initialPendingCount ?? null,
+      })
+    : null;
   const [items, setItems] = useState<CaptureSuggestion[] | null>(() =>
     hasInitial ? initialSuggestions.map(parseSuggestion).filter((s) => s.id) : null,
   );
@@ -94,6 +101,9 @@ export function AutoCaptureQueueCard({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const latestLoad = useRef(0);
+  const initialRef = useRef({ suggestions: initialSuggestions, pendingCount: initialPendingCount });
+  initialRef.current = { suggestions: initialSuggestions, pendingCount: initialPendingCount };
+  const appliedInitialKey = useRef<string | null>(initialKey);
 
   const load = useCallback(async () => {
     const loadId = ++latestLoad.current;
@@ -121,15 +131,21 @@ export function AutoCaptureQueueCard({
   const reload = useCallback(() => run('load', () => load().then(() => null)), [load, run]);
 
   useEffect(() => {
-    if (hasInitial) {
-      const parsed = initialSuggestions.map(parseSuggestion).filter((s) => s.id);
-      setItems(parsed);
-      setPendingCount(typeof initialPendingCount === 'number' ? initialPendingCount : parsed.length);
-      setBusy(null);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && Array.isArray(initialRef.current.suggestions)) {
+        appliedInitialKey.current = initialKey;
+        const parsed = initialRef.current.suggestions.map(parseSuggestion).filter((s) => s.id);
+        setItems(parsed);
+        setPendingCount(
+          typeof initialRef.current.pendingCount === 'number' ? initialRef.current.pendingCount : parsed.length,
+        );
+        setBusy(null);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     void reload();
-  }, [reload, hasInitial, initialSuggestions, initialPendingCount]);
+  }, [reload, initialKey]);
 
   const scan = () =>
     run('scan', async () => {

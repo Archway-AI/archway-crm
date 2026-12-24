@@ -42,6 +42,7 @@ const {
   crmSend,
   extractSkillRunPrompt,
   formatFileScopeLabel,
+  stableInitialJsonKey,
 } = require('../src/components/KnowledgeSkillsPanel.tsx');
 const {
   GovernancePoliciesPanel,
@@ -231,5 +232,26 @@ describe('server rendering', () => {
   it('offers a record brief only when a record is given', () => {
     assert.match(render(MeetingPrepPanel, { objectSlug: 'deal', recordId: 'd1' }), /Prepare brief/);
     assert.doesNotMatch(render(MeetingPrepPanel, { compact: true }), /Prepare brief/);
+  });
+
+  it('produces a stable initial snapshot key across fresh wrapper objects', () => {
+    const preps = [{ id: 'p1', title: 'Discovery' }];
+    assert.equal(stableInitialJsonKey('meetings/prep', null), null);
+    assert.equal(
+      stableInitialJsonKey('meetings/prep', { preps }),
+      stableInitialJsonKey('meetings/prep', { preps: [{ id: 'p1', title: 'Discovery' }] }),
+    );
+    assert.notEqual(
+      stableInitialJsonKey('meetings/prep', { preps }),
+      stableInitialJsonKey('meetings/prep?object_slug=deal&record_id=d1', { preps }),
+    );
+    assert.notEqual(
+      stableInitialJsonKey('meetings/prep', { preps }),
+      stableInitialJsonKey('meetings/prep', { preps: [] }),
+    );
+    const circular = {};
+    circular.self = circular;
+    assert.equal(stableInitialJsonKey('meetings/prep', circular), 'meetings/prep\u0000unserializable');
+    assert.match(render(MeetingPrepPanel, { compact: true, initialPreps: [] }), /No meeting briefs yet\./);
   });
 });

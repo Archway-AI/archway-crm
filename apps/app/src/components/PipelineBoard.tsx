@@ -3,7 +3,7 @@
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertical, Kanban, List, Lock, Plus, Radio, Settings2, ShieldCheck, Sparkles, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
@@ -181,11 +181,15 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
     },
   });
 
-  const stageList = columns.map((c) => ({
-    slug: String(c.stage.slug),
-    name: String(c.stage.name),
-    probabilityBps: Number(c.stage.probability_bps ?? 0),
-  }));
+  const stageList = useMemo(
+    () =>
+      columns.map((c) => ({
+        slug: String(c.stage.slug),
+        name: String(c.stage.name),
+        probabilityBps: Number(c.stage.probability_bps ?? 0),
+      })),
+    [columns],
+  );
 
   const stageNameOf = (slug: string) =>
     stageList.find((s) => s.slug === slug)?.name ?? formatHumanLabel(slug);
