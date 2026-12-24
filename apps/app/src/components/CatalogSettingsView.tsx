@@ -1,13 +1,27 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
 import { Blocks, BookOpen, Brain, CalendarClock, Coins, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
-import { CaptureRulesStudioPanel } from './CaptureRulesStudioPanel';
-import { KnowledgeSkillsPanel } from './KnowledgeSkillsPanel';
-import { RolesAndRulesPanel } from './RolesAndRulesPanel';
-import { WorkspaceStudioPanel } from './WorkspaceStudioPanel';
+
+const CaptureRulesStudioPanel = dynamic(
+  () => import('./CaptureRulesStudioPanel').then((m) => m.CaptureRulesStudioPanel),
+  { ssr: false },
+);
+const KnowledgeSkillsPanel = dynamic(
+  () => import('./KnowledgeSkillsPanel').then((m) => m.KnowledgeSkillsPanel),
+  { ssr: false },
+);
+const RolesAndRulesPanel = dynamic(
+  () => import('./RolesAndRulesPanel').then((m) => m.RolesAndRulesPanel),
+  { ssr: false },
+);
+const WorkspaceStudioPanel = dynamic(
+  () => import('./WorkspaceStudioPanel').then((m) => m.WorkspaceStudioPanel),
+  { ssr: false },
+);
 
 type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
 

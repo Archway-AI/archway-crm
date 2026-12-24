@@ -365,10 +365,10 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(classifyBody.classification.extractedSignals.netTermsDays, 45);
     assert.equal(classifyBody.aiMeta.provider, 'deterministic');
 
-    // /healthz returns version 2.3.6 and AI provider readiness
+    // /healthz returns version 2.3.7 and AI provider readiness
     const healthRes = await app.fetch(new Request('http://local/healthz'));
     const healthBody = await healthRes.json();
-    assert.equal(healthBody.version, '2.3.6');
+    assert.equal(healthBody.version, '2.3.7');
     assert.equal(healthBody.ai.provider, 'deterministic');
 
     // Public A2A Agent Card and llms.txt discovery endpoints honor x-forwarded-proto
@@ -379,7 +379,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     );
     assert.equal(cardRes.status, 200);
     const cardJson = await cardRes.json();
-    assert.equal(cardJson.version, '2.3.6');
+    assert.equal(cardJson.version, '2.3.7');
     assert.equal(cardJson.capabilities.mcp_tools, 74);
     assert.equal(cardJson.endpoints.mcp, 'https://api.crm.archwayai.com/v1/mcp');
 
@@ -408,7 +408,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     const openapiRes = await app.fetch(new Request('http://local/v1/openapi.json'));
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
-    assert.equal(openapiJson.info.version, '2.3.6');
+    assert.equal(openapiJson.info.version, '2.3.7');
     assert.ok(openapiJson.paths['/v1/workers/status']);
     assert.ok(openapiJson.paths['/v1/cadences/{id}/pause']);
     assert.ok(openapiJson.paths['/v1/cadences/{id}/resume']);

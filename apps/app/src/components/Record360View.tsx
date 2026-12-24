@@ -46,7 +46,7 @@ import { EstateSignalsCard, type EstateSignalsPayload } from './EstateSignalsCar
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
-import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
+import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
   source: 'live' | 'preview';

@@ -2,6 +2,12 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.7] - 2026-12-24
+
+- Added 1-RTT writable CTE fast paths (`withOrgWriteQuery`) in `packages/db/src/repository.ts` for `createRecord` (company, person, deal with atomic `crm_audit_events` write), `updateRecord` (reusing caller-verified `preloadedExisting` to avoid duplicate `SELECT` and folding `UPDATE` plus `crm_audit_events`), `createActivity` (including atomic `crm_people.last_contacted_at` update), and `createTask` (standalone and built-in linked targets), cutting record creation from 5 database round-trips to 1 and updates from 5 to 6 round-trips to 2.
+- Added headroom-guarded 10-second per-org record count caching with immediate invalidation on `updateOrgQuotas` in `packages/db/src/phase4.ts`, eliminating four full-table `COUNT(*)` scans on every `POST /v1/objects/:slug/records` while enforcing exact live counts within 10 records of `max_records`.
+- Lazy-loaded `CommandBar`, `CreateRecordDialog`, and `RevenueAgentDrawer` in `CrmAppFrame` (extracting zero-UI event dispatch into `apps/app/src/lib/revenue-agent-events.ts`), lazy-loaded inactive studio tabs in `CatalogSettingsView`, and added tenant- and actor-scoped in-process SSR caching (5s `/v1/shell`, 15s `/v1/metadata`) in `apps/app/src/lib/crm-api.ts` with immediate mutation invalidation in the `/api/crm` proxy.
+
 ## [2.3.6] - 2026-12-24
 
 - Collapsed `workspace.listInboxThreads` (including record titles, owners, `triage_state`, and `internal_notes`) from 3 to 4 sequential database round-trips into one 1-RTT CTE JSONB query, and added 1-RTT `workspace.getInboxSupportBootstrap` so `/v1/inbox/bootstrap` drops from 11+ pool checkouts to 4 in one parallel wave.

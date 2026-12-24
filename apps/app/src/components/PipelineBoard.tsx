@@ -8,7 +8,7 @@ import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/fo
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
-import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
+import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface StageColumn {
   stage: Record<string, unknown>;

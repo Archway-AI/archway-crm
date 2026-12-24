@@ -1852,7 +1852,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.6',
+      version: '2.3.7',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2604,7 +2604,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ledgerActionId = verified.actionId;
     }
 
-    const record = await cfg.repo.updateRecord(actor, slug, id, body, { hasApprovalWarrant });
+    const record = await cfg.repo.updateRecord(actor, slug, id, body, {
+      hasApprovalWarrant,
+      preloadedExisting: existing ?? undefined,
+    });
 
     if (warrantToken && ledgerActionId && cfg.ledger) {
       await cfg.ledger.complete(ledgerActionId, warrantToken, 'succeeded', String(record.id));

@@ -8,6 +8,7 @@ import {
   readConsoleConfig,
   readConsoleSessionFromCookie,
 } from '@/lib/console-session';
+import { invalidateServerReadCaches } from '@/lib/crm-api';
 import {
   DEMO_COMPANIES,
   DEMO_CUSTOM_CONTRACTS,
@@ -146,6 +147,16 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         return new NextResponse(bytes, { status: upstream.status, headers: passthroughHeaders });
       }
       const text = await upstream.text();
+      const isReadOnlyPost =
+        req.method === 'POST' &&
+        (joined.endsWith('/query') ||
+          joined === 'nl-filter' ||
+          joined === 'search/hybrid' ||
+          joined === 'quotes/price-preview' ||
+          joined === 'agents/simulate');
+      if (upstream.ok && req.method !== 'GET' && req.method !== 'HEAD' && !isReadOnlyPost) {
+        invalidateServerReadCaches();
+      }
       return new NextResponse(text, {
         status: upstream.status,
         headers: { 'content-type': ct },

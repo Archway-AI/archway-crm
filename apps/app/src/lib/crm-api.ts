@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { cache } from 'react';
 import { cookies } from 'next/headers';
 import {
@@ -99,13 +100,51 @@ export async function crmServerFetch<T>(
   }
 }
 
-export const fetchMetadata = cache(async () => {
-  const live = await crmServerFetch<typeof DEMO_METADATA>('/v1/metadata');
-  if (live.ok) return { ...live.data, source: 'live' as const };
-  return { ...DEMO_METADATA, source: 'preview' as const };
-});
+const SHELL_SSR_CACHE_TTL_MS = 5_000;
+const METADATA_SSR_CACHE_TTL_MS = 15_000;
+const SSR_CACHE_MAX_ENTRIES = 500;
 
-export const fetchShellSummary = cache(async () => {
+interface SsrCacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const shellSsrCache = new Map<string, SsrCacheEntry<NonNullable<Awaited<ReturnType<typeof loadShellSummaryLive>>>>>();
+const metadataSsrCache = new Map<string, SsrCacheEntry<typeof DEMO_METADATA & { source: 'live' }>>();
+
+export function invalidateServerReadCaches(): void {
+  shellSsrCache.clear();
+  metadataSsrCache.clear();
+}
+
+function setBoundedSsrCache<T>(map: Map<string, SsrCacheEntry<T>>, key: string, value: T, ttlMs: number): void {
+  if (map.size >= SSR_CACHE_MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+async function computeSsrAuthScopeKey(includeActor: boolean): Promise<string | null> {
+  const { baseUrl, token, orgId, actorId } = getApiConfig();
+  if (!baseUrl) return null;
+  const auth = await getRequestConsoleAuth();
+  if (auth.session) {
+    const raw = includeActor
+      ? `${baseUrl}|console|${auth.session.actor.orgId}|${auth.session.actor.subject}|${auth.session.accessToken}`
+      : `${baseUrl}|console|${auth.session.actor.orgId}|${auth.session.accessToken}`;
+    return createHash('sha256').update(raw).digest('hex');
+  }
+  if (auth.consoleConfigured && !auth.allowStandaloneFallback) {
+    return null;
+  }
+  const raw = includeActor
+    ? `${baseUrl}|standalone|${orgId}|${actorId}|${token}`
+    : `${baseUrl}|standalone|${orgId}|${token}`;
+  return createHash('sha256').update(raw).digest('hex');
+}
+
+async function loadShellSummaryLive() {
   const live = await crmServerFetch<{
     pendingDecisionsCount: number;
     customObjects: Array<{ slug: string; pluralName: string }>;
@@ -120,14 +159,41 @@ export const fetchShellSummary = cache(async () => {
     }>;
     unreadNotificationsCount?: number;
   }>('/v1/shell');
+  if (!live.ok) return null;
+  return {
+    pendingDecisionsCount: live.data.pendingDecisionsCount,
+    customObjects: live.data.customObjects,
+    notifications: live.data.notifications ?? [],
+    unreadNotificationsCount: Number(live.data.unreadNotificationsCount ?? 0),
+    source: 'live' as const,
+  };
+}
+
+export const fetchMetadata = cache(async () => {
+  const scopeKey = await computeSsrAuthScopeKey(false);
+  if (scopeKey) {
+    const hit = metadataSsrCache.get(scopeKey);
+    if (hit && hit.expiresAt > Date.now()) return hit.value;
+  }
+  const live = await crmServerFetch<typeof DEMO_METADATA>('/v1/metadata');
   if (live.ok) {
-    return {
-      pendingDecisionsCount: live.data.pendingDecisionsCount,
-      customObjects: live.data.customObjects,
-      notifications: live.data.notifications ?? [],
-      unreadNotificationsCount: Number(live.data.unreadNotificationsCount ?? 0),
-      source: 'live' as const,
-    };
+    const val = { ...live.data, source: 'live' as const };
+    if (scopeKey) setBoundedSsrCache(metadataSsrCache, scopeKey, val, METADATA_SSR_CACHE_TTL_MS);
+    return val;
+  }
+  return { ...DEMO_METADATA, source: 'preview' as const };
+});
+
+export const fetchShellSummary = cache(async () => {
+  const scopeKey = await computeSsrAuthScopeKey(true);
+  if (scopeKey) {
+    const hit = shellSsrCache.get(scopeKey);
+    if (hit && hit.expiresAt > Date.now()) return hit.value;
+  }
+  const live = await loadShellSummaryLive();
+  if (live) {
+    if (scopeKey) setBoundedSsrCache(shellSsrCache, scopeKey, live, SHELL_SSR_CACHE_TTL_MS);
+    return live;
   }
   const demoToday = getDemoTodayBriefing();
   const now = Date.now();

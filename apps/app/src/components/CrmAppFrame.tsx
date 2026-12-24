@@ -1,5 +1,6 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import NextLink from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import {
@@ -20,14 +21,19 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { CommandBar } from './CommandBar';
-import { CreateRecordDialog } from './CreateRecordDialog';
-import { NotificationBell } from './NotificationBell';
 import {
   REVENUE_AGENT_ASK_EVENT,
-  RevenueAgentDrawer,
   type RevenueAgentAskDetail,
-} from './RevenueAgentDrawer';
+} from '@/lib/revenue-agent-events';
+import { NotificationBell } from './NotificationBell';
+
+const CommandBar = dynamic(() => import('./CommandBar').then((m) => m.CommandBar), { ssr: false });
+const CreateRecordDialog = dynamic(() => import('./CreateRecordDialog').then((m) => m.CreateRecordDialog), {
+  ssr: false,
+});
+const RevenueAgentDrawer = dynamic(() => import('./RevenueAgentDrawer').then((m) => m.RevenueAgentDrawer), {
+  ssr: false,
+});
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
   { href, ...rest },
@@ -306,7 +312,7 @@ export function CrmAppFrame({
       context: `Viewing ${meta.title}${pendingDecisions > 0 ? ` · ${pendingDecisions} pending` : ''} · ⌘J`,
       open: assistantOpen,
       onOpenChange: setAssistantOpen,
-      content: (
+      content: assistantOpen ? (
         <RevenueAgentDrawer
           pathname={pathname}
           recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
@@ -316,7 +322,7 @@ export function CrmAppFrame({
           onConsumedPendingQuestion={handleConsumedPendingQuestion}
           onExecutedAction={handleExecutedAgentAction}
         />
-      ),
+      ) : null,
     }),
     [
       askScopeOverride?.recordTitle,
@@ -377,19 +383,23 @@ export function CrmAppFrame({
         <form ref={signOutRef} method="post" action="/api/auth/sign-out" style={{ display: 'none' }} aria-hidden="true" />
       )}
 
-      <CommandBar
-        open={cmdOpen}
-        onClose={() => setCmdOpen(false)}
-        customObjects={customObjects}
-        onCreate={(slug) => openCreateDialog(slug)}
-      />
+      {cmdOpen ? (
+        <CommandBar
+          open={cmdOpen}
+          onClose={() => setCmdOpen(false)}
+          customObjects={customObjects}
+          onCreate={(slug) => openCreateDialog(slug)}
+        />
+      ) : null}
 
-      <CreateRecordDialog
-        open={createOpen}
-        initialObjectSlug={createSlug}
-        defaultOpenRecord={true}
-        onClose={() => setCreateOpen(false)}
-      />
+      {createOpen ? (
+        <CreateRecordDialog
+          open={createOpen}
+          initialObjectSlug={createSlug}
+          defaultOpenRecord={true}
+          onClose={() => setCreateOpen(false)}
+        />
+      ) : null}
     </>
   );
 }

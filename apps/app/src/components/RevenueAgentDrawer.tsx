@@ -4,6 +4,13 @@ import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties,
 import Link from 'next/link';
 import { Check, History, ListPlus, Play, Send, Sparkles } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import {
+  dispatchRevenueAgentAsk,
+  REVENUE_AGENT_ASK_EVENT,
+  type RevenueAgentAskDetail,
+} from '@/lib/revenue-agent-events';
+
+export { dispatchRevenueAgentAsk, REVENUE_AGENT_ASK_EVENT, type RevenueAgentAskDetail };
 
 export interface AgentCitation {
   label: string;
@@ -38,14 +45,6 @@ interface AskSession {
 type ExecuteMode = 'execute' | 'queue_autopilot';
 type ActionState = { phase: 'busy'; mode: ExecuteMode } | { phase: 'done'; receipt: string } | { phase: 'failed'; message: string };
 
-export interface RevenueAgentAskDetail {
-  question: string;
-  routeContext?: string;
-  recordObjectSlug?: string;
-  recordId?: string;
-  recordTitle?: string;
-}
-
 export interface RevenueAgentDrawerProps {
   pathname: string;
   recordObjectSlug?: string | null;
@@ -56,7 +55,6 @@ export interface RevenueAgentDrawerProps {
   onExecutedAction?: () => void;
 }
 
-export const REVENUE_AGENT_ASK_EVENT = 'archway-crm:ask-agent';
 const DEFAULT_HREF = '/today';
 const HISTORY_LIMIT = 8;
 
@@ -136,11 +134,6 @@ export function agentScopeLabel(pathname: string, recordObjectSlug?: string | nu
   if (recordObjectSlug) return `Scoped to ${formatHumanLabel(recordObjectSlug)}${recordTitle ? ` · ${recordTitle}` : ''}`;
   const section = routeSection(pathname);
   return `Workspace-wide · ${ROUTE_LABELS[section] ?? formatHumanLabel(section)}`;
-}
-
-/** Opens the Revenue Agent with a question from anywhere in the app. The app frame listens for this event. */
-export function dispatchRevenueAgentAsk(detail: RevenueAgentAskDetail): void {
-  window.dispatchEvent(new CustomEvent(REVENUE_AGENT_ASK_EVENT, { detail }));
 }
 
 export type JsonObject = Record<string, unknown>;

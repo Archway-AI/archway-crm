@@ -178,7 +178,7 @@ async function main() {
   const phase2 = new CrmPhase2Repository(pool, repo);
   const enterprise = new CrmEnterpriseRepository(pool, { shadow });
   const workerHeartbeats = new CrmV21WorkerRepository(pool);
-  const WORKER_VERSION = '2.3.6';
+  const WORKER_VERSION = '2.3.7';
   const ai = resolveCrmAiClientFromEnv();
   const publicBaseUrl =
     process.env.CRM_PUBLIC_BASE_URL ??

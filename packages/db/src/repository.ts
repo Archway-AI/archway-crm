@@ -18,7 +18,7 @@ import {
   type StageGateSpec,
   type VisibilityContext,
 } from '@archwayai/crm-kernel-wasm';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgRead, withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import {
   getCachedObjectMeta,
   invalidateOrgSchemaMeta,
@@ -823,6 +823,145 @@ export class CrmRepository {
     data: Record<string, unknown>,
     opts: { hasApprovalWarrant?: boolean } = {},
   ): Promise<Record<string, unknown>> {
+    // 1-RTT writable CTE fast path when schema metadata is cached and the standard object
+    // has no custom required fields or validation rules: executes BEGIN + set_config +
+    // INSERT record + INSERT crm_audit_events + COMMIT in ONE pipelined TCP round-trip.
+    const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
+    const canFastInsert =
+      cachedMeta &&
+      cachedMeta.kind === 'standard' &&
+      cachedMeta.validationRules.length === 0 &&
+      ![...cachedMeta.customFieldsBySlug.values()].some((f) => f.isRequired);
+
+    if (canFastInsert) {
+      const auditCte = `aud AS (
+        INSERT INTO public.crm_audit_events
+          (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+        SELECT $1, $2, ins.id, 'record.created', $3, $4, $5, $6,
+               COALESCE((
+                 SELECT jsonb_object_agg(k, jsonb_build_object('before', null, 'after', v))
+                 FROM jsonb_each(to_jsonb(ins)) AS kv(k, v)
+                 WHERE k NOT IN ('created_at', 'updated_at')
+               ), '{}'::jsonb)
+        FROM ins
+      )`;
+
+      if (objectSlug === 'company') {
+        const domainNorm = normalizeDomain(data.domain_norm ?? data.domain);
+        const res = await withOrgWriteQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `WITH ins AS (
+             INSERT INTO public.crm_companies
+               (org_id, name, domain_norm, parent_company_id, industry, arr_cents, currency, owner_id, team_id, visibility_scope, lifecycle_stage, commerce_company_id, cdp_account_id, custom_fields)
+             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)
+             RETURNING *
+           ),
+           ${auditCte}
+           SELECT * FROM ins`,
+          [
+            ctx.orgId,
+            'company',
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            ctx.ledgerReceiptId ?? null,
+            String(data.name ?? 'Untitled Company'),
+            domainNorm,
+            data.parent_company_id ?? null,
+            data.industry ?? null,
+            data.arr_cents ?? null,
+            String(data.currency ?? 'USD'),
+            data.owner_id ?? ctx.actorId,
+            data.team_id ?? null,
+            String(data.visibility_scope ?? 'org'),
+            String(data.lifecycle_stage ?? 'prospect'),
+            data.commerce_company_id ?? null,
+            data.cdp_account_id ?? null,
+            JSON.stringify(data.custom_fields ?? {}),
+          ],
+        );
+        return res.rows[0]!;
+      }
+
+      if (objectSlug === 'person') {
+        const emailNorm = normalizeEmail(data.primary_email_norm ?? data.email);
+        const res = await withOrgWriteQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `WITH ins AS (
+             INSERT INTO public.crm_people
+               (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields)
+             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)
+             RETURNING *
+           ),
+           ${auditCte}
+           SELECT * FROM ins`,
+          [
+            ctx.orgId,
+            'person',
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            ctx.ledgerReceiptId ?? null,
+            data.first_name ?? null,
+            data.last_name ?? null,
+            emailNorm,
+            data.title ?? null,
+            data.company_id ?? null,
+            data.owner_id ?? ctx.actorId,
+            data.team_id ?? null,
+            String(data.visibility_scope ?? 'org'),
+            Number(data.relationship_score ?? 0),
+            data.cdp_profile_id ?? null,
+            JSON.stringify(data.custom_fields ?? {}),
+          ],
+        );
+        return res.rows[0]!;
+      }
+
+      if (objectSlug === 'deal') {
+        const pipelineSlug = String(data.pipeline_slug ?? 'sales');
+        const stageSlug = String(data.stage_slug ?? 'qualification');
+        const res = await withOrgWriteQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `WITH ins AS (
+             INSERT INTO public.crm_deals
+               (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
+             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21::jsonb)
+             RETURNING *
+           ),
+           ${auditCte}
+           SELECT * FROM ins`,
+          [
+            ctx.orgId,
+            'deal',
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            ctx.ledgerReceiptId ?? null,
+            String(data.title ?? 'Untitled Deal'),
+            pipelineSlug,
+            stageSlug,
+            String(data.status ?? 'open'),
+            Number(data.amount_cents ?? 0),
+            String(data.currency ?? 'USD'),
+            Number(data.probability_bps ?? 2500),
+            data.close_date ?? null,
+            data.company_id ?? null,
+            data.primary_person_id ?? null,
+            data.owner_id ?? ctx.actorId,
+            data.team_id ?? null,
+            String(data.visibility_scope ?? 'org'),
+            data.store_id ?? null,
+            JSON.stringify(data.custom_fields ?? {}),
+          ],
+        );
+        return res.rows[0]!;
+      }
+    }
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       return this.createRecordTx(client, ctx, objectSlug, data, opts);
     });
@@ -972,8 +1111,175 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
     patch: Record<string, unknown>,
-    opts: { hasApprovalWarrant?: boolean } = {},
+    opts: { hasApprovalWarrant?: boolean; preloadedExisting?: Record<string, unknown> } = {},
   ): Promise<Record<string, unknown>> {
+    // 1-RTT writable CTE fast path when the caller already verified & loaded the existing
+    // record (e.g. PATCH /v1/objects/:slug/records/:id), metadata is cached, and no object
+    // validation or stage-gate lookup is needed.
+    const existing = opts.preloadedExisting;
+    const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
+    const stageChanged =
+      objectSlug === 'deal' &&
+      existing !== undefined &&
+      patch.stage_slug !== undefined &&
+      patch.stage_slug !== existing.stage_slug;
+    const canFastUpdate =
+      existing &&
+      cachedMeta &&
+      cachedMeta.kind === 'standard' &&
+      cachedMeta.validationRules.length === 0 &&
+      ![...cachedMeta.customFieldsBySlug.values()].some((f) => f.isRequired) &&
+      !stageChanged;
+
+    if (canFastUpdate) {
+      const id = String(existing.id);
+      if (objectSlug === 'deal') {
+        const merged: Record<string, unknown> = hydrateNumericCols({ ...existing, ...patch });
+        const diff = computeFieldDiff(existing, merged);
+        const res = await withOrgWriteQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `WITH upd AS (
+             UPDATE public.crm_deals SET
+               title = $2, pipeline_slug = $3, stage_slug = $4, status = $5,
+               amount_cents = $6, currency = $7, probability_bps = $8, close_date = $9,
+               loss_reason_code = $10, company_id = $11, primary_person_id = $12,
+               owner_id = $13, team_id = $14, visibility_scope = $15,
+               custom_fields = $16::jsonb, updated_at = now()
+             WHERE id = $1
+             RETURNING *
+           ),
+           aud AS (
+             INSERT INTO public.crm_audit_events
+               (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+             SELECT $17, 'deal', upd.id, 'record.updated', $18, $19, $20, $21, $22::jsonb
+             FROM upd
+           )
+           SELECT * FROM upd`,
+          [
+            id,
+            String(merged.title),
+            String(merged.pipeline_slug),
+            String(merged.stage_slug),
+            String(merged.status),
+            Number(merged.amount_cents),
+            String(merged.currency),
+            Number(merged.probability_bps),
+            merged.close_date ?? null,
+            merged.loss_reason_code ?? null,
+            merged.company_id ?? null,
+            merged.primary_person_id ?? null,
+            merged.owner_id ?? null,
+            merged.team_id ?? null,
+            String(merged.visibility_scope ?? 'org'),
+            JSON.stringify(merged.custom_fields ?? {}),
+            ctx.orgId,
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            ctx.ledgerReceiptId ?? null,
+            JSON.stringify(diff),
+          ],
+        );
+        if (res.rows[0]) return res.rows[0];
+      }
+
+      if (objectSlug === 'company') {
+        const domainNorm =
+          patch.domain_norm !== undefined || patch.domain !== undefined
+            ? normalizeDomain(patch.domain_norm ?? patch.domain)
+            : existing.domain_norm;
+        const merged: Record<string, unknown> = { ...existing, ...patch, domain_norm: domainNorm };
+        const diff = computeFieldDiff(existing, merged);
+        const res = await withOrgWriteQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `WITH upd AS (
+             UPDATE public.crm_companies SET
+               name = $2, domain_norm = $3, industry = $4, arr_cents = $5,
+               owner_id = $6, team_id = $7, visibility_scope = $8, lifecycle_stage = $9,
+               custom_fields = $10::jsonb, currency = $11, updated_at = now()
+             WHERE id = $1 RETURNING *
+           ),
+           aud AS (
+             INSERT INTO public.crm_audit_events
+               (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+             SELECT $12, 'company', upd.id, 'record.updated', $13, $14, $15, $16, $17::jsonb
+             FROM upd
+           )
+           SELECT * FROM upd`,
+          [
+            id,
+            String(merged.name),
+            domainNorm ?? null,
+            merged.industry ?? null,
+            merged.arr_cents ?? null,
+            merged.owner_id ?? null,
+            merged.team_id ?? null,
+            String(merged.visibility_scope ?? 'org'),
+            String(merged.lifecycle_stage ?? 'prospect'),
+            JSON.stringify(merged.custom_fields ?? {}),
+            String(merged.currency ?? 'USD'),
+            ctx.orgId,
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            ctx.ledgerReceiptId ?? null,
+            JSON.stringify(diff),
+          ],
+        );
+        if (res.rows[0]) return res.rows[0];
+      }
+
+      if (objectSlug === 'person') {
+        const emailNorm =
+          patch.primary_email_norm !== undefined || patch.email !== undefined
+            ? normalizeEmail(patch.primary_email_norm ?? patch.email)
+            : existing.primary_email_norm;
+        const merged: Record<string, unknown> = { ...existing, ...patch, primary_email_norm: emailNorm };
+        const diff = computeFieldDiff(existing, merged);
+        const res = await withOrgWriteQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `WITH upd AS (
+             UPDATE public.crm_people SET
+               first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
+               company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
+               relationship_score = $10, custom_fields = $11::jsonb, consent_state = $12, updated_at = now()
+             WHERE id = $1 RETURNING *
+           ),
+           aud AS (
+             INSERT INTO public.crm_audit_events
+               (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+             SELECT $13, 'person', upd.id, 'record.updated', $14, $15, $16, $17, $18::jsonb
+             FROM upd
+           )
+           SELECT * FROM upd`,
+          [
+            id,
+            merged.first_name ?? null,
+            merged.last_name ?? null,
+            emailNorm ?? null,
+            merged.title ?? null,
+            merged.company_id ?? null,
+            merged.owner_id ?? null,
+            merged.team_id ?? null,
+            String(merged.visibility_scope ?? 'org'),
+            Number(merged.relationship_score ?? 0),
+            JSON.stringify(merged.custom_fields ?? {}),
+            String(merged.consent_state ?? 'unknown'),
+            ctx.orgId,
+            ctx.sourceKind,
+            ctx.actorKind,
+            ctx.actorId,
+            ctx.ledgerReceiptId ?? null,
+            JSON.stringify(diff),
+          ],
+        );
+        if (res.rows[0]) return res.rows[0];
+      }
+    }
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       return this.updateRecordTx(client, ctx, objectSlug, recordId, patch, opts);
     });
@@ -985,12 +1291,13 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
     patch: Record<string, unknown>,
-    opts: { hasApprovalWarrant?: boolean } = {},
+    opts: { hasApprovalWarrant?: boolean; preloadedExisting?: Record<string, unknown> } = {},
   ): Promise<Record<string, unknown>> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
 
-    const { record: existing } = await this.getRecordTx(client, ctx, objectSlug, recordId, meta);
+    const existing =
+      opts.preloadedExisting ?? (await this.getRecordTx(client, ctx, objectSlug, recordId, meta)).record;
     const id = String(existing.id);
 
     if (objectSlug === 'deal') {
@@ -3495,6 +3802,59 @@ export class CrmRepository {
       occurred_at?: string;
     },
   ): Promise<Record<string, unknown>> {
+    const BUILTIN_TABLES: Record<string, string> = {
+      company: 'crm_companies',
+      person: 'crm_people',
+      deal: 'crm_deals',
+    };
+    const targetTable = BUILTIN_TABLES[input.object_slug];
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.record_id);
+
+    // 1-RTT writable CTE fast path for active built-in records (verifies record exists,
+    // inserts activity, and updates person.last_contacted_at in ONE Postgres round-trip).
+    // Falls back to withOrgTx + getRecordTx on custom objects, merge redirects, or 404.
+    if (targetTable && isUuid) {
+      const fastRes = await withOrgWriteQuery<{ activity: Record<string, unknown> | null }>(
+        this.pool,
+        ctx.orgId,
+        `WITH target AS (
+           SELECT id FROM public.${targetTable} WHERE id = $3::uuid AND archived_at IS NULL LIMIT 1
+         ),
+         ins AS (
+           INSERT INTO public.crm_activities
+             (org_id, object_slug, record_id, kind, summary, body_text, visibility_level, actor_kind, actor_id, ledger_receipt_id, occurred_at)
+           SELECT $1, $2, target.id, $4, $5, $6, $7, $8, $9, $10, COALESCE($11::timestamptz, now())
+           FROM target
+           RETURNING *
+         ),
+         touch AS (
+           UPDATE public.crm_people
+           SET last_contacted_at = now(), updated_at = now()
+           WHERE $2 = 'person'
+             AND $4 IN ('email', 'meeting', 'call')
+             AND id = (SELECT id FROM target LIMIT 1)
+           RETURNING 1
+         )
+         SELECT (SELECT row_to_json(ins) FROM ins LIMIT 1) AS activity`,
+        [
+          ctx.orgId,
+          input.object_slug,
+          input.record_id,
+          input.kind,
+          input.summary,
+          input.body_text ?? null,
+          input.visibility_level ?? 'workspace',
+          ctx.actorKind,
+          ctx.actorId,
+          ctx.ledgerReceiptId ?? null,
+          input.occurred_at ?? null,
+        ],
+      );
+      if (fastRes.rows[0]?.activity) {
+        return fastRes.rows[0].activity;
+      }
+    }
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const { record } = await this.getRecordTx(client, ctx, input.object_slug, input.record_id);
       const res = await client.query<Record<string, unknown>>(
@@ -3537,6 +3897,65 @@ export class CrmRepository {
       due_at?: string;
     },
   ): Promise<Record<string, unknown>> {
+    // 1-RTT fast path for standalone tasks (no linked record lookup required).
+    if (!input.object_slug || !input.record_id) {
+      const res = await withOrgWriteQuery<Record<string, unknown>>(
+        this.pool,
+        ctx.orgId,
+        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [
+          ctx.orgId,
+          input.object_slug ?? null,
+          input.record_id ?? null,
+          input.title,
+          input.priority ?? 'normal',
+          input.assignee_id ?? ctx.actorId,
+          input.due_at ?? null,
+        ],
+      );
+      return res.rows[0]!;
+    }
+
+    const BUILTIN_TABLES: Record<string, string> = {
+      company: 'crm_companies',
+      person: 'crm_people',
+      deal: 'crm_deals',
+    };
+    const targetTable = BUILTIN_TABLES[input.object_slug];
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.record_id);
+
+    // 1-RTT writable CTE fast path for active built-in record tasks.
+    if (targetTable && isUuid) {
+      const fastRes = await withOrgWriteQuery<{ task: Record<string, unknown> | null }>(
+        this.pool,
+        ctx.orgId,
+        `WITH target AS (
+           SELECT id FROM public.${targetTable} WHERE id = $3::uuid AND archived_at IS NULL LIMIT 1
+         ),
+         ins AS (
+           INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+           SELECT $1, $2, target.id, $4, $5, $6, $7
+           FROM target
+           RETURNING *
+         )
+         SELECT (SELECT row_to_json(ins) FROM ins LIMIT 1) AS task`,
+        [
+          ctx.orgId,
+          input.object_slug,
+          input.record_id,
+          input.title,
+          input.priority ?? 'normal',
+          input.assignee_id ?? ctx.actorId,
+          input.due_at ?? null,
+        ],
+      );
+      if (fastRes.rows[0]?.task) {
+        return fastRes.rows[0].task;
+      }
+    }
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       let resolvedId = input.record_id ?? null;
       if (input.object_slug && input.record_id) {

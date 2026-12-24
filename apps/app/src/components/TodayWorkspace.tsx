@@ -24,7 +24,7 @@ import { useCrmStream } from '@/lib/use-crm-stream';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
-import { dispatchRevenueAgentAsk } from './RevenueAgentDrawer';
+import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { TodayOnboardingChecklist } from './TodayOnboardingChecklist';
 
 interface TodayData {

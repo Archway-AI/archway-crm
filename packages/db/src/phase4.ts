@@ -16,9 +16,12 @@ export interface OrgQuotaPolicy {
 
 const QUOTA_CACHE_TTL_MS = 30_000;
 const QUOTA_CACHE_MAX_ORGS = 1_000;
+const RECORD_COUNT_CACHE_TTL_MS = 10_000;
+const RECORD_COUNT_HEADROOM_GUARD = 10;
 
 export class CrmPhase4Repository {
   private readonly quotaCache = new Map<string, { value: OrgQuotaPolicy; expiresAt: number }>();
+  private readonly recordCountCache = new Map<string, { count: number; expiresAt: number }>();
 
   constructor(
     private readonly pool: Pool,
@@ -27,6 +30,7 @@ export class CrmPhase4Repository {
 
   invalidateOrgQuotaCache(orgId: string): void {
     this.quotaCache.delete(orgId);
+    this.recordCountCache.delete(orgId);
   }
 
   // =========================================================================
@@ -178,6 +182,7 @@ export class CrmPhase4Repository {
       return res.rows[0]!;
     });
     this.quotaCache.set(ctx.orgId, { value: updated, expiresAt: Date.now() + QUOTA_CACHE_TTL_MS });
+    this.recordCountCache.delete(ctx.orgId);
     return updated;
   }
 
@@ -204,6 +209,17 @@ export class CrmPhase4Repository {
 
   async assertRecordQuotaAvailable(orgId: string, incomingCount = 1): Promise<void> {
     const quota = await this.getOrgQuotas(orgId);
+    const now = Date.now();
+    const cached = this.recordCountCache.get(orgId);
+    if (
+      cached &&
+      cached.expiresAt > now &&
+      cached.count + incomingCount <= quota.max_records - RECORD_COUNT_HEADROOM_GUARD
+    ) {
+      cached.count += incomingCount;
+      return;
+    }
+
     const r1 = await withOrgReadQuery<{ cnt: string }>(
       this.pool,
       orgId,
@@ -216,6 +232,7 @@ export class CrmPhase4Repository {
     );
     const total = Number(r1.rows[0]?.cnt ?? 0);
     if (total + incomingCount > quota.max_records) {
+      this.recordCountCache.delete(orgId);
       throw new CrmDomainError(
         429,
         'QUOTA_EXCEEDED',
@@ -223,6 +240,14 @@ export class CrmPhase4Repository {
         { current: total, incoming: incomingCount, limit: quota.max_records },
       );
     }
+    if (this.recordCountCache.size >= QUOTA_CACHE_MAX_ORGS) {
+      const oldest = this.recordCountCache.keys().next().value;
+      if (oldest !== undefined) this.recordCountCache.delete(oldest);
+    }
+    this.recordCountCache.set(orgId, {
+      count: total + incomingCount,
+      expiresAt: now + RECORD_COUNT_CACHE_TTL_MS,
+    });
   }
 
   async assertMailboxQuotaAvailable(orgId: string): Promise<void> {
