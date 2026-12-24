@@ -39,19 +39,19 @@
       </label>
       <div id="personFields">
         <div class="row">
-          <label>First Name<input id="firstName" placeholder="Maya" /></label>
-          <label>Last Name<input id="lastName" placeholder="Chen" /></label>
+          <label>First Name<input id="firstName" placeholder="Maya" maxlength="120" /></label>
+          <label>Last Name<input id="lastName" placeholder="Chen" maxlength="120" /></label>
         </div>
-        <label>Work Email<input id="email" type="email" placeholder="maya@company.com" /></label>
-        <label>Title<input id="title" placeholder="VP of Buying" /></label>
+        <label>Work Email<input id="email" type="email" placeholder="maya@company.com" maxlength="240" /></label>
+        <label>Title<input id="title" placeholder="VP of Buying" maxlength="200" /></label>
       </div>
       <div id="companyFields" style="display:none">
-        <label>Company Name<input id="companyName" placeholder="Northstar Roasters" /></label>
+        <label>Company Name<input id="companyName" placeholder="Northstar Roasters" maxlength="200" /></label>
         <label>Domain<input id="domain" placeholder="northstarroasters.com" maxlength="200" /></label>
         <div id="hostOffer" class="offer" hidden>
           <button type="button" id="useHost"></button><span>Only if this is the company's own website.</span>
         </div>
-        <label>Industry<input id="industry" placeholder="Specialty Beverage" /></label>
+        <label>Industry<input id="industry" placeholder="Specialty Beverage" maxlength="120" /></label>
       </div>
       <label>Note (optional)<textarea id="note" rows="3" maxlength="4000" placeholder="Why this record matters"></textarea></label>
       <button type="submit" id="submitBtn">Save to Archway CRM</button>

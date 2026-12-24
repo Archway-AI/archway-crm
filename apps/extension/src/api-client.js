@@ -55,8 +55,24 @@ function outcomeUnknown(err) {
   return err.status >= 500 || ['TIMEOUT', 'NETWORK_ERROR', 'BAD_RESPONSE'].includes(err.code);
 }
 
+// The server checks the whole clip before it writes, and reports what it does
+// not accept as a JSON list.
+function refusedFields(message) {
+  try {
+    return JSON.parse(message)
+      .map((issue) => `${issue.path.join(' ').replaceAll('_', ' ')} (${issue.message})`)
+      .join(', ');
+  } catch {
+    return '';
+  }
+}
+
 function explainSaveFailure(err, clip) {
-  if (outcomeUnknown(err)) {
+  const refused = err.code === 'TOOL_ERROR' && refusedFields(err.message);
+  if (refused) {
+    err.code = 'INVALID_REQUEST';
+    err.message = `Nothing was saved. The CRM did not accept ${refused}.`;
+  } else if (outcomeUnknown(err)) {
     err.message = `This may have been saved. Check in the CRM before saving again. ${err.message}`;
   } else if (refusalMessage(err.code, SAVE_TOOL)) {
     err.message = `${err.message} Nothing was saved.`;

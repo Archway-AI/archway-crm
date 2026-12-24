@@ -32,6 +32,23 @@ function sourceKind(url) {
   return 'webpage';
 }
 
+// A value set by script ignores maxlength, so a long page title is cut here.
+function prefill(input, text) {
+  input.value = text.slice(0, input.maxLength).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+// The server checks the whole clip before it writes, and reports what it does
+// not accept as a JSON list.
+function refusedFields(message) {
+  try {
+    return JSON.parse(message)
+      .map((issue) => `${issue.path.join(' ').replaceAll('_', ' ')} (${issue.message})`)
+      .join(', ');
+  } catch {
+    return '';
+  }
+}
+
 function filled(fields) {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value));
 }
@@ -66,6 +83,8 @@ async function callTool(apiUrl, headers, name, args) {
     }
     if (failure.code === 'TOOL_NOT_ALLOWED') throw new Error(`This key does not name ${name}. Nothing was saved.`);
     if (failure.code === 'SHADOW_MODE_ONLY') throw new Error('This key is in shadow mode, which cannot save. Nothing was saved.');
+    const refused = refusedFields(failure.message);
+    if (refused) throw new Error(`Nothing was saved. The CRM did not accept ${refused}.`);
     const message = failure.message || `${name} failed`;
     // The record and its note are separate writes, so the record can be in.
     throw new Error(args.note ? `Part of this may have been saved. Check before saving again. ${message}` : message);
@@ -116,11 +135,11 @@ chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     if (/linkedin\.com\/in\//i.test(tab.url)) {
       const [namePart, rolePart] = cleanTitle.split(/\s+[-–]\s+/);
       const tokens = (namePart || '').trim().split(/\s+/);
-      if (tokens[0]) els.firstName.value = tokens[0];
-      if (tokens.length > 1) els.lastName.value = tokens.slice(1).join(' ');
-      if (rolePart) els.title.value = rolePart.trim();
+      if (tokens[0]) prefill(els.firstName, tokens[0]);
+      if (tokens.length > 1) prefill(els.lastName, tokens.slice(1).join(' '));
+      if (rolePart) prefill(els.title, rolePart.trim());
     } else {
-      els.companyName.value = cleanTitle || url.hostname.replace(/^www\./, '');
+      prefill(els.companyName, cleanTitle || url.hostname.replace(/^www\./, ''));
     }
   } catch {}
 });

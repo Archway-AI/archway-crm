@@ -72,8 +72,8 @@ function openPopup({ url, title = '', reply }) {
 const json = (body, status = 200) => ({ ok: status < 300, status, json: async () => body });
 const toolValue = (value) =>
   json({ jsonrpc: '2.0', id: 1, result: { content: [], structuredContent: value } });
-const toolRefusal = (code) =>
-  json({ jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ code, message: 'refused' }) }] } });
+const toolRefusal = (code, message = 'refused') =>
+  json({ jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ code, message }) }] } });
 
 const ID = '00000000-0000-4000-8000-000000000033';
 
@@ -241,6 +241,41 @@ describe('chrome-clipper popup', () => {
       assert.equal(await popup.save(), `Saved contact (${ID.slice(0, 8)}).${message}`);
     });
   }
+
+  // What `clipperUpsertRequestSchema` accepts.
+  const LIMITS = { firstName: 120, lastName: 120, email: 240, title: 200, companyName: 200, domain: 200, industry: 120, note: 4000 };
+
+  it('limits every field to what the contract allows', () => {
+    assert.deepEqual(Object.fromEntries(Object.keys(LIMITS).map((id) => [id, MARKUP.get(id).maxLength])), LIMITS);
+  });
+
+  it('cuts a long page title to the limit, without splitting a character', () => {
+    const unused = () => assert.fail('no request');
+    const company = openPopup({ url: 'https://northstar.example/', title: `${'a'.repeat(199)}\u{1F600} tail`, reply: unused });
+    assert.equal(company.$('companyName').value, 'a'.repeat(199));
+
+    const person = openPopup({
+      url: 'https://www.linkedin.com/in/maya-chen',
+      title: `${'F'.repeat(130)} ${'L'.repeat(130)} - ${'T'.repeat(230)} | LinkedIn`,
+      reply: unused,
+    });
+    assert.deepEqual(
+      ['firstName', 'lastName', 'title'].map((id) => person.$(id).value.length),
+      [120, 120, 200],
+    );
+  });
+
+  it('says in plain words that a clip the server does not accept saved nothing', async () => {
+    const issues = [{ code: 'invalid_string', message: 'Invalid email', path: ['person', 'email'] }];
+    const popup = openPopup({
+      url: 'https://northstar.example/',
+      reply: () => toolRefusal('TOOL_ERROR', JSON.stringify(issues, null, 2)),
+    });
+    popup.$('email').value = 'maya@northstar';
+    popup.$('note').value = 'Met at the roastery.';
+
+    assert.equal(await popup.save(), 'Nothing was saved. The CRM did not accept person email (Invalid email).');
+  });
 
   it('asks for a first name or an email before saving a contact', async () => {
     const popup = openPopup({ url: 'https://northstar.example/', reply: () => assert.fail('no request') });

@@ -551,6 +551,18 @@ describe('ArchwayCrmExtensionClient saving', () => {
     await assert.rejects(() => client.upsertClip(companyOnly), /Part of this may have been saved.*database unavailable/s);
   });
 
+  it('says in plain words that a clip the server does not accept saved nothing', async () => {
+    const issues = [{ code: 'too_big', message: 'String must contain at most 200 character(s)', path: ['company', 'name'] }];
+    const { client } = mcpClient({
+      crm_clip_upsert: () => toolRefusal('TOOL_ERROR', JSON.stringify(issues, null, 2)),
+    });
+
+    await assert.rejects(() => client.upsertClip(FULL_CLIP), {
+      code: 'INVALID_REQUEST',
+      message: 'Nothing was saved. The CRM did not accept company name (String must contain at most 200 character(s)).',
+    });
+  });
+
   for (const [name, reply, code, message] of [
     ['a key that does not name the tool', () => toolRefusal('TOOL_NOT_ALLOWED'), 'TOOL_NOT_ALLOWED', /does not name crm_clip_upsert.*Nothing was saved/s],
     ['a key in shadow mode', () => toolRefusal('SHADOW_MODE_ONLY'), 'SHADOW_MODE_ONLY', /shadow mode.*Nothing was saved/s],
