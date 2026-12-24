@@ -39,12 +39,29 @@ const RISK_PILL = { healthy: 'crm-pill-ok', watch: 'crm-pill-warn', at_risk: 'cr
 const SEVERITY_PILL = { info: '', warning: 'crm-pill-warn', critical: 'crm-pill-danger' } as const;
 const COLLAPSED_COUNT = 6;
 
-export function EstateSignalsCard({ objectSlug, recordId }: { objectSlug: string; recordId: string }) {
-  const [state, setState] = useState<LoadState>({ status: 'loading' });
+export type EstateSignalsPayload = EstateSignals;
+
+export function EstateSignalsCard({
+  objectSlug,
+  recordId,
+  initialSignals,
+}: {
+  objectSlug: string;
+  recordId: string;
+  initialSignals?: EstateSignals | null;
+}) {
+  const hasInitial = Boolean(initialSignals && Array.isArray(initialSignals.signals));
+  const [state, setState] = useState<LoadState>(() =>
+    hasInitial ? { status: 'ready', data: initialSignals! } : { status: 'loading' },
+  );
   const [attempt, setAttempt] = useState(0);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
+    if (attempt === 0 && initialSignals && Array.isArray(initialSignals.signals)) {
+      setState({ status: 'ready', data: initialSignals });
+      return;
+    }
     const controller = new AbortController();
     setState({ status: 'loading' });
     const query = new URLSearchParams({ object_slug: objectSlug, record_id: recordId });
@@ -58,7 +75,7 @@ export function EstateSignalsCard({ objectSlug, recordId }: { objectSlug: string
         if (!controller.signal.aborted) setState({ status: 'error' });
       });
     return () => controller.abort();
-  }, [objectSlug, recordId, attempt]);
+  }, [objectSlug, recordId, attempt, initialSignals]);
 
   return (
     <section className="crm-card" aria-label="Estate signals" aria-busy={state.status === 'loading'}>

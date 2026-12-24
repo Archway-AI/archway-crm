@@ -2377,7 +2377,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         ok: true,
         heartbeat: {
           status: 'healthy',
-          worker_version: '2.3.3',
+          worker_version: '2.3.4',
           shadow_mode: false,
           last_tick_at: new Date(Date.now() - 120_000).toISOString(),
           webhooks_delivered: 2,

@@ -1868,7 +1868,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.3.3',
+      version: '2.3.4',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -3133,7 +3133,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/shell', async (c) => {
     const actor = c.get('actor');
-    const summary = await cfg.repo.getShellSummary(actor.orgId);
+    const summary = await cfg.repo.getShellSummary(actor.orgId, actor.actorId);
     return c.json({ ok: true, ...summary });
   });
 

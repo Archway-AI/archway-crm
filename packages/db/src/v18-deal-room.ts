@@ -1,5 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
-import { withOrgRead, withOrgReadQuery, withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
 export type MilestoneOwnerSide = 'buyer' | 'seller' | 'joint';
@@ -421,7 +421,13 @@ export class CrmDealRoomRepository {
   // =========================================================================
 
   async listQuoteSigners(orgId: string, quoteId: string): Promise<QuoteSignerRow[]> {
-    return withOrgRead(this.pool, orgId, (client) => selectSigners(client, quoteId));
+    const res = await withOrgReadQuery<QuoteSignerRow>(
+      this.pool,
+      orgId,
+      `SELECT * FROM public.crm_quote_signers WHERE quote_id = $1 ORDER BY signing_order, id`,
+      [quoteId],
+    );
+    return res.rows;
   }
 
   /** Replaces the whole chain. Refused once anyone has signed or declined, so no signature is ever lost. */

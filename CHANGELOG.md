@@ -2,6 +2,12 @@
 
 All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
+## [2.3.4] - 2026-12-23
+
+- Folded actor-scoped notifications (`notifications` and `unreadNotificationsCount`) into 1-RTT `GET /v1/shell` with 5s per-actor caching, eliminating the mount `/api/crm/notifications` fetch across all seven workspace routes (`NotificationBell` keeps 60s polling and SSE live updates).
+- Parallelized SSR `fetchEstateSignals` alongside `fetchRecordContext` in `/records/[slug]/[id]`, bringing `/today`, `/pipeline`, `/directory/*`, and `/records/[slug]/[id]` to zero client API fetches on mount and `/inbox`, `/catalog`, `/reports`, and `/governance` to one client bootstrap fetch on mount.
+- Converted all read-only queries in `packages/db/src/phase2.ts` (`listMailboxes`, `getMailbox`, `getMailboxAndRecipientForSend`, `getPublicQuoteRoom`, `getRevenueAnalytics`) and `listQuoteSigners` from `withOrgTx`/`withOrgRead` multi-query loops into 1-RTT pipelined `withOrgReadQuery` JSONB queries, cutting public Buyer Quote Room and revenue analytics DB round-trips by 4x to 5x.
+
 ## [2.3.3] - 2026-12-23
 
 - Folded `pendingCaptures`, `pendingCaptureCount`, and `meetingPreps` into the single 1-RTT `/v1/today` JSONB query (with RBAC enforcement) so `/today` hydrates `AutoCaptureQueueCard` and `MeetingPrepPanel` directly from SSR with zero mount fetch waterfall.

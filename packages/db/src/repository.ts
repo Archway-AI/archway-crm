@@ -363,12 +363,23 @@ export class CrmRepository {
 
   private readonly shellSummaryCache = new Map<
     string,
-    { value: { pendingDecisionsCount: number; customObjects: Array<{ slug: string; pluralName: string }> }; expiresAt: number }
+    {
+      value: {
+        pendingDecisionsCount: number;
+        customObjects: Array<{ slug: string; pluralName: string }>;
+        notifications: Array<Record<string, unknown>>;
+        unreadNotificationsCount: number;
+      };
+      expiresAt: number;
+    }
   >();
 
   invalidateOrgCache(orgId: string): void {
     this.metadataCache.delete(orgId);
-    this.shellSummaryCache.delete(orgId);
+    const prefix = `${orgId}:`;
+    for (const key of this.shellSummaryCache.keys()) {
+      if (key.startsWith(prefix)) this.shellSummaryCache.delete(key);
+    }
     invalidateOrgSchemaMeta(orgId);
   }
 
@@ -2715,20 +2726,29 @@ export class CrmRepository {
     return result;
   }
 
-  /** Lightweight 1-RTT shell summary for AppFrame sidebar & badge counts (5s per-org cache invalidated on config/write changes). */
-  async getShellSummary(orgId: string): Promise<{
+  /** Lightweight 1-RTT shell summary for AppFrame sidebar, badge counts & actor notifications (5s per-actor cache). */
+  async getShellSummary(
+    orgId: string,
+    actorId?: string,
+  ): Promise<{
     pendingDecisionsCount: number;
     customObjects: Array<{ slug: string; pluralName: string }>;
+    notifications: Array<Record<string, unknown>>;
+    unreadNotificationsCount: number;
   }> {
-    const cached = this.shellSummaryCache.get(orgId);
+    const cacheKey = `${orgId}:${actorId ?? ''}`;
+    const cached = this.shellSummaryCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.value;
     }
+    const notifKeys = actorId ? [actorId, actorId.toLowerCase()] : null;
     const res = await withOrgReadQuery<{
       pending_quotes: number;
       rotting_deals: number;
       pending_proposals: number;
       custom_objects: Array<{ slug: string; pluralName: string }>;
+      notifications: Array<Record<string, unknown>>;
+      unread_notifications: number;
     }>(
       this.pool,
       orgId,
@@ -2749,7 +2769,21 @@ export class CrmRepository {
            )
            FROM public.crm_object_definitions
            WHERE is_active = true AND kind = 'custom'
-         ), '[]'::jsonb) AS custom_objects`,
+         ), '[]'::jsonb) AS custom_objects,
+         COALESCE((
+           SELECT jsonb_agg(row_to_json(n.*) ORDER BY (n.read_at IS NULL) DESC, n.created_at DESC, n.id DESC)
+           FROM (
+             SELECT * FROM public.crm_notifications
+             WHERE $1::text[] IS NOT NULL AND recipient_actor_id = ANY($1::text[])
+             ORDER BY (read_at IS NULL) DESC, created_at DESC, id DESC
+             LIMIT 20
+           ) n
+         ), '[]'::jsonb) AS notifications,
+         (
+           SELECT COUNT(*)::int FROM public.crm_notifications
+           WHERE $1::text[] IS NOT NULL AND recipient_actor_id = ANY($1::text[]) AND read_at IS NULL
+         ) AS unread_notifications`,
+      [notifKeys],
     );
     const row = res.rows[0]!;
     const out = {
@@ -2758,12 +2792,14 @@ export class CrmRepository {
         Number(row.pending_proposals ?? 0) +
         Number(row.rotting_deals ?? 0),
       customObjects: row.custom_objects ?? [],
+      notifications: row.notifications ?? [],
+      unreadNotificationsCount: Number(row.unread_notifications ?? 0),
     };
     if (this.shellSummaryCache.size >= 2_000) {
       const oldest = this.shellSummaryCache.keys().next().value;
       if (oldest !== undefined) this.shellSummaryCache.delete(oldest);
     }
-    this.shellSummaryCache.set(orgId, { value: out, expiresAt: Date.now() + 5_000 });
+    this.shellSummaryCache.set(cacheKey, { value: out, expiresAt: Date.now() + 5_000 });
     return out;
   }
 

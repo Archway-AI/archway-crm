@@ -42,7 +42,7 @@ import {
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { DealRoomSellerPanel } from './DealRoomSellerPanel';
-import { EstateSignalsCard } from './EstateSignalsCard';
+import { EstateSignalsCard, type EstateSignalsPayload } from './EstateSignalsCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
@@ -74,10 +74,12 @@ const WARMTH_BANDS = ['cold', 'fading', 'warm', 'strong'] as const;
 export function Record360View({
   slug,
   initialContext,
+  initialEstateSignals = null,
   portalsBaseUrl = 'https://portals.crm.archwayai.com',
 }: {
   slug: string;
   initialContext: RecordContextData;
+  initialEstateSignals?: EstateSignalsPayload | null;
   portalsBaseUrl?: string;
 }) {
   const router = useRouter();
@@ -1643,7 +1645,7 @@ export function Record360View({
         {/* Right Rail: Live Estate Signals + Pre-Meeting Brief + Transcript -> CRM */}
         {!isCustom && (
           <aside className="crm-360-rail" style={{ display: 'grid', gap: '0.875rem' }}>
-            <EstateSignalsCard objectSlug={slug} recordId={recordId} />
+            <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
 
             <MeetingPrepPanel
               objectSlug={slug}

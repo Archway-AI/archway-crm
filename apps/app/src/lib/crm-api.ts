@@ -103,20 +103,63 @@ export const fetchShellSummary = cache(async () => {
   const live = await crmServerFetch<{
     pendingDecisionsCount: number;
     customObjects: Array<{ slug: string; pluralName: string }>;
+    notifications?: Array<{
+      id: string;
+      kind: string;
+      title: string;
+      body: string | null;
+      href: string | null;
+      read_at: string | null;
+      created_at: string;
+    }>;
+    unreadNotificationsCount?: number;
   }>('/v1/shell');
   if (live.ok) {
     return {
       pendingDecisionsCount: live.data.pendingDecisionsCount,
       customObjects: live.data.customObjects,
+      notifications: live.data.notifications ?? [],
+      unreadNotificationsCount: Number(live.data.unreadNotificationsCount ?? 0),
       source: 'live' as const,
     };
   }
   const demoToday = getDemoTodayBriefing();
+  const now = Date.now();
   return {
     pendingDecisionsCount: demoToday.summary.pendingDecisionsCount,
     customObjects: DEMO_METADATA.objects
       .filter((o) => o.kind === 'custom')
       .map((o) => ({ slug: String(o.slug), pluralName: String(o.plural_name) })),
+    notifications: [
+      {
+        id: '01890000-0000-7000-8000-000000000901',
+        kind: 'deal_room_question',
+        title: 'Maya Chen asked a question on Northstar Q1 Wholesale Rollout',
+        body: 'Can we confirm Net-30 invoicing starts after first pallet delivery?',
+        href: `/records/deal/${String(DEMO_DEALS[0]?.id ?? '')}`,
+        read_at: null,
+        created_at: new Date(now - 14 * 60_000).toISOString(),
+      },
+      {
+        id: '01890000-0000-7000-8000-000000000902',
+        kind: 'mention',
+        title: 'alex mentioned you in deal activity',
+        body: '@operator Please review the revised 5% volume tier before Friday close.',
+        href: `/records/deal/${String(DEMO_DEALS[0]?.id ?? '')}`,
+        read_at: null,
+        created_at: new Date(now - 55 * 60_000).toISOString(),
+      },
+      {
+        id: '01890000-0000-7000-8000-000000000903',
+        kind: 'quote_signed',
+        title: 'Priya Raman (legal) signed Northstar Quote v1',
+        body: 'Waiting on Daniel Ortiz (finance).',
+        href: `/records/deal/${String(DEMO_DEALS[0]?.id ?? '')}`,
+        read_at: new Date(now - 3 * 3600_000).toISOString(),
+        created_at: new Date(now - 5 * 3600_000).toISOString(),
+      },
+    ],
+    unreadNotificationsCount: 2,
     source: 'preview' as const,
   };
 });
@@ -151,6 +194,71 @@ export const fetchRecordContext = cache(async (slug: string, id: string) => {
   );
   if (live.ok) return { ...live.data, source: 'live' as const };
   return getDemoRecordContext(slug, id);
+});
+
+export const fetchEstateSignals = cache(async (slug: string, id: string) => {
+  if (slug !== 'deal' && slug !== 'company' && slug !== 'person') return null;
+  const query = new URLSearchParams({ object_slug: slug, record_id: id });
+  const live = await crmServerFetch<{
+    commerce_orders_count: number;
+    commerce_gmv_cents: number;
+    subscription_mrr_cents: number;
+    subscription_risk_band: 'healthy' | 'watch' | 'at_risk';
+    open_critical_tickets: number;
+    campaign_touches_count: number;
+    upsell_blocked: boolean;
+    upsell_blocked_reason: string | null;
+    currency: string;
+    excluded_currencies: string[];
+    signals: Array<{
+      source: 'commerce' | 'subscriptions' | 'helpdesk' | 'campaigns';
+      severity: 'info' | 'warning' | 'critical';
+      headline: string;
+      detail: string;
+      occurred_at: string;
+    }>;
+  }>(`/v1/estate/signals?${query}`);
+  if (live.ok && Array.isArray(live.data.signals)) {
+    return live.data;
+  }
+  if (process.env.CRM_API_URL) return null;
+  const now = Date.now();
+  return {
+    currency: 'USD',
+    excluded_currencies: [],
+    commerce_orders_count: 3,
+    commerce_gmv_cents: 14_200_000,
+    subscription_mrr_cents: 1_850_000,
+    subscription_risk_band: 'watch' as const,
+    open_critical_tickets: 1,
+    campaign_touches_count: 4,
+    upsell_blocked: true,
+    upsell_blocked_reason:
+      'Open critical Helpdesk ticket requires resolution before issuing upsell or renewal expansion quotes.',
+    signals: [
+      {
+        source: 'helpdesk' as const,
+        severity: 'critical' as const,
+        headline: 'P1 Cold-chain pallet delivery exception',
+        detail: 'Ticket #HD-4921 escalated for Northstar Roasters.',
+        occurred_at: new Date(now - 2 * 3600_000).toISOString(),
+      },
+      {
+        source: 'commerce' as const,
+        severity: 'info' as const,
+        headline: 'Wholesale Order #ORD-8821 ($48,000)',
+        detail: 'Paid via Net-30 ACH settlement.',
+        occurred_at: new Date(now - 36 * 3600_000).toISOString(),
+      },
+      {
+        source: 'subscriptions' as const,
+        severity: 'warning' as const,
+        headline: 'Annual replenishment contract renewal in 42 days',
+        detail: '$18,500/mo recurring wholesale tier.',
+        occurred_at: new Date(now - 72 * 3600_000).toISOString(),
+      },
+    ],
+  };
 });
 
 export async function fetchDirectoryRecords(slug: string, filter?: unknown, sort?: unknown) {

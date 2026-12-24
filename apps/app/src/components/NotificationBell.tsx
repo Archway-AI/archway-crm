@@ -53,9 +53,24 @@ export function isNotifyingStreamFrame(data: unknown): boolean {
   }
 }
 
-export function NotificationBell({ dataSource = 'live' }: { dataSource?: 'live' | 'preview' }) {
-  const [items, setItems] = useState<NotificationItem[] | null>(null);
-  const [unread, setUnread] = useState(0);
+export function NotificationBell({
+  dataSource = 'live',
+  initialNotifications,
+  initialUnreadCount,
+}: {
+  dataSource?: 'live' | 'preview';
+  initialNotifications?: NotificationItem[];
+  initialUnreadCount?: number;
+}) {
+  const hasInitial = Array.isArray(initialNotifications);
+  const [items, setItems] = useState<NotificationItem[] | null>(() => (hasInitial ? initialNotifications : null));
+  const [unread, setUnread] = useState(() =>
+    typeof initialUnreadCount === 'number'
+      ? initialUnreadCount
+      : hasInitial
+        ? initialNotifications.filter((n) => !n.read_at).length
+        : 0,
+  );
   const [failure, setFailure] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<{ top: number; right: number }>({ top: 0, right: EDGE_PX });
@@ -82,14 +97,23 @@ export function NotificationBell({ dataSource = 'live' }: { dataSource?: 'live' 
   }, []);
 
   useEffect(() => {
-    void load();
+    if (hasInitial) {
+      setItems(initialNotifications);
+      setUnread(
+        typeof initialUnreadCount === 'number'
+          ? initialUnreadCount
+          : initialNotifications.filter((n) => !n.read_at).length,
+      );
+    } else {
+      void load();
+    }
     const timer =
       dataSource === 'live' ? setInterval(() => document.visibilityState === 'visible' && void load(), POLL_MS) : undefined;
     return () => {
       clearInterval(timer);
       requestRef.current?.abort();
     };
-  }, [dataSource, load]);
+  }, [dataSource, load, hasInitial, initialNotifications, initialUnreadCount]);
 
   // EventSource reconnects by itself after a drop, and the poll above covers anything missed.
   useEffect(() => {

@@ -58,6 +58,8 @@ function pageMeta(pathname: string): { title: string; currentId: string } {
 export function CrmAppFrame({
   pendingDecisions,
   customObjects,
+  initialNotifications,
+  initialUnreadNotifications,
   dataSource,
   consoleConfigured = false,
   consoleState = 'none',
@@ -67,6 +69,8 @@ export function CrmAppFrame({
 }: {
   pendingDecisions: number;
   customObjects: CustomObjectLink[];
+  initialNotifications?: NonNullable<Parameters<typeof NotificationBell>[0]>['initialNotifications'];
+  initialUnreadNotifications?: number;
   dataSource: 'live' | 'preview';
   consoleConfigured?: boolean;
   consoleState?: FrameConsole | 'unavailable' | 'none';
@@ -359,7 +363,11 @@ export function CrmAppFrame({
               gap: '0.5rem',
             }}
           >
-            <NotificationBell dataSource={dataSource} />
+            <NotificationBell
+              dataSource={dataSource}
+              initialNotifications={initialNotifications}
+              initialUnreadCount={initialUnreadNotifications}
+            />
           </div>
           {children}
         </div>

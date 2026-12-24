@@ -1,6 +1,6 @@
 import type { Pool } from 'pg';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
-import { withOrgTx } from './pool.js';
+import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
 function normalizeEmail(raw: unknown): string | null {
@@ -40,34 +40,34 @@ export class CrmPhase2Repository {
   // =========================================================================
 
   async listMailboxes(ctx: ActorContext): Promise<Array<Record<string, unknown>>> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT m.*,
-                (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
-                 WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
-                   AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
-         FROM public.crm_mailboxes m
-         ORDER BY m.created_at DESC`,
-      );
-      return res.rows;
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT m.*,
+              (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
+               WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
+                 AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
+       FROM public.crm_mailboxes m
+       ORDER BY m.created_at DESC`,
+    );
+    return res.rows;
   }
 
   async getMailbox(ctx: ActorContext, mailboxId: string): Promise<Record<string, unknown>> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const res = await client.query<Record<string, unknown>>(
-        `SELECT m.*,
-                (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
-                 WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
-                   AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
-         FROM public.crm_mailboxes m
-         WHERE m.id = $1`,
-        [mailboxId],
-      );
-      const row = res.rows[0];
-      if (!row) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
-      return row;
-    });
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT m.*,
+              (SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events e
+               WHERE e.org_id = m.org_id AND e.mailbox_id = m.id
+                 AND e.direction = 'outbound' AND e.occurred_at >= date_trunc('day', now())) AS sent_today
+       FROM public.crm_mailboxes m
+       WHERE m.id = $1`,
+      [mailboxId],
+    );
+    const row = res.rows[0];
+    if (!row) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
+    return row;
   }
 
   async createMailbox(
@@ -362,30 +362,39 @@ export class CrmPhase2Repository {
   }> {
     const emailNorm = normalizeEmail(toEmail);
     if (!emailNorm) throw new CrmDomainError(422, 'INVALID_EMAIL', `Invalid recipient email '${toEmail}'`);
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const mbRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_mailboxes WHERE id = $1`,
-        [mailboxId],
-      );
-      const mailbox = mbRes.rows[0];
-      if (!mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
-
-      const cntRes = await client.query<{ cnt: number }>(
-        `SELECT COUNT(*)::int AS cnt FROM public.crm_mailbox_sync_events
-         WHERE mailbox_id = $1 AND direction = 'outbound' AND occurred_at >= date_trunc('day', now())`,
-        [mailboxId],
-      );
-      const pRes = await client.query<{ id: string; consent_state: string }>(
-        `SELECT id, consent_state FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
-        [emailNorm],
-      );
-      return {
-        mailbox,
-        dailySentCount: cntRes.rows[0]?.cnt ?? 0,
-        personId: pRes.rows[0]?.id ?? null,
-        recipientConsentState: pRes.rows[0]?.consent_state ?? null,
+    const res = await withOrgReadQuery<{
+      payload: {
+        mailbox: Record<string, unknown> | null;
+        dailySentCount: number;
+        person: { id: string; consent_state: string } | null;
       };
-    });
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'mailbox', (SELECT row_to_json(m) FROM public.crm_mailboxes m WHERE m.id = $1 LIMIT 1),
+         'dailySentCount', (
+           SELECT COUNT(*)::int FROM public.crm_mailbox_sync_events
+           WHERE mailbox_id = $1 AND direction = 'outbound' AND occurred_at >= date_trunc('day', now())
+         ),
+         'person', (
+           SELECT row_to_json(p) FROM (
+             SELECT id, consent_state FROM public.crm_people
+             WHERE primary_email_norm = $2 AND archived_at IS NULL
+             LIMIT 1
+           ) p
+         )
+       ) AS payload`,
+      [mailboxId, emailNorm],
+    );
+    const p = res.rows[0]!.payload;
+    if (!p.mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', `Mailbox '${mailboxId}' not found`);
+    return {
+      mailbox: p.mailbox,
+      dailySentCount: Number(p.dailySentCount ?? 0),
+      personId: p.person?.id ?? null,
+      recipientConsentState: p.person?.consent_state ?? null,
+    };
   }
 
   // =========================================================================
@@ -461,46 +470,67 @@ export class CrmPhase2Repository {
     const quoteId = String(portal.target_record_id ?? '');
     if (!quoteId) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Portal token is not linked to a quote');
 
-    return withOrgTx(this.pool, orgId, async (client) => {
-      const qRes = await client.query<Record<string, unknown>>(
-        `SELECT * FROM public.crm_quotes WHERE id = $1`,
-        [quoteId],
-      );
-      const quote = qRes.rows[0];
-      if (!quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
-
-      const liRes = await client.query<Record<string, unknown>>(
-        `SELECT id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval
-         FROM public.crm_quote_line_items WHERE quote_id = $1 ORDER BY created_at ASC`,
-        [quoteId],
-      );
-      const dRes = await client.query<Record<string, unknown>>(
-        `SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, company_id
-         FROM public.crm_deals WHERE id = $1`,
-        [quote.deal_id],
-      );
-      const deal = dRes.rows[0]!;
-      let company: Record<string, unknown> | null = null;
-      if (deal.company_id) {
-        const cRes = await client.query<Record<string, unknown>>(
-          `SELECT id, name, domain_norm, industry FROM public.crm_companies WHERE id = $1`,
-          [deal.company_id],
-        );
-        company = cRes.rows[0] ?? null;
-      }
-
-      return {
-        portal: { id: portal.id, expires_at: portal.expires_at, config: portal.config_json },
-        quote: { ...quote, total_cents: Number(quote.total_cents) },
-        line_items: liRes.rows.map((li) => ({
-          ...li,
-          unit_price_cents: Number(li.unit_price_cents),
-          line_total_cents: Number(li.line_total_cents),
-        })),
-        deal: { ...deal, amount_cents: Number(deal.amount_cents) },
-        company,
+    const roomRes = await withOrgReadQuery<{
+      payload: {
+        quote: Record<string, unknown> | null;
+        line_items: Array<Record<string, unknown>>;
+        deal: Record<string, unknown> | null;
+        company: Record<string, unknown> | null;
       };
-    });
+    }>(
+      this.pool,
+      orgId,
+      `WITH q AS (
+         SELECT * FROM public.crm_quotes WHERE id = $1 LIMIT 1
+       ),
+       d AS (
+         SELECT id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, company_id
+         FROM public.crm_deals
+         WHERE id = (SELECT deal_id FROM q LIMIT 1)
+         LIMIT 1
+       )
+       SELECT jsonb_build_object(
+         'quote', (SELECT row_to_json(q) FROM q LIMIT 1),
+         'line_items', COALESCE((
+           SELECT jsonb_agg(row_to_json(li) ORDER BY li.created_at ASC)
+           FROM (
+             SELECT id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval, created_at
+             FROM public.crm_quote_line_items
+             WHERE quote_id = $1
+             ORDER BY created_at ASC
+           ) li
+         ), '[]'::jsonb),
+         'deal', (SELECT row_to_json(d) FROM d LIMIT 1),
+         'company', (
+           SELECT row_to_json(c) FROM (
+             SELECT id, name, domain_norm, industry
+             FROM public.crm_companies
+             WHERE id = (SELECT company_id FROM d LIMIT 1)
+             LIMIT 1
+           ) c
+         )
+       ) AS payload`,
+      [quoteId],
+    );
+    const rp = roomRes.rows[0]!.payload;
+    if (!rp.quote) throw new CrmDomainError(404, 'QUOTE_NOT_FOUND', 'Quote not found');
+    const deal = rp.deal!;
+    return {
+      portal: { id: portal.id, expires_at: portal.expires_at, config: portal.config_json },
+      quote: { ...rp.quote, total_cents: Number(rp.quote.total_cents) },
+      line_items: (rp.line_items ?? []).map((li) => ({
+        id: li.id,
+        name: li.name,
+        sku: li.sku,
+        quantity: li.quantity,
+        unit_price_cents: Number(li.unit_price_cents),
+        discount_bps: li.discount_bps,
+        line_total_cents: Number(li.line_total_cents),
+        billing_interval: li.billing_interval,
+      })),
+      deal: { ...deal, amount_cents: Number(deal.amount_cents) },
+      company: rp.company ?? null,
+    };
   }
 
   async acceptPublicQuote(
@@ -892,16 +922,31 @@ export class CrmPhase2Repository {
       bookings_confirmed: number;
     };
   }> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const deals = await client.query<{
-        open_pipeline_cents: string;
-        weighted_pipeline_cents: string;
-        closed_won_revenue_cents: string;
-        deals_created: string;
-        deals_won: string;
-        deals_lost: string;
-      }>(
-        `SELECT
+    const res = await withOrgReadQuery<{
+      open_pipeline_cents: string;
+      weighted_pipeline_cents: string;
+      closed_won_revenue_cents: string;
+      deals_created: string;
+      deals_won: string;
+      deals_lost: string;
+      quotes_issued: string;
+      quotes_accepted: string;
+      bookings_confirmed: string;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT
+         d.open_pipeline_cents,
+         d.weighted_pipeline_cents,
+         d.closed_won_revenue_cents,
+         d.deals_created,
+         d.deals_won,
+         d.deals_lost,
+         q.issued AS quotes_issued,
+         q.accepted AS quotes_accepted,
+         b.cnt AS bookings_confirmed
+       FROM (
+         SELECT
            COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text AS open_pipeline_cents,
            COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text AS weighted_pipeline_cents,
            COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text AS closed_won_revenue_cents,
@@ -909,45 +954,44 @@ export class CrmPhase2Repository {
            COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
            COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
          FROM public.crm_deals
-         WHERE archived_at IS NULL`,
-      );
-      const quotes = await client.query<{ issued: string; accepted: string }>(
-        `SELECT
+         WHERE archived_at IS NULL
+       ) d
+       CROSS JOIN (
+         SELECT
            COUNT(*) FILTER (WHERE status IN ('sent', 'accepted', 'expired'))::text AS issued,
            COUNT(*) FILTER (WHERE status = 'accepted')::text AS accepted
-         FROM public.crm_quotes`,
-      );
-      const bookings = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt FROM public.crm_bookings WHERE status = 'confirmed'`,
-      );
+         FROM public.crm_quotes
+       ) q
+       CROSS JOIN (
+         SELECT COUNT(*)::text AS cnt FROM public.crm_bookings WHERE status = 'confirmed'
+       ) b`,
+    );
 
-      const d = deals.rows[0]!;
-      const q = quotes.rows[0]!;
-      const won = Number(d.deals_won);
-      const lost = Number(d.deals_lost);
-      const closed = won + lost;
-      const issued = Number(q.issued);
-      const accepted = Number(q.accepted);
+    const row = res.rows[0]!;
+    const won = Number(row.deals_won);
+    const lost = Number(row.deals_lost);
+    const closed = won + lost;
+    const issued = Number(row.quotes_issued);
+    const accepted = Number(row.quotes_accepted);
 
-      return {
-        group: 'crm_revenue',
-        grain: { temporal: 'daily', entity: 'merchant' },
-        basis: 'business',
-        generatedAt: new Date().toISOString(),
-        measures: {
-          open_pipeline_cents: Number(d.open_pipeline_cents),
-          weighted_pipeline_cents: Number(d.weighted_pipeline_cents),
-          closed_won_revenue_cents: Number(d.closed_won_revenue_cents),
-          deals_created: Number(d.deals_created),
-          deals_won: won,
-          deals_lost: lost,
-          win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : 0,
-          quotes_issued: issued,
-          quotes_accepted: accepted,
-          quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : 0,
-          bookings_confirmed: Number(bookings.rows[0]?.cnt ?? 0),
-        },
-      };
-    });
+    return {
+      group: 'crm_revenue',
+      grain: { temporal: 'daily', entity: 'merchant' },
+      basis: 'business',
+      generatedAt: new Date().toISOString(),
+      measures: {
+        open_pipeline_cents: Number(row.open_pipeline_cents),
+        weighted_pipeline_cents: Number(row.weighted_pipeline_cents),
+        closed_won_revenue_cents: Number(row.closed_won_revenue_cents),
+        deals_created: Number(row.deals_created),
+        deals_won: won,
+        deals_lost: lost,
+        win_rate_bps: closed > 0 ? Math.round((won * 10000) / closed) : 0,
+        quotes_issued: issued,
+        quotes_accepted: accepted,
+        quote_acceptance_rate_bps: issued > 0 ? Math.round((accepted * 10000) / issued) : 0,
+        bookings_confirmed: Number(row.bookings_confirmed ?? 0),
+      },
+    };
   }
 }

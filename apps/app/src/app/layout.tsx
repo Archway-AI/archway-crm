@@ -41,7 +41,13 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
         : Promise.resolve<'unavailable'>('unavailable')
       : Promise.resolve<'none'>('none'),
     requiresSignIn
-      ? Promise.resolve({ pendingDecisionsCount: 0, customObjects: [], source: 'live' as const })
+      ? Promise.resolve({
+          pendingDecisionsCount: 0,
+          customObjects: [],
+          notifications: [],
+          unreadNotificationsCount: 0,
+          source: 'live' as const,
+        })
       : fetchShellSummary(),
   ]);
 
@@ -139,6 +145,8 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
           <CrmAppFrame
             pendingDecisions={shell.pendingDecisionsCount}
             customObjects={shell.customObjects}
+            initialNotifications={shell.notifications}
+            initialUnreadNotifications={shell.unreadNotificationsCount}
             dataSource={shell.source}
             consoleConfigured={consoleConfigured}
             consoleState={consoleState}

@@ -12,7 +12,7 @@ import urllib.request
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-__version__ = "2.3.3"
+__version__ = "2.3.4"
 
 Json = Dict[str, Any]
 
