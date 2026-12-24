@@ -84,6 +84,9 @@ export const pipelineStageConfigSchema = z.object({
 export const pipelineConfigSchema = z.object({
   slug: slugSchema,
   name: z.string().min(1).max(128),
+  description: z.string().max(500).nullable().optional(),
+  currency: z.string().regex(/^[A-Z]{3}$/).optional(),
+  display_order: z.number().int().min(0).max(10000).optional(),
   is_default: z.boolean().default(false),
   stages: z.array(pipelineStageConfigSchema).min(1),
 }).strict();
@@ -601,3 +604,4 @@ export * from './rbac.js';
 export * from './rbac-surfaces.js';
 export * from './v23-rules-formulas.js';
 export * from './v24.js';
+export * from './v25-pipelines.js';

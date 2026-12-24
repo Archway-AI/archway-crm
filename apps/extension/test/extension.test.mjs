@@ -577,7 +577,7 @@ describe('dist/manifest.json bundle integrity', () => {
 
     const manifest = validation.manifest;
     assert.equal(manifest.manifest_version, 3);
-    assert.equal(manifest.version, '2.4.0');
+    assert.equal(manifest.version, '2.5.0');
     assert.deepEqual(manifest.permissions, ['activeTab', 'storage', 'sidePanel']);
     assert.deepEqual(manifest.host_permissions, ['https://api.crm.archwayai.com/*']);
     assert.deepEqual(manifest.optional_host_permissions, ['https://*/*', 'http://localhost/*']);

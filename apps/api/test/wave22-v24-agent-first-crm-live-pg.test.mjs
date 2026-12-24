@@ -557,7 +557,7 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
     assert.equal(clip.json.person.primary_email_norm, 'elena@pacificcold.example');
   });
 
-  it('6. verifies Teams, Priority Territories + Round-Robin, SSO validation, SCIM 2.0 auth/revocation, and 90-tool MCP', async () => {
+  it('6. verifies Teams, Priority Territories + Round-Robin, SSO validation, SCIM 2.0 auth/revocation, and 94-tool MCP', async () => {
     const team = await apiJson('/v1/admin/teams', {
       method: 'POST',
       headers: authHeaders(ORG_A),
@@ -714,7 +714,7 @@ describe('Wave 22 Live Postgres 18 FORCE RLS v2.4.0 Agent-First Platform Parity 
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
     });
     assert.equal(mcpList.status, 200);
-    assert.equal(mcpList.json.result.tools.length, 90, 'Expected 90 MCP tools');
+    assert.equal(mcpList.json.result.tools.length, 94, 'Expected 94 MCP tools');
 
     const mcpSem = await apiJson('/v1/mcp', {
       method: 'POST',

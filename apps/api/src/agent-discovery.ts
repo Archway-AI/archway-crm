@@ -4,7 +4,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     schema: 'archway.agent-card.v1',
     protocol: 'a2a-mcp-hybrid',
     name: 'Archway CRM',
-    version: '2.4.0',
+    version: '2.5.0',
     license: 'Apache-2.0',
     description:
       'Agent-first B2B CRM governed by Rust/WASM crm-kernel, Postgres 18 FORCE RLS, and Archway Action Ledger. Usable standalone or across the Archway Estate.',
@@ -31,6 +31,7 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
       enrichment_policy: `${origin}/v1/enrichment/policy`,
       relationships: `${origin}/v1/intelligence/relationships`,
       clipper: `${origin}/v1/clipper/upsert`,
+      pipelines: `${origin}/v1/pipelines`,
       scim_users: `${origin}/v1/scim/v2/Users`,
       health: `${origin}/healthz`,
     },
@@ -65,9 +66,10 @@ export function buildAgentCard(baseUrl: string): Record<string, unknown> {
     capabilities: {
       mcp_protocol_version: '2025-06-18',
       mcp_transport: 'streamable-http',
-      mcp_tools: 90,
+      mcp_tools: 94,
       mcp_resources: 6,
       mcp_prompts: 4,
+      multi_pipeline_customization: true,
       grounded_ask_and_act: true,
       zero_entry_auto_capture: true,
       collaborative_inbox_copilot: true,

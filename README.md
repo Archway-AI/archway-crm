@@ -5,10 +5,12 @@ Archway CRM is an Apache-2.0, agent-first B2B CRM for the Archway Estate and sta
 ## Production URLs
 
 - Workspace app at `https://crm.archwayai.com`
-- Control plane API, A2A Agent Card (`/v1/agent-card.json`), `llms.txt` (`/v1/llms.txt`), `llms-full.txt` (`/v1/llms-full.txt`), interactive OpenAPI explorer (`/v1/docs`), OpenAPI 3.1 JSON (`/v1/openapi.json`, 169 paths and 216 operations), SSE, and 90-tool MCP at `https://api.crm.archwayai.com`
+- Control plane API, A2A Agent Card (`/v1/agent-card.json`), `llms.txt` (`/v1/llms.txt`), `llms-full.txt` (`/v1/llms-full.txt`), interactive OpenAPI explorer (`/v1/docs`), OpenAPI 3.1 JSON (`/v1/openapi.json`, 176 paths and 228 operations), SSE, and 94-tool MCP at `https://api.crm.archwayai.com`
 - Public buyer portals at `https://portals.crm.archwayai.com`
 
-## Capabilities in v2.4.0
+## Capabilities in v2.5.0
+
+- **Multi-pipeline customization, Stage-Gate Builder, and governed agent authoring.** Create unlimited pipelines (with starter templates for New Business, Renewals & Expansion, Partner Channel, and Wholesale & Enterprise), reorder and edit stages with probability, rotting SLAs, and Stage-Gate Blueprints from `/pipeline`, `/catalog`, `/ask`, CLI, SDKs, or MCP, transfer deals across pipelines, and protect destructive edits or Stage-Gate weakening behind workspace policies and Action Ledger warrants with atomic deal migration.
 
 - **Full-screen streaming Ask & Act (`/ask`) and governed AI backfill.** Run persisted multi-turn Ask threads with SSE token streaming, dynamic CRM tool calls, inline sortable tables, inline SVG charts, chat-proposed schema updates, and Action Ledger-gated batch AI field backfills under full human RBAC enforcement.
 - **Dense semantic embeddings and Hybrid RRF search.** Store normalized `real[]` embeddings in `crm_semantic_embeddings` with pure Postgres 18 SQL `crm_cosine_similarity` (zero extension dependency), supporting OpenAI, OpenRouter, and Gemini `/v1/embeddings` plus a deterministic 256-dim fallback.
@@ -18,7 +20,7 @@ Archway CRM is an Apache-2.0, agent-first B2B CRM for the Archway Estate and sta
 - **Spreadsheet-grade Directory, custom Record 360 layouts, and collaborative Inbox 2.0.** Resize columns, pin primary columns, navigate grids with Arrow and Enter keys, customize per-object Record 360 layouts, manage shared inbox triage with private `@mention` notes and AI Copilot reply drafts, and run opt-in open/click email tracking with Sequence A/B variants and per-mailbox send limits.
 - **Interactive SVG analytics, forecasting, CPQ, and Buyer Deal Rooms.** Build multi-tab dashboards with `line`, `area`, `stacked_bar`, `bar`, `funnel`, and `pivot` SVG charts, time buckets, RBAC-scoped cross-object Company joins, `win_rate`, quarterly forecasts, multi-touch attribution, CPQ quotes with BigInt FX, and live-updating Buyer Quote Rooms (`apps/portals`).
 - **Chromium Browser Clipper extension (`apps/extension/`).** Clip Gmail threads, LinkedIn profiles, and company pages directly into Archway CRM from a zero-dependency Apache-2.0 Manifest V3 popup and sidepanel.
-- **90-tool MCP server, multi-agent coordination, and TypeScript/Python SDKs.** `/v1/mcp` exposes 90 tools (6 Action Ledger warrant-gated), 6 `crm://*` resources, and 4 workflow prompts. Claim per-record leases (`crm_claim_record`), log cross-bot handoffs (`crm_log_handoff`), issue scoped agent keys (`acrm_ag.<org>.<hex>`) with hourly mutation budgets and shadow mode, and embed `@archwayai/crm-sdk` or `packages/sdk-python`.
+- **94-tool MCP server, multi-agent coordination, and TypeScript/Python SDKs.** `/v1/mcp` exposes 94 tools (9 Action Ledger warrant-gated), 6 `crm://*` resources, and 4 workflow prompts. Claim per-record leases (`crm_claim_record`), log cross-bot handoffs (`crm_log_handoff`), issue scoped agent keys (`acrm_ag.<org>.<hex>`) with hourly mutation budgets and shadow mode, and embed `@archwayai/crm-sdk` or `packages/sdk-python`.
 - **Enterprise standalone administration.** Configure hierarchical sales teams, round-robin territory auto-assignment rules, custom RBAC policies, three-channel governance matrices, reversible soft-delete restore, SAML and OIDC SSO providers, RFC 7643 and 7644 SCIM 2.0 provisioning with scoped bearer tokens (`crm_scim_*`), and a 6-app Connector Catalog (Stripe, Linear, Slack, Segment, Intercom, Snowflake).
 
 ## Documentation
@@ -33,15 +35,15 @@ Archway CRM is an Apache-2.0, agent-first B2B CRM for the Archway Estate and sta
 - `crates/crm-kernel` compiles Filter ASTs to parameterized Postgres SQL, evaluates Stage-Gate Blueprints and formulas, scores dedupe and relationship warmth, computes RFC 8785 digests, and scans for raw secrets.
 - `packages/kernel-wasm` loads the WebAssembly build of `crm-kernel` in Node and browsers.
 - `packages/contracts` holds Zod request schemas, natural-language filter parsing, CSV and incumbent CRM importers, signed portal tokens, quote PDF rendering, and Console JWT verification.
-- `packages/db` and `sql/` contain migrations `0001` through `0019` (89 `FORCE RLS` tables), least-privilege role setup, 1-RTT CTE repositories, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
+- `packages/db` and `sql/` contain migrations `0001` through `0020` (89 `FORCE RLS` tables), least-privilege role setup, 1-RTT CTE repositories, multi-pipeline administration, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
 - `packages/config` plans and applies `archway.crm.config.v1` starter packs with `$secretRef` validation.
 - `packages/mail` implements 4 Lane 1 rep email adapters (Gmail, Microsoft 365, IMAP/SMTP, Cloudflare BCC) and 2 Lane 2 transactional transports (Resend, Amazon SES) with cold-outbound blocking.
 - `packages/semantic-layer` exports the `crm_revenue` metrics group and integer-cents Pipeline Waterfall analytics.
 - `packages/flow-extension` ships the Archway Flows extension manifest and 3 starter templates.
-- `packages/mcp` runs the 90-tool JSON-RPC 2.0 MCP server and Action Ledger v2 client.
+- `packages/mcp` runs the 94-tool JSON-RPC 2.0 MCP server and Action Ledger v2 client.
 - `packages/sdk` exports `@archwayai/crm-sdk` (typed TypeScript client with automatic `Idempotency-Key` retries, agent budget tracking, and HMAC-SHA256 webhook signature verification).
-- `packages/sdk-python` exports the zero-dependency Python 3.10+ `archway-crm` SDK covering all v2.4.0 routes.
-- `packages/cli` provides `archway-crm` commands (`migrate`, `seed`, `import`, `validate`, `plan`, `apply`, `export`, `query`, `ask`, `fs`, `eval`, `mcp-stdio`).
+- `packages/sdk-python` exports the zero-dependency Python 3.10+ `archway-crm` SDK covering all v2.5.0 routes.
+- `packages/cli` provides `archway-crm` commands (`migrate`, `seed`, `import`, `validate`, `plan`, `apply`, `export`, `query`, `ask`, `fs`, `pipelines`, `eval`, `mcp-stdio`).
 - `packages/workers` runs the durable worker loop, Temporal workflow specs, Ask v2.4, field backfills, dense embeddings, Slack connector, enrichment waterfalls, relationship intelligence, email tracking, enterprise admin, playbooks, reply-intent classification, transcript extraction, meeting prep, and AI shadow evaluations.
 - `workers/bcc-router` forwards signed BCC mail from Cloudflare Email Routing to `/v1/mail/inbound/bcc`.
 - `agent-pack/` bundles the verified `AGENTS.md`, `permissions.json`, `mcp.json`, `config.json`, and `archway.manifest.json`.

@@ -86,7 +86,7 @@ describe('Wave 16 Live Postgres 18 FORCE RLS Deep Latency Pass (v2.3.2): 1-RTT C
   it('proves 1-RTT collapsed queries, cached getRecord fast path, and RBAC-enforced governance/inbox/catalog/reports bootstrap endpoints under FORCE RLS', async () => {
     // 1. Verify OpenAPI 2.3.2 advertises all 4 bootstrap endpoints (133+ paths)
     const oa = await (await app.fetch(new Request('http://local/v1/openapi.json'))).json();
-    assert.equal(oa.info.version, '2.4.0');
+    assert.equal(oa.info.version, '2.5.0');
     assert.ok(Object.keys(oa.paths).length >= 133);
     assert.ok(oa.paths['/v1/governance/bootstrap']);
     assert.ok(oa.paths['/v1/inbox/bootstrap']);

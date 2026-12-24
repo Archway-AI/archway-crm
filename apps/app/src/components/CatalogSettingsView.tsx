@@ -3,7 +3,7 @@
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Blocks, BookOpen, Brain, CalendarClock, Coins, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import { Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
 
 const CaptureRulesStudioPanel = dynamic(
@@ -12,6 +12,10 @@ const CaptureRulesStudioPanel = dynamic(
 );
 const KnowledgeSkillsPanel = dynamic(
   () => import('./KnowledgeSkillsPanel').then((m) => m.KnowledgeSkillsPanel),
+  { ssr: false },
+);
+const PipelineBuilderDrawer = dynamic(
+  () => import('./PipelineBuilderDrawer').then((m) => m.PipelineBuilderDrawer),
   { ssr: false },
 );
 const RolesAndRulesPanel = dynamic(
@@ -23,7 +27,7 @@ const WorkspaceStudioPanel = dynamic(
   { ssr: false },
 );
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
 
 interface VolumeTier {
   min_qty: number;
@@ -455,6 +459,17 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
           >
             <CalendarClock size={13} />
             Calendar &amp; Availability ({calendars.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'pipelines'}
+            data-active={tab === 'pipelines'}
+            className="crm-underline-tab"
+            onClick={() => setTab('pipelines')}
+          >
+            <GitBranch size={13} />
+            Pipelines
           </button>
           <button
             type="button"
@@ -1050,6 +1065,7 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
           </div>
         </div>
       )}
+      {tab === 'pipelines' && <PipelineBuilderDrawer mode="embedded" />}
       {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
       {tab === 'knowledge' && <KnowledgeSkillsPanel />}
       {tab === 'capture_rules' && <CaptureRulesStudioPanel />}

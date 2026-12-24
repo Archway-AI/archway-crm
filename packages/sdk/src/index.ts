@@ -1,5 +1,6 @@
 import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createV24SdkMethods } from './v24.js';
+import { createV25SdkMethods } from './v25.js';
 
 export interface CrmClientConfig {
   baseUrl: string;
@@ -511,7 +512,11 @@ export function createCrmClient(cfg: CrmClientConfig) {
     ...createV24SdkMethods(<T>(method: string, path: string, body?: unknown) =>
       request<T>(method, path, body !== undefined ? { body } : {}),
     ),
+    ...createV25SdkMethods(<T>(method: string, path: string, body?: unknown) =>
+      request<T>(method, path, body !== undefined ? { body } : {}),
+    ),
   };
 }
 
 export * from './v24.js';
+export * from './v25.js';

@@ -29,6 +29,11 @@ import {
   type CrmMcpV24Runtime,
 } from './v24-tools.js';
 import {
+  CRM_V25_PIPELINE_MCP_TOOLS,
+  handleV25PipelineMcpTool,
+  type V25PipelineToolRuntime,
+} from './v25-pipeline-tools.js';
+import {
   CrmDomainError,
   type ActorContext,
   type CrmPhase2Repository,
@@ -1154,6 +1159,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   ...CRM_V24_MCP_TOOLS,
+  ...CRM_V25_PIPELINE_MCP_TOOLS,
 ];
 
 export interface McpResourceDefinition {
@@ -1237,7 +1243,7 @@ export const CRM_MCP_PROMPTS: McpPromptDefinition[] = [
   },
 ];
 
-export interface CrmMcpRuntime extends CrmMcpV24Runtime {
+export interface CrmMcpRuntime extends CrmMcpV24Runtime, V25PipelineToolRuntime {
   repo: CrmRepository;
   phase2?: CrmPhase2Repository;
   mail: TransactionalMailTransport;
@@ -1517,7 +1523,7 @@ export async function handleCrmMcpRequest(
       id,
       result: {
         protocolVersion: '2025-06-18',
-        serverInfo: { name: 'archway-crm', version: '2.4.0' },
+        serverInfo: { name: 'archway-crm', version: '2.5.0' },
         capabilities: { tools: {}, resources: {}, prompts: {} },
       },
     };
@@ -2856,10 +2862,16 @@ async function dispatchTool(
     return v24Handled.result;
   }
 
+  const v25PipelineResult = await handleV25PipelineMcpTool(runtime, ctx, name, args);
+  if (v25PipelineResult !== undefined) {
+    return v25PipelineResult;
+  }
+
   throw new CrmDomainError(404, 'UNKNOWN_TOOL', `Unknown MCP tool '${name}'`);
 }
 
 export * from './v24-tools.js';
+export * from './v25-pipeline-tools.js';
 
 export async function executeGovernedQuoteSend(
   runtime: CrmMcpRuntime,

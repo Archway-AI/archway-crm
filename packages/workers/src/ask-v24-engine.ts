@@ -2,13 +2,17 @@ import type { Pool } from 'pg';
 import {
   askArtifactChartSchema,
   askArtifactTableSchema,
+  askPipelineProposalSchema,
   askProposedActionKindV24Schema,
   askSchemaProposalSchema,
+  PIPELINE_STARTER_TEMPLATES,
   type AskArtifactChart,
   type AskArtifactTable,
+  type AskPipelineProposal,
   type AskProposedActionKindV24,
   type AskSchemaProposal,
   type AskToolTrace,
+  type PipelineStageInput,
 } from '@archwayai/crm-contracts';
 import {
   CrmV24Repository,
@@ -48,6 +52,7 @@ export interface AskV24Result {
   tool_calls: AskToolTrace[];
   artifacts: AskArtifact[];
   schema_proposals: AskSchemaProposal[];
+  pipeline_proposals?: AskPipelineProposal[];
   ai_meta: CrmAiExecutionMeta;
 }
 
@@ -57,6 +62,7 @@ export type AskStreamEvent =
   | { type: 'delta'; text: string }
   | { type: 'artifact'; artifact: AskArtifactTable | AskArtifactChart }
   | { type: 'schema_proposal'; proposal: AskSchemaProposal }
+  | { type: 'pipeline_proposal'; proposal: AskPipelineProposal }
   | { type: 'proposal'; action: AskProposedActionV24 }
   | { type: 'done'; result: AskV24Result };
 
@@ -439,6 +445,296 @@ function detectSchemaAndBackfillIntent(
   return { wantsSchema, wantsBackfill: shouldPlanBackfill, proposal, backfillPlan };
 }
 
+interface DetectedPipelineIntent {
+  wantsPipeline: boolean;
+  proposal: AskPipelineProposal | null;
+}
+
+function toPipelineSlug(raw: string, fallback = 'custom_pipeline'): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .replace(/^[^a-z]+/, '')
+    .slice(0, 63);
+  return cleaned.length >= 2 ? cleaned : fallback;
+}
+
+function inferCurrencyCode(text: string): string | undefined {
+  const match = text.match(/\b(?:in|currency(?:\s+of)?)\s+(USD|EUR|GBP|CAD|AUD|JPY|CHF|SGD|INR|NZD|SEK|NOK|DKK)\b/i);
+  return match?.[1]?.toUpperCase();
+}
+
+function inferStageCategory(nameOrSlug: string): 'open' | 'won' | 'lost' {
+  if (/\b(won|closed[\s_-]?won|renewed|active[\s_-]?partner|wholesale[\s_-]?active|go[\s_-]?live|live|signed)\b/i.test(nameOrSlug)) {
+    return 'won';
+  }
+  if (/\b(lost|closed[\s_-]?lost|churned|declined|disqualified|cancelled|canceled)\b/i.test(nameOrSlug)) {
+    return 'lost';
+  }
+  return 'open';
+}
+
+function buildStagesFromList(rawNames: string[]): PipelineStageInput[] {
+  const cleaned = rawNames
+    .map((s) => s.replace(/^["'`\s]+|["'`\s]+$/g, '').trim())
+    .filter((s) => s.length >= 2 && s.length <= 80);
+
+  const seen = new Set<string>();
+  const rawEntries: Array<{ slug: string; name: string; category: 'open' | 'won' | 'lost' }> = [];
+  for (let i = 0; i < cleaned.length && rawEntries.length < 25; i += 1) {
+    const rawName = cleaned[i]!;
+    const baseSlug = toPipelineSlug(rawName, `stage_${i + 1}`);
+    let slug = baseSlug;
+    let suffix = i + 1;
+    while (seen.has(slug)) {
+      slug = `${baseSlug.slice(0, 56)}_${suffix}`;
+      suffix += 1;
+    }
+    seen.add(slug);
+    rawEntries.push({
+      slug,
+      name: toTitleCase(rawName),
+      category: inferStageCategory(rawName),
+    });
+  }
+
+  if (rawEntries.length === 0) return [];
+  if (!rawEntries.some((s) => s.category === 'open')) {
+    rawEntries[0]!.category = 'open';
+  }
+
+  const openEntries = rawEntries.filter((s) => s.category === 'open');
+  let openIdx = 0;
+  return rawEntries.map((entry, idx) => {
+    let prob = 0;
+    if (entry.category === 'won') {
+      prob = 10000;
+    } else if (entry.category === 'open') {
+      const denom = Math.max(1, openEntries.length);
+      prob = Math.min(9000, Math.max(1000, Math.round(((openIdx + 1) / (denom + 1)) * 10000)));
+      openIdx += 1;
+    }
+    return {
+      slug: entry.slug,
+      name: entry.name,
+      position: idx,
+      probability_bps: prob,
+      stage_category: entry.category,
+      ...(entry.category === 'open' ? { rotting_days: 14 } : {}),
+    };
+  });
+}
+
+function matchPipelineStarterTemplate(text: string) {
+  if (/\b(partner|partners|partnership|partnerships|reseller|channel|co[\s-]?sell|agency)\b/i.test(text)) {
+    return PIPELINE_STARTER_TEMPLATES.find((t) => t.key === 'partnerships')!;
+  }
+  if (/\b(renewal|renewals|expansion|upsell|retention|customer[\s-]?success)\b/i.test(text)) {
+    return PIPELINE_STARTER_TEMPLATES.find((t) => t.key === 'renewals_expansion')!;
+  }
+  if (/\b(wholesale|distributor|distribution|b2b[\s-]?wholesale)\b/i.test(text)) {
+    return PIPELINE_STARTER_TEMPLATES.find((t) => t.key === 'wholesale_enterprise')!;
+  }
+  return PIPELINE_STARTER_TEMPLATES.find((t) => t.key === 'b2b_sales')!;
+}
+
+function extractStageModifiers(text: string): {
+  probabilityBps?: number;
+  rottingDays?: number;
+  requiresApproval: boolean;
+} {
+  const probMatch = text.match(/\b(\d{1,3})\s*%(?:\s*(?:prob(?:ability)?|win\s*rate))?/i);
+  const probabilityBps = probMatch
+    ? Math.max(0, Math.min(10000, Math.round(Number(probMatch[1]) * 100)))
+    : undefined;
+  const rotMatch =
+    text.match(/\b(?:rotting|stale|sla)\s*(?:after|of|to|=|:)?\s*(\d{1,3})\s*d(?:ays?)?\b/i) ??
+    text.match(/\b(\d{1,3})[\s-]*day\s+(?:sla|rotting)\b/i);
+  const rottingDays = rotMatch ? Math.max(1, Math.min(365, Number(rotMatch[1]))) : undefined;
+  const requiresApproval = /\b(requir(?:e|ing|es)\s+approval|approval\s+gate|action\s+ledger\s+gate|warrant\s+gate)\b/i.test(
+    text,
+  );
+  return { probabilityBps, rottingDays, requiresApproval };
+}
+
+function detectPipelineIntent(question: string, carriedContext: string): DetectedPipelineIntent {
+  const q = question.trim();
+  const combined = carriedContext ? `${q}\n${carriedContext}` : q;
+
+  // 1. Reorder stages request
+  const reorderMatch = q.match(
+    /\b(?:reorder|rearrange|replace)\s+(?:the\s+)?stages?\s+(?:in|for|on)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,50}?)["'`]?(?:\s+pipeline)?\s*(?::|to|as)\s*(.+)$/i,
+  );
+  if (reorderMatch) {
+    const pipelineSlug = toPipelineSlug(reorderMatch[1]!.trim(), 'default');
+    const stageNames = reorderMatch[2]!
+      .split(/,|->|→|\band\b/i)
+      .map((s) => s.replace(/[.?!]+$/, '').trim())
+      .filter(Boolean);
+    const stages = buildStagesFromList(stageNames);
+    if (stages.length > 0) {
+      const reorderRationale = `Reorder stages on '${pipelineSlug}' pipeline to ${stages.map((s) => s.name).join(' -> ')}.`;
+      return {
+        wantsPipeline: true,
+        proposal: askPipelineProposalSchema.parse({
+          action: 'reorder_stages',
+          pipeline_slug: pipelineSlug,
+          stages,
+          rationale: reorderRationale.length > 495 ? `${reorderRationale.slice(0, 492)}...` : reorderRationale,
+        }),
+      };
+    }
+  }
+
+  // 2. Add stage to a pipeline
+  const addStageMatch =
+    q.match(
+      /\b(?:add|create|insert|new)\s+(?:a\s+|an\s+|the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?\s+stage\s+(?:to|in|into|on)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?(?=\s+pipeline\b|\s+(?:at|with|requiring|rotting|for|before|after)\b|[.,?!]|$)(?:\s+pipeline)?/i,
+    ) ??
+    q.match(
+      /\b(?:add|create|insert)\s+(?:a\s+|an\s+)?stage\s+(?:called|named)\s+["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?(?=\s+(?:to|in|into|on|at|with|requiring|rotting)\b|[.,?!]|$)(?:\s+(?:to|in|into|on)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?(?=\s+pipeline\b|\s+(?:at|with|requiring|rotting|for|before|after)\b|[.,?!]|$)(?:\s+pipeline)?)?/i,
+    );
+  if (addStageMatch) {
+    const rawStageName = addStageMatch[1]!.replace(/^(?:new|custom)\s+/i, '').trim();
+    const rawPipelineName = addStageMatch[2]?.replace(/\s+pipeline$/i, '').trim();
+    const contextPipelineMatch = combined.match(/\b([a-z][a-z0-9_]{1,40})\s+pipeline\b/i);
+    const pipelineSlug = rawPipelineName
+      ? toPipelineSlug(rawPipelineName, 'default')
+      : contextPipelineMatch
+        ? toPipelineSlug(contextPipelineMatch[1]!, 'default')
+        : 'default';
+    const stageSlug = toPipelineSlug(rawStageName, 'custom_stage');
+    const stageName = toTitleCase(rawStageName);
+    const category = inferStageCategory(rawStageName);
+    const { probabilityBps, rottingDays, requiresApproval } = extractStageModifiers(q);
+    const stage: PipelineStageInput = {
+      slug: stageSlug,
+      name: stageName,
+      probability_bps: probabilityBps ?? (category === 'won' ? 10000 : category === 'lost' ? 0 : 5000),
+      stage_category: category,
+      ...(rottingDays !== undefined ? { rotting_days: rottingDays } : category === 'open' ? { rotting_days: 14 } : {}),
+      ...(requiresApproval
+        ? {
+            stage_gate: {
+              required_fields: [],
+              required_link_roles: [],
+              rules: [],
+              requires_approval: true,
+            },
+          }
+        : {}),
+    };
+    return {
+      wantsPipeline: true,
+      proposal: askPipelineProposalSchema.parse({
+        action: 'add_stage',
+        pipeline_slug: pipelineSlug,
+        stage,
+        rationale: `Add '${stageName}' (${category}) stage to '${pipelineSlug}' pipeline.`,
+      }),
+    };
+  }
+
+  // 3. Update stage configuration / stage gate
+  const updateStageMatch =
+    q.match(
+      /\b(?:update|edit|modify|configure|change)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?\s+stage(?:\s+(?:in|on|of)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?(?=\s+pipeline\b|\s+(?:to|at|with|requiring|rotting|for|before|after)\b|[.,?!]|$)(?:\s+pipeline)?)?/i,
+    ) ??
+    q.match(
+      /\b(?:require\s+approval|add\s+(?:an?\s+)?(?:approval|stage)\s+gate)\s+(?:on|for|to)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?\s+stage(?:\s+(?:in|on|of)\s+(?:the\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&-]{1,48}?)["'`]?(?=\s+pipeline\b|\s+(?:to|at|with|requiring|rotting|for|before|after)\b|[.,?!]|$)(?:\s+pipeline)?)?/i,
+    );
+  if (updateStageMatch && !/\bmove\s+.*\bdeal\b/i.test(q)) {
+    const rawStageName = updateStageMatch[1]!.trim();
+    const rawPipelineName = updateStageMatch[2]?.replace(/\s+pipeline$/i, '').trim();
+    const pipelineSlug = rawPipelineName ? toPipelineSlug(rawPipelineName, 'default') : 'default';
+    const stageSlug = toPipelineSlug(rawStageName, 'custom_stage');
+    const stageName = toTitleCase(rawStageName);
+    const category = inferStageCategory(rawStageName);
+    const { probabilityBps, rottingDays, requiresApproval } = extractStageModifiers(q);
+    const stage: PipelineStageInput = {
+      slug: stageSlug,
+      name: stageName,
+      probability_bps: probabilityBps ?? (category === 'won' ? 10000 : category === 'lost' ? 0 : 5000),
+      stage_category: category,
+      ...(rottingDays !== undefined ? { rotting_days: rottingDays } : {}),
+      ...(requiresApproval
+        ? {
+            stage_gate: {
+              required_fields: [],
+              required_link_roles: [],
+              rules: [],
+              requires_approval: true,
+            },
+          }
+        : {}),
+    };
+    return {
+      wantsPipeline: true,
+      proposal: askPipelineProposalSchema.parse({
+        action: 'update_stage',
+        pipeline_slug: pipelineSlug,
+        stage,
+        rationale: `Update '${stageName}' stage settings in '${pipelineSlug}' pipeline.`,
+      }),
+    };
+  }
+
+  // 4. Create / set up a new pipeline
+  const createPipelineMatch =
+    q.match(
+      /\b(?:create|set\s*up|setup|build|spin\s*up|launch|make|add|propose)\s+(?:a\s+|an\s+|the\s+)?(?:new\s+)?(?:custom\s+)?["'`]?([a-zA-Z][a-zA-Z0-9 _&/-]{1,56}?)["'`]?\s+pipeline\b/i,
+    ) ??
+    q.match(
+      /\b(?:create|set\s*up|setup|build|add|new)\s+(?:a\s+|an\s+)?pipeline\s+(?:called|named|for)\s+["'`]?([a-zA-Z][a-zA-Z0-9 _&/-]{1,56}?)["'`]?(?=\s+(?:with|in|using|that)\b|[.,?!]|$)/i,
+    );
+
+  if (createPipelineMatch) {
+    const rawLabel = createPipelineMatch[1]!
+      .replace(/^(?:a|an|the|new|custom|separate|dedicated)\s+/i, '')
+      .trim();
+    const template = matchPipelineStarterTemplate(`${rawLabel} ${q}`);
+    const isGenericTemplateAlias =
+      /^(?:partner|partners|partner\s+channel|partnerships?|renewal|renewals|renewals?\s*(?:&|and)\s*expansion|wholesale|wholesale\s*(?:&|and)\s*enterprise|b2b\s+sales|new\s+business|sales)$/i.test(
+        rawLabel,
+      );
+
+    const pipelineName = isGenericTemplateAlias ? template.name : toTitleCase(rawLabel);
+    const pipelineSlug = isGenericTemplateAlias ? template.slug : toPipelineSlug(rawLabel, template.slug);
+
+    const inlineStagesMatch = q.match(/\bwith\s+stages?\s*(?::)?\s*([^.!?\n]+)$/i);
+    const inlineStages = inlineStagesMatch
+      ? buildStagesFromList(
+          inlineStagesMatch[1]!
+            .split(/,|->|→|\band\b/i)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        )
+      : [];
+    const stages = inlineStages.length > 0 ? inlineStages : template.stages.map((s) => ({ ...s }));
+    const currency = inferCurrencyCode(q) ?? template.currency;
+    const isDefault = /\b(?:as\s+(?:the\s+)?default|make\s+it\s+default|set\s+as\s+default)\b/i.test(q);
+
+    return {
+      wantsPipeline: true,
+      proposal: askPipelineProposalSchema.parse({
+        action: 'create_pipeline',
+        pipeline_slug: pipelineSlug,
+        pipeline_name: pipelineName,
+        description: isGenericTemplateAlias
+          ? template.description
+          : `Custom ${pipelineName} pipeline drafted from Ask workspace request.`,
+        currency,
+        ...(isDefault ? { is_default: true } : {}),
+        stages,
+        rationale: `Provision '${pipelineName}' (${pipelineSlug}) pipeline with ${stages.length} configured stage(s) in ${currency}.`,
+      }),
+    };
+  }
+
+  return { wantsPipeline: false, proposal: null };
+}
+
 function buildDealsTableArtifact(deals: Row[], title: string): AskArtifactTable | null {
   if (deals.length === 0) return null;
   const rowsData = deals.slice(0, 25).map((d) => ({
@@ -747,6 +1043,7 @@ export async function runAskV24(
   const toolCalls: AskToolTrace[] = [];
   const artifacts: AskArtifact[] = [];
   const schemaProposals: AskSchemaProposal[] = [];
+  const pipelineProposals: AskPipelineProposal[] = [];
   const extraActions: AskProposedActionV24[] = [];
   const extraCitationIds: string[] = [];
 
@@ -762,11 +1059,13 @@ export async function runAskV24(
     carriedContext,
     input.record_object_slug ?? input.snapshot.focusedRecord?.object_slug ?? null,
   );
+  const pipelineIntent = detectPipelineIntent(input.question, carriedContext);
 
-  const wantsDeals =
-    /\b(deal|deals|pipeline|forecast|rotting|stale|at[\s-]?risk|stage|revenue|quota|closing|biggest|top|opportunit)\b/i.test(
-      qLower,
-    );
+  const wantsDeals = pipelineIntent.wantsPipeline
+    ? /\b(deal|deals|forecast|rotting|stale|at[\s-]?risk|revenue|quota|closing|biggest|top|opportunit)\b/i.test(qLower)
+    : /\b(deal|deals|pipeline|forecast|rotting|stale|at[\s-]?risk|stage|revenue|quota|closing|biggest|top|opportunit)\b/i.test(
+        qLower,
+      );
   const wantsAccounts = /\b(account|accounts|compan(?:y|ies)|customer|customers)\b/i.test(qLower);
   const wantsRelationships =
     /\b(relationship|warm|warmth|cold|cooling|strongest|intro|connection|who\s+knows|champion|stakeholder|contact|contacts|people)\b/i.test(
@@ -774,14 +1073,15 @@ export async function runAskV24(
     ) ||
     input.route_context === '/companies' ||
     input.route_context === '/people';
-  const wantsBreakdown =
-    /\b(pipeline|breakdown|by\s+stage|funnel|chart|forecast|distribution|stage|overview|revenue)\b/i.test(qLower) ||
-    wantsDeals;
+  const wantsBreakdown = pipelineIntent.wantsPipeline
+    ? /\b(breakdown|by\s+stage|funnel|chart|forecast|distribution|overview)\b/i.test(qLower)
+    : /\b(pipeline|breakdown|by\s+stage|funnel|chart|forecast|distribution|stage|overview|revenue)\b/i.test(qLower) ||
+      wantsDeals;
   const wantsSemantic =
     /\b(search|find|mention|competitor|objection|note|notes|email|call|transcript|memory|memories|comment|doc|file|knowledge|why|what\s+did|discuss|backfill|context|risk|pricing|security)\b/i.test(
       qLower,
     ) ||
-    (!wantsDeals && !wantsRelationships && !schemaIntent.wantsSchema);
+    (!wantsDeals && !wantsRelationships && !schemaIntent.wantsSchema && !pipelineIntent.wantsPipeline);
 
   if (enableTools) {
     if (wantsSemantic) {
@@ -826,7 +1126,7 @@ export async function runAskV24(
       });
     }
 
-    if (wantsDeals || (!wantsRelationships && !wantsAccounts && !schemaIntent.wantsSchema && asRows(input.snapshot.deals).length > 0)) {
+    if (wantsDeals || (!wantsRelationships && !wantsAccounts && !schemaIntent.wantsSchema && !pipelineIntent.wantsPipeline && asRows(input.snapshot.deals).length > 0)) {
       const started = Date.now();
       const focusRotting = /\b(rotting|stale|stuck|overdue|at[\s-]?risk)\b/i.test(qLower);
       const sourceDeals = focusRotting && asRows(input.snapshot.rottingDeals).length > 0
@@ -958,6 +1258,27 @@ export async function runAskV24(
         duration_ms: Math.max(0, Date.now() - started),
       });
     }
+
+    if (pipelineIntent.wantsPipeline && pipelineIntent.proposal) {
+      const started = Date.now();
+      const prop = pipelineIntent.proposal;
+      pipelineProposals.push(prop);
+      const summary =
+        prop.action === 'create_pipeline'
+          ? `Drafted pipeline '${prop.pipeline_name ?? prop.pipeline_slug}' (${prop.pipeline_slug}) with ${prop.stages?.length ?? 0} stages.`
+          : prop.action === 'add_stage'
+            ? `Drafted new stage '${prop.stage?.name ?? prop.stage?.slug ?? 'stage'}' for pipeline '${prop.pipeline_slug}'.`
+            : prop.action === 'update_stage'
+              ? `Drafted stage update for '${prop.stage?.slug ?? 'stage'}' in pipeline '${prop.pipeline_slug}'.`
+              : `Drafted stage reorder (${prop.stages?.length ?? 0} stages) for pipeline '${prop.pipeline_slug}'.`;
+      toolCalls.push({
+        id: `tool_propose_pipeline_${toolCalls.length + 1}`,
+        tool: 'propose_pipeline_change',
+        args_summary: `action=${prop.action} pipeline=${prop.pipeline_slug}`,
+        result_summary: summary,
+        duration_ms: Math.max(0, Date.now() - started),
+      });
+    }
   }
 
   if (/\b(enrich|refresh\s+firmographics|lookup\s+domain)\b/i.test(qLower)) {
@@ -1015,8 +1336,34 @@ export async function runAskV24(
   }
 
   const deterministicSections: string[] = [];
-  if (schemaIntent.proposal || schemaIntent.backfillPlan) {
+  if (schemaIntent.proposal || schemaIntent.backfillPlan || pipelineIntent.proposal) {
     const lines: string[] = [];
+    if (pipelineIntent.proposal) {
+      const prop = pipelineIntent.proposal;
+      if (prop.action === 'create_pipeline') {
+        const stageSummary = (prop.stages ?? [])
+          .map((s) => `${s.name} (${Math.round(s.probability_bps / 100)}%${s.stage_gate?.requires_approval ? ', approval gated' : ''})`)
+          .join(' → ');
+        lines.push(
+          `**Proposed Pipeline:** Create **${prop.pipeline_name ?? prop.pipeline_slug}** (\`${prop.pipeline_slug}\`, ${prop.currency ?? 'USD'}).`,
+        );
+        if (stageSummary) lines.push(`- Stages: ${stageSummary}`);
+      } else if (prop.action === 'add_stage' && prop.stage) {
+        lines.push(
+          `**Proposed Pipeline Stage:** Add **${prop.stage.name}** (\`${prop.stage.slug}\`, ${prop.stage.stage_category}, ${Math.round(prop.stage.probability_bps / 100)}%) to pipeline \`${prop.pipeline_slug}\`.`,
+        );
+      } else if (prop.action === 'update_stage' && prop.stage) {
+        lines.push(
+          `**Proposed Stage Update:** Update **${prop.stage.name}** (\`${prop.stage.slug}\`) in pipeline \`${prop.pipeline_slug}\`.`,
+        );
+      } else if (prop.action === 'reorder_stages') {
+        const stageSummary = (prop.stages ?? []).map((s) => s.name).join(' → ');
+        lines.push(
+          `**Proposed Stage Reorder:** Reorder stages on pipeline \`${prop.pipeline_slug}\`: ${stageSummary}.`,
+        );
+      }
+      if (prop.rationale) lines.push(`- Rationale: ${prop.rationale}`);
+    }
     if (schemaIntent.proposal) {
       lines.push(
         `**Proposed Schema Addition:** Add \`${schemaIntent.proposal.field_slug}\` (${schemaIntent.proposal.label}, type \`${schemaIntent.proposal.field_type}\`) on **${schemaIntent.proposal.object_slug}**.`,
@@ -1034,7 +1381,7 @@ export async function runAskV24(
     deterministicSections.push(baseline.answer_markdown);
   }
 
-  if (pipelineChart && pipelineChart.series.length > 0 && !schemaIntent.proposal) {
+  if (pipelineChart && pipelineChart.series.length > 0 && !schemaIntent.proposal && !pipelineIntent.proposal) {
     const topStages = pipelineChart.series
       .slice(0, 4)
       .map((s) =>
@@ -1083,6 +1430,7 @@ export async function runAskV24(
       tool_calls: toolCalls,
       artifacts,
       schema_proposals: schemaProposals,
+      pipeline_proposals: pipelineProposals,
       ai_meta: { ...DETERMINISTIC_V24_META },
     };
   }
@@ -1115,6 +1463,7 @@ export async function runAskV24(
           strongest_actor_id: r.strongest_actor_id,
         })),
         schema_proposals: schemaProposals,
+        pipeline_proposals: pipelineProposals,
         baseline_answer: deterministicAnswer.slice(0, 3000),
         context: JSON.parse(contextJson) as unknown,
       }),
@@ -1138,6 +1487,7 @@ export async function runAskV24(
       tool_calls: toolCalls,
       artifacts,
       schema_proposals: schemaProposals,
+      pipeline_proposals: pipelineProposals,
       ai_meta: {
         provider: llmRes.provider,
         model: llmRes.model,
@@ -1153,6 +1503,7 @@ export async function runAskV24(
       tool_calls: toolCalls,
       artifacts,
       schema_proposals: schemaProposals,
+      pipeline_proposals: pipelineProposals,
       ai_meta: {
         ...DETERMINISTIC_V24_META,
         fallbackReason: err instanceof Error ? err.message.slice(0, 200) : 'LLM call failed',
@@ -1213,6 +1564,10 @@ export async function* streamAskV24Events(result: AskV24Result): AsyncGenerator<
 
   for (const proposal of result.schema_proposals) {
     yield { type: 'schema_proposal', proposal };
+  }
+
+  for (const proposal of result.pipeline_proposals ?? []) {
+    yield { type: 'pipeline_proposal', proposal };
   }
 
   for (const action of result.proposed_actions) {

@@ -1,14 +1,20 @@
 'use client';
 
+import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
-import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertical, Kanban, List, Lock, Plus, Radio, ShieldCheck, Sparkles, TrendingUp, Users } from 'lucide-react';
+import { AlertTriangle, BarChart3, Check, ExternalLink, FlaskConical, GripVertical, Kanban, List, Lock, Plus, Radio, Settings2, ShieldCheck, Sparkles, TrendingUp, Users } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
+
+const PipelineBuilderDrawer = dynamic(
+  () => import('./PipelineBuilderDrawer').then((m) => m.PipelineBuilderDrawer),
+  { ssr: false },
+);
 
 interface StageColumn {
   stage: Record<string, unknown>;
@@ -129,6 +135,8 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [draggingDealId, setDraggingDealId] = useState<string | null>(null);
   const [dragOverStage, setDragOverStage] = useState<string | null>(null);
   const [createDealOpen, setCreateDealOpen] = useState(false);
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [builderView, setBuilderView] = useState<'customize' | 'create'>('customize');
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -451,6 +459,27 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               </option>
             ))}
           </select>
+
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            onClick={() => {
+              setBuilderView('customize');
+              setBuilderOpen(true);
+            }}
+          >
+            <Settings2 size={13} /> Customize Pipeline
+          </button>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            onClick={() => {
+              setBuilderView('create');
+              setBuilderOpen(true);
+            }}
+          >
+            <Plus size={13} /> New Pipeline
+          </button>
 
           <span className="crm-pill crm-num" style={{ backgroundColor: 'var(--ds-card)' }}>
             <span style={{ color: 'var(--ds-dim)', fontFamily: 'var(--ds-font-sans)' }}>Raw</span>
@@ -1196,6 +1225,23 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
           router.refresh();
         }}
       />
+
+      {builderOpen && (
+        <PipelineBuilderDrawer
+          mode="drawer"
+          open={builderOpen}
+          initialPipelineSlug={String(initialBoard.pipeline.slug)}
+          initialView={builderView}
+          onClose={() => setBuilderOpen(false)}
+          onChanged={(nextSlug) => {
+            if (nextSlug && nextSlug !== String(initialBoard.pipeline.slug)) {
+              router.push(`/pipeline?pipeline=${encodeURIComponent(nextSlug)}`);
+            } else {
+              router.refresh();
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

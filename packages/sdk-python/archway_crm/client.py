@@ -12,8 +12,9 @@ import urllib.request
 import uuid
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 from .v24 import V24Mixin
+from .v25 import V25Mixin
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 Json = Dict[str, Any]
 
@@ -62,7 +63,7 @@ def _present(**values: Any) -> Json:
     return {key: value for key, value in values.items() if value is not None}
 
 
-class ArchwayCrmClient(V24Mixin):
+class ArchwayCrmClient(V24Mixin, V25Mixin):
     """Client for one Archway CRM workspace.
 
     Methods return the decoded JSON response and raise :class:`ArchwayCrmError` on failure.

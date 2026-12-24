@@ -158,17 +158,26 @@ export class HttpActionLedgerClient implements ActionLedgerPort {
     };
   }
 
-  async verifyWarrant(warrantToken: string, _expectedAction: string): Promise<WarrantVerificationResult> {
+  async verifyWarrant(warrantToken: string, expectedAction: string): Promise<WarrantVerificationResult> {
     const res = await this.fetchImpl(`${this.baseUrl}/v1/warrants/verify`, {
       method: 'POST',
       headers: this.headers(),
-      body: JSON.stringify({ warrant: warrantToken }),
+      body: JSON.stringify({ warrant: warrantToken, expected_action: expectedAction }),
     });
     if (!res.ok) {
       const text = await res.text();
       return { valid: false, actionId: '', warrantToken, reason: `HTTP ${res.status}: ${text}` };
     }
     const body = (await res.json()) as Record<string, unknown>;
+    const returnedAction = typeof body.action === 'string' ? body.action : undefined;
+    if (returnedAction && expectedAction && returnedAction !== expectedAction) {
+      return {
+        valid: false,
+        actionId: String(body.actionId ?? ''),
+        warrantToken,
+        reason: `Warrant action mismatch: expected ${expectedAction}, got ${returnedAction}`,
+      };
+    }
     return {
       valid: Boolean(body.valid ?? body.ok),
       actionId: String(body.actionId ?? ''),

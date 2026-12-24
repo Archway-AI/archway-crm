@@ -745,7 +745,7 @@ export function GovernanceView({
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-              <Terminal size={14} /> Connect Any Agent (90-tool MCP · A2A Agent Card · SDK &amp; stdio)
+              <Terminal size={14} /> Connect Any Agent (94-tool MCP · A2A Agent Card · SDK &amp; stdio)
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
               <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">

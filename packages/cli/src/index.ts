@@ -625,10 +625,71 @@ export async function runCli(argv: string[]): Promise<number> {
     return res.ok ? 0 : 1;
   }
 
+  if (command === 'pipelines') {
+    const apiUrl = String(flags['api-url'] ?? process.env.CRM_API_URL ?? 'http://127.0.0.1:4201').replace(/\/+$/, '');
+    const token = String(flags.token ?? process.env.ARCHWAY_CRM_TOKEN ?? '');
+    if (!token) {
+      console.error('Missing token: pass --token or set ARCHWAY_CRM_TOKEN');
+      return 2;
+    }
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    };
+    if (typeof flags.org === 'string') headers['x-archway-org-id'] = flags.org;
+    const sub = args[0] ?? 'list';
+    let res: Response;
+    if (sub === 'list') {
+      const qs = flags['include-archived'] ? '?include_archived=true' : '';
+      res = await fetch(`${apiUrl}/v1/pipelines${qs}`, { headers });
+    } else if (sub === 'get') {
+      const slug = args[1];
+      if (!slug) {
+        console.error('Usage: archway-crm pipelines get <slug>');
+        return 2;
+      }
+      res = await fetch(`${apiUrl}/v1/pipelines/${encodeURIComponent(slug)}`, { headers });
+    } else if (sub === 'create') {
+      const file = args[1];
+      if (!file) {
+        console.error('Usage: archway-crm pipelines create <pipeline.json>');
+        return 2;
+      }
+      res = await fetch(`${apiUrl}/v1/pipelines`, {
+        method: 'POST',
+        headers,
+        body: readFileSync(file, 'utf8'),
+      });
+    } else if (sub === 'transfer') {
+      const dealId = args[1];
+      const pipelineSlug = args[2];
+      const stageSlug = args[3];
+      if (!dealId || !pipelineSlug || !stageSlug) {
+        console.error('Usage: archway-crm pipelines transfer <dealId> <pipelineSlug> <stageSlug> [--notes "..."]');
+        return 2;
+      }
+      res = await fetch(`${apiUrl}/v1/deals/${encodeURIComponent(dealId)}/transfer-pipeline`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          pipeline_slug: pipelineSlug,
+          stage_slug: stageSlug,
+          ...(typeof flags.notes === 'string' ? { notes: flags.notes } : {}),
+        }),
+      });
+    } else {
+      console.error('Usage: archway-crm pipelines <list|get|create|transfer> ...');
+      return 2;
+    }
+    const data = await res.json();
+    emitFormatted(data, flags);
+    return res.ok ? 0 : 1;
+  }
+
   emitFormatted(
     {
       cli: 'archway-crm',
-      version: '2.4.0',
+      version: '2.5.0',
       commands: [
         'migrate --database-url <adminUrl> --app-password <secret>',
         'seed --database-url <appUrl> [--org org_demo]',
@@ -640,6 +701,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'query <objectSlug> "<nl query>" --database-url <appUrl>',
         'ask "<question>" [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty] [--transform <path>]',
         'fs <ls|get|put|rm> [path] [localFile] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
+        'pipelines <list|get|create|transfer> [args] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
         'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
       ],

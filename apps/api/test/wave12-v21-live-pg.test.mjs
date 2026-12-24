@@ -420,7 +420,7 @@ describe('Wave 12 Live Postgres 18 FORCE RLS E2E: Cadence Controls, Real-Time No
         }),
       )
     ).json();
-    assert.equal(mcpList.result.tools.length, 90);
+    assert.equal(mcpList.result.tools.length, 94);
 
     const mcpWorker = await (
       await app.fetch(

@@ -60,7 +60,7 @@ export function getPreviewGovernanceBootstrap() {
       ok: true,
       heartbeat: {
         status: 'healthy',
-        worker_version: '2.4.0',
+        worker_version: '2.5.0',
         shadow_mode: false,
         last_tick_at: new Date(now - 120_000).toISOString(),
         webhooks_delivered: 2,

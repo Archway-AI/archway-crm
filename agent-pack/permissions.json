@@ -85,7 +85,8 @@
     "crm_recompute_relationships",
     "crm_clip_upsert",
     "crm_manage_territories",
-    "crm_manage_teams_sso_scim"
+    "crm_manage_teams_sso_scim",
+    "crm_list_pipelines"
   ],
   "approval_gates": {
     "crm_issue_quote": {
@@ -109,6 +110,18 @@
       "risk": "high"
     },
     "crm_enrich_batch": {
+      "require_action_ledger_warrant": true,
+      "risk": "high"
+    },
+    "crm_manage_pipeline": {
+      "require_action_ledger_warrant": true,
+      "risk": "high"
+    },
+    "crm_manage_pipeline_stages": {
+      "require_action_ledger_warrant": true,
+      "risk": "high"
+    },
+    "crm_transfer_deal_pipeline": {
       "require_action_ledger_warrant": true,
       "risk": "high"
     },

@@ -110,6 +110,7 @@ import {
   CrmV22Repository,
   CrmV23Repository,
   CrmV24Repository,
+  CrmPipelineAdminRepository,
   CrmWave6Repository,
   CrmWorkspaceRepository,
   extractUserPreferenceCandidates,
@@ -241,6 +242,7 @@ import {
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
 import { registerV24Routes } from './routes-v24.js';
+import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
@@ -342,6 +344,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const v22 = new CrmV22Repository(cfg.repo.pool);
   const v23 = new CrmV23Repository(cfg.repo.pool);
   const v24 = new CrmV24Repository(cfg.repo.pool);
+  const pipelinesRepo = new CrmPipelineAdminRepository(cfg.repo.pool, cfg.repo);
   const kbBridge = new ArchwayKbBridge({
     kbUrl: process.env.ARCHWAY_KB_URL,
     kbToken: process.env.ARCHWAY_KB_TOKEN,
@@ -1304,6 +1307,172 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ctx: ActorContext,
       input: { object_slug: string; record_id: string; booking_id?: string; title?: string },
     ) => generateMeetingPrepForActor(ctx, input),
+    listPipelines: async (ctx: ActorContext, opts: { includeArchived?: boolean }) => {
+      const rbacPolicy = await resolveActorPolicy(ctx);
+      assertObjectAccess(rbacPolicy, 'deal', 'read');
+      return pipelinesRepo.listPipelines(ctx, opts);
+    },
+    getPipeline: async (ctx: ActorContext, slug: string) => {
+      const rbacPolicy = await resolveActorPolicy(ctx);
+      assertObjectAccess(rbacPolicy, 'deal', 'read');
+      return pipelinesRepo.getPipeline(ctx, slug);
+    },
+    createPipeline: async (ctx: ActorContext, input: Parameters<CrmPipelineAdminRepository['createPipeline']>[1]) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const created = await pipelinesRepo.createPipeline(ctx, input);
+      await events.emit(ctx.orgId, 'crm_pipeline_updated', { action: 'create', pipeline_slug: created.slug });
+      return created;
+    },
+    updatePipeline: async (
+      ctx: ActorContext,
+      slug: string,
+      patch: Parameters<CrmPipelineAdminRepository['updatePipeline']>[2],
+    ) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const updated = await pipelinesRepo.updatePipeline(ctx, slug, patch);
+      await events.emit(ctx.orgId, 'crm_pipeline_updated', { action: 'update', pipeline_slug: updated.slug });
+      return updated;
+    },
+    setDefaultPipeline: async (ctx: ActorContext, slug: string) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const updated = await pipelinesRepo.setDefaultPipeline(ctx, slug);
+      await events.emit(ctx.orgId, 'crm_pipeline_updated', { action: 'set_default', pipeline_slug: updated.slug });
+      return updated;
+    },
+    archiveOrDeletePipeline: async (
+      ctx: ActorContext,
+      slug: string,
+      opts: Parameters<CrmPipelineAdminRepository['archiveOrDeletePipeline']>[2],
+    ) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'deletion');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const out = await pipelinesRepo.archiveOrDeletePipeline(ctx, slug, opts);
+      if (!('dry_run' in out)) {
+        await events.emit(ctx.orgId, 'crm_pipeline_updated', { action: opts.mode, pipeline_slug: slug });
+      }
+      return out;
+    },
+    createStage: async (
+      ctx: ActorContext,
+      pipelineSlug: string,
+      input: Parameters<CrmPipelineAdminRepository['createStage']>[2],
+    ) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const updated = await pipelinesRepo.createStage(ctx, pipelineSlug, input);
+      await events.emit(ctx.orgId, 'crm_pipeline_updated', { action: 'stage_create', pipeline_slug: pipelineSlug });
+      return updated;
+    },
+    inspectStageUpdateWeakening: async (
+      ctx: ActorContext,
+      pipelineSlug: string,
+      stageSlug: string,
+      patch: Parameters<CrmPipelineAdminRepository['inspectStageUpdateWeakening']>[3],
+    ) => {
+      const rbacPolicy = await resolveActorPolicy(ctx);
+      assertObjectAccess(rbacPolicy, 'deal', 'read');
+      return pipelinesRepo.inspectStageUpdateWeakening(ctx, pipelineSlug, stageSlug, patch);
+    },
+    updateStage: async (
+      ctx: ActorContext,
+      pipelineSlug: string,
+      stageSlug: string,
+      patch: Parameters<CrmPipelineAdminRepository['updateStage']>[3],
+      guard?: Parameters<CrmPipelineAdminRepository['updateStage']>[4],
+    ) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const out = await pipelinesRepo.updateStage(ctx, pipelineSlug, stageSlug, patch, guard);
+      await events.emit(ctx.orgId, 'crm_pipeline_updated', {
+        action: 'stage_update',
+        pipeline_slug: pipelineSlug,
+        stage_slug: stageSlug,
+      });
+      return out;
+    },
+    inspectReplaceStages: async (
+      ctx: ActorContext,
+      pipelineSlug: string,
+      input: Parameters<CrmPipelineAdminRepository['inspectReplaceStages']>[2],
+    ) => {
+      const rbacPolicy = await resolveActorPolicy(ctx);
+      assertObjectAccess(rbacPolicy, 'deal', 'read');
+      return pipelinesRepo.inspectReplaceStages(ctx, pipelineSlug, input);
+    },
+    replaceStages: async (
+      ctx: ActorContext,
+      pipelineSlug: string,
+      input: Parameters<CrmPipelineAdminRepository['replaceStages']>[2],
+      guard?: Parameters<CrmPipelineAdminRepository['replaceStages']>[3],
+    ) => {
+      const [wsPolicy, rbacPolicy, preview] = await Promise.all([
+        v23.getWorkspacePolicy(ctx),
+        resolveActorPolicy(ctx),
+        pipelinesRepo.inspectReplaceStages(ctx, pipelineSlug, input),
+      ]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      if (preview.removed_stages.length > 0) {
+        assertChannelPolicyAllowed(wsPolicy, ctx, 'deletion');
+      }
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const out = await pipelinesRepo.replaceStages(ctx, pipelineSlug, input, guard);
+      if (!('dry_run' in out)) {
+        await events.emit(ctx.orgId, 'crm_pipeline_updated', { action: 'stages_replace', pipeline_slug: pipelineSlug });
+      }
+      return out;
+    },
+    deleteStage: async (
+      ctx: ActorContext,
+      pipelineSlug: string,
+      stageSlug: string,
+      opts: Parameters<CrmPipelineAdminRepository['deleteStage']>[3],
+    ) => {
+      const [wsPolicy, rbacPolicy] = await Promise.all([v23.getWorkspacePolicy(ctx), resolveActorPolicy(ctx)]);
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'data_model');
+      assertChannelPolicyAllowed(wsPolicy, ctx, 'deletion');
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const out = await pipelinesRepo.deleteStage(ctx, pipelineSlug, stageSlug, opts);
+      if (!('dry_run' in out)) {
+        await events.emit(ctx.orgId, 'crm_pipeline_updated', {
+          action: 'stage_delete',
+          pipeline_slug: pipelineSlug,
+          stage_slug: stageSlug,
+        });
+      }
+      return out;
+    },
+    transferDealPipeline: async (
+      ctx: ActorContext,
+      dealId: string,
+      targetPipelineSlug: string,
+      targetStageSlug: string,
+      opts: { hasApprovalWarrant?: boolean; notes?: string },
+    ) => {
+      const rbacPolicy = await resolveActorPolicy(ctx);
+      assertObjectAccess(rbacPolicy, 'deal', 'update');
+      const { record: existingDeal } = await cfg.repo.getRecord(ctx, 'deal', dealId);
+      if (!matchesRowScope(existingDeal, rbacPolicy, 'deal', ctx.actorId, ctx.teamIds ?? [])) {
+        throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts transferring this deal');
+      }
+      const out = await pipelinesRepo.transferDealPipeline(ctx, dealId, targetPipelineSlug, targetStageSlug, opts);
+      await events.emit(ctx.orgId, 'crm_record_updated', {
+        object_slug: 'deal',
+        record_id: dealId,
+        pipeline_slug: out.to_pipeline_slug,
+        stage_slug: out.to_stage_slug,
+      });
+      return { ...out, deal: applyReadFieldMask(out.deal, rbacPolicy, 'deal') };
+    },
     getOpenApiSpec: () => buildCrmOpenApiSpec(cfg.publicBaseUrl),
     onEvent: (orgId: string, eventName: string, props: Record<string, unknown>) =>
       events.emit(orgId, eventName, props),
@@ -2215,7 +2384,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     c.json({
       ok: true,
       service: 'archway-crm-api',
-      version: '2.4.0',
+      version: '2.5.0',
       ai: {
         configured: Boolean(cfg.ai?.configured),
         provider: cfg.ai?.provider ?? 'deterministic',
@@ -2780,13 +2949,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/config/export', async (c) => {
     const actor = c.get('actor');
-    const latest = await cfg.repo.getLatestConfig(actor.orgId);
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can export CRM config packs');
+    }
+    const [latest, livePipelines] = await Promise.all([
+      cfg.repo.getLatestConfig(actor.orgId),
+      pipelinesRepo.listPipelines(actor, { includeArchived: false }),
+    ]);
+    const livePack =
+      latest?.pack && livePipelines
+        ? {
+            ...latest.pack,
+            resources: {
+              ...latest.pack.resources,
+              pipelines: livePipelines.map((p) => ({
+                slug: p.slug,
+                name: p.name,
+                ...(p.description ? { description: p.description } : {}),
+                ...(p.currency ? { currency: p.currency } : {}),
+                display_order: p.display_order,
+                is_default: p.is_default,
+                stages: p.stages.map((s) => ({
+                  slug: s.slug,
+                  name: s.name,
+                  position: s.position,
+                  probability_bps: s.probability_bps,
+                  stage_category: s.stage_category,
+                  ...(s.rotting_days != null ? { rotting_days: s.rotting_days } : {}),
+                  stage_gate: s.stage_gate_json,
+                })),
+              })),
+            },
+          }
+        : latest?.pack ?? null;
     return c.json({
       ok: true,
-      config: latest,
+      config: latest ? { ...latest, pack: livePack ?? latest.pack } : null,
       revision: latest?.revision ?? null,
       content_sha256: latest?.content_sha256 ?? null,
-      pack: latest?.pack ?? null,
+      pack: livePack,
     });
   });
 
@@ -7363,6 +7564,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },
+  });
+
+  registerV25PipelineRoutes(app, {
+    repo: cfg.repo,
+    pipelines: pipelinesRepo,
+    v23,
+    wave6,
+    events,
+    ledger: cfg.ledger,
+    resolveActorPolicy,
   });
 
   // =========================================================================

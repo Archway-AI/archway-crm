@@ -84,6 +84,32 @@ interface AskProposedActionItem {
   receipt: string | null;
 }
 
+interface AskPipelineProposalItem {
+  action: 'create_pipeline' | 'add_stage' | 'update_stage' | 'reorder_stages';
+  pipeline_slug: string;
+  pipeline_name?: string;
+  description?: string;
+  currency?: string;
+  is_default?: boolean;
+  stages?: Array<{
+    slug: string;
+    name: string;
+    position?: number;
+    probability_bps?: number;
+    stage_category?: 'open' | 'won' | 'lost';
+    rotting_days?: number | null;
+  }>;
+  stage?: {
+    slug: string;
+    name: string;
+    position?: number;
+    probability_bps?: number;
+    stage_category?: 'open' | 'won' | 'lost';
+    rotting_days?: number | null;
+  };
+  rationale?: string;
+}
+
 interface AskTurnModel {
   id: string;
   thread_id: string | null;
@@ -95,6 +121,7 @@ interface AskTurnModel {
   tool_calls: AskToolTrace[];
   artifacts: AskArtifact[];
   schema_proposals: AskSchemaProposal[];
+  pipeline_proposals: AskPipelineProposalItem[];
   ai_meta: AgentAiMeta;
   ai_model: string | null;
   created_at: string | null;
@@ -311,6 +338,7 @@ function parseTurn(raw: unknown): AskTurnModel | null {
   const rawTools = r.tool_calls ?? r.tool_calls_json;
   const rawArtifacts = r.artifacts ?? r.artifacts_json;
   const rawSchema = r.schema_proposals ?? r.schema_proposals_json;
+  const rawPipelines = r.pipeline_proposals;
   const storedProvider = asText(r.ai_provider);
   const storedMeta = {
     usedLlm: storedProvider !== '' && storedProvider !== 'deterministic',
@@ -336,6 +364,10 @@ function parseTurn(raw: unknown): AskTurnModel | null {
     schema_proposals: (Array.isArray(rawSchema) ? rawSchema : [])
       .map(parseSchemaProposal)
       .filter((p): p is AskSchemaProposal => p !== null),
+    pipeline_proposals: (Array.isArray(rawPipelines) ? rawPipelines : []).filter(
+      (p): p is AskPipelineProposalItem =>
+        Boolean(p && typeof p === 'object' && typeof (p as Record<string, unknown>).pipeline_slug === 'string'),
+    ),
     ai_meta: parseAiMeta(r.ai_meta ?? storedMeta),
     ai_model: asText(r.ai_model, asObject(r.ai_meta).model) || null,
     created_at: asText(r.created_at) || null,
@@ -650,6 +682,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       tool_calls: [],
       artifacts: [],
       schema_proposals: [],
+      pipeline_proposals: [],
       ai_meta: { usedLlm: false, provider: null, latencyMs: null },
       ai_model: null,
       created_at: new Date().toISOString(),
@@ -793,6 +826,18 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
           return;
         }
 
+        if (evType === 'pipeline_proposal') {
+          const prop = parsed.proposal as AskPipelineProposalItem | undefined;
+          if (prop && typeof prop.pipeline_slug === 'string') {
+            applyTurnUpdate((prev) =>
+              prev.pipeline_proposals.some((p) => p.action === prop.action && p.pipeline_slug === prop.pipeline_slug)
+                ? prev
+                : { ...prev, pipeline_proposals: [...prev.pipeline_proposals, prop] },
+            );
+          }
+          return;
+        }
+
         if (evType === 'proposal') {
           const action = parseProposedAction(parsed.action, []);
           if (action) {
@@ -820,6 +865,9 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
             schema_proposals: Array.isArray(resultObj.schema_proposals)
               ? resultObj.schema_proposals
               : currentTurn.schema_proposals,
+            pipeline_proposals: Array.isArray(resultObj.pipeline_proposals)
+              ? resultObj.pipeline_proposals
+              : currentTurn.pipeline_proposals,
             proposed_actions: Array.isArray(resultObj.proposed_actions)
               ? resultObj.proposed_actions
               : currentTurn.proposed_actions,
@@ -1518,6 +1566,107 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                   <AskArtifactChartCard key={artifact.id} artifact={artifact} />
                                 ),
                               )}
+                            </div>
+                          )}
+
+                          {/* Pipeline evolution proposals */}
+                          {turn.pipeline_proposals.length > 0 && (
+                            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
+                              {turn.pipeline_proposals.map((prop, pIdx) => {
+                                const pKey = `pipeline:${turn.id}:${prop.action}:${prop.pipeline_slug}:${pIdx}`;
+                                const pState = actionStates[pKey];
+                                return (
+                                  <div
+                                    key={pKey}
+                                    style={{
+                                      padding: '0.75rem 0.875rem',
+                                      border: '1px solid var(--ds-line)',
+                                      borderRadius: 'var(--ds-radius-sm)',
+                                      backgroundColor: 'var(--ds-subtle)',
+                                      display: 'grid',
+                                      gap: '0.4375rem',
+                                      minWidth: 0,
+                                    }}
+                                  >
+                                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                                      <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
+                                        Pipeline proposal: {prop.action.replace(/_/g, ' ')} ({prop.pipeline_name ?? prop.pipeline_slug})
+                                      </strong>
+                                      <span className="crm-pill crm-mono">{prop.pipeline_slug}</span>
+                                    </div>
+                                    {prop.rationale && (
+                                      <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                                        {prop.rationale}
+                                      </p>
+                                    )}
+                                    {Array.isArray(prop.stages) && prop.stages.length > 0 && (
+                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                                        {prop.stages.map((st) => (
+                                          <span key={st.slug} className="crm-pill">
+                                            {st.name} ({Math.round((st.probability_bps ?? 0) / 100)}%)
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                    {prop.stage && (
+                                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                                        <span className="crm-pill">
+                                          Stage: {prop.stage.name} ({Math.round((prop.stage.probability_bps ?? 0) / 100)}%)
+                                        </span>
+                                      </div>
+                                    )}
+                                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                                      <button
+                                        type="button"
+                                        className="crm-btn crm-btn-primary crm-btn-sm"
+                                        disabled={pState?.phase === 'busy' || pState?.phase === 'done'}
+                                        onClick={async () => {
+                                          setActionStates((prev) => ({ ...prev, [pKey]: { phase: 'busy', mode: 'execute' } }));
+                                          try {
+                                            await crmRequest('agent/ask/apply-pipeline', 'POST', prop as unknown as Record<string, unknown>);
+                                            setActionStates((prev) => ({
+                                              ...prev,
+                                              [pKey]: {
+                                                phase: 'done',
+                                                receipt: formatActionReceipt(
+                                                  'executed',
+                                                  'execute',
+                                                  `Applied ${prop.action} on pipeline ${prop.pipeline_slug}`,
+                                                ),
+                                              },
+                                            }));
+                                          } catch (err) {
+                                            setActionStates((prev) => ({
+                                              ...prev,
+                                              [pKey]: {
+                                                phase: 'failed',
+                                                message: err instanceof Error ? err.message : 'Pipeline proposal failed',
+                                              },
+                                            }));
+                                          }
+                                        }}
+                                      >
+                                        {pState?.phase === 'busy'
+                                          ? 'Applying…'
+                                          : pState?.phase === 'done'
+                                            ? 'Applied'
+                                            : 'Apply Pipeline Change'}
+                                      </button>
+                                      {pState?.phase === 'done' && (
+                                        <Link
+                                          href={`/pipeline?pipeline=${encodeURIComponent(prop.pipeline_slug)}`}
+                                          className="crm-btn crm-btn-sm"
+                                        >
+                                          Open Pipeline →
+                                        </Link>
+                                      )}
+                                      {pState?.phase === 'failed' && (
+                                        <span style={{ fontSize: '0.75rem', color: 'var(--ds-danger)' }}>{pState.message}</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
                             </div>
                           )}
 

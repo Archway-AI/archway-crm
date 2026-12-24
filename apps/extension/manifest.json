@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Archway CRM Clipper & Sidebar",
   "short_name": "Archway CRM",
-  "version": "2.4.0",
+  "version": "2.5.0",
   "description": "Clip LinkedIn profiles, companies, Gmail threads, and web pages into Archway CRM with live duplicate lookup and a Record 360 sidebar.",
   "permissions": [
     "activeTab",

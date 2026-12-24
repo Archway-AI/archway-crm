@@ -419,7 +419,7 @@ describe('Wave 8 Live Postgres 18 FORCE RLS E2E: Reply-To, Views, Merge, Inbox, 
         }),
       )
       .then((r) => r.json());
-    assert.equal(mcpList.result.tools.length, 90);
+    assert.equal(mcpList.result.tools.length, 94);
 
     const mcpRender = await app
       .fetch(

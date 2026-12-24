@@ -241,6 +241,7 @@ async function enforceValidationAndStageGate(
     targetStageSlug?: string;
     stageChanged?: boolean;
     hasApprovalWarrant?: boolean;
+    isAgent?: boolean;
   } = {},
 ): Promise<{ requiresApproval: boolean }> {
   const reqFields = [...meta.customFieldsBySlug.values()]
@@ -257,21 +258,39 @@ async function enforceValidationAndStageGate(
   }
 
   let stageGate: StageGateSpec | null = null;
+  let stageCategory: string | null = null;
   if (needsStageGate) {
-    const stageRes = await client.query<{ stage_gate_json: StageGateSpec | null }>(
-      `SELECT s.stage_gate_json
-       FROM public.crm_pipeline_stages s
-       JOIN public.crm_pipelines p ON p.org_id = s.org_id AND p.id = s.pipeline_id
-       WHERE p.slug = $1 AND s.slug = $2`,
+    const pipRes = await client.query<{
+      archived_at: string | null;
+      stage_gate_json: StageGateSpec | null;
+      stage_category: string | null;
+    }>(
+      `SELECT p.archived_at, s.stage_gate_json, s.stage_category
+       FROM public.crm_pipelines p
+       LEFT JOIN public.crm_pipeline_stages s
+         ON s.org_id = p.org_id AND s.pipeline_id = p.id AND s.slug = $2
+       WHERE p.slug = $1
+       LIMIT 1`,
       [opts.pipelineSlug, opts.targetStageSlug],
     );
-    const gate = stageRes.rows[0]?.stage_gate_json;
-    if (gate && Object.keys(gate).length > 0) {
-      stageGate = gate;
+    const pipRow = pipRes.rows[0];
+    if (pipRow) {
+      if (pipRow.archived_at) {
+        throw new CrmDomainError(
+          409,
+          'PIPELINE_ARCHIVED',
+          `Cannot move deal into archived pipeline '${opts.pipelineSlug}'`,
+        );
+      }
+      stageCategory = pipRow.stage_category;
+      const gate = pipRow.stage_gate_json;
+      if (gate && Object.keys(gate).length > 0) {
+        stageGate = gate;
+      }
     }
   }
 
-  if (!needsObjectValidation && !stageGate) {
+  if (!needsObjectValidation && !stageGate && !(opts.isAgent && stageCategory === 'won')) {
     return { requiresApproval: false };
   }
 
@@ -314,6 +333,9 @@ async function enforceValidationAndStageGate(
     const gateRes = kernel.evaluateStageGate(stageGate, candidateRecord, linkRoles);
     allViolations.push(...gateRes.violations);
     requiresApproval = gateRes.requires_approval;
+  }
+  if (opts.isAgent && stageCategory === 'won') {
+    requiresApproval = true;
   }
 
   if (allViolations.length > 0) {
@@ -552,14 +574,26 @@ export class CrmRepository {
       // 3. Upsert pipelines & stages (with Stage-Gate Blueprints)
       for (const pip of resources.pipelines) {
         const pipRow = await client.query<{ id: string }>(
-          `INSERT INTO public.crm_pipelines (org_id, slug, name, is_default)
-           VALUES ($1, $2, $3, $4)
+          `INSERT INTO public.crm_pipelines (org_id, slug, name, description, currency, display_order, is_default, archived_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, NULL)
            ON CONFLICT (org_id, slug) DO UPDATE SET
              name = EXCLUDED.name,
+             description = COALESCE(EXCLUDED.description, public.crm_pipelines.description),
+             currency = COALESCE(EXCLUDED.currency, public.crm_pipelines.currency),
+             display_order = COALESCE(EXCLUDED.display_order, public.crm_pipelines.display_order),
              is_default = EXCLUDED.is_default,
+             archived_at = NULL,
              updated_at = now()
            RETURNING id`,
-          [ctx.orgId, pip.slug, pip.name, pip.is_default],
+          [
+            ctx.orgId,
+            pip.slug,
+            pip.name,
+            pip.description ?? null,
+            pip.currency ?? 'USD',
+            pip.display_order ?? 0,
+            pip.is_default,
+          ],
         );
         const pipelineId = pipRow.rows[0]!.id;
         for (const st of pip.stages) {
@@ -1121,8 +1155,8 @@ export class CrmRepository {
     const stageChanged =
       objectSlug === 'deal' &&
       existing !== undefined &&
-      patch.stage_slug !== undefined &&
-      patch.stage_slug !== existing.stage_slug;
+      ((patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
+        (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug));
     const canFastUpdate =
       existing &&
       cachedMeta &&
@@ -1302,13 +1336,16 @@ export class CrmRepository {
 
     if (objectSlug === 'deal') {
       const merged: Record<string, unknown> = hydrateNumericCols({ ...existing, ...patch });
-      const stageChanged = patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug;
+      const stageChanged =
+        (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
+        (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
       await enforceValidationAndStageGate(client, meta, merged, {
         recordId: id,
         pipelineSlug: String(merged.pipeline_slug),
         targetStageSlug: String(merged.stage_slug),
         stageChanged,
         hasApprovalWarrant: opts.hasApprovalWarrant,
+        isAgent: ctx.actorKind === 'agent' || Boolean(ctx.agentPrincipal),
       });
 
       const res = await client.query<Record<string, unknown>>(
@@ -2951,7 +2988,8 @@ export class CrmRepository {
            'pipelines', COALESCE((
              SELECT jsonb_agg(
                jsonb_build_object(
-                 'id', p.id, 'slug', p.slug, 'name', p.name, 'is_default', p.is_default,
+                 'id', p.id, 'slug', p.slug, 'name', p.name, 'description', p.description,
+                 'currency', p.currency, 'display_order', p.display_order, 'is_default', p.is_default,
                  'stages', COALESCE((
                    SELECT jsonb_agg(
                      jsonb_build_object(
@@ -2964,9 +3002,10 @@ export class CrmRepository {
                    FROM public.crm_pipeline_stages s
                    WHERE s.org_id = p.org_id AND s.pipeline_id = p.id
                  ), '[]'::jsonb)
-               ) ORDER BY p.is_default DESC, p.slug ASC
+               ) ORDER BY p.display_order ASC, p.is_default DESC, p.slug ASC
              )
              FROM public.crm_pipelines p
+             WHERE p.archived_at IS NULL
            ), '[]'::jsonb),
            'views', COALESCE((
              SELECT jsonb_agg(
@@ -3353,9 +3392,10 @@ export class CrmRepository {
       this.pool,
       ctx.orgId,
       `WITH all_pips AS (
-           SELECT id, slug, name, is_default
+           SELECT id, slug, name, description, currency, display_order, is_default
            FROM public.crm_pipelines
-           ORDER BY is_default DESC, slug ASC
+           WHERE archived_at IS NULL
+           ORDER BY display_order ASC, is_default DESC, slug ASC
          ),
          chosen_pip AS (
            SELECT * FROM all_pips

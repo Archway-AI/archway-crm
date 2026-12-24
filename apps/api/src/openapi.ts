@@ -16,7 +16,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
     openapi: '3.1.0',
     info: {
       title: 'Archway CRM API',
-      version: '2.4.0',
+      version: '2.5.0',
       summary: 'Agent-first, Apache-2.0 B2B CRM API with Postgres 18 FORCE RLS (62 tables), 57-tool MCP server, cadence lifecycle controls, real-time SSE notifications, durable worker heartbeats and multi-org discovery, live IMAP/SMTP/CalDAV vault runtime, complete custom RBAC enforcement, direct public HMAC call transcript webhooks, SSRF-hardened live web and DNS enrichment, reusable sequence templates, Deal Desk Autopilot, Buyer Deal Room 2.0 with live refresh, live Estate revenue graph signals, Agent Eval Promotion Bench, declarative playbook rules, bounded custom analytics, multi-agent leases, sealed OAuth 2.0 connectors, CPQ, and Action Ledger governance.',
       license: { name: 'Apache-2.0', identifier: 'Apache-2.0' },
     },
@@ -1605,11 +1605,112 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('SCIM ListResponse'),
         },
       },
+      '/v1/pipelines': {
+        get: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'List all deal pipelines with stages, Stage-Gate Blueprints, live deal counts, and starter templates',
+          responses: okResponse('Pipelines list'),
+        },
+        post: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Create a new deal pipeline with ordered stages and Stage-Gate Blueprints',
+          responses: okResponse('Created pipeline'),
+        },
+      },
+      '/v1/pipelines/{slug}': {
+        get: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Get one deal pipeline with ordered stages and per-stage deal counts',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Pipeline'),
+        },
+        patch: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Update pipeline name, description, currency, display order, default flag, or unarchive',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Updated pipeline'),
+        },
+        delete: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Dry-run, archive, or delete a pipeline with atomic deal migration and agent Action Ledger governance',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Pipeline removal result or dry-run preview'),
+        },
+      },
+      '/v1/pipelines/{slug}/set-default': {
+        post: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Promote an active pipeline to the workspace default pipeline',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Updated default pipeline'),
+        },
+      },
+      '/v1/pipelines/{slug}/stages': {
+        post: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Add a new stage to a pipeline at an explicit or appended position',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Updated pipeline'),
+        },
+        put: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Atomically reorder, upsert, or safely remove stages with deal migration and Stage-Gate weakening governance',
+          parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
+          responses: okResponse('Updated pipeline or dry-run preview'),
+        },
+      },
+      '/v1/pipelines/{slug}/stages/{stageSlug}': {
+        patch: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Update a pipeline stage name, position, probability, category, rotting SLA, or Stage-Gate Blueprint',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: okResponse('Updated stage and weakening report'),
+        },
+        delete: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Dry-run or delete a stage with mandatory deal migration to another stage',
+          parameters: [
+            { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: okResponse('Stage deletion result or dry-run preview'),
+        },
+      },
+      '/v1/deals/{id}/transfer-pipeline': {
+        post: {
+          tags: ['Pipelines'],
+          security: bearerSecurity,
+          summary: 'Transfer a deal across pipelines into a target stage with Stage-Gate Blueprint and Action Ledger governance',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Transferred deal'),
+        },
+      },
+      '/v1/agent/ask/apply-pipeline': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Apply a governed pipeline creation or stage customization proposal generated by Ask & Act',
+          responses: okResponse('Applied pipeline proposal'),
+        },
+      },
       '/v1/mcp': {
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (90 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (94 tools, 6 live resources, 4 workflow prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

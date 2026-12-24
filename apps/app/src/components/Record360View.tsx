@@ -48,6 +48,7 @@ import { LinkRecordDialog } from './LinkRecordDialog';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
+import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -138,6 +139,7 @@ export function Record360View({
   const [quoteNotice, setQuoteNotice] = useState<string | null>(null);
   const [sharedPortal, setSharedPortal] = useState<{ label: string; url: string; copied: boolean } | null>(null);
   const [mintingPortal, setMintingPortal] = useState(false);
+  const [transferOpen, setTransferOpen] = useState(false);
 
   const { object, history, relationshipBreakdown } = initialContext;
   const title = recordDisplayTitle(slug, record);
@@ -703,6 +705,11 @@ export function Record360View({
                 buyerEmail={emailTo || undefined}
                 compact
               />
+            )}
+            {slug === 'deal' && (
+              <button type="button" className="crm-btn crm-btn-sm" onClick={() => setTransferOpen(true)}>
+                Transfer Pipeline
+              </button>
             )}
             <button type="button" className="crm-btn crm-btn-sm" onClick={() => setLayoutOpen(true)}>
               Customize Layout
@@ -1927,6 +1934,25 @@ export function Record360View({
           setLayoutOpen(false);
         }}
       />
+      {slug === 'deal' && (
+        <DealTransferPipelineDialog
+          open={transferOpen}
+          dealId={recordId}
+          dealTitle={title}
+          currentPipelineSlug={String(record.pipeline_slug ?? 'sales')}
+          currentStageSlug={String(record.stage_slug ?? 'qualification')}
+          onClose={() => setTransferOpen(false)}
+          onTransferred={(res) => {
+            setRecord((prev) => ({
+              ...prev,
+              pipeline_slug: res.to_pipeline_slug,
+              stage_slug: res.to_stage_slug,
+            }));
+            setTransferOpen(false);
+            router.refresh();
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -625,7 +625,7 @@ describe('Wave 14 Live Postgres 18 FORCE RLS E2E: v2.3.0 Dual-Mode KB/Skills, Us
         }),
       )
     ).json();
-    assert.equal(mcpList.result.tools.length, 90);
+    assert.equal(mcpList.result.tools.length, 94);
 
     const mcpFsCall = await (
       await app.fetch(
@@ -644,11 +644,11 @@ describe('Wave 14 Live Postgres 18 FORCE RLS E2E: v2.3.0 Dual-Mode KB/Skills, Us
     assert.ok(!mcpFsCall.error);
 
     const card = await (await app.fetch(new Request('http://local/v1/agent-card.json'))).json();
-    assert.equal(card.version, '2.4.0');
-    assert.equal(card.capabilities.mcp_tools, 90);
+    assert.equal(card.version, '2.5.0');
+    assert.equal(card.capabilities.mcp_tools, 94);
 
     const openapi = await (await app.fetch(new Request('http://local/v1/openapi.json'))).json();
-    assert.equal(openapi.info.version, '2.4.0');
+    assert.equal(openapi.info.version, '2.5.0');
     assert.ok(Object.keys(openapi.paths).length >= 123);
     assert.ok(openapi.paths['/v1/filesystem']);
     assert.ok(openapi.paths['/v1/governance/policies']);
