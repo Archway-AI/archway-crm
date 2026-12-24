@@ -539,12 +539,41 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         },
       },
       '/v1/portals/tokens': {
+        get: {
+          tags: ['Public Portals'],
+          security: bearerSecurity,
+          summary: 'List minted website lead forms, booking links, and quote room tokens',
+          responses: okResponse('Portal tokens'),
+        },
         post: {
           tags: ['Public Portals'],
           security: bearerSecurity,
           summary: 'Mint a signed, expiring buyer portal URL (quote_room, lead_form, or booking_link)',
           requestBody: jsonBody('Portal link request', { type: 'object', required: ['kind'] }),
           responses: okResponse('Minted portal link'),
+        },
+      },
+      '/v1/portals/tokens/{id}': {
+        delete: {
+          tags: ['Public Portals'],
+          security: bearerSecurity,
+          summary: 'Revoke a minted portal token or website lead capture form immediately',
+          responses: okResponse('Revoked portal link'),
+        },
+      },
+      '/v1/public/forms/{token}': {
+        get: {
+          tags: ['Public Portals'],
+          summary: 'Fetch public display configuration for a hosted or embedded website lead form',
+          responses: okResponse('Public lead form config'),
+        },
+      },
+      '/v1/public/forms/{token}/submit': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'CORS-enabled website form submission with UTM attribution, spam honeypot, optional Turnstile, and deterministic lead routing',
+          requestBody: jsonBody('Lead form submission', { type: 'object', required: ['email', 'first_name'] }),
+          responses: okResponse('Routed inbound website lead'),
         },
       },
       '/v1/public/bookings/{token}/slots': {

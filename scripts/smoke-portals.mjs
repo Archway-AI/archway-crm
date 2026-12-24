@@ -115,7 +115,15 @@ try {
   const pdfHead = new TextDecoder().decode((await pdfRes.arrayBuffer()).slice(0, 8));
   assert.ok(pdfHead.startsWith('%PDF-1.4'), `Unexpected PDF header: ${pdfHead}`);
 
-  console.log(`Astro Portals Smoke OK: 4 GET pages + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
+  // Verify chromeless iframe embed mode relaxes X-Frame-Options ONLY on /apply/:token?embed=1
+  const embedRes = await fetch(`${baseUrl}/apply/demo?embed=1`);
+  assert.equal(embedRes.status, 200);
+  assert.equal(embedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(embedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const embedHtml = await embedRes.text();
+  assert.ok(embedHtml.includes('data-embed="true"'));
+
+  console.log(`Astro Portals Smoke OK: 4 GET pages + embed mode + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

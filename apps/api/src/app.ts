@@ -408,6 +408,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
+  const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
   const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
   const rawMailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = {
     gmail: new GmailWorkspaceAdapter({ fetch: cfg.oauthFetch }),
@@ -4463,6 +4464,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // PHASE 2: SIGNED PUBLIC PORTALS (ASTRO QUOTE ROOM, LEAD FORM, BOOKINGS)
   // =========================================================================
 
+  app.get('/v1/portals/tokens', async (c) => {
+    const actor = c.get('actor');
+    const rawKind = c.req.query('kind');
+    const kind =
+      rawKind === 'quote_room' || rawKind === 'lead_form' || rawKind === 'booking_link' ? rawKind : undefined;
+    const tokens = await phase2.listPortalTokens(actor, kind);
+    return c.json({ ok: true, portals: tokens, portals_base_url: portalsBaseUrl, api_base_url: publicBaseUrl });
+  });
+
+  app.delete('/v1/portals/tokens/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot revoke portal links');
+    const revoked = await phase2.revokePortalToken(actor, c.req.param('id'));
+    return c.json({ ok: true, revoked: true, portal: revoked });
+  });
+
   app.post('/v1/portals/tokens', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot mint portal links');
@@ -4481,12 +4498,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const pathPrefix =
       parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
     const portalPath = `${pathPrefix}${minted.rawToken}`;
+    const portalUrl = `${portalsBaseUrl}${portalPath}`;
     return c.json(
       {
         ok: true,
         token: minted.rawToken,
         portal_path: portalPath,
-        portal_url: `${portalsBaseUrl}${portalPath}`,
+        portal_url: portalUrl,
+        ...(parsed.kind === 'lead_form'
+          ? {
+              embed_iframe_url: `${portalUrl}?embed=1`,
+              submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(minted.rawToken)}/submit`,
+            }
+          : {}),
         portal: record,
       },
       201,
@@ -4857,13 +4881,103 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...out });
   });
 
-  app.post('/v1/public/forms/:token/submit', async (c) => {
+  const sanitizePublicHttpsUrl = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === 'https:' ? u.toString() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const applyPublicFormCors = (c: { req: { header: (name: string) => string | undefined }; header: (name: string, value: string) => void }, allowedOrigins?: string[]) => {
+    const reqOrigin = c.req.header('origin');
+    const normalizedAllowed = (allowedOrigins ?? [])
+      .map((o) => o.trim().replace(/\/+$/, '').toLowerCase())
+      .filter(Boolean);
+    if (normalizedAllowed.length > 0 && reqOrigin) {
+      const cleanReqOrigin = reqOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (normalizedAllowed.includes(cleanReqOrigin)) {
+        c.header('Access-Control-Allow-Origin', reqOrigin);
+        c.header('Vary', 'Origin');
+      }
+    } else {
+      c.header('Access-Control-Allow-Origin', '*');
+    }
+    c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, X-Turnstile-Token');
+    c.header('Access-Control-Max-Age', '86400');
+  };
+
+  app.options('/v1/public/forms/:token', (c) => {
+    applyPublicFormCors(c);
+    return c.body(null, 204);
+  });
+
+  app.options('/v1/public/forms/:token/submit', (c) => {
+    applyPublicFormCors(c);
+    return c.body(null, 204);
+  });
+
+  app.get('/v1/public/forms/:token', async (c) => {
+    applyPublicFormCors(c);
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256);
+    const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const safeRedirect = sanitizePublicHttpsUrl(cfgJson.redirect_url);
+    return c.json({
+      ok: true,
+      form: {
+        slug: typeof portal.slug === 'string' ? portal.slug : 'lead-capture',
+        preset: typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_demo',
+        eyebrow: typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Website Inquiry',
+        title: typeof cfgJson.title === 'string' && cfgJson.title.trim() ? cfgJson.title.trim() : 'Talk to Our Team',
+        description:
+          typeof cfgJson.description === 'string' && cfgJson.description.trim()
+            ? cfgJson.description.trim()
+            : 'Share a few details about your team and goals. Your inquiry routes directly to the right owner with instant CRM tracking.',
+        submit_label:
+          typeof cfgJson.submit_label === 'string' && cfgJson.submit_label.trim() ? cfgJson.submit_label.trim() : 'Submit Inquiry',
+        success_message:
+          typeof cfgJson.success_message === 'string' && cfgJson.success_message.trim()
+            ? cfgJson.success_message.trim()
+            : 'Thanks for reaching out. Your inquiry has been routed to the right specialist.',
+        budget_label:
+          typeof cfgJson.budget_label === 'string' && cfgJson.budget_label.trim()
+            ? cfgJson.budget_label.trim()
+            : 'Estimated Annual Budget (USD)',
+        show_budget: cfgJson.show_budget !== false,
+        show_company_website: cfgJson.show_company_website !== false,
+        show_job_title: cfgJson.show_job_title !== false,
+        notes_label:
+          typeof cfgJson.notes_label === 'string' && cfgJson.notes_label.trim()
+            ? cfgJson.notes_label.trim()
+            : 'How can we help?',
+        notes_placeholder:
+          typeof cfgJson.notes_placeholder === 'string' && cfgJson.notes_placeholder.trim()
+            ? cfgJson.notes_placeholder.trim()
+            : 'Timeline, goals, team size, or project scope...',
+        redirect_url: safeRedirect,
+        turnstile_required: Boolean(cfg.turnstileSecretKey || cfg.verifyTurnstile),
+      },
+    });
+  });
+
+  app.post('/v1/public/forms/:token/submit', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
     const rawBody = (await c.req.json()) as Record<string, unknown>;
 
     // Optional Cloudflare Turnstile verification when configured
     if (cfg.turnstileSecretKey || cfg.verifyTurnstile) {
+      applyPublicFormCors(c);
       const turnstileToken = String(rawBody.turnstile_token ?? c.req.header('x-turnstile-token') ?? '').trim();
       if (!turnstileToken) {
         return c.json({ ok: false, error: { code: 'TURNSTILE_REQUIRED', message: 'Human verification token required' } }, 403);
@@ -4885,8 +4999,39 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
-    const parsed = publicLeadFormSubmitSchema.parse(rawBody);
     const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
+      ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    applyPublicFormCors(c, allowedOrigins);
+    const reqOrigin = c.req.header('origin');
+    if (allowedOrigins.length > 0 && reqOrigin) {
+      const normalized = allowedOrigins.map((o) => o.trim().replace(/\/+$/, '').toLowerCase());
+      const cleanReq = reqOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (!normalized.includes(cleanReq)) {
+        return c.json({ ok: false, error: { code: 'ORIGIN_NOT_ALLOWED', message: 'Website origin is not allowlisted for this form' } }, 403);
+      }
+    }
+
+    const parsed = publicLeadFormSubmitSchema.parse(rawBody);
+    const safeRedirect = sanitizePublicHttpsUrl(portalCfg.redirect_url);
+    const successMessage =
+      typeof portalCfg.success_message === 'string' && portalCfg.success_message.trim()
+        ? portalCfg.success_message.trim()
+        : undefined;
+
+    // Silent honeypot trap for automated spam bots
+    if (parsed.website_hp && parsed.website_hp.trim().length > 0) {
+      return c.json({ ok: true, spam_filtered: true, ...(safeRedirect ? { redirect_url: safeRedirect } : {}) }, 201);
+    }
+
+    const formSlug = String(portal.slug ?? 'website_intake');
+    const inferredCompany =
+      parsed.company_name?.trim() ||
+      (parsed.domain?.trim()
+        ? parsed.domain.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0]!.split('.')[0]!.replace(/^./, (ch) => ch.toUpperCase())
+        : `${parsed.first_name.trim()} Inquiry`);
+
     const routeCtx: ActorContext = {
       orgId: verified.orgId,
       actorId: String(portal.created_by ?? 'public-portal'),
@@ -4894,29 +5039,95 @@ export function createCrmApp(cfg: CrmApiConfig) {
       sourceKind: 'ui',
       role: 'admin',
     };
+    const sourceLabel = parsed.utm_source
+      ? `web_form:${formSlug}:${parsed.utm_source.trim().toLowerCase().slice(0, 48)}`
+      : `portal_form:${formSlug}`;
+    const dealTitlePrefix =
+      typeof portalCfg.deal_title_prefix === 'string' && portalCfg.deal_title_prefix.trim()
+        ? `${portalCfg.deal_title_prefix.trim()}: `
+        : '';
+
     const routed = await cfg.repo.routeInboundLead(routeCtx, {
       email: parsed.email,
       first_name: parsed.first_name,
       last_name: parsed.last_name,
-      company_name: parsed.company_name,
+      title: parsed.title,
+      company_name: inferredCompany,
       domain: parsed.domain,
       industry: parsed.industry,
       arr_cents: parsed.estimated_annual_cents,
-      source: `portal_form:${String(portal.slug ?? 'wholesale')}`,
-      create_deal: true,
+      source: sourceLabel,
+      create_deal: portalCfg.create_deal !== false,
+      deal_title: dealTitlePrefix ? `${dealTitlePrefix}${inferredCompany}` : undefined,
       deal_amount_cents: parsed.estimated_annual_cents ?? 0,
-      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' ? portalCfg.pipeline_slug : undefined,
+      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
 
-    await mailTransport.send({
-      to: [parsed.email],
-      from: cfg.mailFrom,
-      subject: `We received your inquiry for ${parsed.company_name}`,
-      text: `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.`,
-      category: 'form_auto_reply',
-      idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
-    });
+    // Record multi-touch channel & UTM attribution on the routed deal
+    if (routed.deal?.id) {
+      const channel = (parsed.utm_medium || parsed.utm_source || 'website_form')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .slice(0, 48) || 'website_form';
+      await revenue
+        .recordAttributionTouch(routeCtx, {
+          deal_id: String(routed.deal.id),
+          person_id: String(routed.person.id),
+          channel,
+          campaign_slug: parsed.utm_campaign?.trim() || formSlug,
+          utm_source: parsed.utm_source?.trim() || undefined,
+          utm_medium: parsed.utm_medium?.trim() || undefined,
+          utm_campaign: parsed.utm_campaign?.trim() || undefined,
+          weight_bps: 10000,
+        })
+        .catch(() => null);
+    }
+
+    // Persist buyer notes, phone, page URL, referrer, and UTM metadata onto the CRM timeline
+    const noteParts: string[] = [];
+    if (parsed.notes?.trim()) noteParts.push(`Inquiry notes: ${parsed.notes.trim()}`);
+    if (parsed.phone?.trim()) noteParts.push(`Phone: ${parsed.phone.trim()}`);
+    const utmBits = [
+      parsed.utm_source ? `utm_source=${parsed.utm_source.trim()}` : null,
+      parsed.utm_medium ? `utm_medium=${parsed.utm_medium.trim()}` : null,
+      parsed.utm_campaign ? `utm_campaign=${parsed.utm_campaign.trim()}` : null,
+      parsed.utm_content ? `utm_content=${parsed.utm_content.trim()}` : null,
+      parsed.utm_term ? `utm_term=${parsed.utm_term.trim()}` : null,
+    ].filter(Boolean);
+    if (utmBits.length > 0) noteParts.push(`Attribution: ${utmBits.join(', ')}`);
+    if (parsed.page_url?.trim()) noteParts.push(`Page: ${parsed.page_url.trim()}`);
+    if (parsed.referrer_url?.trim()) noteParts.push(`Referrer: ${parsed.referrer_url.trim()}`);
+    if (noteParts.length > 0) {
+      await cfg.repo
+        .createActivity(routeCtx, {
+          object_slug: routed.deal?.id ? 'deal' : 'person',
+          record_id: String(routed.deal?.id ?? routed.person.id),
+          kind: 'note',
+          summary: `Website form (${formSlug}): ${noteParts.join(' · ').slice(0, 900)}`,
+        })
+        .catch(() => null);
+    }
+
+    if (portalCfg.disable_auto_reply !== true) {
+      const replySubject =
+        typeof portalCfg.auto_reply_subject === 'string' && portalCfg.auto_reply_subject.trim()
+          ? portalCfg.auto_reply_subject.trim()
+          : `We received your inquiry for ${inferredCompany}`;
+      const replyBody =
+        typeof portalCfg.auto_reply_body === 'string' && portalCfg.auto_reply_body.trim()
+          ? portalCfg.auto_reply_body.trim()
+          : `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.`;
+      await mailTransport.send({
+        to: [parsed.email],
+        from: cfg.mailFrom,
+        subject: replySubject,
+        text: replyBody,
+        category: 'form_auto_reply',
+        idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+      });
+    }
 
     await events.emit(verified.orgId, 'crm_lead_routed', {
       person_id: String(routed.person.id),
@@ -4924,11 +5135,27 @@ export function createCrmApp(cfg: CrmApiConfig) {
       deal_id: routed.deal ? String(routed.deal.id) : undefined,
       assigned_owner_id: routed.assignedOwnerId,
       routing_reason: routed.routingReason,
-      source: `portal_form:${String(portal.slug ?? 'wholesale')}`,
+      source: sourceLabel,
+      utm_source: parsed.utm_source ?? undefined,
+      utm_medium: parsed.utm_medium ?? undefined,
+      utm_campaign: parsed.utm_campaign ?? undefined,
+      page_url: parsed.page_url ?? undefined,
       occurred_at: new Date().toISOString(),
     });
 
-    return c.json({ ok: true, assigned_owner_id: routed.assignedOwnerId, routing_reason: routed.routingReason, deal_id: routed.deal?.id ?? null }, 201);
+    return c.json(
+      {
+        ok: true,
+        assigned_owner_id: routed.assignedOwnerId,
+        routing_reason: routed.routingReason,
+        deal_id: routed.deal?.id ?? null,
+        person_id: routed.person.id,
+        company_id: routed.company.id,
+        ...(successMessage ? { success_message: successMessage } : {}),
+        ...(safeRedirect ? { redirect_url: safeRedirect } : {}),
+      },
+      201,
+    );
   });
 
   app.get('/v1/public/bookings/:token/slots', async (c) => {

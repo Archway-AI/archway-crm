@@ -1,0 +1,50 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import {
+  buildHeadlessHtmlSnippet,
+  buildIframeEmbedSnippet,
+  buildReactEmbedSnippet,
+  findWebFormPreset,
+  normalizeFormSlug,
+  parseAllowedOrigins,
+  parseCsvList,
+  WEB_FORM_PRESETS,
+} from '../src/lib/web-forms.ts';
+
+describe('Wave G website forms and embed helpers', () => {
+  it('provides four GTM presets covering SaaS, Agency, Website Contact, and Wholesale', () => {
+    assert.equal(WEB_FORM_PRESETS.length, 4);
+    assert.equal(findWebFormPreset('saas_demo').showJobTitle, true);
+    assert.equal(findWebFormPreset('website_contact').showBudget, false);
+    assert.equal(findWebFormPreset('agency_inquiry').dealTitlePrefix, 'Project Brief');
+    assert.equal(findWebFormPreset('unknown').id, 'saas_demo');
+  });
+
+  it('normalizes form slugs and parses CSV owner pools and allowed origins safely', () => {
+    assert.equal(normalizeFormSlug('Q1 SaaS Demo!'), 'q1_saas_demo');
+    assert.equal(normalizeFormSlug('123 Contact'), 'form_123_contact');
+    assert.equal(normalizeFormSlug(''), 'website_lead_form');
+    assert.deepEqual(parseCsvList('alice, bob\n carol , '), ['alice', 'bob', 'carol']);
+    assert.deepEqual(parseAllowedOrigins('acme.com, https://www.acme.com/pricing, javascript:alert(1), http://localhost:3000'), [
+      'https://acme.com',
+      'https://www.acme.com',
+      'http://localhost:3000',
+    ]);
+  });
+
+  it('generates iframe, headless HTML/JS, and React embed snippets with UTM capture and honeypot', () => {
+    const iframe = buildIframeEmbedSnippet('https://portals.crm.archwayai.com/apply/tok?embed=1', 'Book "Demo"');
+    assert.ok(iframe.includes('src="https://portals.crm.archwayai.com/apply/tok?embed=1"'));
+    assert.ok(iframe.includes('title="Book &quot;Demo&quot;"'));
+
+    const html = buildHeadlessHtmlSnippet('https://api.crm.archwayai.com/v1/public/forms/tok/submit', 'Request Demo');
+    assert.ok(html.includes('utm_source'));
+    assert.ok(html.includes('website_hp'));
+    assert.ok(html.includes('https://api.crm.archwayai.com/v1/public/forms/tok/submit'));
+
+    const react = buildReactEmbedSnippet('https://api.crm.archwayai.com/v1/public/forms/tok/submit', "Let's Talk");
+    assert.ok(react.includes('ArchwayLeadForm'));
+    assert.ok(react.includes("Let\\'s Talk"));
+    assert.ok(react.includes('utm_campaign'));
+  });
+});

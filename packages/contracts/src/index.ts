@@ -400,7 +400,7 @@ export const createPortalTokenRequestSchema = z.object({
   slug: slugSchema.optional(),
   target_object_slug: slugSchema.optional(),
   target_record_id: z.string().uuid().optional(),
-  expires_in_hours: z.number().int().min(1).max(24 * 180).default(24 * 14),
+  expires_in_hours: z.number().int().min(1).max(24 * 365).default(24 * 14),
   config: z.record(z.unknown()).default({}),
 }).strict();
 
@@ -416,11 +416,21 @@ export const publicLeadFormSubmitSchema = z.object({
   email: z.string().email(),
   first_name: z.string().min(1).max(128),
   last_name: z.string().max(128).optional(),
-  company_name: z.string().min(1).max(256),
+  company_name: z.string().max(256).optional(),
+  title: z.string().max(160).optional(),
+  phone: z.string().max(40).optional(),
   domain: z.string().max(255).optional(),
   industry: z.string().max(128).optional(),
   estimated_annual_cents: z.number().int().min(0).optional(),
   notes: z.string().max(2000).optional(),
+  utm_source: z.string().max(128).optional(),
+  utm_medium: z.string().max(128).optional(),
+  utm_campaign: z.string().max(128).optional(),
+  utm_content: z.string().max(128).optional(),
+  utm_term: z.string().max(128).optional(),
+  referrer_url: z.string().max(1000).optional(),
+  page_url: z.string().max(1000).optional(),
+  website_hp: z.string().max(256).optional(),
 }).strict();
 
 export const publicBookingSubmitSchema = z.object({

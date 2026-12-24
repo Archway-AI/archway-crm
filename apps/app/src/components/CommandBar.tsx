@@ -162,6 +162,7 @@ export function CommandBar({
       { id: 'nav-reports', section: 'nav', label: 'Reports', detail: 'Revenue, funnel & attribution', hint: 'G R', href: '/reports', keywords: 'reports analytics dashboard' },
       { id: 'nav-knowledge', section: 'nav', label: 'Knowledge & Skills', detail: 'Playbooks, SOPs & agent skills', hint: 'G K', href: '/catalog?tab=knowledge', keywords: 'knowledge skills playbooks' },
       { id: 'nav-catalog', section: 'nav', label: 'Catalog & Settings', detail: 'SKUs, FX, fields & calendars', hint: 'G S', href: '/catalog', keywords: 'catalog settings sku schema' },
+      { id: 'nav-forms', section: 'nav', label: 'Web Forms & Embeds', detail: 'SaaS, agency & website lead forms', hint: '/catalog?tab=forms', href: '/catalog?tab=forms', keywords: 'web forms embed iframe webflow framer saas agency lead capture utm' },
       { id: 'nav-governance', section: 'nav', label: 'Governance', detail: 'Agents, webhooks & OAuth', hint: 'G G', href: '/governance', keywords: 'governance audit webhooks oauth' },
       ...customObjects.map((o) => ({
         id: `nav-custom-${o.slug}`,

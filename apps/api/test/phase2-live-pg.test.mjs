@@ -266,22 +266,91 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const formTok = await api('POST', '/v1/portals/tokens', {
       kind: 'lead_form',
       slug: 'wholesale_intake',
-      config: { pipeline_slug: 'wholesale', round_robin_pool: ['bob', 'carol'] },
+      config: {
+        preset: 'saas_demo',
+        title: 'Book a Product Demo',
+        eyebrow: 'SaaS Demo Request',
+        submit_label: 'Request Demo',
+        success_message: 'Demo request received.',
+        redirect_url: 'https://acme.example.com/thanks',
+        pipeline_slug: 'wholesale',
+        round_robin_pool: ['bob', 'carol'],
+        allowed_origins: ['https://acme.example.com'],
+      },
     });
-    const submitForm = await api(
+    assert.equal(formTok.status, 201);
+    assert.ok(String(formTok.json.embed_iframe_url).endsWith('?embed=1'));
+    assert.ok(String(formTok.json.submit_url).includes('/v1/public/forms/'));
+
+    // Public GET form config exposes safe display fields and never leaks round_robin_pool
+    const getFormCfg = await api('GET', `/v1/public/forms/${formTok.json.token}`, undefined, { unauth: true });
+    assert.equal(getFormCfg.status, 200);
+    assert.equal(getFormCfg.json.form.title, 'Book a Product Demo');
+    assert.equal(getFormCfg.json.form.redirect_url, 'https://acme.example.com/thanks');
+    assert.equal('round_robin_pool' in getFormCfg.json.form, false);
+
+    // Disallowed cross-origin website rejected fail-closed (403)
+    const blockedOriginRes = await app.fetch(
+      new Request(`http://local/v1/public/forms/${formTok.json.token}/submit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://evil.example.net' },
+        body: JSON.stringify({ first_name: 'Bad', email: 'bad@evil.example.net' }),
+      }),
+    );
+    assert.equal(blockedOriginRes.status, 403);
+
+    // Honeypot submission silently filtered without creating records or sending email
+    const sentBeforeHp = mail.sent.length;
+    const hpRes = await api(
       'POST',
       `/v1/public/forms/${formTok.json.token}/submit`,
-      {
-        first_name: 'Sam',
-        email: 'sam@northstar.io',
-        company_name: 'Northstar Roasters',
-        estimated_annual_cents: 3_500_000,
-      },
+      { first_name: 'Bot', email: 'bot@spam.example', website_hp: 'http://spam.link' },
       { unauth: true },
     );
-    assert.equal(submitForm.status, 201);
-    assert.equal(submitForm.json.assigned_owner_id, 'alice');
-    assert.equal(submitForm.json.routing_reason, 'existing_account_owner');
+    assert.equal(hpRes.status, 201);
+    assert.equal(hpRes.json.spam_filtered, true);
+    assert.equal(mail.sent.length, sentBeforeHp);
+
+    // Valid allowlisted submission with UTM attribution creates deal + attribution touch + auto-reply
+    const submitFormRaw = await app.fetch(
+      new Request(`http://local/v1/public/forms/${formTok.json.token}/submit`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://acme.example.com' },
+        body: JSON.stringify({
+          first_name: 'Sam',
+          email: 'sam@northstar.io',
+          company_name: 'Northstar Roasters',
+          title: 'VP Growth',
+          estimated_annual_cents: 3_500_000,
+          notes: 'Looking to roll out across 40 seats in Q1',
+          utm_source: 'google',
+          utm_medium: 'cpc',
+          utm_campaign: 'q1_saas_launch',
+          page_url: 'https://acme.example.com/demo',
+        }),
+      }),
+    );
+    assert.equal(submitFormRaw.status, 201);
+    assert.equal(submitFormRaw.headers.get('access-control-allow-origin'), 'https://acme.example.com');
+    const submitFormJson = await submitFormRaw.json();
+    assert.equal(submitFormJson.assigned_owner_id, 'alice');
+    assert.equal(submitFormJson.routing_reason, 'existing_account_owner');
+    assert.equal(submitFormJson.redirect_url, 'https://acme.example.com/thanks');
+    assert.ok(submitFormJson.deal_id);
+
+    // Verify GET /v1/portals/tokens lists tokens cleanly without exposing token_sha256, and DELETE revokes it
+    const listPortals = await api('GET', '/v1/portals/tokens?kind=lead_form');
+    assert.equal(listPortals.status, 200);
+    const listedForm = listPortals.json.portals.find((p) => p.id === formTok.json.portal.id);
+    assert.ok(listedForm);
+    assert.equal('token_sha256' in listedForm, false);
+
+    const revokeForm = await api('DELETE', `/v1/portals/tokens/${formTok.json.portal.id}`);
+    assert.equal(revokeForm.status, 200);
+    assert.equal(revokeForm.json.revoked, true);
+
+    const revokedLookup = await api('GET', `/v1/public/forms/${formTok.json.token}`, undefined, { unauth: true });
+    assert.equal(revokedLookup.status, 404);
 
     // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation
     const bookTok = await api('POST', '/v1/portals/tokens', {

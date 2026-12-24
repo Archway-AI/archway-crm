@@ -459,6 +459,71 @@ export class CrmPhase2Repository {
     });
   }
 
+  async listPortalTokens(
+    ctx: ActorContext,
+    kind?: 'quote_room' | 'lead_form' | 'booking_link',
+  ): Promise<Array<Record<string, unknown>>> {
+    const res = kind
+      ? await withOrgReadQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `SELECT id, kind, slug, target_object_slug, target_record_id, config_json,
+                  access_count, last_accessed_at, expires_at, revoked_at, created_by, created_at
+           FROM public.crm_portal_tokens
+           WHERE kind = $1
+           ORDER BY created_at DESC
+           LIMIT 100`,
+          [kind],
+        )
+      : await withOrgReadQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `SELECT id, kind, slug, target_object_slug, target_record_id, config_json,
+                  access_count, last_accessed_at, expires_at, revoked_at, created_by, created_at
+           FROM public.crm_portal_tokens
+           ORDER BY created_at DESC
+           LIMIT 100`,
+        );
+    return res.rows;
+  }
+
+  async revokePortalToken(ctx: ActorContext, id: string): Promise<Record<string, unknown>> {
+    const res = await withOrgWriteQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `UPDATE public.crm_portal_tokens
+       SET revoked_at = now()
+       WHERE id = $1 AND revoked_at IS NULL
+       RETURNING id, kind, slug, revoked_at`,
+      [id],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'PORTAL_TOKEN_NOT_FOUND', `Active portal token '${id}' not found`);
+    }
+    return row;
+  }
+
+  async getPublicLeadForm(orgId: string, tokenSha256: string): Promise<Record<string, unknown>> {
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      orgId,
+      `SELECT id, slug, config_json, expires_at
+       FROM public.crm_portal_tokens
+       WHERE token_sha256 = $1
+         AND kind = 'lead_form'
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())
+       LIMIT 1`,
+      [tokenSha256],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'PORTAL_TOKEN_INVALID', 'Lead form link is invalid, expired, or revoked');
+    }
+    return row;
+  }
+
   async getPublicQuoteRoom(orgId: string, tokenSha256: string): Promise<{
     portal: Record<string, unknown>;
     quote: Record<string, unknown>;

@@ -3,7 +3,7 @@
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import { ArrowRight, Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Globe, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -36,12 +36,16 @@ const RolesAndRulesPanel = dynamic(
   () => import('./RolesAndRulesPanel').then((m) => m.RolesAndRulesPanel),
   { ssr: false },
 );
+const WebFormsStudioPanel = dynamic(
+  () => import('./WebFormsStudioPanel').then((m) => m.WebFormsStudioPanel),
+  { ssr: false },
+);
 const WorkspaceStudioPanel = dynamic(
   () => import('./WorkspaceStudioPanel').then((m) => m.WorkspaceStudioPanel),
   { ssr: false },
 );
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'forms' | 'playbooks' | 'rbac';
 
 interface VolumeTier {
   min_qty: number;
@@ -133,6 +137,7 @@ const VALID_TABS: readonly SettingsTab[] = [
   'studio',
   'knowledge',
   'capture_rules',
+  'forms',
   'playbooks',
   'rbac',
 ];
@@ -488,6 +493,16 @@ export function CatalogSettingsView({
               onClick={() => setTab('capture_rules')}
             >
               <span className="crm-settings-nav-item-left"><ShieldCheck size={14} /> Capture &amp; Rules</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'forms'}
+              data-active={tab === 'forms'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('forms')}
+            >
+              <span className="crm-settings-nav-item-left"><Globe size={14} /> Web Forms &amp; Embeds</span>
             </button>
             <button
               type="button"
@@ -1181,6 +1196,7 @@ export function CatalogSettingsView({
       {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
       {tab === 'knowledge' && <KnowledgeSkillsPanel />}
       {tab === 'capture_rules' && <CaptureRulesStudioPanel />}
+      {tab === 'forms' && <WebFormsStudioPanel />}
       {tab === 'playbooks' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
           <RolesAndRulesPanel mode="rules" />

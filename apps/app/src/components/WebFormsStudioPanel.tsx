@@ -1,0 +1,730 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Code2,
+  Copy,
+  ExternalLink,
+  Globe,
+  Link2,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+} from 'lucide-react';
+import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import {
+  buildHeadlessHtmlSnippet,
+  buildIframeEmbedSnippet,
+  buildReactEmbedSnippet,
+  findWebFormPreset,
+  normalizeFormSlug,
+  parseAllowedOrigins,
+  parseCsvList,
+  WEB_FORM_PRESETS,
+  type WebFormPresetId,
+} from '@/lib/web-forms';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+
+interface PortalTokenRow {
+  id: string;
+  kind: 'quote_room' | 'lead_form' | 'booking_link';
+  slug: string | null;
+  target_object_slug?: string | null;
+  config_json?: Record<string, unknown> | null;
+  access_count?: number;
+  last_accessed_at?: string | null;
+  expires_at?: string | null;
+  revoked_at?: string | null;
+  created_by?: string | null;
+  created_at?: string | null;
+}
+
+interface PipelineOptionRow {
+  slug: string;
+  name: string;
+  is_default?: boolean;
+}
+
+interface MintedFormResult {
+  slug: string;
+  title: string;
+  submitLabel: string;
+  portalUrl: string;
+  embedIframeUrl: string;
+  submitUrl: string;
+  previewOnly?: boolean;
+}
+
+const EXPIRY_OPTIONS: readonly CrmSelectOption[] = [
+  { value: '720', label: '30 days' },
+  { value: '2160', label: '90 days' },
+  { value: '4320', label: '180 days' },
+  { value: '8760', label: '1 year (recommended for websites)' },
+];
+
+const KIND_FILTER_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'lead_form', label: 'Website Forms' },
+  { value: 'all', label: 'All Portal Links' },
+  { value: 'booking_link', label: 'Booking Links' },
+  { value: 'quote_room', label: 'Quote Rooms' },
+];
+
+type EmbedTab = 'hosted' | 'iframe' | 'html' | 'react';
+
+export function WebFormsStudioPanel() {
+  const defaultPreset = WEB_FORM_PRESETS[0]!;
+  const [presetId, setPresetId] = useState<WebFormPresetId>(defaultPreset.id);
+  const [slug, setSlug] = useState(defaultPreset.slug);
+  const [eyebrow, setEyebrow] = useState(defaultPreset.eyebrow);
+  const [title, setTitle] = useState(defaultPreset.title);
+  const [description, setDescription] = useState(defaultPreset.description);
+  const [submitLabel, setSubmitLabel] = useState(defaultPreset.submitLabel);
+  const [successMessage, setSuccessMessage] = useState(defaultPreset.successMessage);
+  const [budgetLabel, setBudgetLabel] = useState(defaultPreset.budgetLabel);
+  const [notesLabel, setNotesLabel] = useState(defaultPreset.notesLabel);
+  const [notesPlaceholder, setNotesPlaceholder] = useState(defaultPreset.notesPlaceholder);
+  const [dealTitlePrefix, setDealTitlePrefix] = useState(defaultPreset.dealTitlePrefix);
+  const [showBudget, setShowBudget] = useState(defaultPreset.showBudget);
+  const [showJobTitle, setShowJobTitle] = useState(defaultPreset.showJobTitle);
+  const [createDeal, setCreateDeal] = useState(true);
+  const [sendAutoReply, setSendAutoReply] = useState(true);
+  const [pipelineSlug, setPipelineSlug] = useState('');
+  const [roundRobinPool, setRoundRobinPool] = useState('');
+  const [allowedOrigins, setAllowedOrigins] = useState('');
+  const [redirectUrl, setRedirectUrl] = useState('');
+  const [expiresInHours, setExpiresInHours] = useState('8760');
+
+  const [pipelines, setPipelines] = useState<PipelineOptionRow[]>([]);
+  const [portals, setPortals] = useState<PortalTokenRow[]>([]);
+  const [kindFilter, setKindFilter] = useState<'lead_form' | 'all' | 'booking_link' | 'quote_room'>('lead_form');
+  const [portalsBaseUrl, setPortalsBaseUrl] = useState('https://portals.crm.archwayai.com');
+  const [apiBaseUrl, setApiBaseUrl] = useState('https://api.crm.archwayai.com');
+  const [loading, setLoading] = useState(true);
+  const [minting, setMinting] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [minted, setMinted] = useState<MintedFormResult | null>(null);
+  const [embedTab, setEmbedTab] = useState<EmbedTab>('iframe');
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [tokRes, pipRes] = await Promise.all([
+        fetch('/api/crm/portals/tokens').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/pipelines').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      if (tokRes?.ok) {
+        if (Array.isArray(tokRes.portals)) setPortals(tokRes.portals as PortalTokenRow[]);
+        if (typeof tokRes.portals_base_url === 'string' && tokRes.portals_base_url) {
+          setPortalsBaseUrl(tokRes.portals_base_url.replace(/\/+$/, ''));
+        }
+        if (typeof tokRes.api_base_url === 'string' && tokRes.api_base_url) {
+          setApiBaseUrl(tokRes.api_base_url.replace(/\/+$/, ''));
+        }
+      }
+      if (pipRes?.ok && Array.isArray(pipRes.pipelines)) {
+        const list = pipRes.pipelines as PipelineOptionRow[];
+        setPipelines(list);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const applyPreset = (id: WebFormPresetId) => {
+    const p = findWebFormPreset(id);
+    setPresetId(p.id);
+    setSlug(p.slug);
+    setEyebrow(p.eyebrow);
+    setTitle(p.title);
+    setDescription(p.description);
+    setSubmitLabel(p.submitLabel);
+    setSuccessMessage(p.successMessage);
+    setBudgetLabel(p.budgetLabel);
+    setNotesLabel(p.notesLabel);
+    setNotesPlaceholder(p.notesPlaceholder);
+    setDealTitlePrefix(p.dealTitlePrefix);
+    setShowBudget(p.showBudget);
+    setShowJobTitle(p.showJobTitle);
+    setNotice(null);
+    setErrorMsg(null);
+  };
+
+  const handleMintForm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMinting(true);
+    setNotice(null);
+    setErrorMsg(null);
+
+    const cleanSlug = normalizeFormSlug(slug || title);
+    const pool = parseCsvList(roundRobinPool);
+    const origins = parseAllowedOrigins(allowedOrigins);
+    const cleanRedirect = redirectUrl.trim();
+    if (cleanRedirect && !cleanRedirect.startsWith('https://')) {
+      setErrorMsg('Post-submit redirect URL must start with https://');
+      setMinting(false);
+      return;
+    }
+
+    const config: Record<string, unknown> = {
+      preset: presetId,
+      eyebrow: eyebrow.trim() || 'Website Inquiry',
+      title: title.trim() || 'Talk to Our Team',
+      description: description.trim(),
+      submit_label: submitLabel.trim() || 'Submit Inquiry',
+      success_message: successMessage.trim(),
+      budget_label: budgetLabel.trim() || 'Estimated Annual Budget (USD)',
+      show_budget: showBudget,
+      show_job_title: showJobTitle,
+      show_company_website: true,
+      notes_label: notesLabel.trim() || 'How can we help?',
+      notes_placeholder: notesPlaceholder.trim(),
+      deal_title_prefix: dealTitlePrefix.trim(),
+      create_deal: createDeal,
+      disable_auto_reply: !sendAutoReply,
+      ...(pipelineSlug ? { pipeline_slug: pipelineSlug } : {}),
+      ...(pool.length > 0 ? { round_robin_pool: pool } : {}),
+      ...(origins.length > 0 ? { allowed_origins: origins } : {}),
+      ...(cleanRedirect ? { redirect_url: cleanRedirect } : {}),
+    };
+
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'lead_form',
+          slug: cleanSlug,
+          expires_in_hours: Number(expiresInHours) || 8760,
+          config,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: string;
+        portal_url?: string;
+        embed_iframe_url?: string;
+        submit_url?: string;
+        error?: { message?: string };
+      } | null;
+
+      if (!res.ok || !json?.ok || !json.portal_url) {
+        if (res.status === 503 || res.status === 401) {
+          const demoUrl = `${portalsBaseUrl}/apply/demo`;
+          setMinted({
+            slug: cleanSlug,
+            title: title.trim() || 'Talk to Our Team',
+            submitLabel: submitLabel.trim() || 'Submit Inquiry',
+            portalUrl: demoUrl,
+            embedIframeUrl: `${demoUrl}?embed=1`,
+            submitUrl: `${apiBaseUrl}/v1/public/forms/<signed_token>/submit`,
+            previewOnly: true,
+          });
+          setNotice('Generated preview embed snippets. Connect live CRM API credentials to mint signed production tokens.');
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not mint website form (${res.status}).`);
+        return;
+      }
+
+      setMinted({
+        slug: cleanSlug,
+        title: title.trim() || 'Talk to Our Team',
+        submitLabel: submitLabel.trim() || 'Submit Inquiry',
+        portalUrl: json.portal_url,
+        embedIframeUrl: json.embed_iframe_url ?? `${json.portal_url}?embed=1`,
+        submitUrl:
+          json.submit_url ??
+          `${apiBaseUrl}/v1/public/forms/${encodeURIComponent(json.token ?? '')}/submit`,
+      });
+      setNotice(`Minted live website lead capture form "${cleanSlug}". Copy your embed snippet below.`);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error minting website form.');
+    } finally {
+      setMinting(false);
+    }
+  };
+
+  const handleRevoke = async (id: string) => {
+    setRevokingId(id);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/crm/portals/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      if (!res.ok) {
+        const json = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+        setErrorMsg(json?.error?.message ?? `Could not revoke form (${res.status}).`);
+        return;
+      }
+      setNotice('Revoked portal token immediately.');
+      await loadData();
+    } finally {
+      setRevokingId(null);
+    }
+  };
+
+  const copyText = async (key: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
+    } catch {
+      setErrorMsg('Clipboard access denied. Select and copy the snippet manually.');
+    }
+  };
+
+  const pipelineOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'Workspace default pipeline' },
+      ...pipelines.map((p) => ({
+        value: p.slug,
+        label: p.is_default ? `${p.name} (Default)` : p.name,
+      })),
+    ],
+    [pipelines],
+  );
+
+  const filteredPortals = useMemo(
+    () => (kindFilter === 'all' ? portals : portals.filter((p) => p.kind === kindFilter)),
+    [kindFilter, portals],
+  );
+
+  const activeSnippet = useMemo(() => {
+    if (!minted) return '';
+    if (embedTab === 'hosted') return `${minted.portalUrl}?utm_source=website&utm_medium=cta&utm_campaign=${encodeURIComponent(minted.slug)}`;
+    if (embedTab === 'iframe') return buildIframeEmbedSnippet(minted.embedIframeUrl, minted.title);
+    if (embedTab === 'html') return buildHeadlessHtmlSnippet(minted.submitUrl, minted.submitLabel);
+    return buildReactEmbedSnippet(minted.submitUrl, minted.submitLabel);
+  }, [embedTab, minted]);
+
+  return (
+    <div style={{ display: 'grid', gap: '1rem', minWidth: 0 }}>
+      {notice && (
+        <div
+          className="crm-subtle-banner"
+          role="status"
+          style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
+        >
+          <span>{notice}</span>
+        </div>
+      )}
+      {errorMsg && (
+        <div className="crm-gate-callout" role="alert">
+          {errorMsg}
+        </div>
+      )}
+
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
+              <Globe size={16} /> Website Lead Forms &amp; Agency Embeds
+            </h2>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              Turn any SaaS landing page, Webflow, Framer, WordPress, or agency client site into an instant CRM intake channel with CORS submission, UTM multi-touch attribution, spam honeypot protection, and deterministic owner routing.
+            </p>
+          </div>
+          <span className="crm-pill crm-pill-ok" style={{ flexShrink: 0 }}>
+            <ShieldCheck size={12} /> CORS + UTM + Honeypot
+          </span>
+        </div>
+
+        {/* 1-click GTM presets */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))', gap: '0.625rem' }}>
+          {WEB_FORM_PRESETS.map((p) => {
+            const active = presetId === p.id;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => applyPreset(p.id)}
+                style={{
+                  display: 'grid',
+                  gap: '0.25rem',
+                  padding: '0.75rem',
+                  borderRadius: '8px',
+                  border: active ? '1px solid var(--ds-brand)' : '1px solid var(--ds-line)',
+                  backgroundColor: active
+                    ? 'color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card))'
+                    : 'var(--ds-subtle)',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  fontFamily: 'inherit',
+                }}
+              >
+                <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: active ? 'var(--ds-brand)' : 'var(--ds-foreground)' }}>
+                  {p.label}
+                </span>
+                <span className="crm-dim" style={{ lineHeight: 1.35 }}>
+                  {p.tagline}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        <form onSubmit={handleMintForm} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="wf-slug" className="crm-form-label">Form slug</label>
+              <input
+                id="wf-slug"
+                className="crm-input crm-mono"
+                required
+                placeholder="e.g. saas_demo_request"
+                value={slug}
+                onChange={(e) => setSlug(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-eyebrow" className="crm-form-label">Badge / eyebrow</label>
+              <input
+                id="wf-eyebrow"
+                className="crm-input"
+                placeholder="Product Demo"
+                value={eyebrow}
+                onChange={(e) => setEyebrow(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-title" className="crm-form-label">Form headline</label>
+              <input
+                id="wf-title"
+                className="crm-input"
+                required
+                placeholder="Book a Live Product Demo"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-cta" className="crm-form-label">Submit button label</label>
+              <input
+                id="wf-cta"
+                className="crm-input"
+                required
+                placeholder="Request Demo"
+                value={submitLabel}
+                onChange={(e) => setSubmitLabel(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="wf-desc" className="crm-form-label">Form subtitle</label>
+              <input
+                id="wf-desc"
+                className="crm-input"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-success" className="crm-form-label">Confirmation message</label>
+              <input
+                id="wf-success"
+                className="crm-input"
+                value={successMessage}
+                onChange={(e) => setSuccessMessage(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="wf-pipeline" className="crm-form-label">Target pipeline</label>
+              <CrmSelect
+                id="wf-pipeline"
+                ariaLabel="Target pipeline"
+                value={pipelineSlug}
+                options={pipelineOptions}
+                onChange={setPipelineSlug}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-rr" className="crm-form-label">Round-robin owners (optional)</label>
+              <input
+                id="wf-rr"
+                className="crm-input crm-mono"
+                placeholder="alice, marcus, priya"
+                value={roundRobinPool}
+                onChange={(e) => setRoundRobinPool(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-prefix" className="crm-form-label">Deal title prefix</label>
+              <input
+                id="wf-prefix"
+                className="crm-input"
+                placeholder="Demo Request"
+                value={dealTitlePrefix}
+                onChange={(e) => setDealTitlePrefix(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-expiry" className="crm-form-label">Link lifetime</label>
+              <CrmSelect
+                id="wf-expiry"
+                ariaLabel="Link lifetime"
+                value={expiresInHours}
+                options={EXPIRY_OPTIONS}
+                onChange={setExpiresInHours}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="wf-origins" className="crm-form-label">Allowed website origins (optional CORS lock)</label>
+              <input
+                id="wf-origins"
+                className="crm-input crm-mono"
+                placeholder="https://yoursite.com, https://client.webflow.io"
+                value={allowedOrigins}
+                onChange={(e) => setAllowedOrigins(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="wf-redirect" className="crm-form-label">Post-submit redirect URL (optional HTTPS)</label>
+              <input
+                id="wf-redirect"
+                className="crm-input crm-mono"
+                type="url"
+                placeholder="https://yoursite.com/thank-you"
+                value={redirectUrl}
+                onChange={(e) => setRedirectUrl(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem 1.25rem', alignItems: 'center' }}>
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={showBudget} onChange={(e) => setShowBudget(e.target.checked)} />
+              Show budget / ACV field
+            </label>
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={showJobTitle} onChange={(e) => setShowJobTitle(e.target.checked)} />
+              Ask for role / job title
+            </label>
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={createDeal} onChange={(e) => setCreateDeal(e.target.checked)} />
+              Create deal in pipeline
+            </label>
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={sendAutoReply} onChange={(e) => setSendAutoReply(e.target.checked)} />
+              Send instant confirmation email
+            </label>
+          </div>
+
+          <div className="crm-form-footer">
+            <span className="crm-dim">
+              AI agents can also mint, list, and revoke website forms via MCP <span className="crm-mono">crm_mint_portal_link</span>.
+            </span>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={minting}>
+              <Plus size={14} /> {minting ? 'Minting form...' : 'Mint Form & Embed Code'}
+            </button>
+          </div>
+        </form>
+
+        {minted && (
+          <div
+            style={{
+              border: '1px solid var(--ds-line)',
+              borderRadius: '10px',
+              padding: '0.875rem',
+              backgroundColor: 'var(--ds-ground)',
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0, 1fr)',
+              gap: '0.75rem',
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
+                <Code2 size={15} /> Ready to Embed: <span className="crm-mono">{minted.slug}</span>
+                {minted.previewOnly && <span className="crm-pill">Preview snippet</span>}
+              </div>
+              <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                <a className="crm-btn crm-btn-sm" href={minted.portalUrl} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Open Hosted Form
+                </a>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-primary crm-btn-sm"
+                  onClick={() => void copyText(embedTab, activeSnippet)}
+                >
+                  {copiedKey === embedTab ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedKey === embedTab ? 'Copied' : 'Copy Snippet'}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Website embed formats">
+              {(
+                [
+                  ['iframe', '<iframe> Embed (Webflow / Framer / WP)'],
+                  ['html', 'Headless HTML + JS'],
+                  ['react', 'Next.js / React'],
+                  ['hosted', 'Hosted Link + UTMs'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={embedTab === id}
+                  className="crm-chip-toggle"
+                  data-active={embedTab === id ? 'true' : undefined}
+                  onClick={() => setEmbedTab(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <pre
+              className="crm-mono"
+              style={{
+                margin: 0,
+                padding: '0.75rem',
+                borderRadius: '8px',
+                border: '1px solid var(--ds-line)',
+                backgroundColor: 'var(--ds-card)',
+                fontSize: '0.75rem',
+                lineHeight: 1.5,
+                overflowX: 'auto',
+                maxWidth: '100%',
+              }}
+            >
+              <code>{activeSnippet}</code>
+            </pre>
+          </div>
+        )}
+      </section>
+
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Link2 size={15} /> Active Forms &amp; Portal Tokens ({filteredPortals.length})
+            </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              Tokens store only SHA-256 hashes in Postgres 18 FORCE RLS. Revoking a form disables submissions immediately.
+            </p>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+            <div style={{ minWidth: '10rem' }}>
+              <CrmSelect
+                ariaLabel="Filter portal links"
+                size="sm"
+                value={kindFilter}
+                options={KIND_FILTER_OPTIONS}
+                onChange={(val) => setKindFilter(val as typeof kindFilter)}
+              />
+            </div>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadData()} disabled={loading}>
+              <RefreshCw size={12} /> Refresh
+            </button>
+          </div>
+        </div>
+
+        {filteredPortals.length === 0 ? (
+          <div
+            style={{
+              padding: '1.125rem',
+              borderRadius: '8px',
+              border: '1px dashed var(--ds-line)',
+              backgroundColor: 'var(--ds-subtle)',
+              textAlign: 'center',
+              fontSize: '0.8125rem',
+            }}
+            className="crm-muted"
+          >
+            {loading
+              ? 'Loading minted forms and portal links...'
+              : 'No forms minted yet. Pick a SaaS, Agency, or Website preset above to generate your first embed snippet.'}
+          </div>
+        ) : (
+          <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
+            <table className="crm-table">
+              <thead>
+                <tr>
+                  <th>Form / Portal</th>
+                  <th>Preset &amp; Pipeline</th>
+                  <th style={{ textAlign: 'right' }}>Submissions / Views</th>
+                  <th>Status</th>
+                  <th style={{ textAlign: 'right' }}>Controls</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredPortals.map((row) => {
+                  const cfg = (row.config_json ?? {}) as Record<string, unknown>;
+                  const isRevoked = Boolean(row.revoked_at);
+                  const isExpired = Boolean(row.expires_at && new Date(row.expires_at).getTime() < Date.now());
+                  const statusLabel = isRevoked ? 'Revoked' : isExpired ? 'Expired' : 'Active';
+                  const titleText = typeof cfg.title === 'string' && cfg.title ? cfg.title : formatHumanLabel(row.slug ?? row.kind);
+                  return (
+                    <tr key={row.id}>
+                      <td>
+                        <div style={{ fontWeight: 600 }}>{titleText}</div>
+                        <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                          {row.slug ?? row.kind} · {row.created_at ? formatRelativeTime(row.created_at) : 'recent'}
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
+                          <span className="crm-pill">{formatHumanLabel(row.kind)}</span>
+                          {typeof cfg.preset === 'string' && (
+                            <span className="crm-pill crm-pill-agent">
+                              <Sparkles size={10} /> {formatHumanLabel(cfg.preset)}
+                            </span>
+                          )}
+                          {typeof cfg.pipeline_slug === 'string' && cfg.pipeline_slug && (
+                            <span className="crm-pill crm-mono">{cfg.pipeline_slug}</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                        {Number(row.access_count ?? 0).toLocaleString()}
+                      </td>
+                      <td>
+                        <span className={`crm-pill ${statusLabel === 'Active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+                          {statusLabel}
+                        </span>
+                      </td>
+                      <td style={{ textAlign: 'right' }}>
+                        {!isRevoked ? (
+                          <button
+                            type="button"
+                            className="crm-btn crm-btn-ghost crm-btn-sm"
+                            style={{ color: 'var(--ds-danger)' }}
+                            disabled={revokingId === row.id}
+                            onClick={() => void handleRevoke(row.id)}
+                          >
+                            <Trash2 size={12} /> {revokingId === row.id ? 'Revoking...' : 'Revoke'}
+                          </button>
+                        ) : (
+                          <span className="crm-dim">Disabled</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
