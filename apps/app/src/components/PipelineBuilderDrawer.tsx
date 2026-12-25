@@ -2099,9 +2099,6 @@ export function PipelineBuilderDrawer({
                 <Plus size={15} style={{ color: 'var(--ds-brand)' }} />
                 Create Pipeline
               </h3>
-              <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                Start from an Archway blueprint or build a blank custom motion with tailored entry rules.
-              </p>
             </div>
 
             {/* Starter Template Selector */}
@@ -2250,9 +2247,6 @@ export function PipelineBuilderDrawer({
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <div style={{ display: 'grid', gap: '0.125rem' }}>
                 <h4 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Initial Stages</h4>
-                <span className="crm-dim">
-                  Reorder stages, tune win probabilities and inactivity alerts, or set entry rules.
-                </span>
               </div>
               <span className="crm-pill crm-num">{createStages.length} stages</span>
             </div>
@@ -2314,9 +2308,6 @@ export function PipelineBuilderDrawer({
                     {selectedPipeline.deal_count} {selectedPipeline.deal_count === 1 ? 'deal' : 'deals'}
                   </span>
                 </div>
-                <span className="crm-dim">
-                  Edit workspace metadata or promote this pipeline as the default for new deals.
-                </span>
               </div>
 
               {!selectedPipeline.is_default && !selectedPipeline.archived_at && (
@@ -2399,7 +2390,7 @@ export function PipelineBuilderDrawer({
                   Stages &amp; Stage-Gate Blueprint
                 </h4>
                 <span className="crm-dim">
-                  Reorder stages, adjust probabilities and inactivity alerts, or set entry rules. Stage updates save together.
+                  Stage updates save together.
                 </span>
               </div>
               <span className="crm-pill crm-num">{editStages.length} stages</span>
@@ -2767,9 +2758,6 @@ export function PipelineBuilderDrawer({
               <GitBranch size={16} style={{ color: 'var(--ds-brand)' }} />
               Pipelines &amp; Stage-Gate Blueprints
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Configure stages, win probabilities, inactivity alerts, and entry rules.
-            </p>
           </div>
         </div>
         {subheaderSwitcher}
@@ -2854,9 +2842,6 @@ export function PipelineBuilderDrawer({
               <GitBranch size={16} style={{ color: 'var(--ds-brand)' }} />
               Pipeline &amp; Stage-Gate Builder
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Configure stages, win probabilities, inactivity alerts, and entry rules.
-            </p>
           </div>
           <button
             type="button"

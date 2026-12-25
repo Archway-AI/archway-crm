@@ -832,9 +832,6 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
               <div style={SPREAD_ROW}>
                 <div style={{ display: 'grid', gap: '0.125rem' }}>
                   <strong style={{ fontSize: '0.9375rem' }}>Explore skills</strong>
-                  <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-                    Run ready-made GTM playbooks right away or copy them into your workspace to customize.
-                  </span>
                 </div>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
                   <label htmlFor="ks-explore-copy-scope" className="crm-form-label" style={{ whiteSpace: 'nowrap' }}>

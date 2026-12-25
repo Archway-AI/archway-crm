@@ -346,9 +346,6 @@ export function SlackConnectorPanel({
         </button>
       </PanelHeading>
 
-      <p className="crm-muted" style={{ margin: 0 }}>
-        Deliver pre-call Meeting Prep briefs, Deal Alerts, and interactive Approve/Reject Action Ledger cards directly in Slack.
-      </p>
 
       <PanelStatus
         loading={loading}

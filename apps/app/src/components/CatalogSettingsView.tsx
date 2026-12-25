@@ -1005,9 +1005,6 @@ export function CatalogSettingsView({
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Rep Booking Calendar &amp; Working Hours</h2>
-                <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-                  Controls buyer booking slots on portals.crm.archwayai.com and free-busy checks for connected OAuth calendars.
-                </p>
               </div>
               <Link href="/governance" className="crm-btn crm-btn-ghost crm-btn-sm">
                 Connect Google / M365 OAuth <ArrowRight size={13} />

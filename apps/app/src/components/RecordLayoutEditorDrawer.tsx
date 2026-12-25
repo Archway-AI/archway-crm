@@ -592,9 +592,6 @@ export function RecordLayoutEditorDrawer({
               <LayoutGrid size={16} style={{ color: 'var(--ds-brand)' }} />
               Customize {formatHumanLabel(objectSlug)} Layout
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Toggle visibility, pin priority cards, and reorder sections for Record 360.
-            </p>
           </div>
           <button
             type="button"

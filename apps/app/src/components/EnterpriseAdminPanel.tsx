@@ -543,7 +543,7 @@ export function EnterpriseAdminPanel({
       setScimTokens(parseScimTokens(tokensJson));
       setScimUsers(parseScimUsers(usersJson));
       setSsoLoaded(true);
-      if (warnings.length > 0) setLoadError(warnings.join(' '));
+      if (warnings.length > 0) setLoadError(warnings.join('; '));
     } catch (err) {
       if (seq === loadSeq.current) setLoadError(errorMessage(err));
     } finally {
@@ -1803,9 +1803,6 @@ export function EnterpriseAdminPanel({
       {activeTab === 'catalog' && (
         <div className="crm-section">
           <div style={SPREAD_ROW}>
-            <p className="crm-muted" style={{ margin: 0 }}>
-              Pre-built recipes for billing, engineering, messaging, CDP, support, and warehouse pipelines.
-            </p>
             <span className="crm-dim crm-num">{catalog.length} connectors</span>
           </div>
 
@@ -1920,9 +1917,6 @@ export function EnterpriseAdminPanel({
               </strong>
               <span className="crm-pill crm-pill-ok">Chrome, Arc, Brave</span>
             </div>
-            <p className="crm-muted" style={{ margin: 0 }}>
-              Zero-dependency Chromium extension for 1-click prospect capture, live duplicate lookup, and a Record 360 side panel.
-            </p>
 
             <div style={FORM_GRID}>
               <div style={ROW}>

@@ -88,7 +88,6 @@ export function KeyboardShortcutsDialog({
               <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, letterSpacing: '-0.01em' }}>
                 Keyboard shortcuts
               </h2>
-              <span className="crm-dim">Navigate and act across Archway CRM without leaving the keyboard</span>
             </div>
           </div>
           <button

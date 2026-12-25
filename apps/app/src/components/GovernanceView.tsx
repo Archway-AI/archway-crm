@@ -736,9 +736,6 @@ export function GovernanceView({
               <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
                 Agent Governance, Webhooks &amp; Evals
               </h1>
-              <p className="crm-muted" style={{ margin: '0.2rem 0 0', fontSize: '0.8125rem' }}>
-                Manage scoped AI agent principals, emergency kill switch, signed outbound webhooks, connectors, and enterprise controls.
-              </p>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
               <button type="button" className="crm-btn crm-btn-sm" disabled={loading || busy} onClick={() => void loadAll()}>
@@ -1517,9 +1514,6 @@ export function GovernanceView({
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
               Enterprise Administration, Teams, Territories &amp; SSO
             </h2>
-            <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.8125rem' }}>
-              Configure sales teams, territory routing, SAML/OIDC SSO, SCIM 2.0 provisioning, and the browser clipper.
-            </p>
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Platform and enterprise controls">
             {([

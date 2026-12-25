@@ -250,9 +250,6 @@ export function TeamAlertsStudioPanel() {
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
             <BellRing size={15} /> Real-Time Team Alerts &amp; Outbound Webhooks
           </h2>
-          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-            Stream Grade A web leads, hot archway.js intent spikes, Deal Room PO uploads, and Closed Won alerts straight into Slack, Discord, Zapier, or any HMAC-verified endpoint.
-          </p>
         </div>
         <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>HMAC-SHA256, native Slack &amp; Discord</span>
       </div>
@@ -379,9 +376,6 @@ export function TeamAlertsStudioPanel() {
           </div>
         </div>
         <div className="crm-form-footer">
-          <span className="crm-dim">
-            SSRF-protected outbound delivery with automatic retry queue and dead-letter replay.
-          </span>
           <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
             <Plus size={14} /> {saving ? 'Adding alert...' : 'Add Team Alert Webhook'}
           </button>

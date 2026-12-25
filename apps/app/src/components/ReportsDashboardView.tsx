@@ -540,7 +540,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       const wonStr = formatCurrencyCents(measures?.closed_won_revenue_cents ?? 0);
       const wtStr = formatCurrencyCents(measures?.weighted_pipeline_cents ?? 0);
       const winPct = ((measures?.win_rate_bps ?? 0) / 100).toFixed(1);
-      const headline = `${quarter} GTM Review: ${wonStr} Closed Won, ${wtStr} Weighted Pipeline, ${winPct}% Win Rate`;
+      const headline = `${quarter} GTM Review: ${wonStr} Closed Won · ${wtStr} Weighted Pipeline · ${winPct}% Win Rate`;
       const fallbackActions = [
         `Review open deals across ${stages.length} active pipeline stages and unblock any aging opportunities.`,
         `Follow up on ${funnel?.grade_a_leads ?? 0} Grade A web leads and ${funnel?.hot_intent_signals ?? 0} hot archway.js intent signals.`,
@@ -738,7 +738,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 </strong>
                 <span className="crm-pill crm-pill-agent">Board &amp; Slack Ready</span>
               </div>
-              <span style={{ fontSize: '0.875rem', fontWeight: 600 }}>{digest.headline}</span>
+              <span style={{ fontSize: '0.875rem', fontWeight: 600 }}>{digest.headline.replaceAll(' · ', ', ')}</span>
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', flexShrink: 0 }}>
               <button
@@ -1195,9 +1195,6 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               <GitBranch size={15} />
               <span>GTM Router, Motion Lanes &amp; Origin-Bucket ROI</span>
             </h2>
-            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-              Immutable first-touch capture buckets, conservative top-5% HIGH manual routing, and closed-deal return stroke calibration.
-            </p>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
             <Link href="/catalog?tab=forms" className="crm-btn crm-btn-sm">
@@ -1469,9 +1466,6 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               <Clock size={15} />
               <span>Closed-Lost Revival Radar</span>
             </h2>
-            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-              Parses buyer-verbatim loss reasons for contract renewals, budget freezes, and quarter windows to trigger timely human-approved check-ins.
-            </p>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
             <button

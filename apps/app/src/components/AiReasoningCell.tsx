@@ -944,7 +944,7 @@ export function AiReasoningCell({
             flexShrink: 0,
           }}
         />
-        <span style={{ fontWeight: 600 }}>{displayPrimary}</span>
+        <span style={{ fontWeight: 600 }}>{displayPrimary}</span>{' '}
         <span style={{ color: 'var(--ds-muted)' }}>{derived.warmth}</span>
         <Info size={11} aria-hidden="true" style={{ color: 'var(--ds-dim)', marginLeft: '0.0625rem' }} />
       </button>

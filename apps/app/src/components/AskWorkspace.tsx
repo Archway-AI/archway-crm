@@ -1256,7 +1256,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                         <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                           <span className="crm-num">
                             {thread.turn_count} {thread.turn_count === 1 ? 'turn' : 'turns'}
-                          </span>
+                          </span>{' '}
                           <span>{isLoading ? 'Loading…' : formatRelativeTime(thread.last_message_at)}</span>
                         </span>
                       </button>
@@ -1389,10 +1389,6 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                     <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
                       Ask across your CRM, transcripts, and relationships
                     </h2>
-                    <p className="crm-muted" style={{ margin: 0, lineHeight: 1.55, overflowWrap: 'anywhere' }}>
-                      Run live multi-turn analysis with inline sortable tables, SVG charts, schema-evolution proposals,
-                      and Action Ledger governed execution.
-                    </p>
                   </div>
                   <div
                     style={{
@@ -1829,9 +1825,6 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                     <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>
                       Launch Governed AI Field Backfill
                     </h2>
-                    <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
-                      Extract structured field values from emails, call transcripts, notes, and deal context.
-                    </p>
                   </div>
                   <span className="crm-pill crm-pill-agent">Evidence-grounded</span>
                 </div>

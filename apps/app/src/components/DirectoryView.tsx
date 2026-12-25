@@ -4093,13 +4093,13 @@ export function DirectoryView({
                 <span className="crm-kbd-hint-bar" style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                   <span>
                     <kbd className="crm-kbd">J</kbd>/<kbd className="crm-kbd">K</kbd> navigate
-                  </span>
+                  </span>{' '}
                   <span>
                     <kbd className="crm-kbd">P</kbd> preview
-                  </span>
+                  </span>{' '}
                   <span>
                     <kbd className="crm-kbd">E</kbd> quick edit
-                  </span>
+                  </span>{' '}
                   <span>
                     <kbd className="crm-kbd">C</kbd> new
                   </span>
@@ -5111,7 +5111,7 @@ export function DirectoryView({
                     </span>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                       <kbd className="crm-kbd">E</kbd>
-                      <span>{previewEditMode ? 'cancel edit' : 'edit'}</span>
+                      <span>{previewEditMode ? 'cancel edit' : 'edit'}</span>{' '}
                       <kbd className="crm-kbd">Esc</kbd>
                       <span>{previewEditMode ? 'back' : 'close'}</span>
                     </span>

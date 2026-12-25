@@ -375,9 +375,6 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Zap size={15} style={{ color: 'var(--ds-brand)' }} /> Declarative Automation Rules
           </h2>
-          <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
-            Trigger lightweight CRM tasks, proposals, deal memories, or signed webhooks when records change.
-          </p>
         </div>
         <a
           href="https://flows.archwayai.com"

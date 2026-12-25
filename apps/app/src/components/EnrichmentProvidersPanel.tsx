@@ -502,7 +502,6 @@ export function EnrichmentProvidersPanel({
             <div style={SPREAD_ROW}>
               <div style={{ minWidth: 0 }}>
                 <strong style={{ fontSize: '0.8125rem' }}>Auto-enrich on capture</strong>
-                <div className="crm-dim">Enrich records captured from inbound mail, calendar, and Clipper.</div>
               </div>
               <TabButtons
                 label="Auto-enrich on capture"
@@ -656,9 +655,6 @@ export function EnrichmentProvidersPanel({
               <RefreshCw size={12} aria-hidden="true" /> {busy === 'recompute' ? 'Recomputing...' : 'Recompute'}
             </button>
           </div>
-          <p className="crm-dim" style={{ margin: 0 }}>
-            Scores company and contact warmth, response latency, and strongest internal warm-intro paths from recent interactions.
-          </p>
           {relStatus ? (
             <>
               <div style={WRAP_ROW}>
@@ -702,9 +698,6 @@ export function EnrichmentProvidersPanel({
               <RefreshCw size={12} aria-hidden="true" /> {busy === 'reindex' ? 'Reindexing...' : 'Reindex Corpus'}
             </button>
           </div>
-          <p className="crm-dim" style={{ margin: 0 }}>
-            Indexes companies, people, deals, emails, notes, and transcripts for Ask &amp; Act semantic recall.
-          </p>
           {embStatus ? (
             <>
               <div style={WRAP_ROW}>

@@ -397,9 +397,6 @@ export function CpqQuoteBuilder({
           <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Calculator size={14} /> Interactive CPQ Quote Builder
           </h3>
-          <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-            Combine catalog SKUs, volume tiers, price books, and BigInt FX conversion.
-          </p>
         </div>
         <Link href="/catalog" className="crm-btn crm-btn-ghost crm-btn-sm">
           Manage Catalog &amp; FX →

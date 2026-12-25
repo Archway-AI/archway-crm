@@ -933,9 +933,6 @@ export function WebFormsStudioPanel() {
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
               <Rocket size={16} /> One-Click Workspace Starter Packs
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Provision a complete vertical GTM stack in one click: 6-stage pipeline, ICP &amp; qualification Knowledge docs, SLA playbook, and a live website form wired directly to a booking scheduler.
-            </p>
           </div>
           <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>
             <Layers size={12} /> Idempotent &amp; Agent-Ready
@@ -1001,9 +998,6 @@ export function WebFormsStudioPanel() {
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
               <Globe size={16} /> Website Lead Forms &amp; Agency Embeds
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Turn any SaaS landing page, Webflow, Framer, WordPress, or agency client site into an instant CRM intake channel with CORS submission, UTM multi-touch attribution, AI qualification on /today, and instant Form-to-Booking handoff.
-            </p>
           </div>
           <span className="crm-pill crm-pill-ok" style={{ flexShrink: 0 }}>
             <ShieldCheck size={12} /> CORS + UTM + AI Qualify
@@ -1311,9 +1305,6 @@ export function WebFormsStudioPanel() {
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
               <CalendarClock size={15} /> Embeddable Website Booking Scheduler
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Embed live Google Calendar and Microsoft 365 free-busy scheduling directly on your pricing page or link it as a zero-friction handoff right after form submission.
-            </p>
           </div>
           <span className="crm-pill" style={{ flexShrink: 0 }}>?embed=1 + Prefill Query Params</span>
         </div>
@@ -1482,9 +1473,6 @@ export function WebFormsStudioPanel() {
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
               <span>Interactive Pricing Estimator &amp; Instant 1:1 Proposal Room</span>
             </h2>
-            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-              Embed a live SaaS seat or agency retainer calculator on your pricing page. Submissions route the lead, create a draft Quote and Mutual Action Plan, and open a 1:1 Proposal Room immediately.
-            </p>
           </div>
           <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Self-Serve CPQ + ABM</span>
         </div>
@@ -1614,9 +1602,6 @@ export function WebFormsStudioPanel() {
                 Website &amp; Product Intent Tracker (<span className="crm-mono">archway.js</span>)
               </span>
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Drop one script tag on your marketing site or SaaS app to score pricing, security, and product trial milestones in real time and queue warm follow-up drafts onto /today.
-            </p>
           </div>
           <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Respects Do Not Track, no dependencies</span>
         </div>
@@ -1761,9 +1746,6 @@ export function WebFormsStudioPanel() {
               <Palette size={15} style={{ flexShrink: 0 }} />
               <span>White-Label Portal Branding</span>
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Configure your agency or SaaS brand once. Every hosted Quote Room, Lead Form, and Booking Scheduler reflects your logo, accent color, and support footer automatically.
-            </p>
           </div>
           <span
             className="crm-pill"
@@ -2031,9 +2013,6 @@ export function WebFormsStudioPanel() {
               <ShieldCheck size={15} />
               <span>GTM ICP Scoring, Viewed vs. Skipped Pages &amp; Speed-to-Lead</span>
             </h2>
-            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-              Configure Tier 1, Tier 2, and Tier 3 qualification cutoffs, key buyer pages for Viewed vs. Skipped call prep, and instant HITL Slack/Webhook alerts.
-            </p>
           </div>
           <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Human-in-the-Loop Safe</span>
         </div>
