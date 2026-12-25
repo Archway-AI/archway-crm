@@ -966,14 +966,35 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     );
 
     // 5g. Wave R: Closed-Lost Revival Radar, Revival Proposal Queue & Zero-PII Evidence Drop under FORCE RLS
+    const revivalComp = await api('POST', '/v1/objects/company/records', {
+      name: 'Revival Window Co',
+      domain: 'revivalwindow.io',
+    });
+    assert.equal(revivalComp.status, 201);
+    const revivalDeal = await api('POST', '/v1/objects/deal/records', {
+      title: 'Revival Window Enterprise Pilot',
+      company_id: revivalComp.json.record.id,
+      amount_cents: 4_500_000,
+    });
+    assert.equal(revivalDeal.status, 201);
+    const revivalDealId = revivalDeal.json.record.id;
+    const revivalOutcome = await api('POST', `/v1/deals/${revivalDealId}/outcome`, {
+      deal_outcome: 'lost',
+      reason_for_loss: 'Budget freeze until Q3 2027 board approval.',
+      origin_bucket: 'linkedin_post_engager',
+      competitor: 'HubSpot',
+      time_in_motion_days: 22,
+    });
+    assert.equal(revivalOutcome.status, 200);
+
     const revivalRes = await api('GET', '/v1/analytics/revival-radar');
     assert.equal(revivalRes.status, 200, `Expected 200 loading revival radar: ${JSON.stringify(revivalRes.json)}`);
     assert.ok(revivalRes.json.revival_radar.total_revivable_deals >= 1);
     assert.ok(
-      revivalRes.json.revival_radar.items.some((item) => item.deal_id === dealId && item.timing_confidence === 'high'),
+      revivalRes.json.revival_radar.items.some((item) => item.deal_id === revivalDealId && item.timing_confidence === 'high'),
     );
 
-    const queueRevivals = await api('POST', '/v1/revivals/queue-proposals', { deal_ids: [dealId], max_count: 3 });
+    const queueRevivals = await api('POST', '/v1/revivals/queue-proposals', { deal_ids: [revivalDealId], max_count: 3 });
     assert.equal(queueRevivals.status, 200, `Expected 200 queueing revival proposals: ${JSON.stringify(queueRevivals.json)}`);
     assert.equal(queueRevivals.json.queued, 1);
 
@@ -981,7 +1002,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(evidenceRes.status, 200, `Expected 200 generating zero-PII evidence drop: ${JSON.stringify(evidenceRes.json)}`);
     assert.equal(evidenceRes.json.evidence_drop.zero_pii_verified, true);
     assert.ok(evidenceRes.json.evidence_drop.loss_themes.length >= 1);
-    assert.doesNotMatch(evidenceRes.json.evidence_drop.markdown, /karen\.vance@gmail\.com/i);
+    assert.doesNotMatch(evidenceRes.json.evidence_drop.markdown, /karen\.vance@gmail\.com|Revival Window Co/i);
 
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
