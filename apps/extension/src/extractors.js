@@ -99,17 +99,15 @@ export function normalizeDomain(raw, { allowGeneric = false } = {}) {
   if (typeof raw !== 'string') return undefined;
   let candidate = raw.trim().toLowerCase();
   if (!candidate) return undefined;
-  if (candidate.includes('@')) {
-    candidate = candidate.split('@').pop() ?? '';
-  }
-  if (/^https?:\/\//i.test(candidate)) {
+  if (/^https?:\/\//.test(candidate)) {
     try {
-      candidate = new URL(candidate).hostname.toLowerCase();
+      candidate = new URL(candidate).hostname;
     } catch {
       return undefined;
     }
   } else {
-    candidate = candidate.split(/[/?#]/)[0].split(':')[0];
+    // An "@" after the host is part of the address, not an email.
+    candidate = candidate.split(/[/?#]/)[0].split('@').pop().split(':')[0];
   }
   candidate = candidate.replace(/^www\./, '').replace(/\.+$/, '');
   if (!candidate || candidate.length > 200 || !candidate.includes('.')) return undefined;

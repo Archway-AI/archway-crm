@@ -11,6 +11,8 @@ import {
   extractLinkedInCompany,
   extractLinkedInPerson,
   extractWebpageMetadata,
+  normalizeDomain,
+  pageHost,
 } from '../src/extractors.js';
 import {
   ArchwayApiError,
@@ -344,6 +346,28 @@ describe('Browser Clipper DOM extractors', () => {
       linkedin_url: 'https://www.linkedin.com/in/priya-nair',
     });
     assert.match(result.note, /Zero-copy analytical pipelines/);
+  });
+
+  it('offers the host of the page, not a word after an "@" in its address', () => {
+    for (const [url, host] of [
+      ['https://x.example/?u=bob@acme.com', 'x.example'],
+      ['https://tiktok.com/@acme.co', 'tiktok.com'],
+      ['https://www.x.example/#owner@acme.com', 'x.example'],
+    ]) {
+      assert.equal(pageHost(detectPageContext(makeFakeDoc({ url }), url)), host, url);
+    }
+  });
+
+  it('normalizeDomain reads a typed address, an email or a URL', () => {
+    for (const [typed, domain] of [
+      ['bob@acme.com', 'acme.com'],
+      ['mailto:bob@acme.com', 'acme.com'],
+      ['tiktok.com/@acme.co', 'tiktok.com'],
+      ['acme.com:8443/?u=bob@other.com', 'acme.com'],
+      ['https://www.acme.com/@other.com', 'acme.com'],
+    ]) {
+      assert.equal(normalizeDomain(typed), domain, typed);
+    }
   });
 
   it('a plain web page never sets the company domain, from its address or from an email on it', () => {
