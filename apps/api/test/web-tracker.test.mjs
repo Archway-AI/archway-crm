@@ -2,6 +2,12 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { formatWebhookBodyForTarget } from '@archwayai/crm-db';
 import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
+import {
+  AGENCY_RETAINER_PACKAGES,
+  computeEstimatorTotals,
+  extractViewedSkippedCallPrepContext,
+  SAAS_PRICING_PACKAGES,
+} from '../dist/pricing-estimator.js';
 import { buildRenewalCheckinProposal, computeRenewalRadar } from '../dist/renewal-radar.js';
 import { computeWebLeadQualification, normalizeSelfReportedSource } from '../dist/starter-packs.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from '../dist/web-tracker.js';
@@ -250,5 +256,55 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     const draft = buildRenewalCheckinProposal(radar.upcoming_renewals[1]);
     assert.ok(draft.headline.includes('Northstar Roasters'));
     assert.ok(draft.rationale.includes('Human approval required'));
+  });
+
+  it('computes self-serve pricing estimator totals with annual discount and one-time add-ons (Wave N)', () => {
+    const annual = computeEstimatorTotals(
+      SAAS_PRICING_PACKAGES,
+      [
+        { package_id: 'platform_core', quantity: 1 },
+        { package_id: 'revenue_seats', quantity: 10 },
+        { package_id: 'onboarding_migration', quantity: 1 },
+      ],
+      'annual',
+      15,
+    );
+    assert.equal(annual.line_items.length, 3);
+    assert.equal(annual.one_time_cents, 350_000);
+    // (99_000 + 95_000) * 12 * 0.85 = 1_978_800
+    assert.equal(annual.annual_recurring_cents, 1_978_800);
+    assert.equal(annual.quote_total_cents, 1_978_800 + 350_000);
+
+    const agencyMonthly = computeEstimatorTotals(
+      AGENCY_RETAINER_PACKAGES,
+      [{ package_id: 'growth_retainer', quantity: 1 }],
+      'monthly',
+      15,
+    );
+    assert.equal(agencyMonthly.monthly_recurring_cents, 650_000);
+    assert.equal(agencyMonthly.quote_total_cents, 650_000);
+  });
+
+  it('extracts Viewed, Skipped, Stuck, and Dark Social attribution for Meeting Prep call briefs (Wave N)', () => {
+    const ctx = extractViewedSkippedCallPrepContext([
+      {
+        details_json: {
+          paths: ['/pricing', '/docs'],
+          skipped_paths: ['/pricing', '/security', '/case-studies'],
+          stuck_signal: 'Repeated 2x views on /pricing without completing step',
+          self_reported_bucket: 'YouTube',
+          self_reported_source: 'YouTube build walkthrough',
+          gtm_tier: 'tier_1',
+          score: 88,
+        },
+      },
+    ]);
+    assert.ok(ctx);
+    assert.deepEqual(ctx.viewedPaths, ['/pricing', '/docs']);
+    assert.deepEqual(ctx.skippedPaths, ['/security', '/case-studies']);
+    assert.ok(ctx.stuckSignal?.includes('2x'));
+    assert.ok(ctx.selfReportedSource?.includes('YouTube'));
+    assert.equal(ctx.gtmTier, 'tier_1');
+    assert.equal(ctx.latestScore, 88);
   });
 });

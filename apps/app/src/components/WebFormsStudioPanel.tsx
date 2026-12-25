@@ -151,6 +151,14 @@ export function WebFormsStudioPanel() {
   const [mintedBooking, setMintedBooking] = useState<MintedBookingResult | null>(null);
   const [bookingEmbedTab, setBookingEmbedTab] = useState<BookingEmbedTab>('iframe');
 
+  // Interactive Pricing Estimator -> Instant 1:1 Proposal Room state
+  const [estSlug, setEstSlug] = useState('saas_pricing_estimator');
+  const [estPreset, setEstPreset] = useState<'saas_pricing' | 'agency_retainer'>('saas_pricing');
+  const [estTitle, setEstTitle] = useState('Build Your Custom Estimate & Proposal Room');
+  const [estAnnualDiscount, setEstAnnualDiscount] = useState('15');
+  const [mintingEst, setMintingEst] = useState(false);
+  const [mintedEst, setMintedEst] = useState<{ slug: string; url: string; embedUrl: string; previewOnly?: boolean } | null>(null);
+
   // Website & Product Intent Tracker state
   const [trackerSlug, setTrackerSlug] = useState('marketing_site');
   const [trackerSiteName, setTrackerSiteName] = useState('Marketing Site & SaaS App');
@@ -547,6 +555,69 @@ export function WebFormsStudioPanel() {
       setErrorMsg(err instanceof Error ? err.message : 'Network error minting booking scheduler.');
     } finally {
       setMintingBooking(false);
+    }
+  };
+
+  const handleMintEstimator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMintingEst(true);
+    setNotice(null);
+    setErrorMsg(null);
+    const cleanSlug = normalizeFormSlug(estSlug || estTitle);
+    const cleanBooking = bookingHandoffUrl.trim();
+    if (cleanBooking && !cleanBooking.startsWith('https://')) {
+      setErrorMsg('Booking handoff URL must start with https://');
+      setMintingEst(false);
+      return;
+    }
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'lead_form',
+          slug: cleanSlug,
+          expires_in_hours: 8760,
+          config: {
+            mode: 'pricing_estimator',
+            preset: estPreset,
+            eyebrow: estPreset === 'agency_retainer' ? 'Interactive Scope & Retainer' : 'Interactive Pricing & Scope',
+            title: estTitle.trim() || 'Build Your Custom Estimate & Proposal Room',
+            annual_discount_pct: Math.max(0, Math.min(40, Number(estAnnualDiscount) || 15)),
+            show_self_reported_attribution: true,
+            ...(pipelineSlug ? { pipeline_slug: pipelineSlug } : {}),
+            ...(cleanBooking ? { booking_url: cleanBooking } : {}),
+          },
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        estimator_url?: string;
+        estimator_embed_url?: string;
+        portal_url?: string;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        if (res.status === 503 || res.status === 401) {
+          const demoUrl = `${portalsBaseUrl}/estimate/demo`;
+          setMintedEst({ slug: cleanSlug, url: demoUrl, embedUrl: `${demoUrl}?embed=1`, previewOnly: true });
+          setNotice('Generated preview Pricing Estimator embed. Connect live CRM credentials to mint signed estimator tokens.');
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not mint pricing estimator (${res.status}).`);
+        return;
+      }
+      const url =
+        json.estimator_url ??
+        (json.portal_url && json.portal_url.includes('/estimate/') ? json.portal_url : `${portalsBaseUrl}/estimate/demo`);
+      const embedUrl = json.estimator_embed_url ?? `${url}?embed=1`;
+      setMintedEst({ slug: cleanSlug, url, embedUrl, previewOnly: Boolean((json as { previewMode?: boolean }).previewMode) });
+      setNotice(`Minted interactive Pricing Estimator "${cleanSlug}". Visitors who submit get an instant 1:1 Buyer Proposal Room.`);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error minting pricing estimator.');
+    } finally {
+      setMintingEst(false);
     }
   };
 
@@ -1399,6 +1470,136 @@ export function WebFormsStudioPanel() {
               }}
             >
               <code>{activeBookingSnippet}</code>
+            </pre>
+          </div>
+        )}
+      </section>
+
+      {/* Section 3B: Interactive Self-Serve Pricing Estimator -> Instant 1:1 Proposal Room */}
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Sparkles size={15} />
+              <span>Interactive Pricing Estimator &amp; Instant 1:1 Proposal Room</span>
+            </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              Embed a live SaaS seat or agency retainer calculator on your pricing page. Submissions route the lead, create a draft Quote and Mutual Action Plan, and open a 1:1 Proposal Room immediately.
+            </p>
+          </div>
+          <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Self-Serve CPQ + ABM</span>
+        </div>
+
+        <form onSubmit={handleMintEstimator} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="est-slug" className="crm-form-label">Estimator slug</label>
+              <input
+                id="est-slug"
+                className="crm-input crm-mono"
+                required
+                value={estSlug}
+                onChange={(e) => setEstSlug(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="est-preset" className="crm-form-label">Package catalog preset</label>
+              <CrmSelect
+                id="est-preset"
+                ariaLabel="Estimator catalog preset"
+                value={estPreset}
+                options={[
+                  { value: 'saas_pricing', label: 'SaaS Workspace & Seats' },
+                  { value: 'agency_retainer', label: 'Agency Retainer & Launch Pack' },
+                ]}
+                onChange={(val) => setEstPreset(val === 'agency_retainer' ? 'agency_retainer' : 'saas_pricing')}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="est-title" className="crm-form-label">Calculator headline</label>
+              <input
+                id="est-title"
+                className="crm-input"
+                required
+                value={estTitle}
+                onChange={(e) => setEstTitle(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="est-disc" className="crm-form-label">Annual billing discount (%)</label>
+              <input
+                id="est-disc"
+                type="number"
+                min={0}
+                max={40}
+                className="crm-input crm-mono"
+                value={estAnnualDiscount}
+                onChange={(e) => setEstAnnualDiscount(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-footer">
+            <span className="crm-dim">
+              Supports <span className="crm-mono">?embed=1</span> chromeless pricing page embeds and dark-social attribution.
+            </span>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={mintingEst}>
+              <Sparkles size={14} /> {mintingEst ? 'Minting estimator...' : 'Mint Pricing Estimator'}
+            </button>
+          </div>
+        </form>
+
+        {mintedEst && (
+          <div
+            style={{
+              border: '1px solid var(--ds-line)',
+              borderRadius: '10px',
+              padding: '0.875rem',
+              backgroundColor: 'var(--ds-ground)',
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0, 1fr)',
+              gap: '0.625rem',
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
+                <Sparkles size={15} /> Pricing Estimator: <span className="crm-mono">{mintedEst.slug}</span>
+                {mintedEst.previewOnly && <span className="crm-pill">Preview snippet</span>}
+              </div>
+              <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                <a className="crm-btn crm-btn-sm" href={mintedEst.url} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Open Calculator
+                </a>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-primary crm-btn-sm"
+                  onClick={() =>
+                    void copyText(
+                      'est-iframe',
+                      `<iframe src="${mintedEst.embedUrl}" title="${estTitle}" loading="lazy" style="width:100%;min-height:760px;border:0;border-radius:12px;background:transparent;"></iframe>`,
+                    )
+                  }
+                >
+                  {copiedKey === 'est-iframe' ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedKey === 'est-iframe' ? 'Copied' : 'Copy Embed'}
+                </button>
+              </div>
+            </div>
+            <pre
+              className="crm-mono"
+              style={{
+                margin: 0,
+                padding: '0.75rem',
+                borderRadius: '8px',
+                border: '1px solid var(--ds-line)',
+                backgroundColor: 'var(--ds-card)',
+                fontSize: '0.75rem',
+                lineHeight: 1.5,
+                overflowX: 'auto',
+                maxWidth: '100%',
+              }}
+            >
+              <code>{`<iframe src="${mintedEst.embedUrl}" title="${estTitle}" loading="lazy" style="width:100%;min-height:760px;border:0;border-radius:12px;background:transparent;"></iframe>`}</code>
             </pre>
           </div>
         )}

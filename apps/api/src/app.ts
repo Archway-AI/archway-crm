@@ -15,6 +15,7 @@ import {
   composeRecordEmailSchema,
   compositeRequestSchema,
   createAccountMemorySchema,
+  createAbmRoomRequestSchema,
   createActivityRequestSchema,
   createAgentPrincipalSchema,
   createAttributionTouchSchema,
@@ -65,6 +66,7 @@ import {
   priceQuotePreviewSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
+  publicPricingEstimatorSubmitSchema,
   publicQuoteCheckoutSchema,
   publicQuoteDocumentSubmitSchema,
   queueAgentProposalRequestSchema,
@@ -257,6 +259,11 @@ import {
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
+import {
+  computeEstimatorTotals,
+  extractViewedSkippedCallPrepContext,
+  resolveEstimatorPackages,
+} from './pricing-estimator.js';
 import { buildRenewalCheckinProposal, computeRenewalRadar } from './renewal-radar.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
@@ -2089,9 +2096,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const title =
       input.title?.trim() ||
       `Meeting Prep: ${String(rec.title ?? rec.name ?? (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || input.record_id))}`;
-    const [existingPreps, kbPacket] = await Promise.all([
+    const [existingPreps, kbPacket, recMemories, companyMemories] = await Promise.all([
       v23.listMeetingPreps(ctx, { object_slug: input.object_slug, record_id: input.record_id, limit: 3 }).catch(() => []),
       kbBridge.getContextPacket(ctx, title, { limit: 4 }).catch(() => null),
+      workspace
+        .listAccountMemories(ctx, { objectSlug: input.object_slug, recordId: input.record_id })
+        .catch(() => []),
+      rel.company && typeof rel.company === 'object' && (rel.company as Record<string, unknown>).id
+        ? workspace
+            .listAccountMemories(ctx, {
+              objectSlug: 'company',
+              recordId: String((rel.company as Record<string, unknown>).id),
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const callPrepBehavior = extractViewedSkippedCallPrepContext([
+      ...(Array.isArray(recMemories) ? (recMemories as Array<Record<string, unknown>>) : []),
+      ...(Array.isArray(companyMemories) ? (companyMemories as Array<Record<string, unknown>>) : []),
     ]);
     const priorCorrections = existingPreps.flatMap((p) =>
       Array.isArray(p.user_corrections_json)
@@ -2162,15 +2184,49 @@ export function createCrmApp(cfg: CrmApiConfig) {
       })),
       priorCorrections,
     });
+    let enrichedBriefMarkdown = generated.brief_markdown;
+    const enrichedTalkingPoints = [...generated.talking_points];
+    const enrichedRiskFlags = [...(generated.risk_flags as unknown as Array<Record<string, unknown>>)];
+    if (callPrepBehavior) {
+      const behaviorLines: string[] = ['', '### Website Behavior & Attribution (Call Prep)'];
+      if (callPrepBehavior.gtmTier || callPrepBehavior.latestScore !== null) {
+        const tierText = callPrepBehavior.gtmTier ? callPrepBehavior.gtmTier.replace('_', ' ').toUpperCase() : 'Scored';
+        behaviorLines.push(
+          `- **Qualification:** ${tierText}${callPrepBehavior.latestScore !== null ? ` (${callPrepBehavior.latestScore}/100)` : ''}`,
+        );
+      }
+      if (callPrepBehavior.selfReportedSource) {
+        behaviorLines.push(`- **Self-Reported Source:** ${callPrepBehavior.selfReportedSource}`);
+      }
+      if (callPrepBehavior.viewedPaths.length > 0) {
+        behaviorLines.push(`- **Viewed Pages:** ${callPrepBehavior.viewedPaths.join(', ')}`);
+      }
+      if (callPrepBehavior.skippedPaths.length > 0) {
+        behaviorLines.push(`- **Skipped Key Pages:** ${callPrepBehavior.skippedPaths.join(', ')}`);
+        enrichedTalkingPoints.unshift(
+          `Proactively cover unvisited buyer pages (${callPrepBehavior.skippedPaths.slice(0, 3).join(', ')}) during the call.`,
+        );
+      }
+      if (callPrepBehavior.stuckSignal) {
+        behaviorLines.push(`- **Friction / Stuck Signal:** ${callPrepBehavior.stuckSignal}`);
+        enrichedRiskFlags.unshift({
+          code: 'web_friction_stuck',
+          label: callPrepBehavior.stuckSignal,
+          severity: 'medium',
+        });
+      }
+      enrichedBriefMarkdown = `${generated.brief_markdown}\n${behaviorLines.join('\n')}`;
+    }
+
     const saved = await v23.upsertMeetingPrep(ctx, {
       booking_id: input.booking_id ?? null,
       object_slug: input.object_slug,
       record_id: input.record_id,
       title: generated.title,
-      brief_markdown: generated.brief_markdown,
+      brief_markdown: enrichedBriefMarkdown,
       attendees: generated.attendees as unknown as Array<Record<string, unknown>>,
-      talking_points: generated.talking_points,
-      risk_flags: generated.risk_flags as unknown as Array<Record<string, unknown>>,
+      talking_points: enrichedTalkingPoints,
+      risk_flags: enrichedRiskFlags,
       kb_sources: generated.kb_sources as unknown as Array<Record<string, unknown>>,
       generated_by: generated.ai_meta.provider,
     });
@@ -4659,7 +4715,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
       config: parsed.config,
     });
     const pathPrefix =
-      parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
+      parsed.kind === 'quote_room'
+        ? '/q/'
+        : parsed.kind === 'lead_form'
+          ? parsed.config?.mode === 'pricing_estimator'
+            ? '/estimate/'
+            : '/apply/'
+          : '/book/';
     const portalPath = `${pathPrefix}${minted.rawToken}`;
     const portalUrl = `${portalsBaseUrl}${portalPath}`;
     return c.json(
@@ -4671,7 +4733,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ...(parsed.kind === 'lead_form'
           ? {
               embed_iframe_url: `${portalUrl}?embed=1`,
-              submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(minted.rawToken)}/submit`,
+              estimator_url: `${portalsBaseUrl}/estimate/${minted.rawToken}`,
+              estimator_embed_url: `${portalsBaseUrl}/estimate/${minted.rawToken}?embed=1`,
+              submit_url:
+                parsed.config?.mode === 'pricing_estimator'
+                  ? `${publicBaseUrl}/v1/public/estimator/${encodeURIComponent(minted.rawToken)}/submit`
+                  : `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(minted.rawToken)}/submit`,
               tracker_script_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(minted.rawToken)}/archway.js`,
               tracker_events_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(minted.rawToken)}/events`,
             }
@@ -4690,6 +4757,180 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
   });
 
+  app.post('/v1/abm/rooms', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot generate 1:1 ABM buyer rooms');
+    }
+    const parsed = createAbmRoomRequestSchema.parse(await c.req.json().catch(() => ({})));
+    if (!parsed.company_id && !parsed.deal_id) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Provide either company_id or deal_id to generate a 1:1 buyer room');
+    }
+
+    let dealId = parsed.deal_id ?? null;
+    let companyId = parsed.company_id ?? null;
+    let companyName = 'Your Team';
+    let dealTitle = '';
+    let existingAmountCents = 0;
+
+    if (dealId) {
+      const ctx360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+      const d = ctx360.record as Record<string, unknown>;
+      dealTitle = String(d.title ?? 'Proposal');
+      existingAmountCents = Number(d.amount_cents ?? 0);
+      const comp = (ctx360.related?.company as Record<string, unknown> | null) ?? null;
+      if (comp?.id) companyId = String(comp.id);
+      if (comp?.name) companyName = String(comp.name);
+      else companyName = dealTitle;
+    } else if (companyId) {
+      const ctx360 = await cfg.repo.getRecordContext(actor, 'company', companyId);
+      const comp = ctx360.record as Record<string, unknown>;
+      companyName = String(comp.name ?? 'Prospect Account');
+      const existingDeals = (Array.isArray(ctx360.related?.deals) ? ctx360.related.deals : []) as Array<Record<string, unknown>>;
+      const openDeal = existingDeals.find((d) => String(d.status ?? 'open') === 'open') ?? existingDeals[0];
+      if (openDeal?.id) {
+        dealId = String(openDeal.id);
+        dealTitle = String(openDeal.title ?? `${companyName} Proposal`);
+        existingAmountCents = Number(openDeal.amount_cents ?? 0);
+      } else {
+        const defaultPackages = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
+        const initialEstimate = computeEstimatorTotals(
+          defaultPackages,
+          defaultPackages.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
+          'annual',
+        );
+        const createdDeal = await cfg.repo.createRecord(actor, 'deal', {
+          title: `${companyName} · 1:1 Tailored Proposal`,
+          company_id: companyId,
+          amount_cents: initialEstimate.quote_total_cents,
+          currency: 'USD',
+          owner_id: actor.actorId,
+        });
+        dealId = String(createdDeal.id);
+        dealTitle = String(createdDeal.title ?? `${companyName} · 1:1 Tailored Proposal`);
+        existingAmountCents = initialEstimate.quote_total_cents;
+      }
+    }
+
+    if (!dealId) {
+      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Could not resolve or create a deal for this 1:1 buyer room');
+    }
+
+    const deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+    const existingQuotes = (Array.isArray(deal360.related?.quotes) ? deal360.related.quotes : []) as Array<Record<string, unknown>>;
+    let quoteId = existingQuotes[0]?.id ? String(existingQuotes[0].id) : null;
+
+    if (!quoteId) {
+      const pkgs = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
+      const computed = computeEstimatorTotals(
+        pkgs,
+        pkgs.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
+        'annual',
+      );
+      const lineItems =
+        parsed.package_preset === 'custom_quote' && existingAmountCents > 0
+          ? [
+              {
+                name: dealTitle || `${companyName} Tailored Scope`,
+                sku: 'ABM-CUSTOM',
+                quantity: 1,
+                unit_price_cents: existingAmountCents,
+                discount_bps: 0,
+                billing_interval: 'annual' as const,
+              },
+            ]
+          : computed.line_items.map(({ line_total_cents: _lt, ...li }) => li);
+
+      const createdQuote = await cfg.repo.createQuote(actor, dealId, {
+        title: parsed.headline?.trim() || `Prepared exclusively for ${companyName}`,
+        currency: 'USD',
+        sync_to_deal: true,
+        line_items: lineItems,
+      });
+      quoteId = String(createdQuote.quote.id);
+    }
+
+    const existingMilestones = await dealRoom.listMilestones(actor.orgId, dealId).catch(() => []);
+    if (existingMilestones.length === 0) {
+      const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+      await dealRoom
+        .upsertMilestone(actor, dealId, {
+          title: `Live walkthrough & scope alignment with ${companyName}`,
+          owner_side: 'joint',
+          due_date: plusDays(5),
+          status: 'in_progress',
+          position: 0,
+        })
+        .catch(() => null);
+      await dealRoom
+        .upsertMilestone(actor, dealId, {
+          title: 'Security, SOC 2 & order form sign-off',
+          owner_side: 'buyer',
+          due_date: plusDays(12),
+          status: 'pending',
+          position: 1,
+        })
+        .catch(() => null);
+      await dealRoom
+        .upsertMilestone(actor, dealId, {
+          title: 'White-glove onboarding & go-live kickoff',
+          owner_side: 'seller',
+          due_date: plusDays(21),
+          status: 'pending',
+          position: 2,
+        })
+        .catch(() => null);
+    }
+
+    const minted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
+    const safeBooking = sanitizePublicHttpsUrl(parsed.booking_url);
+    const abmHeadline = parsed.headline?.trim() || `Prepared exclusively for ${companyName}`;
+    const abmWelcomeNote =
+      parsed.welcome_note?.trim() ||
+      `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
+
+    const portalRecord = await phase2.createPortalToken(actor, {
+      kind: 'quote_room',
+      slug: `abm_${companyName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'room'}`,
+      target_object_slug: 'quote',
+      target_record_id: quoteId,
+      tokenSha256: minted.tokenSha256,
+      expiresAt,
+      config: {
+        abm_microsite: true,
+        abm_preset: parsed.package_preset,
+        abm_headline: abmHeadline,
+        abm_welcome_note: abmWelcomeNote,
+        ...(safeBooking ? { booking_url: safeBooking } : {}),
+      },
+    });
+
+    const portalUrl = `${portalsBaseUrl}/q/${minted.rawToken}`;
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        kind: 'note',
+        summary: `Generated 1:1 ABM Buyer Room for ${companyName}: ${portalUrl}`,
+      })
+      .catch(() => null);
+
+    return c.json(
+      {
+        ok: true,
+        deal_id: dealId,
+        company_id: companyId,
+        quote_id: quoteId,
+        token: minted.rawToken,
+        portal_url: portalUrl,
+        embed_iframe_url: `${portalUrl}?embed=1`,
+        portal: portalRecord,
+      },
+      201,
+    );
+  });
+
   app.get('/v1/public/quotes/:token', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
@@ -4703,10 +4944,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const signers = (room.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
     const portalCfg = ((room.portal?.config ?? room.portal?.config_json) as Record<string, unknown> | undefined) ?? {};
     const portalBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
+    const abmHeadline = typeof portalCfg.abm_headline === 'string' && portalCfg.abm_headline.trim() ? portalCfg.abm_headline.trim() : null;
+    const abmWelcomeNote =
+      typeof portalCfg.abm_welcome_note === 'string' && portalCfg.abm_welcome_note.trim() ? portalCfg.abm_welcome_note.trim() : null;
     return c.json({
       ok: true,
       portal: room.portal,
       portal_booking_url: portalBookingUrl,
+      abm_headline: abmHeadline,
+      abm_welcome_note: abmWelcomeNote,
       branding,
       quote: room.quote,
       line_items: room.line_items,
@@ -5490,6 +5736,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
           message: qual.slackAlertText,
           occurred_at: new Date().toISOString(),
         });
+        if (proposal?.id) {
+          void (async () => {
+            try {
+              const slackConn = await v24.getSlackConnection(routeCtx);
+              if (!slackConn?.enabled) return;
+              const blocks = buildApprovalCardSlackBlocks({
+                id: String(proposal.id),
+                headline: String(proposal.headline),
+                rationale: qual.slackAlertText,
+                object_slug: routed.deal?.id ? 'deal' : 'person',
+                record_id: String(routed.deal?.id ?? routed.person.id),
+                appBaseUrl: appPublicUrlForMcp,
+              });
+              await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, routeCtx, {
+                event_kind: 'approval_card',
+                text: qual.slackAlertText,
+                blocks,
+                related_object_slug: routed.deal?.id ? 'deal' : 'person',
+                related_record_id: String(routed.deal?.id ?? routed.person.id),
+                dedupe_key: `t1_form:${String(proposal.id)}`,
+              });
+            } catch {
+              // Best-effort Slack HITL card; never slows or breaks public form submit
+            }
+          })();
+        }
       }
     }
 
@@ -5928,8 +6200,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
             String(p.intent) === 'web_intent_signal' &&
             String(p.record_id) === matchedRecordId,
         );
+        let queuedIntentProposalId: string | null = null;
         if (!alreadyQueued) {
-          await wave6
+          const createdIntentProp = await wave6
             .createAgentProposal(routeCtx, {
               kind: 'reply_response',
               intent: 'web_intent_signal',
@@ -5956,6 +6229,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
               },
             })
             .catch(() => null);
+          queuedIntentProposalId = createdIntentProp?.id ? String(createdIntentProp.id) : null;
         }
 
         await events.emit(verified.orgId, 'crm_intent_signal_detected', {
@@ -5987,6 +6261,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
             message: signal.slackAlertText,
             occurred_at: new Date().toISOString(),
           });
+          if (queuedIntentProposalId) {
+            void (async () => {
+              try {
+                const slackConn = await v24.getSlackConnection(routeCtx);
+                if (!slackConn?.enabled) return;
+                const blocks = buildApprovalCardSlackBlocks({
+                  id: queuedIntentProposalId,
+                  headline: `Tier 1 Intent (${signal.score}/100): ${resolvedCompanyName ?? primaryEmail ?? 'Website buyer'}`,
+                  rationale: signal.slackAlertText,
+                  object_slug: matchedObjectSlug,
+                  record_id: matchedRecordId,
+                  appBaseUrl: appPublicUrlForMcp,
+                });
+                await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, routeCtx, {
+                  event_kind: 'approval_card',
+                  text: signal.slackAlertText,
+                  blocks,
+                  related_object_slug: matchedObjectSlug,
+                  related_record_id: matchedRecordId,
+                  dedupe_key: `t1_intent:${queuedIntentProposalId}`,
+                });
+              } catch {
+                // Best-effort Slack HITL card
+              }
+            })();
+          }
         }
       }
     }
@@ -5998,6 +6298,313 @@ export function createCrmApp(cfg: CrmApiConfig) {
         high_intent_recorded: highIntentRecorded,
       },
       202,
+    );
+  });
+
+  // =========================================================================
+  // WAVE N: SELF-SERVE INTERACTIVE PRICING ESTIMATOR -> INSTANT 1:1 QUOTE ROOM
+  // =========================================================================
+
+  app.options('/v1/public/estimator/:token/submit', (c) => {
+    applyPublicFormCors(c);
+    return c.body(null, 204);
+  });
+
+  app.get('/v1/public/estimator/:token', async (c) => {
+    applyPublicFormCors(c);
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
+    const [portal, branding] = await Promise.all([
+      phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
+    const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const preset = typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_pricing';
+    const packages = resolveEstimatorPackages(cfgJson.packages, preset);
+    const annualDiscountPct = Math.max(0, Math.min(40, Math.round(Number(cfgJson.annual_discount_pct ?? 15) || 15)));
+    const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
+    return c.json({
+      ok: true,
+      branding,
+      estimator: {
+        slug: typeof portal.slug === 'string' ? portal.slug : 'pricing-estimator',
+        preset,
+        eyebrow:
+          typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Interactive Pricing & Scope',
+        title:
+          typeof cfgJson.title === 'string' && cfgJson.title.trim()
+            ? cfgJson.title.trim()
+            : 'Build Your Custom Estimate & Proposal Room',
+        description:
+          typeof cfgJson.description === 'string' && cfgJson.description.trim()
+            ? cfgJson.description.trim()
+            : 'Select your package and volume below to see instant pricing and generate a dedicated proposal room.',
+        submit_label:
+          typeof cfgJson.submit_label === 'string' && cfgJson.submit_label.trim()
+            ? cfgJson.submit_label.trim()
+            : 'Generate My Proposal Room',
+        annual_discount_pct: annualDiscountPct,
+        packages,
+        booking_url: safeBookingUrl,
+        show_self_reported_attribution: cfgJson.show_self_reported_attribution !== false,
+      },
+    });
+  });
+
+  app.post('/v1/public/estimator/:token/submit', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
+      ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    applyPublicFormCors(c, allowedOrigins);
+    const parsed = publicPricingEstimatorSubmitSchema.parse(await c.req.json());
+    if (parsed.website_hp && parsed.website_hp.trim().length > 0) {
+      return c.json({ ok: true, spam_filtered: true }, 201);
+    }
+
+    const preset = typeof portalCfg.preset === 'string' ? portalCfg.preset : 'saas_pricing';
+    const packages = resolveEstimatorPackages(portalCfg.packages, preset);
+    const annualDiscountPct = Math.max(0, Math.min(40, Math.round(Number(portalCfg.annual_discount_pct ?? 15) || 15)));
+    const totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct);
+    if (totals.line_items.length === 0) {
+      throw new CrmDomainError(422, 'INVALID_SELECTIONS', 'Select at least one valid package to generate an estimate');
+    }
+
+    const formSlug = String(portal.slug ?? 'pricing_estimator');
+    const inferredCompany =
+      parsed.company_name?.trim() ||
+      (parsed.domain?.trim()
+        ? parsed.domain.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0]!.split('.')[0]!.replace(/^./, (ch) => ch.toUpperCase())
+        : `${parsed.first_name.trim()} Team`);
+
+    const routeCtx: ActorContext = {
+      orgId: verified.orgId,
+      actorId: String(portal.created_by ?? 'public-estimator'),
+      actorKind: 'flow',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    const routed = await cfg.repo.routeInboundLead(routeCtx, {
+      email: parsed.email,
+      first_name: parsed.first_name,
+      last_name: parsed.last_name,
+      title: parsed.title,
+      company_name: inferredCompany,
+      domain: parsed.domain,
+      industry: parsed.industry,
+      arr_cents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      source: `pricing_estimator:${formSlug}`,
+      create_deal: true,
+      deal_title: `Self-Serve Proposal: ${inferredCompany}`,
+      deal_amount_cents: totals.quote_total_cents,
+      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
+      round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
+    });
+
+    const safeBookingBase = sanitizePublicHttpsUrl(portalCfg.booking_url);
+    let bookingHandoffUrl: string | null = null;
+    if (safeBookingBase) {
+      try {
+        const bUrl = new URL(safeBookingBase);
+        const fullName = [parsed.first_name, parsed.last_name].filter(Boolean).join(' ').trim();
+        if (fullName) bUrl.searchParams.set('name', fullName);
+        if (parsed.email) bUrl.searchParams.set('email', parsed.email);
+        if (inferredCompany) bUrl.searchParams.set('company', inferredCompany);
+        bookingHandoffUrl = bUrl.toString();
+      } catch {
+        bookingHandoffUrl = safeBookingBase;
+      }
+    }
+
+    let quoteRoomUrl: string | null = null;
+    let quoteRoomEmbedUrl: string | null = null;
+    let quoteId: string | null = null;
+
+    if (routed.deal?.id) {
+      const dealId = String(routed.deal.id);
+      const quoteOut = await cfg.repo.createQuote(routeCtx, dealId, {
+        title: `${inferredCompany} Custom Estimate (${parsed.billing_cycle === 'annual' ? 'Annual' : 'Monthly'})`,
+        currency: 'USD',
+        recipient_email: parsed.email,
+        sync_to_deal: true,
+        line_items: totals.line_items.map(({ line_total_cents: _lt, ...li }) => li),
+      });
+      quoteId = String(quoteOut.quote.id);
+
+      const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+      await dealRoom
+        .upsertMilestone(routeCtx, dealId, {
+          title: `Review custom estimate with ${routed.assignedOwnerId}`,
+          owner_side: 'joint',
+          due_date: plusDays(3),
+          status: 'in_progress',
+          position: 0,
+        })
+        .catch(() => null);
+      await dealRoom
+        .upsertMilestone(routeCtx, dealId, {
+          title: 'Security review & order form sign-off',
+          owner_side: 'buyer',
+          due_date: plusDays(10),
+          status: 'pending',
+          position: 1,
+        })
+        .catch(() => null);
+
+      const mintedRoom = mintSignedPortalToken(verified.orgId, portalSecret);
+      const expiresAt = new Date(Date.now() + 720 * 3_600_000).toISOString();
+      await phase2.createPortalToken(routeCtx, {
+        kind: 'quote_room',
+        slug: `est_${inferredCompany.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'quote'}`,
+        target_object_slug: 'quote',
+        target_record_id: quoteId,
+        tokenSha256: mintedRoom.tokenSha256,
+        expiresAt,
+        config: {
+          abm_microsite: true,
+          abm_headline: `Custom Estimate Prepared for ${inferredCompany}`,
+          abm_welcome_note: `Thanks ${parsed.first_name}! Your self-serve scope and pricing breakdown are live below. Review line items, share procurement documents, or book a live walkthrough with ${routed.assignedOwnerId}.`,
+          ...(bookingHandoffUrl ? { booking_url: bookingHandoffUrl } : {}),
+        },
+      });
+      quoteRoomUrl = `${portalsBaseUrl}/q/${mintedRoom.rawToken}`;
+      quoteRoomEmbedUrl = `${quoteRoomUrl}?embed=1`;
+    }
+
+    const scoringPolicy = await phase2.getGtmScoringPolicy(verified.orgId).catch(() => null);
+    const qual = computeWebLeadQualification({
+      firstName: parsed.first_name,
+      lastName: parsed.last_name,
+      email: parsed.email,
+      companyName: inferredCompany,
+      domain: parsed.domain,
+      title: parsed.title,
+      industry: parsed.industry,
+      estimatedAnnualCents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      notes: parsed.notes,
+      heardAboutUs: parsed.heard_about_us,
+      utmSource: parsed.utm_source,
+      utmCampaign: parsed.utm_campaign,
+      formTitle: `Pricing Estimator (${formSlug})`,
+      assignedOwnerId: routed.assignedOwnerId,
+      bookingUrl: bookingHandoffUrl,
+      scoringPolicy,
+    });
+
+    await workspace
+      .createAccountMemory(routeCtx, {
+        object_slug: routed.deal?.id ? 'deal' : 'company',
+        record_id: String(routed.deal?.id ?? routed.company.id),
+        category: 'enrichment',
+        summary: `${qual.rationale} Generated instant $${Math.round(totals.quote_total_cents / 100).toLocaleString()} proposal room.`,
+        details: {
+          grade: qual.grade,
+          gtm_tier: qual.gtmTier,
+          score: qual.score,
+          signals: qual.signals,
+          form_slug: formSlug,
+          estimator_total_cents: totals.quote_total_cents,
+          self_reported_source: parsed.heard_about_us?.trim() || null,
+          self_reported_bucket: qual.selfReportedBucket,
+          utm_source: parsed.utm_source ?? null,
+          utm_campaign: parsed.utm_campaign ?? null,
+        },
+        confidence_bps: qual.confidenceBps,
+      })
+      .catch(() => null);
+
+    const proposal = await wave6
+      .createAgentProposal(routeCtx, {
+        kind: 'reply_response',
+        intent: 'inbound_lead_qualification',
+        confidenceBps: qual.confidenceBps,
+        risk: 'low',
+        status: 'pending',
+        objectSlug: routed.deal?.id ? 'deal' : 'person',
+        recordId: String(routed.deal?.id ?? routed.person.id),
+        dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
+        personId: String(routed.person.id),
+        headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : 'Self-Serve'} $${Math.round(totals.quote_total_cents / 100).toLocaleString()} estimate: follow up with ${parsed.first_name} at ${inferredCompany}`,
+        rationale: `${qual.rationale}${quoteRoomUrl ? ` Instant 1:1 Proposal Room: ${quoteRoomUrl}` : ''}`,
+        draftReplySubject: qual.draftSubject,
+        draftReplyText: `${qual.draftReplyText}${quoteRoomUrl ? `\n\nYour interactive proposal room is ready here: ${quoteRoomUrl}` : ''}`,
+        payload: {
+          recipient_email: parsed.email,
+          form_slug: formSlug,
+          grade: qual.grade,
+          gtm_tier: qual.gtmTier,
+          score: qual.score,
+          quote_room_url: quoteRoomUrl,
+          self_reported_source: parsed.heard_about_us?.trim() || null,
+          self_reported_bucket: qual.selfReportedBucket,
+        },
+      })
+      .catch(() => null);
+
+    if (qual.gtmTier === 'tier_1' && scoringPolicy?.speed_to_lead_webhooks !== false) {
+      await events.emit(verified.orgId, 'crm_speed_to_lead_alert', {
+        source: 'pricing_estimator',
+        gtm_tier: qual.gtmTier,
+        score: qual.score,
+        quote_total_cents: totals.quote_total_cents,
+        quote_room_url: quoteRoomUrl,
+        message: `${qual.slackAlertText}${quoteRoomUrl ? `\nProposal Room: ${quoteRoomUrl}` : ''}`,
+        occurred_at: new Date().toISOString(),
+      });
+      if (proposal?.id) {
+        void (async () => {
+          try {
+            const slackConn = await v24.getSlackConnection(routeCtx);
+            if (!slackConn?.enabled) return;
+            const blocks = buildApprovalCardSlackBlocks({
+              id: String(proposal.id),
+              headline: String(proposal.headline),
+              rationale: qual.slackAlertText,
+              object_slug: routed.deal?.id ? 'deal' : 'person',
+              record_id: String(routed.deal?.id ?? routed.person.id),
+              appBaseUrl: appPublicUrlForMcp,
+            });
+            await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, routeCtx, {
+              event_kind: 'approval_card',
+              text: qual.slackAlertText,
+              blocks,
+              related_object_slug: routed.deal?.id ? 'deal' : 'person',
+              related_record_id: String(routed.deal?.id ?? routed.person.id),
+              dedupe_key: `t1_est:${String(proposal.id)}`,
+            });
+          } catch {
+            // Best-effort Slack HITL card
+          }
+        })();
+      }
+    }
+
+    return c.json(
+      {
+        ok: true,
+        assigned_owner_id: routed.assignedOwnerId,
+        deal_id: routed.deal ? String(routed.deal.id) : null,
+        quote_id: quoteId,
+        quote_room_url: quoteRoomUrl,
+        quote_room_embed_url: quoteRoomEmbedUrl,
+        booking_handoff_url: bookingHandoffUrl,
+        quote_total_cents: totals.quote_total_cents,
+        monthly_recurring_cents: totals.monthly_recurring_cents,
+        annual_recurring_cents: totals.annual_recurring_cents,
+        one_time_cents: totals.one_time_cents,
+        gtm_tier: qual.gtmTier,
+        qualification_score: qual.score,
+      },
+      201,
     );
   });
 

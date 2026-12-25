@@ -543,6 +543,64 @@ export const DEFAULT_GTM_SCORING_POLICY: GtmScoringPolicy = {
   speed_to_lead_webhooks: true,
 };
 
+export const pricingEstimatorPackageSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(300).default(''),
+  unit_label: z.string().trim().min(1).max(40).default('unit'),
+  unit_price_cents: z.number().int().min(0).max(100_000_000_00),
+  billing_interval: z.enum(['monthly', 'annual', 'one_time']).default('monthly'),
+  min_qty: z.number().int().min(0).max(10000).default(0),
+  max_qty: z.number().int().min(1).max(10000).default(100),
+  default_qty: z.number().int().min(0).max(10000).default(1),
+  included_by_default: z.boolean().default(false),
+}).strict();
+
+export type PricingEstimatorPackage = z.infer<typeof pricingEstimatorPackageSchema>;
+
+export const publicPricingEstimatorSubmitSchema = z.object({
+  first_name: z.string().trim().min(1).max(128),
+  last_name: z.string().trim().max(128).optional(),
+  email: z.string().trim().email().max(254),
+  company_name: z.string().trim().max(256).optional(),
+  title: z.string().trim().max(160).optional(),
+  domain: z.string().trim().max(255).optional(),
+  industry: z.string().trim().max(128).optional(),
+  notes: z.string().trim().max(2000).optional(),
+  heard_about_us: z.string().trim().max(240).optional(),
+  billing_cycle: z.enum(['monthly', 'annual']).default('annual'),
+  selections: z
+    .array(
+      z.object({
+        package_id: z.string().trim().min(1).max(64),
+        quantity: z.number().int().min(1).max(10000),
+      }).strict(),
+    )
+    .min(1)
+    .max(20),
+  utm_source: z.string().max(128).optional(),
+  utm_medium: z.string().max(128).optional(),
+  utm_campaign: z.string().max(128).optional(),
+  referrer_url: z.string().max(1000).optional(),
+  page_url: z.string().max(1000).optional(),
+  website_hp: z.string().max(256).optional(),
+}).strict();
+
+export const createAbmRoomRequestSchema = z.object({
+  company_id: z.string().uuid().optional(),
+  deal_id: z.string().uuid().optional(),
+  headline: z.string().trim().max(180).optional(),
+  welcome_note: z.string().trim().max(1500).optional(),
+  package_preset: z.enum(['saas_growth', 'agency_retainer', 'custom_quote']).default('saas_growth'),
+  booking_url: z
+    .string()
+    .trim()
+    .max(1000)
+    .refine((v) => v === '' || /^https:\/\//i.test(v), 'Booking URL must start with https://')
+    .optional(),
+  expires_in_hours: z.number().int().min(1).max(8760).default(720),
+}).strict();
+
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),
   company_name: z.string().min(1).max(256),

@@ -12,7 +12,7 @@ import {
   type DeclineReasonCode,
   type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, ListOrdered, Plus, Radio, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, ListOrdered, Plus, Radio, Send, Sparkles, X } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   formatBookingSlot,
@@ -76,6 +76,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [busyQuoteId, setBusyQuoteId] = useState<string | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const [enrollingProposalId, setEnrollingProposalId] = useState<string | null>(null);
+  const [sendingSlackProposalId, setSendingSlackProposalId] = useState<string | null>(null);
   const [sequenceCatalog, setSequenceCatalog] = useState<Array<{ slug: string; name: string }> | null>(null);
   const [mailboxCatalog, setMailboxCatalog] = useState<Array<{ id: string; email_address: string }> | null>(null);
   const [loadingEnrollMeta, setLoadingEnrollMeta] = useState(false);
@@ -255,6 +256,44 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
     } finally {
       setBusyQuoteId(null);
+    }
+  };
+
+  const sendProposalToSlack = async (prop: Record<string, unknown>) => {
+    const pid = String(prop.id);
+    setSendingSlackProposalId(pid);
+    setStatusBanner(null);
+    setErrorBanner(null);
+    try {
+      const res = await fetch('/api/crm/integrations/slack/notify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          event_kind: 'approval_card',
+          proposal_id: pid,
+          headline: String(prop.headline ?? 'Proposal approval required'),
+          body_markdown: String(prop.rationale ?? prop.draft_reply_text ?? ''),
+          related_object_slug: prop.deal_id ? 'deal' : prop.object_slug ? String(prop.object_slug) : undefined,
+          related_record_id: prop.deal_id ? String(prop.deal_id) : prop.record_id ? String(prop.record_id) : undefined,
+          dedupe_key: `today_card:${pid}`,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok) {
+        setErrorBanner(
+          json?.error?.message ??
+            'Configure a Slack webhook or bot under Catalog & Settings -> Governance / Integrations to dispatch interactive approval cards.',
+        );
+        return;
+      }
+      setStatusBanner({
+        tone: 'success',
+        text: 'Dispatched interactive Slack Approval Card with Approve and Dismiss buttons.',
+      });
+    } catch {
+      setErrorBanner('Could not reach Slack notification endpoint.');
+    } finally {
+      setSendingSlackProposalId(null);
     }
   };
 
@@ -828,6 +867,14 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                       detailsHref={detailsHref}
                     />
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={sendingSlackProposalId === pid}
+                        onClick={() => void sendProposalToSlack(prop)}
+                      >
+                        <Send size={12} /> {sendingSlackProposalId === pid ? 'Sending...' : 'Send to Slack'}
+                      </button>
                       {Boolean(prop.person_id) && (
                         <button
                           type="button"

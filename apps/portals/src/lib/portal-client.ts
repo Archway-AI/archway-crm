@@ -35,6 +35,8 @@ export interface PublicPortalBranding {
 export interface PublicQuoteData {
   source: 'live' | 'preview';
   portal_booking_url?: string | null;
+  abm_headline?: string | null;
+  abm_welcome_note?: string | null;
   branding?: PublicPortalBranding | null;
   quote: {
     id: string;
@@ -244,6 +246,8 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
         data: {
           source: 'live',
           portal_booking_url: json.portal_booking_url ?? null,
+          abm_headline: json.abm_headline ?? null,
+          abm_welcome_note: json.abm_welcome_note ?? null,
           branding: json.branding ?? null,
           quote: json.quote,
           line_items: json.line_items ?? [],

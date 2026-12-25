@@ -779,6 +779,70 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(queueRenewals.status, 200, `Expected 200 queueing renewal proposals: ${JSON.stringify(queueRenewals.json)}`);
     assert.equal(typeof queueRenewals.json.queued, 'number');
 
+    // 5c. Wave N: Self-Serve Pricing Estimator -> Instant 1:1 Quote Room, ABM Room Generator & Enriched Meeting Prep
+    const estTokenRes = await api('POST', '/v1/portals/tokens', {
+      kind: 'lead_form',
+      slug: 'saas_pricing_calc',
+      config: {
+        mode: 'pricing_estimator',
+        preset: 'saas_pricing',
+        title: 'Build Your SaaS Estimate',
+        annual_discount_pct: 15,
+      },
+    });
+    assert.equal(estTokenRes.status, 201, `Expected 201 minting pricing estimator: ${JSON.stringify(estTokenRes.json)}`);
+    assert.ok(String(estTokenRes.json.estimator_url).includes('/estimate/'));
+
+    const estGet = await api('GET', `/v1/public/estimator/${estTokenRes.json.token}`, undefined, { unauth: true });
+    assert.equal(estGet.status, 200);
+    assert.ok(Array.isArray(estGet.json.estimator.packages) && estGet.json.estimator.packages.length >= 2);
+
+    const estSubmit = await api(
+      'POST',
+      `/v1/public/estimator/${estTokenRes.json.token}/submit`,
+      {
+        first_name: 'Jordan',
+        email: 'jordan@veloce-cloud.io',
+        company_name: 'Veloce Cloud',
+        title: 'VP of Engineering',
+        heard_about_us: 'Found via Claude MCP',
+        billing_cycle: 'annual',
+        selections: [
+          { package_id: 'platform_core', quantity: 1 },
+          { package_id: 'revenue_seats', quantity: 8 },
+        ],
+      },
+      { unauth: true },
+    );
+    assert.equal(estSubmit.status, 201, `Expected 201 submitting pricing estimator: ${JSON.stringify(estSubmit.json)}`);
+    assert.ok(estSubmit.json.quote_total_cents > 0);
+    assert.ok(String(estSubmit.json.quote_room_url).includes('/q/'));
+    const generatedRoomTok = String(estSubmit.json.quote_room_url).split('/q/')[1];
+    const generatedRoomGet = await api('GET', `/v1/public/quotes/${generatedRoomTok}`, undefined, { unauth: true });
+    assert.equal(generatedRoomGet.status, 200);
+    assert.ok(String(generatedRoomGet.json.abm_headline).includes('Veloce Cloud'));
+    assert.ok(generatedRoomGet.json.milestones.length >= 2);
+
+    const abmRoom = await api('POST', '/v1/abm/rooms', {
+      deal_id: estSubmit.json.deal_id,
+      headline: 'Executive Proposal for Veloce Cloud',
+      welcome_note: 'Tailored rollout plan for your Q1 migration.',
+      package_preset: 'saas_growth',
+    });
+    assert.equal(abmRoom.status, 201, `Expected 201 creating 1:1 ABM room: ${JSON.stringify(abmRoom.json)}`);
+    assert.ok(String(abmRoom.json.portal_url).includes('/q/'));
+
+    const prepRes = await api('POST', '/v1/meetings/prep', {
+      object_slug: 'deal',
+      record_id: estSubmit.json.deal_id,
+      title: 'Veloce Cloud Call Prep',
+    });
+    assert.equal(prepRes.status, 201, `Expected 201 generating enriched meeting prep: ${JSON.stringify(prepRes.json)}`);
+    assert.ok(
+      String(prepRes.json.prep.brief_markdown).includes('Website Behavior & Attribution (Call Prep)'),
+      `Expected Viewed/Skipped/Attribution section in meeting prep: ${String(prepRes.json.prep.brief_markdown).slice(-300)}`,
+    );
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);

@@ -1129,7 +1129,9 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
 
   if (joined === 'portals/tokens' && req.method === 'POST') {
     const kind = String(parsedBody.kind ?? 'quote_room');
-    const prefix = kind === 'quote_room' ? '/q/' : kind === 'lead_form' ? '/apply/' : '/book/';
+    const cfgObj = (parsedBody.config && typeof parsedBody.config === 'object' ? parsedBody.config : {}) as Record<string, unknown>;
+    const isEstimator = kind === 'lead_form' && cfgObj.mode === 'pricing_estimator';
+    const prefix = kind === 'quote_room' ? '/q/' : isEstimator ? '/estimate/' : kind === 'lead_form' ? '/apply/' : '/book/';
     const portalBase = (
       process.env.PORTALS_URL ??
       process.env.CRM_PORTALS_URL ??
@@ -1143,6 +1145,12 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         token: 'demo',
         portal_path: portalPath,
         portal_url: `${portalBase}${portalPath}`,
+        ...(kind === 'lead_form'
+          ? {
+              estimator_url: `${portalBase}/estimate/demo`,
+              estimator_embed_url: `${portalBase}/estimate/demo?embed=1`,
+            }
+          : {}),
         portal: {
           id: `preview-portal-${Date.now()}`,
           kind,

@@ -195,15 +195,17 @@ try {
 
   // Wave I: Website & Product Intent Tracker (archway.js) snippet generation
   await runB('js', `
+    const estBtn = [...document.querySelectorAll('button[type="submit"]')].find((b) => b.textContent?.includes('Mint Pricing Estimator'));
+    if (estBtn) estBtn.click();
     const trkBtn = [...document.querySelectorAll('button[type="submit"]')].find((b) => b.textContent?.includes('Mint Intent Tracker'));
     if (trkBtn) trkBtn.click();
   `);
   await new Promise((r) => setTimeout(r, 450));
   const hasTrackerSnippet = await runB(
     'js',
-    `Boolean([...document.querySelectorAll('pre code')].some((el) => el.textContent?.includes('archway.js')))`,
+    `Boolean([...document.querySelectorAll('pre code')].some((el) => el.textContent?.includes('archway.js')) && [...document.querySelectorAll('pre code')].some((el) => el.textContent?.includes('/estimate/')))`,
   );
-  assert.equal(hasTrackerSnippet, 'true', 'Expected Intent Tracker card to generate archway.js script snippet');
+  assert.equal(hasTrackerSnippet, 'true', 'Expected Intent Tracker (archway.js) and Pricing Estimator (/estimate/) snippets on /catalog?tab=forms');
   const hasLiveBrandPreview = await runB(
     'js',
     `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed') && document.body.textContent?.includes('GTM ICP Scoring, Viewed vs. Skipped Pages'))`,

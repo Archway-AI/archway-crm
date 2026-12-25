@@ -299,6 +299,13 @@ const safeBookingHref =
           <p>Thank you, {partialSignature.signerName}. The quote is accepted once every signer below has signed.</p>
         </section>
       )}
+      {(result.data.abm_headline || result.data.abm_welcome_note) && (
+        <section class="card" style="border-color: var(--accent); background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, #ffffff) 0%, #ffffff 100%);">
+          <div class="eyebrow">1:1 Executive Proposal Hub</div>
+          {result.data.abm_headline && <h2 style="margin: 0.25rem 0 0; font-size: 1.125rem;">{result.data.abm_headline}</h2>}
+          {result.data.abm_welcome_note && <p style="margin: 0.375rem 0 0;">{result.data.abm_welcome_note}</p>}
+        </section>
+      )}
 
       <section class="card">
         <div class="quote-head">

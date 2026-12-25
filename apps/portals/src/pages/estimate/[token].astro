@@ -1,0 +1,444 @@
+---
+import PortalLayout from '../../layouts/PortalLayout.astro';
+import { formatMoney, getCrmApiUrl, type PublicPortalBranding } from '../../lib/portal-client';
+
+interface EstimatorPackage {
+  id: string;
+  name: string;
+  description: string;
+  unit_label: string;
+  unit_price_cents: number;
+  billing_interval: 'monthly' | 'annual' | 'one_time';
+  min_qty: number;
+  max_qty: number;
+  default_qty: number;
+  included_by_default: boolean;
+}
+
+interface EstimatorConfig {
+  slug: string;
+  preset: string;
+  eyebrow: string;
+  title: string;
+  description: string;
+  submit_label: string;
+  annual_discount_pct: number;
+  packages: EstimatorPackage[];
+  booking_url: string | null;
+  show_self_reported_attribution: boolean;
+}
+
+const DEFAULT_DEMO_ESTIMATOR: EstimatorConfig = {
+  slug: 'saas-pricing-estimator',
+  preset: 'saas_pricing',
+  eyebrow: 'Interactive Pricing & Scope',
+  title: 'Build Your Custom Estimate & Proposal Room',
+  description:
+    'Configure your workspace tiers, seat volume, and onboarding scope below. Submit to generate a live 1:1 Buyer Proposal Room instantly.',
+  submit_label: 'Generate My Proposal Room',
+  annual_discount_pct: 15,
+  booking_url: '/book/demo',
+  show_self_reported_attribution: true,
+  packages: [
+    {
+      id: 'platform_core',
+      name: 'Platform Workspace (Core)',
+      description: 'Unlimited records, Postgres 18 FORCE RLS isolation, MCP server, and white-label portals.',
+      unit_label: 'workspace',
+      unit_price_cents: 99_000,
+      billing_interval: 'monthly',
+      min_qty: 1,
+      max_qty: 10,
+      default_qty: 1,
+      included_by_default: true,
+    },
+    {
+      id: 'revenue_seats',
+      name: 'GTM & Revenue Seats',
+      description: 'Pipeline, Ask & Act copilot, Deal Rooms, and sequence automation per seat.',
+      unit_label: 'seat',
+      unit_price_cents: 9_500,
+      billing_interval: 'monthly',
+      min_qty: 0,
+      max_qty: 500,
+      default_qty: 10,
+      included_by_default: true,
+    },
+    {
+      id: 'onboarding_migration',
+      name: 'White-Glove Migration & Live Setup',
+      description: '1:1 migration from HubSpot or Salesforce, Slack HITL setup, and custom playbooks.',
+      unit_label: 'package',
+      unit_price_cents: 350_000,
+      billing_interval: 'one_time',
+      min_qty: 0,
+      max_qty: 1,
+      default_qty: 1,
+      included_by_default: false,
+    },
+  ],
+};
+
+const token = Astro.params.token ?? '';
+const embed = Astro.url.searchParams.get('embed') === '1';
+const apiUrl = getCrmApiUrl();
+
+const utmSource = Astro.url.searchParams.get('utm_source')?.trim() ?? '';
+const utmMedium = Astro.url.searchParams.get('utm_medium')?.trim() ?? '';
+const utmCampaign = Astro.url.searchParams.get('utm_campaign')?.trim() ?? '';
+const headerReferrer = Astro.request.headers.get('referer')?.trim() ?? '';
+
+let estimator: EstimatorConfig = DEFAULT_DEMO_ESTIMATOR;
+let branding: PublicPortalBranding | null = null;
+let invalidError: string | null = null;
+
+if (apiUrl && token && token !== 'demo') {
+  try {
+    const res = await fetch(`${apiUrl}/v1/public/estimator/${encodeURIComponent(token)}`);
+    if (res.ok) {
+      const json = (await res.json()) as {
+        ok?: boolean;
+        branding?: PublicPortalBranding | null;
+        estimator?: Partial<EstimatorConfig>;
+      };
+      if (json.ok && json.estimator) {
+        estimator = {
+          ...DEFAULT_DEMO_ESTIMATOR,
+          ...json.estimator,
+          packages: Array.isArray(json.estimator.packages) && json.estimator.packages.length > 0
+            ? json.estimator.packages
+            : DEFAULT_DEMO_ESTIMATOR.packages,
+        };
+      }
+      if (json.branding) branding = json.branding;
+    } else if (res.status === 401 || res.status === 404) {
+      invalidError = 'This pricing estimator link is invalid, expired, or has been revoked.';
+    }
+  } catch {
+    // Keep graceful fallback
+  }
+}
+
+let submitted: {
+  quoteRoomUrl: string | null;
+  bookingUrl: string | null;
+  totalCents: number;
+  assignedOwner: string;
+} | null = null;
+let errorMsg: string | null = null;
+
+if (Astro.request.method === 'POST' && !invalidError) {
+  const form = await Astro.request.formData();
+  const billingCycle = form.get('billing_cycle') === 'monthly' ? 'monthly' : 'annual';
+  const selections: Array<{ package_id: string; quantity: number }> = [];
+  for (const pkg of estimator.packages) {
+    const enabled = form.get(`pkg_enabled_${pkg.id}`) === '1' || pkg.min_qty > 0;
+    const rawQty = Number(form.get(`pkg_qty_${pkg.id}`) ?? pkg.default_qty);
+    if (enabled && Number.isFinite(rawQty) && rawQty > 0) {
+      selections.push({
+        package_id: pkg.id,
+        quantity: Math.max(1, Math.min(pkg.max_qty, Math.round(rawQty))),
+      });
+    }
+  }
+
+  const payload = {
+    first_name: String(form.get('first_name') ?? '').trim(),
+    last_name: String(form.get('last_name') ?? '').trim() || undefined,
+    email: String(form.get('email') ?? '').trim(),
+    company_name: String(form.get('company_name') ?? '').trim() || undefined,
+    title: String(form.get('title') ?? '').trim() || undefined,
+    domain: String(form.get('domain') ?? '').trim() || undefined,
+    notes: String(form.get('notes') ?? '').trim() || undefined,
+    heard_about_us: String(form.get('heard_about_us') ?? '').trim() || undefined,
+    billing_cycle: billingCycle,
+    selections,
+    utm_source: String(form.get('utm_source') ?? '').trim() || undefined,
+    utm_medium: String(form.get('utm_medium') ?? '').trim() || undefined,
+    utm_campaign: String(form.get('utm_campaign') ?? '').trim() || undefined,
+    referrer_url: String(form.get('referrer_url') ?? '').trim() || undefined,
+    page_url: String(form.get('page_url') ?? '').trim() || undefined,
+    website_hp: String(form.get('website_hp') ?? '').trim() || undefined,
+  };
+
+  if (selections.length === 0) {
+    errorMsg = 'Select at least one package above to generate your proposal room.';
+  } else if (apiUrl && token !== 'demo') {
+    const res = await fetch(`${apiUrl}/v1/public/estimator/${encodeURIComponent(token)}/submit`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const json = (await res.json()) as {
+      ok?: boolean;
+      quote_room_url?: string | null;
+      booking_handoff_url?: string | null;
+      quote_total_cents?: number;
+      assigned_owner_id?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok || !json.ok) {
+      errorMsg = json.error?.message ?? 'Could not generate your proposal room.';
+    } else {
+      submitted = {
+        quoteRoomUrl: json.quote_room_url ?? null,
+        bookingUrl: json.booking_handoff_url ?? null,
+        totalCents: Number(json.quote_total_cents ?? 0),
+        assignedOwner: json.assigned_owner_id ?? 'our team',
+      };
+    }
+  } else if (payload.first_name && payload.email) {
+    const demoTotal = selections.reduce((sum, sel) => {
+      const pkg = estimator.packages.find((p) => p.id === sel.package_id);
+      if (!pkg) return sum;
+      if (pkg.billing_interval === 'one_time') return sum + pkg.unit_price_cents * sel.quantity;
+      const mult = billingCycle === 'annual' ? 12 * (1 - estimator.annual_discount_pct / 100) : 1;
+      return sum + Math.round(pkg.unit_price_cents * sel.quantity * mult);
+    }, 0);
+    submitted = {
+      quoteRoomUrl: embed ? '/q/demo?embed=1' : '/q/demo',
+      bookingUrl: embed ? '/book/demo?embed=1' : '/book/demo',
+      totalCents: demoTotal,
+      assignedOwner: 'alice',
+    };
+  } else {
+    errorMsg = 'First name and work email are required.';
+  }
+}
+
+const packagesJson = JSON.stringify(estimator.packages).replace(/</g, '\\u003c');
+const discountPct = estimator.annual_discount_pct;
+---
+<PortalLayout title={estimator.title} eyebrow={estimator.eyebrow} embed={embed} branding={branding}>
+  {invalidError && (
+    <section class="banner-err">
+      <strong>Pricing Estimator Unavailable</strong>
+      <p>{invalidError}</p>
+    </section>
+  )}
+
+  {submitted && (
+    <section class="banner-ok">
+      <strong>Your 1:1 Proposal Room Is Ready ({formatMoney(submitted.totalCents)})</strong>
+      <p>
+        We routed your estimate to {submitted.assignedOwner} and generated a dedicated proposal room with line items and a Mutual Action Plan.
+      </p>
+      <div style="display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.625rem;">
+        {submitted.quoteRoomUrl && (
+          <a href={submitted.quoteRoomUrl} class="btn" style="display: inline-flex; text-decoration: none;">
+            Open Your Proposal Room →
+          </a>
+        )}
+        {submitted.bookingUrl && (
+          <a href={submitted.bookingUrl} class="btn-secondary" style="display: inline-flex; text-decoration: none;">
+            Book a Live Walkthrough
+          </a>
+        )}
+      </div>
+    </section>
+  )}
+
+  {errorMsg && (
+    <section class="banner-err">
+      <strong>Could not generate estimate</strong>
+      <p>{errorMsg}</p>
+    </section>
+  )}
+
+  {!invalidError && (
+    <section class="card">
+      <div>
+        <div class="eyebrow">{estimator.eyebrow}</div>
+        <h1 style="margin-top: 0.375rem;">{estimator.title}</h1>
+        <p style="margin-top: 0.5rem;">{estimator.description}</p>
+      </div>
+
+      <form method="post" class="portal-form" id="estimator-form">
+        <input type="hidden" name="utm_source" value={utmSource} />
+        <input type="hidden" name="utm_medium" value={utmMedium} />
+        <input type="hidden" name="utm_campaign" value={utmCampaign} />
+        <input type="hidden" name="referrer_url" value={headerReferrer} />
+        <input type="hidden" name="page_url" value={Astro.url.toString()} />
+        <div class="portal-hp" aria-hidden="true">
+          <label>Leave blank <input type="text" name="website_hp" tabindex="-1" autocomplete="off" /></label>
+        </div>
+
+        <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.625rem 0.75rem; border: 1px solid var(--line); border-radius: 10px; background: var(--subtle);">
+          <strong style="font-size: 0.875rem;">Billing Cadence</strong>
+          <div style="display: inline-flex; gap: 0.75rem; align-items: center; font-size: 0.875rem;">
+            <label style="display: inline-flex; align-items: center; gap: 0.375rem; cursor: pointer;">
+              <input type="radio" name="billing_cycle" value="annual" checked />
+              <span>Annual (Save {discountPct}%)</span>
+            </label>
+            <label style="display: inline-flex; align-items: center; gap: 0.375rem; cursor: pointer;">
+              <input type="radio" name="billing_cycle" value="monthly" />
+              <span>Monthly</span>
+            </label>
+          </div>
+        </div>
+
+        <div style="display: grid; gap: 0.625rem;">
+          {estimator.packages.map((pkg) => (
+            <div
+              data-pkg-row={pkg.id}
+              style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.875rem; border: 1px solid var(--line); border-radius: 10px; background: var(--card);"
+            >
+              <label style="display: flex; align-items: flex-start; gap: 0.625rem; flex: 1 1 16rem; cursor: pointer;">
+                <input
+                  type="checkbox"
+                  name={`pkg_enabled_${pkg.id}`}
+                  value="1"
+                  checked={pkg.included_by_default || pkg.min_qty > 0}
+                  disabled={pkg.min_qty > 0}
+                  data-pkg-toggle={pkg.id}
+                  style="margin-top: 0.25rem;"
+                />
+                {pkg.min_qty > 0 && <input type="hidden" name={`pkg_enabled_${pkg.id}`} value="1" />}
+                <span>
+                  <strong style="display: block; font-size: 0.9375rem;">{pkg.name}</strong>
+                  <span style="display: block; font-size: 0.8125rem; color: var(--muted); margin-top: 0.125rem;">
+                    {pkg.description}
+                  </span>
+                  <span class="mono" style="display: inline-block; font-size: 0.75rem; color: var(--dim); margin-top: 0.25rem;">
+                    {formatMoney(pkg.unit_price_cents)} / {pkg.unit_label}
+                    {pkg.billing_interval === 'monthly' ? ' per month' : pkg.billing_interval === 'annual' ? ' per year' : ' one-time'}
+                  </span>
+                </span>
+              </label>
+
+              <div style="display: inline-flex; align-items: center; gap: 0.5rem;">
+                <span style="font-size: 0.75rem; color: var(--dim);">Qty</span>
+                <input
+                  type="number"
+                  name={`pkg_qty_${pkg.id}`}
+                  data-pkg-qty={pkg.id}
+                  min={Math.max(1, pkg.min_qty)}
+                  max={pkg.max_qty}
+                  value={Math.max(1, pkg.default_qty)}
+                  style="width: 5.25rem; padding: 0.375rem 0.5rem; border: 1px solid var(--line); border-radius: 6px;"
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div
+          id="estimator-summary"
+          style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.875rem 1rem; border-radius: 10px; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 6%, #ffffff);"
+        >
+          <div>
+            <div style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--dim);">
+              Estimated Proposal Total
+            </div>
+            <div id="est-total" class="mono" style="font-size: 1.5rem; font-weight: 700; color: var(--ink);">
+              $0
+            </div>
+          </div>
+          <div style="text-align: right; font-size: 0.8125rem; color: var(--muted);">
+            <div id="est-recurring">Recurring: $0/mo</div>
+            <div id="est-onetime">One-time setup: $0</div>
+          </div>
+        </div>
+
+        <hr class="form-divider" />
+
+        <div class="grid-2">
+          <label class="field">
+            <span class="field-label">First Name</span>
+            <input type="text" name="first_name" required placeholder="Maya" autocomplete="given-name" />
+          </label>
+          <label class="field">
+            <span class="field-label">Last Name <span class="field-optional">(optional)</span></span>
+            <input type="text" name="last_name" placeholder="Chen" autocomplete="family-name" />
+          </label>
+          <label class="field">
+            <span class="field-label">Work Email</span>
+            <input type="email" name="email" required placeholder="maya@company.com" autocomplete="email" />
+          </label>
+          <label class="field">
+            <span class="field-label">Company Name</span>
+            <input type="text" name="company_name" required placeholder="Northstar Cloud" autocomplete="organization" />
+          </label>
+          <label class="field">
+            <span class="field-label">Role / Job Title <span class="field-optional">(optional)</span></span>
+            <input type="text" name="title" placeholder="VP of Revenue" />
+          </label>
+          <label class="field">
+            <span class="field-label">Company Website <span class="field-optional">(optional)</span></span>
+            <input type="text" name="domain" placeholder="northstarcloud.io" />
+          </label>
+        </div>
+
+        {estimator.show_self_reported_attribution && (
+          <label class="field">
+            <span class="field-label">How did you hear about us? <span class="field-optional">(optional)</span></span>
+            <input
+              type="text"
+              name="heard_about_us"
+              placeholder="YouTube walkthrough, X / Twitter, ChatGPT / Claude, podcast, or referral..."
+            />
+          </label>
+        )}
+
+        <label class="field">
+          <span class="field-label">Scope notes or timeline <span class="field-optional">(optional)</span></span>
+          <textarea name="notes" placeholder="Target launch window, compliance needs, or custom integrations..."></textarea>
+        </label>
+
+        <div class="form-actions">
+          <span class="trust-note">Generates an instant, shareable 1:1 Proposal Room with Mutual Action Plan.</span>
+          <button type="submit" class="btn">{estimator.submit_label}</button>
+        </div>
+      </form>
+    </section>
+  )}
+
+  <script is:inline define:vars={{ packagesJson, discountPct }}>
+    (function () {
+      var pkgs = JSON.parse(packagesJson);
+      var form = document.getElementById('estimator-form');
+      if (!form) return;
+      var totalEl = document.getElementById('est-total');
+      var recEl = document.getElementById('est-recurring');
+      var oneEl = document.getElementById('est-onetime');
+      function fmt(cents) {
+        return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 }).format(cents / 100);
+      }
+      function recalc() {
+        var cycleInput = form.querySelector('input[name="billing_cycle"]:checked');
+        var cycle = cycleInput && cycleInput.value === 'monthly' ? 'monthly' : 'annual';
+        var monthly = 0;
+        var annual = 0;
+        var oneTime = 0;
+        for (var i = 0; i < pkgs.length; i++) {
+          var p = pkgs[i];
+          var cb = form.querySelector('[data-pkg-toggle="' + p.id + '"]');
+          var qtyEl = form.querySelector('[data-pkg-qty="' + p.id + '"]');
+          var enabled = (cb && cb.checked) || p.min_qty > 0;
+          var qty = qtyEl ? Math.max(1, Math.min(p.max_qty, parseInt(qtyEl.value, 10) || 1)) : 1;
+          if (!enabled) continue;
+          if (p.billing_interval === 'one_time') {
+            oneTime += qty * p.unit_price_cents;
+          } else if (p.billing_interval === 'annual') {
+            annual += qty * p.unit_price_cents;
+            monthly += Math.round((qty * p.unit_price_cents) / 12);
+          } else if (cycle === 'annual') {
+            var disc = Math.round(qty * p.unit_price_cents * 12 * ((100 - discountPct) / 100));
+            annual += disc;
+            monthly += Math.round(disc / 12);
+          } else {
+            monthly += qty * p.unit_price_cents;
+            annual += qty * p.unit_price_cents * 12;
+          }
+        }
+        var total = cycle === 'annual' ? annual + oneTime : monthly + oneTime;
+        if (totalEl) totalEl.textContent = fmt(total) + (cycle === 'annual' ? ' / yr' : ' / mo');
+        if (recEl) recEl.textContent = 'Recurring: ' + fmt(monthly) + '/mo' + (cycle === 'annual' ? ' (billed annually)' : '');
+        if (oneEl) oneEl.textContent = 'One-time setup: ' + fmt(oneTime);
+      }
+      form.addEventListener('input', recalc);
+      form.addEventListener('change', recalc);
+      recalc();
+    })();
+  </script>
+</PortalLayout>

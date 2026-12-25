@@ -866,6 +866,48 @@ export function Record360View({
     }
   };
 
+  const handleMintAbmRoom = async () => {
+    setMintingPortal(true);
+    setCrudNotice(null);
+    try {
+      const res = await fetch('/api/crm/abm/rooms', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...(slug === 'deal' ? { deal_id: recordId } : { company_id: recordId }),
+          headline: `Prepared exclusively for ${title}`,
+          package_preset: 'saas_growth',
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        portal_url?: string;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok || !json.portal_url) {
+        if (res.status === 503 || res.status === 401) {
+          const demoUrl = `${portalsBaseUrl.replace(/\/+$/, '')}/q/demo`;
+          setSharedPortal({ label: `1:1 ABM Buyer Room for ${title} (preview)`, url: demoUrl, copied: false });
+          return;
+        }
+        setCrudNotice(json?.error?.message ?? 'Could not generate 1:1 ABM Buyer Room.');
+        return;
+      }
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(json.portal_url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      setSharedPortal({ label: `1:1 ABM Buyer Room for ${title}`, url: json.portal_url, copied });
+    } catch (err) {
+      setCrudNotice(err instanceof Error ? err.message : 'Network error creating 1:1 ABM Buyer Room.');
+    } finally {
+      setMintingPortal(false);
+    }
+  };
+
   const handleCopySharedPortal = async () => {
     if (!sharedPortal) return;
     try {
@@ -1300,6 +1342,16 @@ export function Record360View({
             >
               <CalendarPlus size={13} /> Share Booking
             </button>
+            {(slug === 'company' || slug === 'deal') && (
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={mintingPortal}
+                onClick={() => void handleMintAbmRoom()}
+              >
+                <Sparkles size={13} /> 1:1 Buyer Room
+              </button>
+            )}
             {slug === 'deal' && Boolean(record.is_rotting) && (
               <StaleDealRescueButton
                 dealId={recordId}

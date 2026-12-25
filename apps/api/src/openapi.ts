@@ -482,6 +482,30 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Saved GTM scoring policy'),
         },
       },
+      '/v1/abm/rooms': {
+        post: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Generate a 1:1 ABM personalized Buyer Quote Room microsite with starter Mutual Action Plan for any Company or Deal record',
+          requestBody: jsonBody('ABM room config', { type: 'object' }),
+          responses: okResponse('Generated 1:1 ABM Buyer Room'),
+        },
+      },
+      '/v1/public/estimator/{token}': {
+        get: {
+          tags: ['Portals & Capture'],
+          summary: 'Read public white-label interactive pricing estimator configuration and package catalog',
+          responses: okResponse('Pricing estimator config'),
+        },
+      },
+      '/v1/public/estimator/{token}/submit': {
+        post: {
+          tags: ['Portals & Capture'],
+          summary: 'Submit interactive pricing selections to route lead, create draft Quote + Mutual Action Plan, and return an instant 1:1 Buyer Quote Room URL',
+          requestBody: jsonBody('Pricing estimator submission', { type: 'object' }),
+          responses: okResponse('Generated instant proposal room'),
+        },
+      },
       '/v1/reports/executive-digest': {
         post: {
           tags: ['Revenue & CPQ'],
