@@ -369,9 +369,18 @@ try {
   await new Promise((r) => setTimeout(r, 450));
   const hasRotationConsole = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Active Sequence Runs & Multi-Inbox Rotation') && document.body.textContent?.includes('Auto-Paused on Reply'))`,
+    `Boolean(
+      document.body.textContent?.includes('Active Sequence Runs & Multi-Inbox Rotation') &&
+      document.body.textContent?.includes('Customer & Support Guard') &&
+      document.body.textContent?.includes('Auto-Paused on Reply') &&
+      !document.body.textContent?.includes('No active sequence runs yet. Enroll a contact above')
+    )`,
   );
-  assert.equal(hasRotationConsole, 'true', 'Expected Active Sequence Runs & Multi-Inbox Rotation console on /inbox?tab=sequences');
+  assert.equal(
+    hasRotationConsole,
+    'true',
+    'Expected Active Sequence Runs & Multi-Inbox Rotation console with Customer & Support Guard and no duplicate empty table on /inbox?tab=sequences',
+  );
   await snap('14-inbox-sequences-rotation-desktop.png');
 
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)

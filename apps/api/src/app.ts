@@ -213,6 +213,7 @@ import {
   indexOrgSemanticCorpus,
   indexSingleContentChunk,
   invokeExternalMcpTool,
+  isAutomatedOutboundInterlocked,
   listCadenceRuns,
   listPlaybookRuns,
   normalizeCallTranscriptWebhook,
@@ -280,7 +281,9 @@ import {
   computeGtmRouterDecision,
   computeOriginBucketAnalytics,
   computeTimeInMotionDays,
+  findDuplicateCaptureSubmission,
   GTM_ORIGIN_BUCKET_CATALOG,
+  isConsumerEmailDomain,
   mergeImmutableOriginBucket,
   normalizeOriginBucket,
   type GtmOriginBucket,
@@ -7039,18 +7042,67 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot capture GTM router leads');
     }
-    const parsed = gtmCaptureRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const rawBody = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const parsed = gtmCaptureRequestSchema.parse(rawBody);
     if (!parsed.person && !parsed.company) {
       throw new CrmDomainError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
     }
+    const submissionId =
+      c.req.header('idempotency-key')?.trim() ||
+      (parsed.submission_id?.trim() ? parsed.submission_id.trim() : undefined);
 
     const nowIso = new Date().toISOString();
     const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
+
+    // Pre-check person-level submission idempotency before creating any company without a business domain,
+    // so retries with consumer domains or missing domains never spawn duplicate company records.
+    if (submissionId && parsed.person?.email) {
+      const preEmail = parsed.person.email.trim().toLowerCase();
+      const preLookup = await cfg.repo
+        .queryRecords(actor, 'person', {
+          filter: { op: 'eq', field: 'primary_email_norm', value: preEmail },
+          limit: 1,
+        })
+        .catch(() => ({ rows: [] as Record<string, unknown>[] }));
+      const existingPrePerson = preLookup.rows[0];
+      const existingPreCf = (existingPrePerson?.custom_fields as Record<string, unknown> | undefined) ?? {};
+      if (existingPrePerson && findDuplicateCaptureSubmission(existingPreCf, submissionId)) {
+        const lockedOrigin = normalizeOriginBucket(existingPreCf.origin_bucket, parsed.origin_bucket);
+        const laneRaw = typeof existingPreCf.gtm_motion_lane === 'string' ? existingPreCf.gtm_motion_lane.toUpperCase() : 'LOW';
+        const lane = laneRaw === 'HIGH' ? 'HIGH' : laneRaw === 'MID' ? 'MID' : 'LOW';
+        return c.json(
+          {
+            ok: true,
+            deduplicated: true,
+            submission_id: submissionId,
+            person: existingPrePerson,
+            company: null,
+            origin_bucket: lockedOrigin,
+            origin_locked: true,
+            origin_captured_at:
+              typeof existingPreCf.origin_captured_at === 'string' ? existingPreCf.origin_captured_at : nowIso,
+            capture_event_count:
+              typeof existingPreCf.capture_event_count === 'number' ? existingPreCf.capture_event_count : 1,
+            distinct_bucket_count:
+              typeof existingPreCf.distinct_bucket_count === 'number' ? existingPreCf.distinct_bucket_count : 1,
+            router: {
+              motion_lane: lane,
+              total_score: typeof existingPreCf.gtm_score === 'number' ? existingPreCf.gtm_score : 0,
+              promoted: Boolean(existingPreCf.gtm_promoted),
+            },
+            proposal_queued: false,
+            notification_status: 'skipped',
+          },
+          200,
+        );
+      }
+    }
 
     let companyRecord: Record<string, unknown> | null = null;
     let personRecord: Record<string, unknown> | null = null;
     let mergedOrigin!: ReturnType<typeof mergeImmutableOriginBucket>;
     let decision!: ReturnType<typeof computeGtmRouterDecision>;
+    let deduplicated = false;
 
     const buildRoutedCustomFields = (
       existingCfRaw: Record<string, unknown> | undefined,
@@ -7064,10 +7116,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
     ): Record<string, unknown> => {
       const existingCf = existingCfRaw ?? {};
+      if (findDuplicateCaptureSubmission(existingCf, submissionId)) {
+        deduplicated = true;
+        return existingCf;
+      }
       const priorScore = typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : null;
       const merged = mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
         eventType: parsed.event_type,
         sourceUrl: parsed.source_url,
+        submissionId,
         nowIso,
         extraFields: context.extraFields,
       });
@@ -7146,9 +7203,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
             extraFields: companyExtraFields,
           });
         }
-        return mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
+        const safeExisting = existingCf ?? {};
+        if (findDuplicateCaptureSubmission(safeExisting, submissionId)) {
+          return safeExisting;
+        }
+        return mergeImmutableOriginBucket(safeExisting, parsed.origin_bucket, {
           eventType: parsed.event_type,
           sourceUrl: parsed.source_url,
+          submissionId,
           nowIso,
           extraFields: companyExtraFields,
         }).custom_fields;
@@ -7158,7 +7220,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
         custom_fields: buildCompanyCf(undefined),
       };
-      if (domain && domain.includes('.')) {
+      if (domain && domain.includes('.') && !isConsumerEmailDomain(domain)) {
         companyRecord = await upsertLockedWithRetry(
           'company',
           'domain_norm',
@@ -7226,6 +7288,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const primaryRecord = personRecord ?? companyRecord;
     const primarySlug = personRecord ? 'person' : 'company';
     const primaryId = String(primaryRecord!.id);
+    if (deduplicated) {
+      const existingCf = (primaryRecord!.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const lockedOrigin = normalizeOriginBucket(existingCf.origin_bucket, parsed.origin_bucket);
+      const laneRaw = typeof existingCf.gtm_motion_lane === 'string' ? existingCf.gtm_motion_lane.toUpperCase() : 'LOW';
+      const lane = laneRaw === 'HIGH' ? 'HIGH' : laneRaw === 'MID' ? 'MID' : 'LOW';
+      return c.json(
+        {
+          ok: true,
+          deduplicated: true,
+          submission_id: submissionId ?? null,
+          person: personRecord,
+          company: companyRecord,
+          origin_bucket: lockedOrigin,
+          origin_locked: true,
+          origin_captured_at:
+            typeof existingCf.origin_captured_at === 'string' ? existingCf.origin_captured_at : nowIso,
+          capture_event_count:
+            typeof existingCf.capture_event_count === 'number' ? existingCf.capture_event_count : 1,
+          distinct_bucket_count:
+            typeof existingCf.distinct_bucket_count === 'number' ? existingCf.distinct_bucket_count : 1,
+          router: {
+            motion_lane: lane,
+            total_score: typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : 0,
+            promoted: Boolean(existingCf.gtm_promoted),
+          },
+          proposal_queued: false,
+          notification_status: 'skipped',
+        },
+        200,
+      );
+    }
 
     await cfg.repo
       .createActivity(actor, {
@@ -7278,24 +7371,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
         proposalQueued = Boolean(createdProposal);
       }
 
+      let notificationStatus: 'dispatched' | 'skipped' | 'failed' = 'skipped';
       if (scoringPolicy?.speed_to_lead_webhooks !== false) {
-        await events.emit(actor.orgId, 'crm_lead_routed', {
-          origin_bucket: mergedOrigin.origin_bucket,
-          latest_bucket: parsed.origin_bucket,
-          motion_lane: decision.motion_lane,
-          promoted: decision.promoted,
-          score: decision.total_score,
-          person_id: personRecord?.id ? String(personRecord.id) : null,
-          company_id: companyRecord?.id ? String(companyRecord.id) : null,
-          message: decision.slack_alert_text,
-          occurred_at: nowIso,
-        });
+        try {
+          await events.emit(actor.orgId, 'crm_lead_routed', {
+            origin_bucket: mergedOrigin.origin_bucket,
+            latest_bucket: parsed.origin_bucket,
+            motion_lane: decision.motion_lane,
+            promoted: decision.promoted,
+            score: decision.total_score,
+            person_id: personRecord?.id ? String(personRecord.id) : null,
+            company_id: companyRecord?.id ? String(companyRecord.id) : null,
+            message: decision.slack_alert_text,
+            occurred_at: nowIso,
+          });
+          notificationStatus = 'dispatched';
+        } catch {
+          notificationStatus = 'failed';
+        }
       }
+
+      return c.json(
+        {
+          ok: true,
+          deduplicated: false,
+          submission_id: submissionId ?? null,
+          person: personRecord,
+          company: companyRecord,
+          origin_bucket: mergedOrigin.origin_bucket,
+          origin_locked: mergedOrigin.origin_locked,
+          origin_captured_at: mergedOrigin.origin_captured_at,
+          capture_event_count: mergedOrigin.capture_event_count,
+          distinct_bucket_count: mergedOrigin.distinct_bucket_count,
+          router: decision,
+          proposal_queued: proposalQueued,
+          notification_status: notificationStatus,
+        },
+        201,
+      );
     }
 
     return c.json(
       {
         ok: true,
+        deduplicated: false,
+        submission_id: submissionId ?? null,
         person: personRecord,
         company: companyRecord,
         origin_bucket: mergedOrigin.origin_bucket,
@@ -7305,6 +7425,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         distinct_bucket_count: mergedOrigin.distinct_bucket_count,
         router: decision,
         proposal_queued: proposalQueued,
+        notification_status: 'skipped',
       },
       201,
     );
@@ -8239,9 +8360,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${sequenceSlug}' not found`);
     }
 
-    const [mailboxes, existingRuns, personRecords] = await Promise.all([
+    const [mailboxes, existingRuns, eligibilityFlags, personRecords] = await Promise.all([
       phase2.listMailboxes(actor),
       listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
+      phase2.getCommercialEligibilityFlags(actor, personIds).catch(() => ({} as Record<string, { is_existing_customer: boolean; has_open_critical_support: boolean }>)),
       Promise.all(
         personIds.slice(0, 100).map((pid) =>
           cfg.repo
@@ -8254,12 +8376,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const people = personRecords
       .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
-      .map((r) => ({
-        id: String(r.id),
-        primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
-        primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
-        consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
-      }));
+      .map((r) => {
+        const pid = String(r.id);
+        const flags = eligibilityFlags[pid];
+        return {
+          id: pid,
+          primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
+          primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
+          consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
+          is_existing_customer: flags?.is_existing_customer ?? false,
+          has_open_critical_support: flags?.has_open_critical_support ?? false,
+        };
+      });
 
     const plan = planMultiInboxBatchEnrollment({
       cadenceSlug: tpl.slug,
@@ -8279,6 +8407,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       })),
       mailboxIds: Array.isArray(body.mailbox_ids) ? body.mailbox_ids : null,
       maxBatchSize: body.max_batch_size,
+      outboundInterlocked: isAutomatedOutboundInterlocked(),
     });
 
     const steps = tpl.steps_json.map((step) => ({

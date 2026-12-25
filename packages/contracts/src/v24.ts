@@ -283,6 +283,7 @@ export const gtmCaptureRequestSchema = z.object({
   estimated_budget_cents: z.number().int().min(0).max(1_000_000_000_000).optional(),
   heard_about_us: z.string().max(240).optional(),
   note: z.string().max(4000).optional(),
+  submission_id: z.string().min(1).max(160).optional(),
   auto_enrich: z.boolean().default(true),
 }).strict();
 

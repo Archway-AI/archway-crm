@@ -68,7 +68,22 @@ const CONSUMER_EMAIL_DOMAINS = new Set([
   'aol.com',
   'proton.me',
   'protonmail.com',
+  'hey.com',
+  'fastmail.com',
+  'pm.me',
+  'gmx.com',
 ]);
+
+export function isConsumerEmailDomain(domain: string | null | undefined): boolean {
+  if (!domain) return false;
+  const cleaned = domain
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^www\./, '')
+    .split('/')[0] ?? '';
+  return CONSUMER_EMAIL_DOMAINS.has(cleaned);
+}
 
 const SENIOR_TITLE_RE =
   /\b(founder|co-?founder|ceo|cto|cfo|coo|cro|cmo|vp|vice president|head of|director|chief|partner|managing|owner|principal)\b/i;
@@ -107,6 +122,24 @@ export interface GtmCaptureHistoryEntry {
   signal_score: number;
   captured_at: string;
   source_url?: string;
+  submission_id?: string;
+}
+
+export function findDuplicateCaptureSubmission(
+  existingCustomFields: Record<string, unknown> | null | undefined,
+  submissionId: string | null | undefined,
+): boolean {
+  const key = typeof submissionId === 'string' ? submissionId.trim() : '';
+  if (!key || !existingCustomFields || typeof existingCustomFields !== 'object') return false;
+  const history = existingCustomFields.capture_history;
+  if (!Array.isArray(history)) return false;
+  return history.some(
+    (entry) =>
+      entry &&
+      typeof entry === 'object' &&
+      typeof (entry as Record<string, unknown>).submission_id === 'string' &&
+      String((entry as Record<string, unknown>).submission_id).trim() === key,
+  );
 }
 
 export interface ImmutableOriginMergeResult {
@@ -130,6 +163,7 @@ export function mergeImmutableOriginBucket(
     eventType?: string;
     signalScore?: number;
     sourceUrl?: string;
+    submissionId?: string;
     nowIso?: string;
     extraFields?: Record<string, unknown>;
   } = {},
@@ -166,6 +200,7 @@ export function mergeImmutableOriginBucket(
     signal_score: Math.max(0, Math.min(100, Math.round(opts.signalScore ?? 0))),
     captured_at: nowIso,
     ...(opts.sourceUrl ? { source_url: opts.sourceUrl.slice(0, 500) } : {}),
+    ...(opts.submissionId ? { submission_id: opts.submissionId.slice(0, 128) } : {}),
   };
 
   const mergedHistory = [...prevHistory, nextEntry].slice(-12);

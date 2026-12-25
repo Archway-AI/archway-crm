@@ -1603,6 +1603,68 @@ export class CrmPhase2Repository {
     return res.rows[0]?.rows ?? [];
   }
 
+  /**
+   * 1-RTT FORCE RLS lookup of commercial eligibility suppression signals per person:
+   * existing customer status (company lifecycle_stage='customer', arr_cents > 0, or any won deal)
+   * and open unresolved HIGH/URGENT Helpdesk escalations within the last 30 days.
+   */
+  async getCommercialEligibilityFlags(
+    ctx: ActorContext,
+    personIds: readonly string[],
+  ): Promise<Record<string, { is_existing_customer: boolean; has_open_critical_support: boolean }>> {
+    const cleanIds = Array.from(new Set(personIds.filter((id) => typeof id === 'string' && id.trim().length > 0)));
+    if (cleanIds.length === 0) return {};
+    const res = await withOrgReadQuery<{
+      person_id: string;
+      is_existing_customer: boolean;
+      has_open_critical_support: boolean;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT
+         p.id AS person_id,
+         (
+           LOWER(COALESCE(c.lifecycle_stage, '')) = 'customer'
+           OR COALESCE(c.arr_cents, 0) > 0
+           OR EXISTS (
+             SELECT 1 FROM public.crm_deals d
+             WHERE d.archived_at IS NULL
+               AND (d.status = 'won' OR d.stage_slug = 'closed_won')
+               AND (d.primary_person_id = p.id OR (p.company_id IS NOT NULL AND d.company_id = p.company_id))
+           )
+         ) AS is_existing_customer,
+         (
+           COALESCE(
+             (
+               SELECT (a.summary ~* 'Helpdesk \\[(HIGH|URGENT)' AND a.summary !~* 'resolved\\]')
+               FROM public.crm_activities a
+               WHERE a.kind = 'helpdesk_ticket'
+                 AND a.occurred_at >= now() - interval '30 days'
+                 AND (
+                   (a.object_slug = 'person' AND a.record_id = p.id)
+                   OR (p.company_id IS NOT NULL AND a.object_slug = 'company' AND a.record_id = p.company_id)
+                 )
+               ORDER BY a.occurred_at DESC
+               LIMIT 1
+             ),
+             false
+           )
+         ) AS has_open_critical_support
+       FROM public.crm_people p
+       LEFT JOIN public.crm_companies c ON c.id = p.company_id AND c.archived_at IS NULL
+       WHERE p.id = ANY($1::uuid[]) AND p.archived_at IS NULL`,
+      [cleanIds],
+    );
+    const out: Record<string, { is_existing_customer: boolean; has_open_critical_support: boolean }> = {};
+    for (const row of res.rows) {
+      out[row.person_id] = {
+        is_existing_customer: Boolean(row.is_existing_customer),
+        has_open_critical_support: Boolean(row.has_open_critical_support),
+      };
+    }
+    return out;
+  }
+
   // =========================================================================
   // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
   // =========================================================================

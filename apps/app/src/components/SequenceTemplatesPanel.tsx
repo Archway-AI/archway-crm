@@ -495,7 +495,15 @@ interface RotationMailboxView {
   sent_today?: number;
 }
 
-function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
+function ActiveCadenceRotationPanel({
+  onChanged,
+  onRunsLoaded,
+  refreshSignal = 0,
+}: {
+  onChanged?: () => void;
+  onRunsLoaded?: (count: number) => void;
+  refreshSignal?: number;
+}) {
   const [runs, setRuns] = useState<CadenceRunItem[]>([]);
   const [health, setHealth] = useState<CadenceHealthView | null>(null);
   const [mailboxes, setMailboxes] = useState<RotationMailboxView[]>([]);
@@ -512,6 +520,7 @@ function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
       ]);
       const nextRuns = Array.isArray(cadRes?.runs) ? (cadRes.runs as CadenceRunItem[]) : [];
       setRuns(nextRuns);
+      onRunsLoaded?.(nextRuns.length);
       if (cadRes?.health) {
         setHealth(cadRes.health as CadenceHealthView);
       } else {
@@ -532,11 +541,11 @@ function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
     } finally {
       setLoadingRuns(false);
     }
-  }, []);
+  }, [onRunsLoaded]);
 
   useEffect(() => {
     void loadRunsAndMailboxes();
-  }, [loadRunsAndMailboxes]);
+  }, [loadRunsAndMailboxes, refreshSignal]);
 
   const actOnRun = async (runId: string, action: 'pause' | 'resume' | 'advance' | 'cancel') => {
     setBusyRunId(`${runId}:${action}`);
@@ -584,19 +593,25 @@ function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
         backgroundColor: 'var(--ds-subtle)',
       }}
     >
-      <div style={{ ...ROW, justifyContent: 'space-between' }}>
-        <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
-          <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-            <Mail size={14} style={{ color: 'var(--ds-brand)' }} />
-            <span>Active Sequence Runs &amp; Multi-Inbox Rotation</span>
-          </strong>
+      <div style={{ ...ROW, justifyContent: 'space-between', alignItems: 'flex-start' }}>
+        <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 24rem' }}>
+          <div style={ROW}>
+            <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Mail size={14} style={{ color: 'var(--ds-brand)' }} />
+              <span>Active Sequence Runs &amp; Multi-Inbox Rotation</span>
+            </strong>
+            <span className="crm-pill crm-pill-ok" style={{ fontSize: '0.75rem' }}>
+              Customer &amp; Support Guard
+            </span>
+          </div>
           <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-            Round-robins outbound steps across connected work mailboxes with automatic stop on reply, consent withdrawal, and deal close.
+            Round-robins outbound steps across connected work mailboxes with automatic stop on reply, opt-out, deal close, existing-customer conversion, and critical Helpdesk escalations.
           </span>
         </div>
         <button
           type="button"
           className="crm-btn crm-btn-sm"
+          style={{ flexShrink: 0 }}
           disabled={loadingRuns}
           onClick={() => void loadRunsAndMailboxes()}
         >
@@ -672,7 +687,13 @@ function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
                   ? 'Stopped · Deal Closed'
                   : run.status === 'stopped_consent'
                     ? 'Stopped · Opt-Out'
-                    : formatHumanLabel(run.status);
+                    : run.status === 'paused' && reason === 'existing_customer_suppressed'
+                      ? 'Paused · Existing Customer'
+                      : run.status === 'paused' && reason === 'open_critical_support_escalation'
+                        ? 'Paused · Support Escalation'
+                        : run.status === 'paused' && reason === 'outbound_interlock_active'
+                          ? 'Paused · Outbound Interlock'
+                          : formatHumanLabel(run.status);
 
             return (
               <div
@@ -753,7 +774,15 @@ function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
 }
 
 /** `onEnrolled` runs after a sequence is saved, so the host can refresh what reps can enroll into. */
-export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void }) {
+export function SequenceTemplatesPanel({
+  onEnrolled,
+  onRunsLoaded,
+  refreshSignal = 0,
+}: {
+  onEnrolled?: () => void;
+  onRunsLoaded?: (count: number) => void;
+  refreshSignal?: number;
+}) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const [builderOpen, setBuilderOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -781,7 +810,7 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
     } catch {
       setState({ status: 'error' });
     }
-  }, []);
+  }, [onRunsLoaded]);
 
   useEffect(() => {
     void load();
@@ -898,7 +927,7 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
         />
       </div>
 
-      <ActiveCadenceRotationPanel onChanged={onEnrolled} />
+      <ActiveCadenceRotationPanel onChanged={onEnrolled} onRunsLoaded={onRunsLoaded} refreshSignal={refreshSignal} />
 
       {state.status === 'loading' && (
         <p className="crm-muted" style={{ margin: 0 }}>

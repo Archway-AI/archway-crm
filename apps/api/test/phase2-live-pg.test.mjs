@@ -1152,6 +1152,143 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(waveUExecDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
     assert.match(waveUExecDigest.json.digest.markdown, /GTM Command Center/);
 
+    // 5k. Wave V: Capture Idempotency, Consumer-Domain Hygiene & Execution-Time Commercial Eligibility Interlock
+    const idemKey = 'wave-v-capture-idem-001';
+    const idemFirst = await api(
+      'POST',
+      '/v1/gtm/capture',
+      {
+        origin_bucket: 'pricing_estimator',
+        event_type: 'completed_pricing_calculator',
+        person: {
+          first_name: 'Devon',
+          last_name: 'Idem',
+          email: 'devon.idem@gmail.com',
+          title: 'Head of Ops',
+        },
+        company: {
+          name: 'Devon Consulting',
+          domain: 'gmail.com',
+        },
+        auto_enrich: false,
+      },
+      { headers: { 'idempotency-key': idemKey } },
+    );
+    assert.equal(idemFirst.status, 201, `Expected 201 on first idempotent capture: ${JSON.stringify(idemFirst.json)}`);
+    assert.equal(idemFirst.json.deduplicated, false);
+    assert.equal(idemFirst.json.company.domain_norm, null, 'Consumer domain gmail.com must not be stored as company domain_norm');
+    const firstCaptureCount = idemFirst.json.capture_event_count;
+
+    const idemRetry = await api(
+      'POST',
+      '/v1/gtm/capture',
+      {
+        origin_bucket: 'pricing_estimator',
+        event_type: 'completed_pricing_calculator',
+        person: {
+          first_name: 'Devon',
+          last_name: 'Idem',
+          email: 'devon.idem@gmail.com',
+          title: 'Head of Ops',
+        },
+        company: {
+          name: 'Devon Consulting',
+          domain: 'gmail.com',
+        },
+        auto_enrich: false,
+      },
+      { headers: { 'idempotency-key': idemKey } },
+    );
+    assert.equal(idemRetry.status, 200, `Expected 200 deduplicated replay: ${JSON.stringify(idemRetry.json)}`);
+    assert.equal(idemRetry.json.deduplicated, true);
+    assert.equal(idemRetry.json.notification_status, 'skipped');
+    assert.equal(idemRetry.json.capture_event_count, firstCaptureCount);
+
+    const devonCompanies = await api('POST', '/v1/objects/company/query', {
+      filter: { op: 'eq', field: 'name', value: 'Devon Consulting' },
+    });
+    assert.equal(devonCompanies.json.rows.length, 1, 'Consumer-domain retry must not create duplicate company rows');
+
+    // Commercial eligibility: existing customer & critical Helpdesk escalation suppressed at enrollment
+    const custComp = await api('POST', '/v1/objects/company/records', {
+      name: 'Paying Customer Co',
+      domain: 'payingcustomer.io',
+      lifecycle_stage: 'customer',
+      arr_cents: 12_000_000,
+    });
+    assert.equal(custComp.status, 201);
+    const custPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Clara',
+      last_name: 'Customer',
+      email: 'clara@payingcustomer.io',
+      company_id: custComp.json.record.id,
+    });
+    assert.equal(custPerson.status, 201);
+
+    const escComp = await api('POST', '/v1/objects/company/records', {
+      name: 'Escalated Support Co',
+      domain: 'escalatedsupport.io',
+    });
+    assert.equal(escComp.status, 201);
+    const escPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Evan',
+      last_name: 'Support',
+      email: 'evan@escalatedsupport.io',
+      company_id: escComp.json.record.id,
+    });
+    assert.equal(escPerson.status, 201);
+    const escTicket = await api('POST', '/v1/estate/helpdesk/ticket', {
+      ticket_id: 'HD-WAVEV-991',
+      contact_email: 'evan@escalatedsupport.io',
+      subject: 'Production SSO outage blocking onboarding',
+      priority: 'urgent',
+      status: 'escalated',
+    });
+    assert.equal(escTicket.status, 200, `Expected 200 syncing urgent Helpdesk escalation: ${JSON.stringify(escTicket.json)}`);
+
+    const guardBatch = await api('POST', '/v1/cadences/enroll-batch', {
+      sequence_slug: 'wave_u_rotation_test',
+      person_ids: [custPerson.json.record.id, escPerson.json.record.id],
+    });
+    assert.equal(guardBatch.status, 201, `Expected 201 on guarded batch enroll: ${JSON.stringify(guardBatch.json)}`);
+    assert.equal(guardBatch.json.enrolled_count, 0);
+    const guardReasons = new Map(guardBatch.json.skipped.map((s) => [s.person_id, s.reason]));
+    assert.equal(guardReasons.get(custPerson.json.record.id), 'EXISTING_CUSTOMER_SUPPRESSED');
+    assert.equal(guardReasons.get(escPerson.json.record.id), 'OPEN_CRITICAL_SUPPORT_ESCALATION');
+
+    // Execution-time revalidation: prospect enrolled BEFORE conversion pauses automatically when company becomes customer
+    const convComp = await api('POST', '/v1/objects/company/records', {
+      name: 'Converts Mid Sequence Co',
+      domain: 'convertsmidseq.io',
+      lifecycle_stage: 'lead',
+    });
+    assert.equal(convComp.status, 201);
+    const convPerson = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Nora',
+      last_name: 'Converts',
+      email: 'nora@convertsmidseq.io',
+      company_id: convComp.json.record.id,
+    });
+    assert.equal(convPerson.status, 201);
+    const convEnroll = await api('POST', '/v1/cadences/enroll-batch', {
+      sequence_slug: 'wave_u_rotation_test',
+      person_ids: [convPerson.json.record.id],
+    });
+    assert.equal(convEnroll.status, 201);
+    assert.equal(convEnroll.json.enrolled_count, 1);
+    const convRunId = convEnroll.json.enrolled[0].run_id;
+
+    // Convert company to paying customer AFTER enrollment
+    const convPatch = await api('PATCH', `/v1/objects/company/records/${convComp.json.record.id}`, {
+      lifecycle_stage: 'customer',
+      arr_cents: 8_400_000,
+    });
+    assert.equal(convPatch.status, 200);
+
+    const convAdvance = await api('POST', `/v1/cadences/${convRunId}/advance`, {});
+    assert.equal(convAdvance.status, 200, `Expected 200 advancing converted-customer run: ${JSON.stringify(convAdvance.json)}`);
+    assert.equal(convAdvance.json.outcome, 'paused_existing_customer');
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);

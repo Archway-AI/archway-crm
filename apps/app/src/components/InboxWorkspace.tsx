@@ -9,7 +9,6 @@ import {
   Inbox,
   Mail,
   MessagesSquare,
-  Pause,
   Play,
   Plus,
   RefreshCw,
@@ -194,15 +193,6 @@ export interface SavedSequenceTemplate {
   steps_json: Array<{ delay_days: number; subject: string; body_template: string }>;
 }
 
-type CadenceAction = 'advance' | 'pause' | 'resume' | 'cancel';
-
-const CADENCE_ACTIONS = {
-  advance: { label: 'Advance', busy: 'Running...', Icon: Send },
-  pause: { label: 'Pause', busy: 'Pausing...', Icon: Pause },
-  resume: { label: 'Resume', busy: 'Resuming...', Icon: Play },
-  cancel: { label: 'Cancel', busy: 'Cancelling...', Icon: X },
-} as const;
-
 /** Matches how the API expands a saved template when it enrolls by `sequence_slug`. */
 export function hydrateSequenceSteps(template: Pick<SavedSequenceTemplate, 'steps_json'>): SequenceDraftStep[] {
   return template.steps_json.map((step) => ({
@@ -360,6 +350,7 @@ export function InboxWorkspace({
   const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
   const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);
+  const [liveCadenceCount, setLiveCadenceCount] = useState<number | null>(null);
   const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string }>>(initialMailboxes);
   const [people, setPeople] = useState<Array<{ id: string; first_name?: string; last_name?: string; primary_email_norm?: string }>>(initialPeople);
   const [deals, setDeals] = useState<Array<{ id: string; title: string }>>(initialDeals);
@@ -413,7 +404,7 @@ export function InboxWorkspace({
   const [enrollingSeq, setEnrollingSeq] = useState(false);
   const [savedSequenceTemplates, setSavedSequenceTemplates] = useState<SavedSequenceTemplate[]>(initialSeqTemplates);
   const [selectedSequenceSlug, setSelectedSequenceSlug] = useState('');
-  const [pendingRun, setPendingRun] = useState<{ id: string; action: CadenceAction } | null>(null);
+  const [cadenceRefreshTick, setCadenceRefreshTick] = useState(0);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -787,39 +778,10 @@ export function InboxWorkspace({
         return;
       }
       setCadences((prev) => [json.run!, ...prev]);
-      setNotice(`Enrolled contact in sequence "${normalizedSlug}" with stop-on-reply and opt-out guards.`);
+      setCadenceRefreshTick((t) => t + 1);
+      setNotice(`Enrolled contact in sequence "${normalizedSlug}" with stop-on-reply and commercial eligibility guards.`);
     } finally {
       setEnrollingSeq(false);
-    }
-  };
-
-  const runCadenceAction = async (run: CadenceRunRow, action: CadenceAction) => {
-    if (action === 'cancel' && !window.confirm(`Cancel "${run.cadence_slug}" for this contact? The remaining steps will not send.`)) {
-      return;
-    }
-    setPendingRun({ id: run.id, action });
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const res = await fetch(`/api/crm/cadences/${encodeURIComponent(run.id)}/${action}`, { method: 'POST' }).catch(() => null);
-      const json = (await res?.json().catch(() => null)) as
-        | { ok?: boolean; outcome?: string; status?: string; reason?: string; error?: { message?: string } }
-        | null
-        | undefined;
-      const failed = !res?.ok || !json?.ok;
-      // A rejected action usually means the run changed elsewhere, so reload either way. loadAll clears the error.
-      await loadAll();
-      if (failed) {
-        setErrorMsg(json?.error?.message ?? `Could not ${action} the sequence (${res?.status ?? 'network error'}).`);
-      } else if (action === 'advance') {
-        const outcome = (json.outcome ?? json.status ?? 'advanced').replace(/_/g, ' ');
-        setNotice(`Sequence "${run.cadence_slug}" status: ${outcome}${json.reason ? ` (${json.reason})` : ''}.`);
-      } else {
-        const done = { pause: 'Paused', resume: 'Resumed', cancel: 'Cancelled' }[action];
-        setNotice(`${done} sequence "${run.cadence_slug}".`);
-      }
-    } finally {
-      setPendingRun(null);
     }
   };
 
@@ -877,11 +839,6 @@ export function InboxWorkspace({
     [deals],
   );
 
-  const activeCadenceCount = useMemo(
-    () => cadences.filter((run) => run.status === 'active').length,
-    [cadences],
-  );
-
   return (
     <div style={{ display: 'grid', gap: '1.125rem' }}>
       <div className="crm-underline-bar">
@@ -917,7 +874,7 @@ export function InboxWorkspace({
             onClick={() => setTab('sequences')}
           >
             <Workflow size={13} />
-            Sequences ({cadences.length})
+            Sequences ({liveCadenceCount ?? cadences.length})
           </button>
         </div>
 
@@ -1390,7 +1347,11 @@ export function InboxWorkspace({
 
       {tab === 'sequences' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <SequenceTemplatesPanel onEnrolled={() => void loadAll()} />
+          <SequenceTemplatesPanel
+            onEnrolled={() => void loadAll()}
+            onRunsLoaded={setLiveCadenceCount}
+            refreshSignal={cadenceRefreshTick}
+          />
 
           <section className="crm-card" style={{ gap: '0.875rem' }}>
             <div className="crm-section-head">
@@ -1581,90 +1542,6 @@ export function InboxWorkspace({
               </div>
             </form>
           </section>
-
-          <div className="crm-table-wrap">
-            <table className="crm-table">
-              <thead>
-                <tr>
-                  <th scope="col">Sequence</th>
-                  <th scope="col">Progress</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Stop Reason</th>
-                  <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {cadences.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.75rem 1rem' }}>
-                      No active sequence runs yet. Enroll a contact above to start automated follow-ups.
-                    </td>
-                  </tr>
-                ) : (
-                  cadences.map((run) => {
-                    const totalSteps = Math.max(1, Array.isArray(run.steps_json) ? run.steps_json.length : 1);
-                    const stepIdx = run.current_step ?? run.current_step_idx ?? 0;
-                    const displayStep = Math.min(stepIdx + 1, totalSteps);
-                    const stopReason = run.stopped_reason ?? run.stop_reason;
-                    const actions: CadenceAction[] =
-                      run.status === 'active'
-                        ? ['advance', 'pause', 'cancel']
-                        : run.status === 'paused'
-                          ? ['resume', 'cancel']
-                          : [];
-                    return (
-                      <tr key={run.id}>
-                        <td className="crm-mono" style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
-                          {run.cadence_slug}
-                        </td>
-                        <td className="crm-mono" style={{ whiteSpace: 'nowrap' }}>
-                          Step {displayStep} / {totalSteps}
-                        </td>
-                        <td style={{ whiteSpace: 'nowrap' }}>
-                          <span className={`crm-pill ${cadenceStatusTone(run.status)}`}>
-                            <span className="crm-pill-dot" aria-hidden="true" />
-                            {formatHumanLabel(run.status)}
-                          </span>
-                        </td>
-                        <td className="crm-muted" style={{ minWidth: '9rem', overflowWrap: 'anywhere' }}>
-                          {stopReason ?? '—'}
-                        </td>
-                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          {actions.length === 0 ? (
-                            <span className="crm-dim">—</span>
-                          ) : (
-                            <div style={{ display: 'inline-flex', gap: '0.375rem' }}>
-                              {actions.map((action) => {
-                                const { label, busy, Icon } = CADENCE_ACTIONS[action];
-                                const pending = pendingRun?.id === run.id && pendingRun.action === action;
-                                return (
-                                  <button
-                                    key={action}
-                                    type="button"
-                                    className={`crm-btn crm-btn-sm ${action === 'cancel' ? 'crm-btn-danger-ghost' : ''}`}
-                                    disabled={pendingRun !== null}
-                                    onClick={() => void runCadenceAction(run, action)}
-                                  >
-                                    <Icon size={12} /> {pending ? busy : label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-            <div className="crm-table-footer">
-              <span className="crm-num">
-                {cadences.length} sequence run{cadences.length === 1 ? '' : 's'} · {activeCadenceCount} active
-              </span>
-              <span>Auto-stops on buyer reply, opt-out, or deal close.</span>
-            </div>
-          </div>
         </div>
       )}
     </div>

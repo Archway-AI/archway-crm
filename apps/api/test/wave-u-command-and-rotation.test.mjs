@@ -7,7 +7,12 @@ import {
 } from '../dist/cadence-rotation.js';
 import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
 import { computeBuyingCommitteeThreadingGaps, synthesizeGtmDreamingProposal } from '../dist/gtm-dreaming.js';
-import { computeOriginBucketAnalytics } from '../dist/gtm-router.js';
+import {
+  computeOriginBucketAnalytics,
+  findDuplicateCaptureSubmission,
+  isConsumerEmailDomain,
+  mergeImmutableOriginBucket,
+} from '../dist/gtm-router.js';
 import { computeClosedLostRevivalRadar } from '../dist/revival-and-evidence.js';
 
 describe('Wave U Multi-Inbox Sequence Rotation, Command Sweep & Unified Executive Digest', () => {
@@ -143,5 +148,54 @@ describe('Wave U Multi-Inbox Sequence Rotation, Command Sweep & Unified Executiv
     assert.equal(digest.gtm_command_center.dreaming_has_drift, true);
     assert.match(digest.markdown, /GTM Command Center/);
     assert.match(digest.slack_summary, /1 single-threaded/);
+  });
+
+  it('Wave V suppresses existing customers, critical support escalations, and outbound interlocks in rotation plans', () => {
+    const guarded = planMultiInboxBatchEnrollment({
+      cadenceSlug: 'saas_outbound_3step',
+      mailboxes: [
+        { id: 'mb1', email_address: 'alice@archwayai.com', provider: 'gmail', status: 'active', daily_send_cap: 50, sent_today: 0 },
+      ],
+      people: [
+        { id: 'p_ok', primary_email_norm: 'prospect@acme.io', consent_state: 'opted_in' },
+        { id: 'p_cust', primary_email_norm: 'buyer@customer.io', consent_state: 'opted_in', is_existing_customer: true },
+        { id: 'p_sup', primary_email_norm: 'vp@escalated.io', consent_state: 'opted_in', has_open_critical_support: true },
+      ],
+      existingRuns: [],
+    });
+
+    assert.equal(guarded.assignments.length, 1);
+    assert.equal(guarded.assignments[0].person_id, 'p_ok');
+    const skipMap = new Map(guarded.skipped.map((s) => [s.person_id, s.reason]));
+    assert.equal(skipMap.get('p_cust'), 'EXISTING_CUSTOMER_SUPPRESSED');
+    assert.equal(skipMap.get('p_sup'), 'OPEN_CRITICAL_SUPPORT_ESCALATION');
+
+    const interlocked = planMultiInboxBatchEnrollment({
+      cadenceSlug: 'saas_outbound_3step',
+      mailboxes: [
+        { id: 'mb1', email_address: 'alice@archwayai.com', provider: 'gmail', status: 'active', daily_send_cap: 50, sent_today: 0 },
+      ],
+      people: [{ id: 'p_ok', primary_email_norm: 'prospect@acme.io', consent_state: 'opted_in' }],
+      existingRuns: [],
+      outboundInterlocked: true,
+    });
+    assert.equal(interlocked.assignments.length, 0);
+    assert.equal(interlocked.skipped[0]?.reason, 'OUTBOUND_INTERLOCK_ACTIVE');
+  });
+
+  it('Wave V guards consumer email domains and detects duplicate GTM capture submission_ids', () => {
+    assert.equal(isConsumerEmailDomain('gmail.com'), true);
+    assert.equal(isConsumerEmailDomain('hey.com'), true);
+    assert.equal(isConsumerEmailDomain('pm.me'), true);
+    assert.equal(isConsumerEmailDomain('archwayai.com'), false);
+
+    const first = mergeImmutableOriginBucket({}, 'pricing_estimator', {
+      eventType: 'completed_pricing_calculator',
+      submissionId: 'sub_abc_123',
+      nowIso: '2026-12-25T12:00:00.000Z',
+    });
+    assert.equal(findDuplicateCaptureSubmission(first.custom_fields, 'sub_abc_123'), true);
+    assert.equal(findDuplicateCaptureSubmission(first.custom_fields, 'sub_other_999'), false);
+    assert.equal(findDuplicateCaptureSubmission(first.custom_fields, undefined), false);
   });
 });

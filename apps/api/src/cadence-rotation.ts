@@ -24,6 +24,8 @@ export interface RotationPersonInput {
   primary_email?: string | null;
   consent_state?: string | null;
   deal_id?: string | null;
+  is_existing_customer?: boolean;
+  has_open_critical_support?: boolean;
 }
 
 export interface RotationExistingRunInput {
@@ -42,7 +44,14 @@ export interface MultiInboxAssignment {
 
 export interface MultiInboxSkippedItem {
   person_id: string;
-  reason: 'MISSING_EMAIL' | 'CONSENT_WITHDRAWN' | 'ALREADY_ENROLLED' | 'MAILBOX_CAPACITY_EXHAUSTED';
+  reason:
+    | 'MISSING_EMAIL'
+    | 'CONSENT_WITHDRAWN'
+    | 'ALREADY_ENROLLED'
+    | 'EXISTING_CUSTOMER_SUPPRESSED'
+    | 'OPEN_CRITICAL_SUPPORT_ESCALATION'
+    | 'OUTBOUND_INTERLOCK_ACTIVE'
+    | 'MAILBOX_CAPACITY_EXHAUSTED';
 }
 
 export interface MultiInboxMailboxUsage {
@@ -68,6 +77,7 @@ export function planMultiInboxBatchEnrollment(input: {
   cadenceSlug: string;
   mailboxIds?: readonly string[] | null;
   maxBatchSize?: number;
+  outboundInterlocked?: boolean;
 }): MultiInboxRotationPlan {
   const maxBatch = Math.max(1, Math.min(100, input.maxBatchSize ?? 50));
   const allowedMailboxSet =
@@ -106,12 +116,24 @@ export function planMultiInboxBatchEnrollment(input: {
     seenPeople.add(person.id);
 
     const email = (person.primary_email_norm ?? person.primary_email ?? '').trim().toLowerCase();
+    if (input.outboundInterlocked) {
+      skipped.push({ person_id: person.id, reason: 'OUTBOUND_INTERLOCK_ACTIVE' });
+      continue;
+    }
     if (!email || !email.includes('@')) {
       skipped.push({ person_id: person.id, reason: 'MISSING_EMAIL' });
       continue;
     }
     if ((person.consent_state ?? 'unknown').toLowerCase() === 'withdrawn') {
       skipped.push({ person_id: person.id, reason: 'CONSENT_WITHDRAWN' });
+      continue;
+    }
+    if (person.is_existing_customer) {
+      skipped.push({ person_id: person.id, reason: 'EXISTING_CUSTOMER_SUPPRESSED' });
+      continue;
+    }
+    if (person.has_open_critical_support) {
+      skipped.push({ person_id: person.id, reason: 'OPEN_CRITICAL_SUPPORT_ESCALATION' });
       continue;
     }
     if (activeEnrolledPeople.has(person.id)) {
