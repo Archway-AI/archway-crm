@@ -6,29 +6,10 @@ import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
-const AGENT_AUTH_CACHE_TTL_MS = 15_000;
-const AGENT_AUTH_CACHE_MAX_KEYS = 2_000;
+const AGENT_LAST_SEEN_MAX_KEYS = 2_000;
 const AGENT_LAST_SEEN_THROTTLE_MS = 60_000;
 
-interface CachedAgentAuthEntry {
-  orgId: string;
-  keyHash: string;
-  actor: ActorContext;
-  principal: Record<string, unknown>;
-  expiresAt: number;
-}
-
-const agentAuthCacheByPool = new WeakMap<Pool, Map<string, CachedAgentAuthEntry>>();
 const agentLastSeenByPool = new WeakMap<Pool, Map<string, number>>();
-
-function getAgentAuthCache(pool: Pool): Map<string, CachedAgentAuthEntry> {
-  let map = agentAuthCacheByPool.get(pool);
-  if (!map) {
-    map = new Map();
-    agentAuthCacheByPool.set(pool, map);
-  }
-  return map;
-}
 
 function getAgentLastSeenMap(pool: Pool): Map<string, number> {
   let map = agentLastSeenByPool.get(pool);
@@ -39,13 +20,12 @@ function getAgentLastSeenMap(pool: Pool): Map<string, number> {
   return map;
 }
 
-export function invalidateOrgAgentAuthCache(pool: Pool, orgId: string): void {
-  const cache = agentAuthCacheByPool.get(pool);
-  if (!cache) return;
-  for (const [k, entry] of cache.entries()) {
-    if (entry.orgId === orgId) cache.delete(k);
-  }
-}
+/**
+ * Positive agent authentication caching is disabled so tool revocations, pauses,
+ * and kill-switch activations take immediate effect across all replicas.
+ * Retained as a no-op export for API compatibility.
+ */
+export function invalidateOrgAgentAuthCache(_pool: Pool, _orgId: string): void {}
 
 export interface CrmWebhookShadowConfig {
   readonly enabled: boolean;
@@ -1082,6 +1062,7 @@ export class CrmEnterpriseRepository {
     ctx: ActorContext,
     input: AgentPrincipalInput,
   ): Promise<{ principal: Record<string, unknown>; api_key: string }> {
+    const allowedTools = allowedToolsSchema.parse(input.allowed_tools ?? []);
     const minted = mintAgentApiKey(ctx.orgId);
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query(
@@ -1102,7 +1083,7 @@ export class CrmEnterpriseRepository {
           minted.keyHash,
           minted.keyPrefix,
           input.autonomy_rung ?? 'human_approved',
-          JSON.stringify(input.allowed_tools ?? []),
+          JSON.stringify(allowedTools),
           input.max_mutations_per_hour ?? 120,
           input.max_auto_deal_cents ?? 0,
           ctx.actorId,
@@ -1119,7 +1100,7 @@ export class CrmEnterpriseRepository {
           ctx.sourceKind,
           ctx.actorKind,
           ctx.actorId,
-          JSON.stringify({ slug: input.slug, autonomy_rung: principal.autonomy_rung, allowed_tools: input.allowed_tools ?? [] }),
+          JSON.stringify({ slug: input.slug, autonomy_rung: principal.autonomy_rung, allowed_tools: allowedTools }),
         ],
       );
       return { principal, api_key: minted.rawKey };
@@ -1158,6 +1139,13 @@ export class CrmEnterpriseRepository {
     mailboxes: Array<Record<string, unknown>>;
     calendars: Array<Record<string, unknown>>;
   }> {
+    if (ctx.agentPrincipal || ctx.actorKind === 'agent') {
+      throw new CrmDomainError(
+        403,
+        'AGENT_ADMIN_FORBIDDEN',
+        'Agent principals cannot access org governance bootstrap metadata',
+      );
+    }
     const res = await withOrgReadQuery<{
       payload: {
         principals: Array<Record<string, unknown>>;
@@ -1289,48 +1277,66 @@ export class CrmEnterpriseRepository {
       killed_reason?: string;
     },
   ): Promise<Record<string, unknown>> {
+    const validatedAllowedTools =
+      patch.allowed_tools !== undefined ? allowedToolsSchema.parse(patch.allowed_tools) : undefined;
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const curRes = await client.query(
-        `SELECT * FROM public.crm_agent_principals WHERE id = $1`,
+      // Lock the principal row before applying partial updates so concurrent
+      // revocations or kill-switch transitions cannot be overwritten by stale writes.
+      const curRes = await client.query<{ id: string; status: string; killed_reason: string | null }>(
+        `SELECT id, status, killed_reason FROM public.crm_agent_principals WHERE id = $1 FOR UPDATE`,
         [id],
       );
       if (curRes.rowCount === 0) {
         throw new CrmDomainError(404, 'NOT_FOUND', `Agent principal '${id}' not found`);
       }
       const cur = curRes.rows[0]!;
-      const nextStatus = patch.status ?? String(cur.status);
-      const nextKilledReason =
-        nextStatus === 'active'
-          ? null
-          : patch.killed_reason !== undefined
-            ? patch.killed_reason
-            : cur.killed_reason;
+
+      const setClauses: string[] = [];
+      const params: unknown[] = [id];
+      const pushParam = (val: unknown): string => {
+        params.push(val);
+        return `$${params.length}`;
+      };
+
+      if (patch.display_name !== undefined) {
+        setClauses.push(`display_name = ${pushParam(patch.display_name)}`);
+      }
+      if (patch.autonomy_rung !== undefined) {
+        setClauses.push(`autonomy_rung = ${pushParam(patch.autonomy_rung)}`);
+      }
+      if (validatedAllowedTools !== undefined) {
+        setClauses.push(`allowed_tools_json = ${pushParam(JSON.stringify(validatedAllowedTools))}::jsonb`);
+      }
+      if (patch.max_mutations_per_hour !== undefined) {
+        setClauses.push(`max_mutations_per_hour = ${pushParam(patch.max_mutations_per_hour)}`);
+      }
+      if (patch.max_auto_deal_cents !== undefined) {
+        setClauses.push(`max_auto_deal_cents = ${pushParam(patch.max_auto_deal_cents)}`);
+      }
+      if (patch.status !== undefined) {
+        setClauses.push(`status = ${pushParam(patch.status)}`);
+        if (patch.status === 'active') {
+          setClauses.push(`killed_reason = NULL`);
+        } else if (patch.killed_reason !== undefined) {
+          setClauses.push(`killed_reason = ${pushParam(patch.killed_reason)}`);
+        }
+      } else if (patch.killed_reason !== undefined) {
+        setClauses.push(
+          `killed_reason = ${pushParam(String(cur.status) === 'active' ? null : patch.killed_reason)}`,
+        );
+      }
+      setClauses.push(`updated_at = now()`);
 
       const upd = await client.query(
         `UPDATE public.crm_agent_principals
-         SET display_name = $2,
-             autonomy_rung = $3,
-             allowed_tools_json = $4::jsonb,
-             max_mutations_per_hour = $5,
-             max_auto_deal_cents = $6,
-             status = $7,
-             killed_reason = $8,
-             updated_at = now()
+         SET ${setClauses.join(', ')}
          WHERE id = $1
          RETURNING id, org_id, slug, display_name, role, agent_profile, key_prefix,
                    autonomy_rung, allowed_tools_json, max_mutations_per_hour, max_auto_deal_cents,
                    accepted_decisions_count, declined_decisions_count, status, killed_reason,
                    last_seen_at, created_by, created_at, updated_at`,
-        [
-          id,
-          patch.display_name ?? String(cur.display_name),
-          patch.autonomy_rung ?? String(cur.autonomy_rung),
-          JSON.stringify(patch.allowed_tools ?? cur.allowed_tools_json),
-          patch.max_mutations_per_hour ?? Number(cur.max_mutations_per_hour),
-          patch.max_auto_deal_cents ?? Number(cur.max_auto_deal_cents),
-          nextStatus,
-          nextKilledReason,
-        ],
+        params,
       );
 
       await client.query(
@@ -1341,9 +1347,6 @@ export class CrmEnterpriseRepository {
       );
 
       return hydratePrincipalRow(upd.rows[0]!);
-    }).then((out) => {
-      invalidateOrgAgentAuthCache(this.pool, ctx.orgId);
-      return out;
     });
   }
 
@@ -1372,9 +1375,6 @@ export class CrmEnterpriseRepository {
         killed_slugs: res.rows.map((r) => r.slug),
         reason,
       };
-    }).then((out) => {
-      invalidateOrgAgentAuthCache(this.pool, ctx.orgId);
-      return out;
     });
   }
 
@@ -1387,7 +1387,6 @@ export class CrmEnterpriseRepository {
         [slug],
       );
     });
-    invalidateOrgAgentAuthCache(this.pool, ctx.orgId);
   }
 
   private touchAgentLastSeenAsync(orgId: string, principalId: string): void {
@@ -1395,7 +1394,7 @@ export class CrmEnterpriseRepository {
     const now = Date.now();
     const prev = lastSeenMap.get(principalId) ?? 0;
     if (now - prev < AGENT_LAST_SEEN_THROTTLE_MS) return;
-    if (lastSeenMap.size >= AGENT_AUTH_CACHE_MAX_KEYS) {
+    if (lastSeenMap.size >= AGENT_LAST_SEEN_MAX_KEYS) {
       const oldest = lastSeenMap.keys().next().value;
       if (oldest !== undefined) lastSeenMap.delete(oldest);
     }
@@ -1414,18 +1413,9 @@ export class CrmEnterpriseRepository {
       return { ok: false, code: 'INVALID_TOKEN', message: 'Malformed agent key' };
     }
     const candidateHash = sha256Hex(rawToken);
-    const cacheKey = `${orgId}:${candidateHash}`;
-    const cache = getAgentAuthCache(this.pool);
-    const cached = cache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      const a = Buffer.from(cached.keyHash, 'utf8');
-      const b = Buffer.from(candidateHash, 'utf8');
-      if (a.length === b.length && timingSafeEqual(a, b)) {
-        this.touchAgentLastSeenAsync(orgId, String(cached.principal.id));
-        return { ok: true, actor: cached.actor, principal: cached.principal };
-      }
-    }
 
+    // Always validate authoritative principal status, autonomy_rung, and allowed_tools_json
+    // directly from PostgreSQL so revocations and kill-switch calls apply immediately across replicas.
     const res = await withOrgReadQuery<{
       id: string;
       org_id: string;
@@ -1498,17 +1488,6 @@ export class CrmEnterpriseRepository {
       },
     };
     const principal = hydratePrincipalRow(row as unknown as Record<string, unknown>);
-    if (cache.size >= AGENT_AUTH_CACHE_MAX_KEYS) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
-    }
-    cache.set(cacheKey, {
-      orgId,
-      keyHash: row.key_hash,
-      actor,
-      principal,
-      expiresAt: Date.now() + AGENT_AUTH_CACHE_TTL_MS,
-    });
 
     return { ok: true, actor, principal };
   }

@@ -304,7 +304,7 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'crm_list_integrations',
-    description: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, Archway Connect broker status, sealed vault bindings, rep mailboxes (with signed BCC addresses), and connected calendars without exposing any credentials.',
+    description: 'Inspect Google Workspace and Microsoft 365 OAuth provider readiness, Archway Connect broker status, sealed vault bindings, rep mailboxes (signed BCC ingestion addresses redacted for agent principals), and connected calendars without exposing any credentials.',
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: { type: 'object', properties: {} },
   },
