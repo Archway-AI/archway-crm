@@ -2,28 +2,34 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  CalendarClock,
   Check,
   Code2,
   Copy,
   ExternalLink,
   Globe,
+  Layers,
   Link2,
   Plus,
   RefreshCw,
+  Rocket,
   ShieldCheck,
   Sparkles,
   Trash2,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import {
+  buildBookingIframeSnippet,
   buildHeadlessHtmlSnippet,
   buildIframeEmbedSnippet,
   buildReactEmbedSnippet,
+  FALLBACK_STARTER_PACKS,
   findWebFormPreset,
   normalizeFormSlug,
   parseAllowedOrigins,
   parseCsvList,
   WEB_FORM_PRESETS,
+  type StarterPackCatalogItem,
   type WebFormPresetId,
 } from '@/lib/web-forms';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
@@ -58,6 +64,14 @@ interface MintedFormResult {
   previewOnly?: boolean;
 }
 
+interface MintedBookingResult {
+  slug: string;
+  title: string;
+  portalUrl: string;
+  embedIframeUrl: string;
+  previewOnly?: boolean;
+}
+
 const EXPIRY_OPTIONS: readonly CrmSelectOption[] = [
   { value: '720', label: '30 days' },
   { value: '2160', label: '90 days' },
@@ -65,14 +79,22 @@ const EXPIRY_OPTIONS: readonly CrmSelectOption[] = [
   { value: '8760', label: '1 year (recommended for websites)' },
 ];
 
+const BOOKING_DURATION_OPTIONS: readonly CrmSelectOption[] = [
+  { value: '15', label: '15 minutes' },
+  { value: '30', label: '30 minutes' },
+  { value: '45', label: '45 minutes' },
+  { value: '60', label: '60 minutes' },
+];
+
 const KIND_FILTER_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'lead_form', label: 'Website Forms' },
+  { value: 'booking_link', label: 'Booking Schedulers' },
   { value: 'all', label: 'All Portal Links' },
-  { value: 'booking_link', label: 'Booking Links' },
   { value: 'quote_room', label: 'Quote Rooms' },
 ];
 
 type EmbedTab = 'hosted' | 'iframe' | 'html' | 'react';
+type BookingEmbedTab = 'iframe' | 'direct';
 
 export function WebFormsStudioPanel() {
   const defaultPreset = WEB_FORM_PRESETS[0]!;
@@ -91,11 +113,28 @@ export function WebFormsStudioPanel() {
   const [showJobTitle, setShowJobTitle] = useState(defaultPreset.showJobTitle);
   const [createDeal, setCreateDeal] = useState(true);
   const [sendAutoReply, setSendAutoReply] = useState(true);
+  const [autoQualify, setAutoQualify] = useState(true);
   const [pipelineSlug, setPipelineSlug] = useState('');
   const [roundRobinPool, setRoundRobinPool] = useState('');
   const [allowedOrigins, setAllowedOrigins] = useState('');
   const [redirectUrl, setRedirectUrl] = useState('');
+  const [bookingHandoffUrl, setBookingHandoffUrl] = useState('');
   const [expiresInHours, setExpiresInHours] = useState('8760');
+
+  // Booking Scheduler Builder state
+  const [bookSlug, setBookSlug] = useState('saas_discovery_call');
+  const [bookEyebrow, setBookEyebrow] = useState('30-Minute Live Walkthrough');
+  const [bookTitle, setBookTitle] = useState('Book Your Product Demo');
+  const [bookDuration, setBookDuration] = useState('30');
+  const [bookHostOwner, setBookHostOwner] = useState('');
+  const [bookSubmitLabel, setBookSubmitLabel] = useState('Confirm 30-Minute Call');
+  const [mintingBooking, setMintingBooking] = useState(false);
+  const [mintedBooking, setMintedBooking] = useState<MintedBookingResult | null>(null);
+  const [bookingEmbedTab, setBookingEmbedTab] = useState<BookingEmbedTab>('iframe');
+
+  // Workspace Starter Packs state
+  const [starterPacks, setStarterPacks] = useState<StarterPackCatalogItem[]>([...FALLBACK_STARTER_PACKS]);
+  const [installingPackId, setInstallingPackId] = useState<string | null>(null);
 
   const [pipelines, setPipelines] = useState<PipelineOptionRow[]>([]);
   const [portals, setPortals] = useState<PortalTokenRow[]>([]);
@@ -114,9 +153,10 @@ export function WebFormsStudioPanel() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [tokRes, pipRes] = await Promise.all([
+      const [tokRes, pipRes, packRes] = await Promise.all([
         fetch('/api/crm/portals/tokens').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/workspace/starter-packs').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
       if (tokRes?.ok) {
         if (Array.isArray(tokRes.portals)) setPortals(tokRes.portals as PortalTokenRow[]);
@@ -128,8 +168,10 @@ export function WebFormsStudioPanel() {
         }
       }
       if (pipRes?.ok && Array.isArray(pipRes.pipelines)) {
-        const list = pipRes.pipelines as PipelineOptionRow[];
-        setPipelines(list);
+        setPipelines(pipRes.pipelines as PipelineOptionRow[]);
+      }
+      if (packRes?.ok && Array.isArray(packRes.packs) && packRes.packs.length > 0) {
+        setStarterPacks(packRes.packs as StarterPackCatalogItem[]);
       }
     } finally {
       setLoading(false);
@@ -159,6 +201,83 @@ export function WebFormsStudioPanel() {
     setErrorMsg(null);
   };
 
+  const handleInstallStarterPack = async (pack: StarterPackCatalogItem) => {
+    setInstallingPackId(pack.id);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/crm/workspace/starter-packs/${encodeURIComponent(pack.id)}/apply`, {
+        method: 'POST',
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        pipeline_slug?: string;
+        pipeline_created?: boolean;
+        knowledge_files_written?: string[];
+        lead_form?: { slug: string; portal_url: string; embed_iframe_url: string; submit_url: string };
+        booking_link?: { slug: string; portal_url: string; embed_iframe_url: string };
+        error?: { message?: string };
+      } | null;
+
+      if (!res.ok || !json?.ok) {
+        if (res.status === 503 || res.status === 401) {
+          const demoFormUrl = `${portalsBaseUrl}/apply/demo`;
+          const demoBookUrl = `${portalsBaseUrl}/book/demo`;
+          setMinted({
+            slug: pack.form_slug,
+            title: pack.name,
+            submitLabel: 'Submit Inquiry',
+            portalUrl: demoFormUrl,
+            embedIframeUrl: `${demoFormUrl}?embed=1`,
+            submitUrl: `${apiBaseUrl}/v1/public/forms/<signed_token>/submit`,
+            previewOnly: true,
+          });
+          setMintedBooking({
+            slug: pack.booking_slug,
+            title: `${pack.name} Call`,
+            portalUrl: demoBookUrl,
+            embedIframeUrl: `${demoBookUrl}?embed=1`,
+            previewOnly: true,
+          });
+          setBookingHandoffUrl(demoBookUrl);
+          setNotice(`Previewed "${pack.name}" funnel snippets. Connect live CRM credentials to provision pipelines and signed tokens.`);
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not install starter pack (${res.status}).`);
+        return;
+      }
+
+      if (json.lead_form) {
+        setMinted({
+          slug: json.lead_form.slug,
+          title: pack.name,
+          submitLabel: 'Submit',
+          portalUrl: json.lead_form.portal_url,
+          embedIframeUrl: json.lead_form.embed_iframe_url,
+          submitUrl: json.lead_form.submit_url,
+        });
+      }
+      if (json.booking_link) {
+        setMintedBooking({
+          slug: json.booking_link.slug,
+          title: `${pack.name} Call`,
+          portalUrl: json.booking_link.portal_url,
+          embedIframeUrl: json.booking_link.embed_iframe_url,
+        });
+        setBookingHandoffUrl(json.booking_link.portal_url);
+      }
+      if (json.pipeline_slug) setPipelineSlug(json.pipeline_slug);
+      setNotice(
+        `Installed "${pack.name}" (${json.pipeline_created ? 'created pipeline' : 'pipeline ready'}, ${json.knowledge_files_written?.length ?? 0} knowledge files, live form linked to booking scheduler).`,
+      );
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error installing starter pack.');
+    } finally {
+      setInstallingPackId(null);
+    }
+  };
+
   const handleMintForm = async (e: React.FormEvent) => {
     e.preventDefault();
     setMinting(true);
@@ -169,8 +288,14 @@ export function WebFormsStudioPanel() {
     const pool = parseCsvList(roundRobinPool);
     const origins = parseAllowedOrigins(allowedOrigins);
     const cleanRedirect = redirectUrl.trim();
+    const cleanBookingUrl = bookingHandoffUrl.trim();
     if (cleanRedirect && !cleanRedirect.startsWith('https://')) {
       setErrorMsg('Post-submit redirect URL must start with https://');
+      setMinting(false);
+      return;
+    }
+    if (cleanBookingUrl && !cleanBookingUrl.startsWith('https://')) {
+      setErrorMsg('Booking handoff URL must start with https://');
       setMinting(false);
       return;
     }
@@ -191,10 +316,13 @@ export function WebFormsStudioPanel() {
       deal_title_prefix: dealTitlePrefix.trim(),
       create_deal: createDeal,
       disable_auto_reply: !sendAutoReply,
+      auto_qualify: autoQualify,
+      auto_enrich: autoQualify,
       ...(pipelineSlug ? { pipeline_slug: pipelineSlug } : {}),
       ...(pool.length > 0 ? { round_robin_pool: pool } : {}),
       ...(origins.length > 0 ? { allowed_origins: origins } : {}),
       ...(cleanRedirect ? { redirect_url: cleanRedirect } : {}),
+      ...(cleanBookingUrl ? { booking_url: cleanBookingUrl } : {}),
     };
 
     try {
@@ -255,6 +383,70 @@ export function WebFormsStudioPanel() {
     }
   };
 
+  const handleMintBooking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMintingBooking(true);
+    setNotice(null);
+    setErrorMsg(null);
+    const cleanSlug = normalizeFormSlug(bookSlug || bookTitle);
+    const durationMin = Number(bookDuration) || 30;
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'booking_link',
+          slug: cleanSlug,
+          expires_in_hours: 8760,
+          config: {
+            eyebrow: bookEyebrow.trim() || `${durationMin}-Minute Call`,
+            title: bookTitle.trim() || 'Book a Discovery Call',
+            duration_minutes: durationMin,
+            submit_label: bookSubmitLabel.trim() || `Confirm ${durationMin}-Minute Call`,
+            ...(bookHostOwner.trim() ? { host_owner_id: bookHostOwner.trim() } : {}),
+          },
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        portal_url?: string;
+        embed_iframe_url?: string;
+        error?: { message?: string };
+      } | null;
+
+      if (!res.ok || !json?.ok || !json.portal_url) {
+        if (res.status === 503 || res.status === 401) {
+          const demoUrl = `${portalsBaseUrl}/book/demo`;
+          setMintedBooking({
+            slug: cleanSlug,
+            title: bookTitle.trim() || 'Book a Discovery Call',
+            portalUrl: demoUrl,
+            embedIframeUrl: `${demoUrl}?embed=1`,
+            previewOnly: true,
+          });
+          setNotice('Generated preview booking widget embed. Connect live CRM credentials to mint signed booking links.');
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not mint booking scheduler (${res.status}).`);
+        return;
+      }
+
+      setMintedBooking({
+        slug: cleanSlug,
+        title: bookTitle.trim() || 'Book a Discovery Call',
+        portalUrl: json.portal_url,
+        embedIframeUrl: json.embed_iframe_url ?? `${json.portal_url}?embed=1`,
+      });
+      setBookingHandoffUrl(json.portal_url);
+      setNotice(`Minted live booking scheduler "${cleanSlug}" and pre-filled the Form-to-Booking handoff field above.`);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error minting booking scheduler.');
+    } finally {
+      setMintingBooking(false);
+    }
+  };
+
   const handleRevoke = async (id: string) => {
     setRevokingId(id);
     setErrorMsg(null);
@@ -306,6 +498,12 @@ export function WebFormsStudioPanel() {
     return buildReactEmbedSnippet(minted.submitUrl, minted.submitLabel);
   }, [embedTab, minted]);
 
+  const activeBookingSnippet = useMemo(() => {
+    if (!mintedBooking) return '';
+    if (bookingEmbedTab === 'direct') return mintedBooking.portalUrl;
+    return buildBookingIframeSnippet(mintedBooking.embedIframeUrl, mintedBooking.title);
+  }, [bookingEmbedTab, mintedBooking]);
+
   return (
     <div style={{ display: 'grid', gap: '1rem', minWidth: 0 }}>
       {notice && (
@@ -323,6 +521,75 @@ export function WebFormsStudioPanel() {
         </div>
       )}
 
+      {/* Section 1: One-Click Vertical Starter Packs */}
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
+              <Rocket size={16} /> One-Click Workspace Starter Packs
+            </h2>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              Provision a complete vertical GTM stack in one click: 6-stage pipeline, ICP &amp; qualification Knowledge docs, SLA playbook, and a live website form wired directly to a booking scheduler.
+            </p>
+          </div>
+          <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>
+            <Layers size={12} /> Idempotent &amp; Agent-Ready
+          </span>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.75rem' }}>
+          {starterPacks.map((pack) => (
+            <div
+              key={pack.id}
+              style={{
+                display: 'flex',
+                flexDirection: 'column',
+                justifyContent: 'space-between',
+                gap: '0.75rem',
+                padding: '0.875rem',
+                borderRadius: '10px',
+                border: '1px solid var(--ds-line)',
+                backgroundColor: 'var(--ds-subtle)',
+              }}
+            >
+              <div style={{ display: 'grid', gap: '0.375rem' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <strong style={{ fontSize: '0.875rem' }}>{pack.name}</strong>
+                  {pack.installed ? (
+                    <span className="crm-pill crm-pill-ok">Installed</span>
+                  ) : (
+                    <span className="crm-pill">{pack.stage_names.length} stages</span>
+                  )}
+                </div>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>{pack.audience}</span>
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45 }}>
+                  {pack.tagline}
+                </p>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem', paddingTop: '0.125rem' }}>
+                  <span className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>{pack.pipeline_slug}</span>
+                  <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>{pack.knowledge_paths.length} KB docs</span>
+                  <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>Form + Scheduler</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                className={pack.installed ? 'crm-btn crm-btn-sm' : 'crm-btn crm-btn-primary crm-btn-sm'}
+                disabled={installingPackId !== null}
+                onClick={() => void handleInstallStarterPack(pack)}
+              >
+                <Rocket size={12} />
+                {installingPackId === pack.id
+                  ? 'Installing pack...'
+                  : pack.installed
+                    ? 'Mint Fresh Funnel Links'
+                    : 'Install Starter Pack'}
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Section 2: Custom Website Lead Forms & Agency Embeds */}
       <section className="crm-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
           <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 20rem', minWidth: 0 }}>
@@ -330,11 +597,11 @@ export function WebFormsStudioPanel() {
               <Globe size={16} /> Website Lead Forms &amp; Agency Embeds
             </h2>
             <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Turn any SaaS landing page, Webflow, Framer, WordPress, or agency client site into an instant CRM intake channel with CORS submission, UTM multi-touch attribution, spam honeypot protection, and deterministic owner routing.
+              Turn any SaaS landing page, Webflow, Framer, WordPress, or agency client site into an instant CRM intake channel with CORS submission, UTM multi-touch attribution, AI qualification on /today, and instant Form-to-Booking handoff.
             </p>
           </div>
           <span className="crm-pill crm-pill-ok" style={{ flexShrink: 0 }}>
-            <ShieldCheck size={12} /> CORS + UTM + Honeypot
+            <ShieldCheck size={12} /> CORS + UTM + AI Qualify
           </span>
         </div>
 
@@ -486,6 +753,17 @@ export function WebFormsStudioPanel() {
 
           <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
             <div className="crm-form-field">
+              <label htmlFor="wf-booking-handoff" className="crm-form-label">Form-to-Booking handoff URL (optional HTTPS)</label>
+              <input
+                id="wf-booking-handoff"
+                className="crm-input crm-mono"
+                type="url"
+                placeholder="https://portals.crm.archwayai.com/book/..."
+                value={bookingHandoffUrl}
+                onChange={(e) => setBookingHandoffUrl(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
               <label htmlFor="wf-origins" className="crm-form-label">Allowed website origins (optional CORS lock)</label>
               <input
                 id="wf-origins"
@@ -509,6 +787,10 @@ export function WebFormsStudioPanel() {
           </div>
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.75rem 1.25rem', alignItems: 'center' }}>
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={autoQualify} onChange={(e) => setAutoQualify(e.target.checked)} />
+              Auto-enrich &amp; queue AI qualification draft on /today
+            </label>
             <label className="crm-checkbox-label">
               <input type="checkbox" checked={showBudget} onChange={(e) => setShowBudget(e.target.checked)} />
               Show budget / ACV field
@@ -561,10 +843,10 @@ export function WebFormsStudioPanel() {
                 <button
                   type="button"
                   className="crm-btn crm-btn-primary crm-btn-sm"
-                  onClick={() => void copyText(embedTab, activeSnippet)}
+                  onClick={() => void copyText(`form-${embedTab}`, activeSnippet)}
                 >
-                  {copiedKey === embedTab ? <Check size={12} /> : <Copy size={12} />}
-                  {copiedKey === embedTab ? 'Copied' : 'Copy Snippet'}
+                  {copiedKey === `form-${embedTab}` ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedKey === `form-${embedTab}` ? 'Copied' : 'Copy Snippet'}
                 </button>
               </div>
             </div>
@@ -612,6 +894,178 @@ export function WebFormsStudioPanel() {
         )}
       </section>
 
+      {/* Section 3: Embeddable Booking Scheduler Widget */}
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
+              <CalendarClock size={15} /> Embeddable Website Booking Scheduler
+            </h2>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              Embed live Google Calendar and Microsoft 365 free-busy scheduling directly on your pricing page or link it as a zero-friction handoff right after form submission.
+            </p>
+          </div>
+          <span className="crm-pill" style={{ flexShrink: 0 }}>?embed=1 + Prefill Query Params</span>
+        </div>
+
+        <form onSubmit={handleMintBooking} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="bk-slug" className="crm-form-label">Scheduler slug</label>
+              <input
+                id="bk-slug"
+                className="crm-input crm-mono"
+                required
+                value={bookSlug}
+                onChange={(e) => setBookSlug(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="bk-title" className="crm-form-label">Headline</label>
+              <input
+                id="bk-title"
+                className="crm-input"
+                required
+                value={bookTitle}
+                onChange={(e) => setBookTitle(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="bk-eyebrow" className="crm-form-label">Badge / eyebrow</label>
+              <input
+                id="bk-eyebrow"
+                className="crm-input"
+                value={bookEyebrow}
+                onChange={(e) => setBookEyebrow(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="bk-duration" className="crm-form-label">Duration</label>
+              <CrmSelect
+                id="bk-duration"
+                ariaLabel="Meeting duration"
+                value={bookDuration}
+                options={BOOKING_DURATION_OPTIONS}
+                onChange={setBookDuration}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="bk-host" className="crm-form-label">Host owner (optional)</label>
+              <input
+                id="bk-host"
+                className="crm-input crm-mono"
+                placeholder="Defaults to you"
+                value={bookHostOwner}
+                onChange={(e) => setBookHostOwner(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="bk-cta" className="crm-form-label">Confirm button label</label>
+              <input
+                id="bk-cta"
+                className="crm-input"
+                value={bookSubmitLabel}
+                onChange={(e) => setBookSubmitLabel(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-footer">
+            <span className="crm-dim">
+              Supports <span className="crm-mono">?embed=1&amp;name=...&amp;email=...&amp;company=...</span> automatic form prefill.
+            </span>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={mintingBooking}>
+              <CalendarClock size={14} /> {mintingBooking ? 'Minting scheduler...' : 'Mint Booking Widget'}
+            </button>
+          </div>
+        </form>
+
+        {mintedBooking && (
+          <div
+            style={{
+              border: '1px solid var(--ds-line)',
+              borderRadius: '10px',
+              padding: '0.875rem',
+              backgroundColor: 'var(--ds-ground)',
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0, 1fr)',
+              gap: '0.75rem',
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
+                <CalendarClock size={15} /> Booking Scheduler: <span className="crm-mono">{mintedBooking.slug}</span>
+                {mintedBooking.previewOnly && <span className="crm-pill">Preview snippet</span>}
+              </div>
+              <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                <a className="crm-btn crm-btn-sm" href={mintedBooking.portalUrl} target="_blank" rel="noreferrer">
+                  <ExternalLink size={12} /> Open Scheduler
+                </a>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  onClick={() => {
+                    setBookingHandoffUrl(mintedBooking.portalUrl);
+                    setNotice('Linked booking scheduler into the Form-to-Booking handoff field above.');
+                  }}
+                >
+                  Link to Form Above
+                </button>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-primary crm-btn-sm"
+                  onClick={() => void copyText(`book-${bookingEmbedTab}`, activeBookingSnippet)}
+                >
+                  {copiedKey === `book-${bookingEmbedTab}` ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedKey === `book-${bookingEmbedTab}` ? 'Copied' : 'Copy Snippet'}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Booking embed formats">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={bookingEmbedTab === 'iframe'}
+                className="crm-chip-toggle"
+                data-active={bookingEmbedTab === 'iframe' ? 'true' : undefined}
+                onClick={() => setBookingEmbedTab('iframe')}
+              >
+                &lt;iframe&gt; Booking Widget
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={bookingEmbedTab === 'direct'}
+                className="crm-chip-toggle"
+                data-active={bookingEmbedTab === 'direct' ? 'true' : undefined}
+                onClick={() => setBookingEmbedTab('direct')}
+              >
+                Direct Scheduler Link
+              </button>
+            </div>
+
+            <pre
+              className="crm-mono"
+              style={{
+                margin: 0,
+                padding: '0.75rem',
+                borderRadius: '8px',
+                border: '1px solid var(--ds-line)',
+                backgroundColor: 'var(--ds-card)',
+                fontSize: '0.75rem',
+                lineHeight: 1.5,
+                overflowX: 'auto',
+                maxWidth: '100%',
+              }}
+            >
+              <code>{activeBookingSnippet}</code>
+            </pre>
+          </div>
+        )}
+      </section>
+
+      {/* Section 4: Active Forms & Portal Tokens Ledger */}
       <section className="crm-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div>
@@ -652,7 +1106,7 @@ export function WebFormsStudioPanel() {
           >
             {loading
               ? 'Loading minted forms and portal links...'
-              : 'No forms minted yet. Pick a SaaS, Agency, or Website preset above to generate your first embed snippet.'}
+              : 'No forms minted yet. Install a Starter Pack or pick a SaaS, Agency, or Website preset above to generate your first embed snippet.'}
           </div>
         ) : (
           <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
@@ -691,6 +1145,9 @@ export function WebFormsStudioPanel() {
                           )}
                           {typeof cfg.pipeline_slug === 'string' && cfg.pipeline_slug && (
                             <span className="crm-pill crm-mono">{cfg.pipeline_slug}</span>
+                          )}
+                          {typeof cfg.booking_url === 'string' && cfg.booking_url && (
+                            <span className="crm-pill crm-pill-ok">Booking handoff</span>
                           )}
                         </div>
                       </td>

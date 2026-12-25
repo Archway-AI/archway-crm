@@ -145,6 +145,76 @@ export function buildIframeEmbedSnippet(embedUrl: string, title: string): string
 ></iframe>`;
 }
 
+export function buildBookingIframeSnippet(embedUrl: string, title: string): string {
+  const safeTitle = title.replace(/"/g, '&quot;');
+  return `<iframe
+  src="${embedUrl}"
+  title="${safeTitle}"
+  loading="lazy"
+  style="width:100%;min-height:720px;border:0;border-radius:12px;background:transparent;"
+></iframe>`;
+}
+
+export interface StarterPackCatalogItem {
+  id: 'saas_gtm' | 'digital_agency' | 'b2b_wholesale';
+  name: string;
+  audience: string;
+  tagline: string;
+  installed: boolean;
+  pipeline_slug: string;
+  pipeline_name: string;
+  stage_names: string[];
+  knowledge_paths: string[];
+  playbook_slug: string;
+  form_slug: string;
+  booking_slug: string;
+}
+
+export const FALLBACK_STARTER_PACKS: readonly StarterPackCatalogItem[] = [
+  {
+    id: 'saas_gtm',
+    name: 'B2B SaaS GTM',
+    audience: 'SaaS Founders & Revenue Teams',
+    tagline: '6-stage SaaS pipeline, ICP & MEDDPICC knowledge, instant demo form with booking handoff, and 2-hour SLA automation.',
+    installed: false,
+    pipeline_slug: 'saas_new_business',
+    pipeline_name: 'SaaS New Business',
+    stage_names: ['Inbound / MQL', 'Discovery', 'Technical Demo', 'Security & Legal', 'Closed Won', 'Closed Lost'],
+    knowledge_paths: ['/knowledge/icp-saas-gtm.md', '/skills/saas-inbound-qualification.md'],
+    playbook_slug: 'saas_demo_fast_track',
+    form_slug: 'saas_demo_request',
+    booking_slug: 'saas_discovery_call',
+  },
+  {
+    id: 'digital_agency',
+    name: 'Digital Agency & Studio',
+    audience: 'Web, Brand & Growth Agencies',
+    tagline: 'Project & retainer pipeline, scoping guide, embeddable client project brief form with instant scoping call booking.',
+    installed: false,
+    pipeline_slug: 'agency_projects',
+    pipeline_name: 'Client Projects & Retainers',
+    stage_names: ['New Brief', 'Discovery & Audit', 'Proposal & Scope', 'SOW & Deposit', 'Closed Won', 'Closed Lost'],
+    knowledge_paths: ['/knowledge/agency-scoping-guide.md', '/skills/agency-brief-triage.md'],
+    playbook_slug: 'agency_brief_response_sla',
+    form_slug: 'agency_project_brief',
+    booking_slug: 'agency_scoping_call',
+  },
+  {
+    id: 'b2b_wholesale',
+    name: 'B2B Wholesale & Distribution',
+    audience: 'Wholesale, CPG & Supply Chain Teams',
+    tagline: 'Sample-to-PO wholesale pipeline, Net-30 credit & MOQ knowledge, partner application portal, and buyer intro booking.',
+    installed: false,
+    pipeline_slug: 'wholesale_distribution',
+    pipeline_name: 'B2B Wholesale & Distribution',
+    stage_names: ['Qualification', 'Sample Review', 'Proposal', 'Negotiation', 'Closed Won', 'Closed Lost'],
+    knowledge_paths: ['/knowledge/wholesale-terms-icp.md'],
+    playbook_slug: 'wholesale_intake_sla',
+    form_slug: 'wholesale_intake',
+    booking_slug: 'wholesale_intro_call',
+  },
+];
+
 export function buildHeadlessHtmlSnippet(submitUrl: string, submitLabel: string): string {
   const safeBtn = submitLabel.replace(/</g, '&lt;').replace(/>/g, '&gt;');
   return `<form id="archway-lead-form">
@@ -175,6 +245,7 @@ document.getElementById('archway-lead-form').addEventListener('submit', async (e
   });
   const json = await res.json();
   if (json.redirect_url) window.location.href = json.redirect_url;
+  else if (json.booking_handoff_url) window.location.href = json.booking_handoff_url;
   else if (json.ok) e.target.innerHTML = '<p>' + (json.success_message || 'Thanks! We received your inquiry.') + '</p>';
 });
 </script>`;
@@ -213,6 +284,7 @@ export function ArchwayLeadForm() {
     const json = await res.json();
     if (res.ok && json.ok) {
       if (json.redirect_url) window.location.assign(json.redirect_url);
+      else if (json.booking_handoff_url) window.location.assign(json.booking_handoff_url);
       else setStatus('done');
     } else {
       setStatus('error');

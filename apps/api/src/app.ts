@@ -253,6 +253,7 @@ import {
 } from './agent-discovery.js';
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
+import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 
 export interface CrmApiConfig {
   repo: CrmRepository;
@@ -4464,6 +4465,128 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // PHASE 2: SIGNED PUBLIC PORTALS (ASTRO QUOTE ROOM, LEAD FORM, BOOKINGS)
   // =========================================================================
 
+  app.get('/v1/workspace/starter-packs', async (c) => {
+    const actor = c.get('actor');
+    const existingPipelines = await pipelinesRepo.listPipelines(actor).catch(() => []);
+    const installedSlugs = new Set(existingPipelines.map((p) => p.slug));
+    const packs = WORKSPACE_STARTER_PACKS.map((pack) => ({
+      id: pack.id,
+      name: pack.name,
+      audience: pack.audience,
+      tagline: pack.tagline,
+      installed: installedSlugs.has(pack.pipeline.slug),
+      pipeline_slug: pack.pipeline.slug,
+      pipeline_name: pack.pipeline.name,
+      stage_names: pack.pipeline.stages.map((s) => s.name),
+      knowledge_paths: pack.knowledge_files.map((k) => k.path),
+      playbook_slug: pack.playbook.slug,
+      form_slug: pack.lead_form.slug,
+      booking_slug: pack.booking_link.slug,
+    }));
+    return c.json({ ok: true, packs });
+  });
+
+  app.post('/v1/workspace/starter-packs/:packId/apply', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot apply workspace starter packs');
+    }
+    const pack = findStarterPack(c.req.param('packId'));
+    if (!pack) {
+      throw new CrmDomainError(404, 'STARTER_PACK_NOT_FOUND', `Starter pack '${c.req.param('packId')}' not found`);
+    }
+
+    // 1. Idempotently create the vertical pipeline if it does not already exist
+    const existingPipelines = await pipelinesRepo.listPipelines(actor);
+    let pipelineCreated = false;
+    if (!existingPipelines.some((p) => p.slug === pack.pipeline.slug)) {
+      await pipelinesRepo.createPipeline(actor, pack.pipeline);
+      pipelineCreated = true;
+    }
+
+    // 2. Upsert Knowledge & Skills markdown playbooks into the org VFS
+    const knowledgePaths: string[] = [];
+    for (const doc of pack.knowledge_files) {
+      await v23.putFilesystemFile(actor, {
+        path: doc.path,
+        title: doc.title,
+        tldr: doc.tldr,
+        content_markdown: doc.content_markdown,
+      });
+      knowledgePaths.push(doc.path);
+    }
+
+    // 3. Upsert the declarative inbound SLA playbook rule (best-effort if non-admin role)
+    let playbookApplied = false;
+    try {
+      await v17.upsertPlaybookRule(actor, pack.playbook);
+      playbookApplied = true;
+    } catch {
+      // Non-admin operator may lack human-admin playbook privileges; keep rest of pack applying cleanly
+    }
+
+    // 4. Mint a linked Booking Scheduler token + Website Lead Form token wired with Form-to-Booking handoff
+    const expiresAt = new Date(Date.now() + 365 * 24 * 3_600_000).toISOString();
+    const bookingMinted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const bookingPortal = await phase2.createPortalToken(actor, {
+      kind: 'booking_link',
+      slug: pack.booking_link.slug,
+      tokenSha256: bookingMinted.tokenSha256,
+      expiresAt,
+      config: {
+        ...pack.booking_link.config,
+        host_owner_id: actor.actorId,
+        starter_pack_id: pack.id,
+      },
+    });
+    const bookingPath = `/book/${bookingMinted.rawToken}`;
+    const bookingUrl = `${portalsBaseUrl}${bookingPath}`;
+
+    const formMinted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const formPortal = await phase2.createPortalToken(actor, {
+      kind: 'lead_form',
+      slug: pack.lead_form.slug,
+      tokenSha256: formMinted.tokenSha256,
+      expiresAt,
+      config: {
+        ...pack.lead_form.config,
+        booking_url: bookingUrl,
+        starter_pack_id: pack.id,
+      },
+    });
+    const formPath = `/apply/${formMinted.rawToken}`;
+    const formUrl = `${portalsBaseUrl}${formPath}`;
+
+    return c.json(
+      {
+        ok: true,
+        pack_id: pack.id,
+        pack_name: pack.name,
+        pipeline_slug: pack.pipeline.slug,
+        pipeline_created: pipelineCreated,
+        knowledge_files_written: knowledgePaths,
+        playbook_slug: pack.playbook.slug,
+        playbook_applied: playbookApplied,
+        lead_form: {
+          id: formPortal.id,
+          slug: pack.lead_form.slug,
+          token: formMinted.rawToken,
+          portal_url: formUrl,
+          embed_iframe_url: `${formUrl}?embed=1`,
+          submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(formMinted.rawToken)}/submit`,
+        },
+        booking_link: {
+          id: bookingPortal.id,
+          slug: pack.booking_link.slug,
+          token: bookingMinted.rawToken,
+          portal_url: bookingUrl,
+          embed_iframe_url: `${bookingUrl}?embed=1`,
+        },
+      },
+      201,
+    );
+  });
+
   app.get('/v1/portals/tokens', async (c) => {
     const actor = c.get('actor');
     const rawKind = c.req.query('kind');
@@ -4510,7 +4633,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
               embed_iframe_url: `${portalUrl}?embed=1`,
               submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(minted.rawToken)}/submit`,
             }
-          : {}),
+          : parsed.kind === 'booking_link'
+            ? {
+                embed_iframe_url: `${portalUrl}?embed=1`,
+              }
+            : {}),
         portal: record,
       },
       201,
@@ -4929,6 +5056,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256);
     const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
     const safeRedirect = sanitizePublicHttpsUrl(cfgJson.redirect_url);
+    const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
       ok: true,
       form: {
@@ -4962,6 +5090,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             ? cfgJson.notes_placeholder.trim()
             : 'Timeline, goals, team size, or project scope...',
         redirect_url: safeRedirect,
+        booking_url: safeBookingUrl,
         turnstile_required: Boolean(cfg.turnstileSecretKey || cfg.verifyTurnstile),
       },
     });
@@ -5015,6 +5144,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const parsed = publicLeadFormSubmitSchema.parse(rawBody);
     const safeRedirect = sanitizePublicHttpsUrl(portalCfg.redirect_url);
+    const safeBookingBase = sanitizePublicHttpsUrl(portalCfg.booking_url);
     const successMessage =
       typeof portalCfg.success_message === 'string' && portalCfg.success_message.trim()
         ? portalCfg.success_message.trim()
@@ -5110,6 +5240,108 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .catch(() => null);
     }
 
+    // Build pre-filled Form-to-Booking handoff URL when a booking scheduler is linked
+    let bookingHandoffUrl: string | null = null;
+    if (safeBookingBase) {
+      try {
+        const bUrl = new URL(safeBookingBase);
+        const fullName = [parsed.first_name, parsed.last_name].filter(Boolean).join(' ').trim();
+        if (fullName) bUrl.searchParams.set('name', fullName);
+        if (parsed.email) bUrl.searchParams.set('email', parsed.email);
+        if (inferredCompany) bUrl.searchParams.set('company', inferredCompany);
+        bookingHandoffUrl = bUrl.toString();
+      } catch {
+        bookingHandoffUrl = safeBookingBase;
+      }
+    }
+
+    // Autonomous AI Lead Qualification + /today first-reply draft + optional domain enrichment
+    let qualificationQueued = false;
+    let qualificationGrade: 'A' | 'B' | 'C' | undefined;
+    let qualificationScore: number | undefined;
+    if (portalCfg.auto_qualify !== false) {
+      const qual = computeWebLeadQualification({
+        firstName: parsed.first_name,
+        lastName: parsed.last_name,
+        email: parsed.email,
+        companyName: inferredCompany,
+        domain: parsed.domain,
+        title: parsed.title,
+        industry: parsed.industry,
+        estimatedAnnualCents: parsed.estimated_annual_cents,
+        notes: parsed.notes,
+        utmSource: parsed.utm_source,
+        utmCampaign: parsed.utm_campaign,
+        formTitle: typeof portalCfg.title === 'string' ? portalCfg.title : undefined,
+        assignedOwnerId: routed.assignedOwnerId,
+        bookingUrl: bookingHandoffUrl,
+      });
+      qualificationGrade = qual.grade;
+      qualificationScore = qual.score;
+
+      await workspace
+        .createAccountMemory(routeCtx, {
+          object_slug: routed.deal?.id ? 'deal' : 'company',
+          record_id: String(routed.deal?.id ?? routed.company.id),
+          category: 'enrichment',
+          summary: qual.rationale,
+          details: {
+            grade: qual.grade,
+            score: qual.score,
+            signals: qual.signals,
+            form_slug: formSlug,
+            utm_source: parsed.utm_source ?? null,
+            utm_campaign: parsed.utm_campaign ?? null,
+          },
+          confidence_bps: qual.confidenceBps,
+        })
+        .catch(() => null);
+
+      const proposal = await wave6
+        .createAgentProposal(routeCtx, {
+          kind: 'reply_response',
+          intent: 'inbound_lead_qualification',
+          confidenceBps: qual.confidenceBps,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: routed.deal?.id ? 'deal' : 'person',
+          recordId: String(routed.deal?.id ?? routed.person.id),
+          dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
+          personId: String(routed.person.id),
+          headline: `Grade ${qual.grade} (${qual.score}/100) web lead: reply to ${parsed.first_name} at ${inferredCompany}`,
+          rationale: qual.rationale,
+          draftReplySubject: qual.draftSubject,
+          draftReplyText: qual.draftReplyText,
+          payload: {
+            recipient_email: parsed.email,
+            form_slug: formSlug,
+            grade: qual.grade,
+            score: qual.score,
+            booking_handoff_url: bookingHandoffUrl,
+          },
+        })
+        .catch(() => null);
+      qualificationQueued = Boolean(proposal);
+    }
+
+    if (portalCfg.auto_enrich !== false && routed.company?.id && process.env.CRM_LIVE_DOMAIN_ENRICH !== '0') {
+      void (async () => {
+        try {
+          const enrichPolicy = await v24.getEnrichmentPolicy(routeCtx).catch(() => null);
+          const commercialProviders = enrichPolicy ? resolveEnrichmentProvidersFromPolicy(enrichPolicy) : [];
+          await enrichRecordWaterfall(
+            { ...workerDeps, enrichmentProviders: commercialProviders },
+            routeCtx,
+            'company',
+            String(routed.company.id),
+            { apply_fields: true },
+          );
+        } catch {
+          // Non-blocking background enrichment; never slows or breaks public form submit
+        }
+      })();
+    }
+
     if (portalCfg.disable_auto_reply !== true) {
       const replySubject =
         typeof portalCfg.auto_reply_subject === 'string' && portalCfg.auto_reply_subject.trim()
@@ -5118,7 +5350,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const replyBody =
         typeof portalCfg.auto_reply_body === 'string' && portalCfg.auto_reply_body.trim()
           ? portalCfg.auto_reply_body.trim()
-          : `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.`;
+          : `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.${
+              bookingHandoffUrl ? `\n\nWant to lock in a time now? Book directly here: ${bookingHandoffUrl}` : ''
+            }`;
       await mailTransport.send({
         to: [parsed.email],
         from: cfg.mailFrom,
@@ -5140,6 +5374,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       utm_medium: parsed.utm_medium ?? undefined,
       utm_campaign: parsed.utm_campaign ?? undefined,
       page_url: parsed.page_url ?? undefined,
+      qualification_grade: qualificationGrade,
+      qualification_score: qualificationScore,
       occurred_at: new Date().toISOString(),
     });
 
@@ -5151,6 +5387,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         deal_id: routed.deal?.id ?? null,
         person_id: routed.person.id,
         company_id: routed.company.id,
+        qualification_queued: qualificationQueued,
+        ...(bookingHandoffUrl ? { booking_handoff_url: bookingHandoffUrl } : {}),
         ...(successMessage ? { success_message: successMessage } : {}),
         ...(safeRedirect ? { redirect_url: safeRedirect } : {}),
       },
@@ -5180,6 +5418,33 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ...availability,
       external_calendar_synced: externalBusy.synced,
       external_calendar_provider: externalBusy.provider,
+      booking_meta: {
+        slug: typeof portal.slug === 'string' ? portal.slug : 'discovery_call',
+        eyebrow:
+          typeof portalCfg.eyebrow === 'string' && portalCfg.eyebrow.trim()
+            ? portalCfg.eyebrow.trim()
+            : '30-Minute Intro Call',
+        title:
+          typeof portalCfg.title === 'string' && portalCfg.title.trim()
+            ? portalCfg.title.trim()
+            : 'Book a Discovery Call',
+        description:
+          typeof portalCfg.description === 'string' && portalCfg.description.trim()
+            ? portalCfg.description.trim()
+            : 'Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.',
+        duration_minutes:
+          typeof portalCfg.duration_minutes === 'number' && portalCfg.duration_minutes >= 15 && portalCfg.duration_minutes <= 120
+            ? Math.round(portalCfg.duration_minutes)
+            : 30,
+        submit_label:
+          typeof portalCfg.submit_label === 'string' && portalCfg.submit_label.trim()
+            ? portalCfg.submit_label.trim()
+            : 'Confirm Call',
+        notes_placeholder:
+          typeof portalCfg.notes_placeholder === 'string' && portalCfg.notes_placeholder.trim()
+            ? portalCfg.notes_placeholder.trim()
+            : 'Share goals, team size, or agenda topics...',
+      },
     });
   });
 

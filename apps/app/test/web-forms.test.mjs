@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  buildBookingIframeSnippet,
   buildHeadlessHtmlSnippet,
   buildIframeEmbedSnippet,
   buildReactEmbedSnippet,
+  FALLBACK_STARTER_PACKS,
   findWebFormPreset,
   normalizeFormSlug,
   parseAllowedOrigins,
@@ -46,5 +48,10 @@ describe('Wave G website forms and embed helpers', () => {
     assert.ok(react.includes('ArchwayLeadForm'));
     assert.ok(react.includes("Let\\'s Talk"));
     assert.ok(react.includes('utm_campaign'));
+    assert.ok(react.includes('booking_handoff_url'));
+
+    const bookingIframe = buildBookingIframeSnippet('https://portals.crm.archwayai.com/book/tok?embed=1', 'Book Demo');
+    assert.ok(bookingIframe.includes('src="https://portals.crm.archwayai.com/book/tok?embed=1"'));
+    assert.equal(FALLBACK_STARTER_PACKS.length, 3);
   });
 });

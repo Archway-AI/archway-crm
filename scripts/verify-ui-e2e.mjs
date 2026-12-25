@@ -170,10 +170,15 @@ try {
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(await runB('js', `Boolean(document.querySelector('.crm-deal-card[data-kbd-active="true"]'))`), 'true');
 
-  // Wave G: Web Forms & Agency Embeds Studio (/catalog?tab=forms)
+  // Wave G/H: Starter Packs + Web Forms & Booking Embeds Studio (/catalog?tab=forms)
   await runB('goto', `${baseUrl}/catalog?tab=forms`);
   await runB('wait', '--load');
   await new Promise((r) => setTimeout(r, 450));
+  const hasStarterPacks = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('B2B SaaS GTM') && document.body.textContent?.includes('Digital Agency & Studio'))`,
+  );
+  assert.equal(hasStarterPacks, 'true', 'Expected Workspace Starter Packs on /catalog?tab=forms');
   await runB('js', `
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Agency Project Brief'));
     if (btn) btn.click();

@@ -115,7 +115,7 @@ try {
   const pdfHead = new TextDecoder().decode((await pdfRes.arrayBuffer()).slice(0, 8));
   assert.ok(pdfHead.startsWith('%PDF-1.4'), `Unexpected PDF header: ${pdfHead}`);
 
-  // Verify chromeless iframe embed mode relaxes X-Frame-Options ONLY on /apply/:token?embed=1
+  // Verify chromeless iframe embed mode relaxes X-Frame-Options ONLY on /apply/:token?embed=1 and /book/:token?embed=1
   const embedRes = await fetch(`${baseUrl}/apply/demo?embed=1`);
   assert.equal(embedRes.status, 200);
   assert.equal(embedRes.headers.get('x-frame-options'), null);
@@ -123,7 +123,18 @@ try {
   const embedHtml = await embedRes.text();
   assert.ok(embedHtml.includes('data-embed="true"'));
 
-  console.log(`Astro Portals Smoke OK: 4 GET pages + embed mode + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
+  const bookEmbedRes = await fetch(
+    `${baseUrl}/book/demo?embed=1&name=Maya%20Chen&email=maya%40northstar.io&company=Northstar`,
+  );
+  assert.equal(bookEmbedRes.status, 200);
+  assert.equal(bookEmbedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(bookEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const bookEmbedHtml = await bookEmbedRes.text();
+  assert.ok(bookEmbedHtml.includes('data-embed="true"'));
+  assert.ok(bookEmbedHtml.includes('value="Maya Chen"'));
+  assert.ok(bookEmbedHtml.includes('value="maya@northstar.io"'));
+
+  console.log(`Astro Portals Smoke OK: 4 GET pages + form/booking embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

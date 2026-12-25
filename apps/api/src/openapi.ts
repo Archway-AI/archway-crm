@@ -538,6 +538,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Ingested buyer reply'),
         },
       },
+      '/v1/workspace/starter-packs': {
+        get: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'List curated vertical workspace starter packs (B2B SaaS GTM, Digital Agency & Studio, B2B Wholesale)',
+          responses: okResponse('Starter packs catalog'),
+        },
+      },
+      '/v1/workspace/starter-packs/{packId}/apply': {
+        post: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
+          responses: okResponse('Applied starter pack'),
+        },
+      },
       '/v1/portals/tokens': {
         get: {
           tags: ['Public Portals'],

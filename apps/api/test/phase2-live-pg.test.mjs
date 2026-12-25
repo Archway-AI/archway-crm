@@ -352,6 +352,60 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const revokedLookup = await api('GET', `/v1/public/forms/${formTok.json.token}`, undefined, { unauth: true });
     assert.equal(revokedLookup.status, 404);
 
+    // 3b. One-Click Workspace Starter Pack (SaaS GTM) + Form-to-Booking Handoff + Auto AI Lead Qualification
+    const packsList = await api('GET', '/v1/workspace/starter-packs');
+    assert.equal(packsList.status, 200);
+    assert.equal(packsList.json.packs.length, 3);
+    assert.equal(packsList.json.packs.find((p) => p.id === 'saas_gtm')?.installed, false);
+
+    const applyPack = await api('POST', '/v1/workspace/starter-packs/saas_gtm/apply');
+    assert.equal(applyPack.status, 201);
+    assert.equal(applyPack.json.pipeline_slug, 'saas_new_business');
+    assert.equal(applyPack.json.pipeline_created, true);
+    assert.ok(applyPack.json.lead_form.token);
+    assert.ok(applyPack.json.booking_link.token);
+    assert.ok(String(applyPack.json.booking_link.embed_iframe_url).endsWith('?embed=1'));
+
+    // Re-applying the same pack is idempotent (does not duplicate the pipeline)
+    const reapplyPack = await api('POST', '/v1/workspace/starter-packs/saas_gtm/apply');
+    assert.equal(reapplyPack.status, 201);
+    assert.equal(reapplyPack.json.pipeline_created, false);
+
+    // Booking slots return custom booking_meta from the starter pack
+    const saasSlots = await api('GET', `/v1/public/bookings/${applyPack.json.booking_link.token}/slots`, undefined, { unauth: true });
+    assert.equal(saasSlots.status, 200);
+    assert.equal(saasSlots.json.booking_meta.title, 'Book Your Product Demo');
+
+    // Submitting the SaaS demo form returns pre-filled booking_handoff_url AND queues a Grade A /today reply proposal
+    const saasLeadSubmit = await api(
+      'POST',
+      `/v1/public/forms/${applyPack.json.lead_form.token}/submit`,
+      {
+        first_name: 'Elena',
+        last_name: 'Park',
+        email: 'elena@velocitycloud.io',
+        company_name: 'Velocity Cloud',
+        title: 'VP of Revenue Operations',
+        estimated_annual_cents: 7_200_000,
+        notes: 'Evaluating CRM demo for 60 seats in Q1 with SOC 2 review',
+        utm_source: 'linkedin',
+        utm_medium: 'paid_social',
+        utm_campaign: 'q1_revops',
+      },
+      { unauth: true },
+    );
+    assert.equal(saasLeadSubmit.status, 201);
+    assert.equal(saasLeadSubmit.json.qualification_queued, true);
+    assert.equal('qualification_grade' in saasLeadSubmit.json, false);
+    assert.ok(String(saasLeadSubmit.json.booking_handoff_url).includes('email=elena%40velocitycloud.io'));
+
+    const proposals = await api('GET', '/v1/agent-proposals');
+    assert.equal(proposals.status, 200);
+    const qualProposal = proposals.json.proposals.find((p) => String(p.intent) === 'inbound_lead_qualification');
+    assert.ok(qualProposal, 'Expected autonomous inbound lead qualification proposal queued onto /today');
+    assert.ok(String(qualProposal.headline).includes('Grade A'));
+    assert.ok(String(qualProposal.draft_reply_text).includes('Velocity Cloud'));
+
     // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation
     const bookTok = await api('POST', '/v1/portals/tokens', {
       kind: 'booking_link',
