@@ -1,31 +1,31 @@
 /* Archway CRM Browser Extension — Calm Visual System (Zero External Assets) */
 
 :root {
-  --archway-canvas: #fafafa;
+  --archway-canvas: #f8f7f5;
   --archway-card: #ffffff;
-  --archway-subtle: #f3f4f6;
-  --archway-border: #e5e7eb;
-  --archway-border-strong: #d1d5db;
-  --archway-text: #111827;
-  --archway-text-secondary: #4b5563;
-  --archway-muted: #6b7280;
-  --archway-accent: #0f172a;
-  --archway-accent-hover: #1e293b;
+  --archway-subtle: #f3f2ef;
+  --archway-border: #e7e5e4;
+  --archway-border-strong: #d6d3d1;
+  --archway-text: #1c1917;
+  --archway-text-secondary: #57534e;
+  --archway-muted: #6f6862;
+  --archway-accent: #0f766e;
+  --archway-accent-hover: #115e59;
   --archway-accent-fg: #ffffff;
-  --archway-success-bg: #ecfdf5;
-  --archway-success-fg: #065f46;
-  --archway-success-border: #a7f3d0;
-  --archway-warn-bg: #fffbeb;
-  --archway-warn-fg: #92400e;
-  --archway-warn-border: #fde68a;
-  --archway-danger-bg: #fef2f2;
-  --archway-danger-fg: #991b1b;
-  --archway-danger-border: #fecaca;
-  --archway-info-bg: #f8fafc;
-  --archway-info-fg: #334155;
+  --archway-success-bg: #ecf6ef;
+  --archway-success-fg: #156032;
+  --archway-success-border: #bfdcc9;
+  --archway-warn-bg: #fdf4e5;
+  --archway-warn-fg: #8a4b08;
+  --archway-warn-border: #efd6ad;
+  --archway-danger-bg: #fdf0ef;
+  --archway-danger-fg: #b42318;
+  --archway-danger-border: #f3c5c1;
+  --archway-info-bg: #f3f2ef;
+  --archway-info-fg: #44403c;
   --archway-radius: 10px;
   --archway-radius-sm: 7px;
-  --archway-font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --archway-font-sans: "Instrument Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --archway-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 
@@ -135,8 +135,6 @@ body.sidepanel-surface {
   margin: 0;
   font-size: 12px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
   color: var(--archway-text-secondary);
 }
 
@@ -171,7 +169,7 @@ body.sidepanel-surface {
 }
 
 .pill-mono {
-  font-family: var(--archway-font-mono);
+  font-family: var(--archway-font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -274,7 +272,7 @@ body.sidepanel-surface {
 .textarea:focus {
   outline: none;
   border-color: var(--archway-accent);
-  box-shadow: 0 0 0 2px rgba(15, 23, 42, 0.08);
+  box-shadow: 0 0 0 2px rgba(28, 25, 23, 0.16);
 }
 
 .textarea {
@@ -350,12 +348,10 @@ body.sidepanel-surface {
 .metric-label {
   font-size: 10.5px;
   color: var(--archway-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
 }
 
 .metric-value {
-  font-family: var(--archway-font-mono);
+  font-family: var(--archway-font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 14px;
   font-weight: 600;
