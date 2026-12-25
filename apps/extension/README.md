@@ -36,8 +36,14 @@ Every request to `/v1/mcp` counts against the key's hourly limit, lookups includ
 
 ## What a save stores
 
-A person is matched by email and a company by domain, so saving the same page again updates the record instead of adding another. A repeat clip keeps the stored names. It fills in a missing first or last name only when the other one matches, and takes the whole name when none is stored. It updates the title, industry, LinkedIn URLs and page address from the form. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
+A person is matched by email and a company by domain, so saving the same email or domain again updates the record instead of adding another. A repeat clip keeps the stored names. It fills in a missing first or last name only when the other one matches, and takes the whole name when none is stored. It updates the title, industry, LinkedIn URLs and page address from the form. Without an email or domain, each save creates a new record. A note is logged on each save that has one.
 
 After a save the extension names any field the server did not store.
+
+On a plain web page the extension does not fill in a company domain, because the site may not be the company's own. A directory page is an example. The popup offers **Use** with the page's host, and the sidebar shows the same choice as a box above its save button. Take it only when the page is on the company's own website. Without a domain, each save of the page creates another company.
+
+A record that the duplicate check or the sidebar finds by the page's host is only a possible match, and is labelled as one.
+
+A typed domain or email that the extension cannot use is named, and nothing is saved. Mail and social sites are not accepted as a company domain.
 
 The extension does not start enrichment. Start it in the CRM: open a record and select **Enrich**, or select records in a list and select **Enrich Selected**.

@@ -8,7 +8,8 @@ All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
 - **Update the server before you use the new extensions.** Both Chrome clippers now save through `POST /v1/mcp` with `crm_clip_upsert`. An older server drops the industry, LinkedIn URLs, page address, source type and note of a clip, and replaces stored names with the clipped ones.
 - REST and MCP store a clip through one server function. A match keeps its stored names, and a missing first or last name is filled only when the other one matches. A company without a domain now keeps its LinkedIn URL.
-- The simple clipper no longer fills in a company domain from the page address. It offers the page's host as a choice, and says when no domain was stored.
+- Neither clipper fills in a company domain from the page address of a web page. Each offers the page's host as a choice, and says when no domain was stored. A repeat save without a domain creates another company.
+- The sidebar labels a record found by the page's host as a possible match. The popup names a typed domain or email it cannot use, and saves nothing.
 - The extensions no longer ask for enrichment. Start it in the CRM.
 
 ## [2.5.0] - 2026-12-24

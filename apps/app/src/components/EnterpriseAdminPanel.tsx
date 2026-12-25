@@ -102,7 +102,7 @@ const CLIPPER_SURFACES = [
     id: 'linkedin_company',
     title: 'LinkedIn Company',
     badge: 'Company',
-    summary: 'Captures account name, website domain, industry and LinkedIn URL.',
+    summary: 'Captures the account name and LinkedIn URL. Add the domain and industry before you save.',
   },
   {
     id: 'gmail_thread',
@@ -114,7 +114,7 @@ const CLIPPER_SURFACES = [
     id: 'webpage',
     title: 'Any Webpage',
     badge: 'Universal Clip',
-    summary: 'Clips page metadata, normalized business domain, and operator notes from any HTTPS site.',
+    summary: 'Clips the page title and address. The company domain is stored only when you choose it.',
   },
 ] as const;
 
