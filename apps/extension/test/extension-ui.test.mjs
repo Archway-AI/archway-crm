@@ -328,6 +328,34 @@ describe('sidebar save of a plain web page', () => {
     assert.equal(sidebar.$('sp-use-host-label').textContent, 'Use acme.com');
   });
 
+  it('names the company from the page title, so two pages of one site differ', async () => {
+    const names = [];
+    for (const title of ['Directory | Alpha Foods', 'Directory | Beta Banking']) {
+      const sidebar = await open('sidepanel', { ...ALPHA, title });
+      await sidebar.click('sp-quick-clip-btn');
+      names.push(sidebar.saves()[0].company.name);
+    }
+    assert.deepEqual(names, ['Directory | Alpha Foods', 'Directory | Beta Banking']);
+  });
+
+  it('names the company from the host when the page has no title', async () => {
+    const sidebar = await open('sidepanel', { url: 'https://www.acme.com/about' });
+
+    await sidebar.click('sp-quick-clip-btn');
+    assert.equal(sidebar.saves()[0].company.name, 'Acme');
+  });
+
+  it('sends a company only, never a person, whether or not the host is taken', async () => {
+    const tab = { url: 'https://www.acme.com/people/maya?email=maya@acme.com', title: 'Maya Patel <maya@acme.com>' };
+    for (const checked of [false, true]) {
+      const sidebar = await open('sidepanel', tab);
+      sidebar.$('sp-use-host').checked = checked;
+      await sidebar.click('sp-quick-clip-btn');
+      assert.equal(sidebar.saves()[0].person, undefined);
+      assert.equal(sidebar.saves()[0].company.domain, checked ? 'acme.com' : undefined);
+    }
+  });
+
   it('offers no host on a LinkedIn page', async () => {
     const sidebar = await open('sidepanel', { url: 'https://uk.linkedin.com/company/acme', title: 'Acme | LinkedIn' });
 

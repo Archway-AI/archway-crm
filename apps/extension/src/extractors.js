@@ -683,27 +683,19 @@ export function extractWebpageMetadata(doc, url) {
   const orgNode = jsonLdNodes.find((n) => hasJsonLdType(n, ['Organization', 'Corporation', 'LocalBusiness', 'Company']));
   const personNode = jsonLdNodes.find((n) => hasJsonLdType(n, ['Person']));
 
-  const ogSiteName = readMeta(doc, [
-    'meta[property="og:site_name"]',
-    'meta[name="application-name"]',
-  ], 200);
-
   const ogTitle = readMeta(doc, ['meta[property="og:title"]', 'meta[name="twitter:title"]'], 240);
   const rawTitle = cleanText(doc?.title, 240) ?? ogTitle;
-  const titleBrand = rawTitle
-    ? cleanText(rawTitle.split(/\s*[|–—]\s*/)[0].split(/\s+-\s+/)[0], 200)
-    : undefined;
 
   const companyLinkedinEl = safeQuerySelector(doc, 'a[href*="linkedin.com/company/"]');
   const companyLinkedinUrl =
     findLinkedInInSameAs(orgNode?.sameAs, 'company') ??
     canonicalLinkedInUrl(resolveRelativeUrl(readAttr(companyLinkedinEl, 'href'), effectiveUrl), 'company');
 
+  // The whole title: a part of it, or the host, is often the same on every page of a site.
   const companyName =
     cleanText(typeof orgNode?.name === 'string' ? orgNode.name : undefined, 200) ??
-    ogSiteName ??
-    (host ? domainToCompanyName(host) : undefined) ??
-    titleBrand;
+    cleanText(rawTitle, 200) ??
+    (host ? domainToCompanyName(host) : undefined);
 
   const companyIndustry =
     cleanText(typeof orgNode?.industry === 'string' ? orgNode.industry : undefined, 120) ??
