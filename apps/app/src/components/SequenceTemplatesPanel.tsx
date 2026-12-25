@@ -680,6 +680,7 @@ function ActiveCadenceRotationPanel({
                   : run.status === 'paused'
                     ? 'crm-pill crm-pill-warn'
                     : 'crm-pill';
+            const reasonLower = (reason ?? '').toLowerCase();
             const statusText =
               run.status === 'stopped_reply'
                 ? 'Auto-Paused on Reply'
@@ -687,11 +688,11 @@ function ActiveCadenceRotationPanel({
                   ? 'Stopped · Deal Closed'
                   : run.status === 'stopped_consent'
                     ? 'Stopped · Opt-Out'
-                    : run.status === 'paused' && reason === 'existing_customer_suppressed'
+                    : run.status === 'paused' && reasonLower.includes('existing customer')
                       ? 'Paused · Existing Customer'
-                      : run.status === 'paused' && reason === 'open_critical_support_escalation'
+                      : run.status === 'paused' && reasonLower.includes('support escalation')
                         ? 'Paused · Support Escalation'
-                        : run.status === 'paused' && reason === 'outbound_interlock_active'
+                        : run.status === 'paused' && reasonLower.includes('outbound interlock')
                           ? 'Paused · Outbound Interlock'
                           : formatHumanLabel(run.status);
 

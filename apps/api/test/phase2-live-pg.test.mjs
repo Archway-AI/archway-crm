@@ -78,8 +78,13 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     },
   });
 
-  const api = async (method, path, body, { orgId = 'org_p2_a', token = 'phase2_token', unauth = false } = {}) => {
-    const headers = {};
+  const api = async (
+    method,
+    path,
+    body,
+    { orgId = 'org_p2_a', token = 'phase2_token', unauth = false, headers: extraHeaders = {} } = {},
+  ) => {
+    const headers = { ...extraHeaders };
     if (!unauth) {
       headers.authorization = `Bearer ${token}`;
       headers['x-archway-org-id'] = orgId;
