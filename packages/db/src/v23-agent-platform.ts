@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import type { Pool, PoolClient } from 'pg';
 import { isPrivateOrBlockedHost } from './enterprise.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
@@ -482,10 +482,6 @@ export interface SystemSkill extends WorkspaceFile {
   slug: string;
   scope: 'system';
   root: 'skills';
-}
-
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
 }
 
 function fileEtag(title: string, tldr: string | null, content: string, frontmatter: Record<string, unknown>): string {

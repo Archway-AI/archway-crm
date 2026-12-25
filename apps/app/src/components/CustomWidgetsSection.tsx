@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, ChevronLeft, ChevronRight, GripVertical, Plus, RotateCcw, Send, Trash2 } from 'lucide-react';
+import { slugify } from '@archwayai/crm-contracts';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 import {
@@ -71,17 +72,6 @@ interface AnalyticsRow {
   value: number;
   record_count: number;
   currencies: string[];
-}
-
-function slugify(input: string): string {
-  const s = input
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+/, '')
-    .replace(/_+$/, '');
-  if (!s) return '';
-  return /^[a-z]/.test(s) ? s.slice(0, 62) : `w_${s}`.slice(0, 62);
 }
 
 const GROUP_OPTIONS: Record<string, string[]> = {
@@ -216,7 +206,7 @@ export function CustomWidgetsSection({
 
   const handleCreateDashboard = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = slugify(newDashName);
+    const slug = slugify(newDashName, { prefix: 'w', maxLength: 62 });
     if (!slug) return;
     setSaving(true);
     try {
@@ -260,7 +250,7 @@ export function CustomWidgetsSection({
 
   const handleCreateWidget = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = slugify(title);
+    const slug = slugify(title, { prefix: 'w', maxLength: 62 });
     if (!slug) return;
     setSaving(true);
     setNotice(null);

@@ -128,54 +128,79 @@ export async function runRottingDealSweep(
       [nowIso],
     );
 
-    let escalatedCount = 0;
+    if (rotting.rows.length === 0) {
+      return {
+        checkedCount: 0,
+        escalatedCount: 0,
+        skippedExistingCount: 0,
+        createdTaskIds: [],
+      };
+    }
+
+    const existingRes = await client.query<{ record_id: string }>(
+      `SELECT DISTINCT record_id
+       FROM public.crm_tasks
+       WHERE object_slug = 'deal'
+         AND record_id = ANY($1::uuid[])
+         AND status = 'open'
+         AND title LIKE '[Rotting SLA]%'`,
+      [rotting.rows.map((d) => d.id)],
+    );
+    const existingDealIds = new Set(existingRes.rows.map((r) => r.record_id));
+
+    const toEscalate: typeof rotting.rows = [];
     let skippedExistingCount = 0;
-    const createdTaskIds: string[] = [];
-
     for (const deal of rotting.rows) {
-      const existing = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_tasks
-         WHERE object_slug = 'deal' AND record_id = $1 AND status = 'open'
-           AND title LIKE '[Rotting SLA]%'
-         LIMIT 1`,
-        [deal.id],
-      );
-      if (existing.rows[0]) {
+      if (existingDealIds.has(deal.id)) {
         skippedExistingCount += 1;
-        continue;
+      } else {
+        toEscalate.push(deal);
       }
+    }
 
-      const taskRes = await client.query<{ id: string }>(
-        `INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
-         VALUES ($1, 'deal', $2, $3, 'high', $4, $5::timestamptz + interval '24 hours')
-         RETURNING id`,
+    let createdTaskIds: string[] = [];
+    if (toEscalate.length > 0) {
+      const insRes = await client.query<{ id: string; record_id: string }>(
+        `WITH src AS (
+           SELECT u.record_id, u.title, u.assignee_id, u.ord
+           FROM unnest($2::uuid[], $3::text[], $4::text[]) WITH ORDINALITY AS u(record_id, title, assignee_id, ord)
+         )
+         INSERT INTO public.crm_tasks (org_id, object_slug, record_id, title, priority, assignee_id, due_at)
+         SELECT $1, 'deal', src.record_id, src.title, 'high', src.assignee_id, $5::timestamptz + interval '24 hours'
+         FROM src
+         ORDER BY src.ord
+         RETURNING id, record_id`,
         [
           orgId,
-          deal.id,
-          `[Rotting SLA] Unblock "${deal.title}" (${deal.days_in_stage}d in ${deal.stage_slug}, SLA ${deal.rotting_days}d)`,
-          deal.owner_id ?? actor.actorId,
+          toEscalate.map((d) => d.id),
+          toEscalate.map(
+            (d) => `[Rotting SLA] Unblock "${d.title}" (${d.days_in_stage}d in ${d.stage_slug}, SLA ${d.rotting_days}d)`,
+          ),
+          toEscalate.map((d) => d.owner_id ?? actor.actorId),
           nowIso,
         ],
       );
-      createdTaskIds.push(taskRes.rows[0]!.id);
-      escalatedCount += 1;
+      const taskIdByDealId = new Map(insRes.rows.map((r) => [r.record_id, r.id]));
+      createdTaskIds = toEscalate.map((d) => taskIdByDealId.get(d.id)!);
 
       if (deps.onEvent) {
-        await deps.onEvent(orgId, 'crm_deal_rotting', {
-          deal_id: deal.id,
-          stage_slug: deal.stage_slug,
-          days_in_stage: deal.days_in_stage,
-          rotting_days: deal.rotting_days,
-          amount_cents: Number(deal.amount_cents),
-          currency: deal.currency,
-          occurred_at: nowIso,
-        });
+        for (const deal of toEscalate) {
+          await deps.onEvent(orgId, 'crm_deal_rotting', {
+            deal_id: deal.id,
+            stage_slug: deal.stage_slug,
+            days_in_stage: deal.days_in_stage,
+            rotting_days: deal.rotting_days,
+            amount_cents: Number(deal.amount_cents),
+            currency: deal.currency,
+            occurred_at: nowIso,
+          });
+        }
       }
     }
 
     return {
       checkedCount: rotting.rows.length,
-      escalatedCount,
+      escalatedCount: createdTaskIds.length,
       skippedExistingCount,
       createdTaskIds,
     };
