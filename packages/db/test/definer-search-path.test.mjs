@@ -1,14 +1,94 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, before, describe, it } from 'node:test';
-import { applyCrmMigrations, createCrmPool, withOrgTx } from '../dist/index.js';
+import {
+  applyCrmMigrations,
+  createCrmPool,
+  resolveOrderedMigrationFiles,
+  withOrgTx,
+} from '../dist/index.js';
 
 const SQL_DIR = fileURLToPath(new URL('../../../sql', import.meta.url));
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
+
+describe('SQL migration prefix uniqueness and ordering', () => {
+  it('assigns every sql/NNNN_*.sql migration a unique 4-digit numeric prefix in strictly ascending order', () => {
+    const allSql = readdirSync(SQL_DIR)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    const numberedFiles = allSql.filter((f) => /^\d/.test(f));
+    assert.ok(numberedFiles.length >= 21, `expected at least 21 numbered SQL migrations, got ${numberedFiles.length}`);
+
+    const seenPrefixes = new Map();
+    let prevSeq = 0;
+    for (const file of numberedFiles) {
+      const match = /^(\d{4})_.+\.sql$/.exec(file);
+      assert.ok(match, `migration filename '${file}' must match NNNN_<name>.sql`);
+      const prefix = match[1];
+      assert.equal(
+        seenPrefixes.has(prefix),
+        false,
+        `duplicate SQL migration prefix '${prefix}': '${seenPrefixes.get(prefix)}' and '${file}'`,
+      );
+      const seq = Number(prefix);
+      assert.ok(
+        seq > prevSeq,
+        `SQL migration '${file}' (${seq}) must be strictly ascending after ${String(prevSeq).padStart(4, '0')}`,
+      );
+      seenPrefixes.set(prefix, file);
+      prevSeq = seq;
+    }
+
+    assert.equal(seenPrefixes.get('0020'), '0020_harden_definer_search_path_and_temp.sql');
+    assert.equal(seenPrefixes.get('0021'), '0021_v25_pipeline_customization.sql');
+    assert.deepEqual(resolveOrderedMigrationFiles(SQL_DIR), numberedFiles);
+  });
+
+  it('rejects duplicate 4-digit prefixes, malformed prefixes, and 0000 slots', () => {
+    const withFixtureDir = (files, fn) => {
+      const dir = mkdtempSync(path.join(tmpdir(), 'crm-sql-mig-'));
+      try {
+        for (const name of files) writeFileSync(path.join(dir, name), '-- fixture\n', 'utf8');
+        fn(dir);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    withFixtureDir(
+      ['0001_init.sql', '0020_harden_definer.sql', '0020_v25_pipelines.sql'],
+      (dir) => {
+        assert.throws(
+          () => resolveOrderedMigrationFiles(dir),
+          /Duplicate SQL migration prefix '0020'/,
+        );
+      },
+    );
+
+    withFixtureDir(['0001_init.sql', '021_bad_width.sql'], (dir) => {
+      assert.throws(
+        () => resolveOrderedMigrationFiles(dir),
+        /Invalid SQL migration filename '021_bad_width\.sql'/,
+      );
+    });
+
+    withFixtureDir(['0000_zero.sql', '0001_init.sql'], (dir) => {
+      assert.throws(
+        () => resolveOrderedMigrationFiles(dir),
+        /strictly ascending/,
+      );
+    });
+
+    withFixtureDir(['0001_init.sql', '0002_next.sql', 'setup-app-role.sql'], (dir) => {
+      assert.deepEqual(resolveOrderedMigrationFiles(dir), ['0001_init.sql', '0002_next.sql']);
+    });
+  });
+});
 
 describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening SQL invariants', () => {
   const sql0020 = readFileSync(path.join(SQL_DIR, '0020_harden_definer_search_path_and_temp.sql'), 'utf8');

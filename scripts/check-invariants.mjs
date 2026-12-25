@@ -38,6 +38,28 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     return ['[sql-rls] Missing sql/ directory.'];
   }
   const files = readdirSync(sqlDir).filter(f => f.endsWith('.sql')).sort();
+  const seenPrefixes = new Map();
+  let prevSeq = 0;
+  for (const file of files) {
+    if (!/^\d/.test(file)) continue;
+    const match = /^(\d{4})_.+\.sql$/.exec(file);
+    if (!match) {
+      errors.push(`[sql-migrations] Invalid migration filename sql/${file}: expected 4-digit prefix NNNN_<name>.sql.`);
+      continue;
+    }
+    const prefix = match[1];
+    const existing = seenPrefixes.get(prefix);
+    if (existing) {
+      errors.push(`[sql-migrations] Duplicate migration prefix ${prefix}: sql/${existing} and sql/${file}.`);
+      continue;
+    }
+    const seq = Number(prefix);
+    if (seq <= prevSeq) {
+      errors.push(`[sql-migrations] Migration sql/${file} is not strictly ascending after ${String(prevSeq).padStart(4, '0')}.`);
+    }
+    seenPrefixes.set(prefix, file);
+    prevSeq = seq;
+  }
   const combined = files.map(f => readFileSync(path.join(sqlDir, f), 'utf8')).join('\n');
   const tables = new Set();
   for (const match of combined.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-z0-9_]+)/gi)) {
