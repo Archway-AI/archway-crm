@@ -10,6 +10,7 @@ import {
 } from '../../lib/portal-client';
 
 const token = Astro.params.token ?? '';
+const isEmbed = Astro.url.searchParams.get('embed') === '1';
 let acceptedReceipt: { signerName: string; signerEmail: string; poNumber?: string } | null = null;
 let paymentReceipt: { paymentStatus: string; paymentReference: string; payerEmail: string } | null = null;
 let submitError: string | null = null;
@@ -202,8 +203,13 @@ const subtotalCents = result.ok
   ? result.data.line_items.reduce((sum, li) => sum + li.unit_price_cents * li.quantity, 0)
   : 0;
 const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data.quote.total_cents) : 0;
+const rawBookingUrl = result.ok ? result.data.portal_booking_url ?? null : null;
+const safeBookingHref =
+  rawBookingUrl && (rawBookingUrl.startsWith('https://') || rawBookingUrl.startsWith('/book/'))
+    ? rawBookingUrl
+    : null;
 ---
-<PortalLayout title={result.ok ? result.data.quote.title : 'Quote Room'} eyebrow="Buyer Quote Room">
+<PortalLayout title={result.ok ? result.data.quote.title : 'Quote Room'} eyebrow="Buyer Quote Room" embed={isEmbed}>
   {!result.ok ? (
     <section class="banner-err">
       <strong>Portal Link Unavailable</strong>
@@ -286,6 +292,16 @@ const discountSavingsCents = result.ok ? Math.max(0, subtotalCents - result.data
                 </svg>
                 Download PDF
               </a>
+              {safeBookingHref && (
+                <a
+                  class="btn btn-primary btn-sm"
+                  href={safeBookingHref}
+                  target={safeBookingHref.startsWith('https://') ? '_blank' : undefined}
+                  rel={safeBookingHref.startsWith('https://') ? 'noopener noreferrer' : undefined}
+                >
+                  Book Q&amp;A / Kickoff
+                </a>
+              )}
             </div>
           </div>
         </div>

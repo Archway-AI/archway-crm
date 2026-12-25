@@ -812,6 +812,91 @@ export class CrmPhase2Repository {
     });
   }
 
+  /** Automatically pauses active outbound cadences for a person when they book a meeting. */
+  async pauseActiveCadencesForPerson(
+    orgId: string,
+    personId: string,
+    reason = 'meeting_booked',
+  ): Promise<Array<{ id: string; cadence_slug: string }>> {
+    const res = await withOrgWriteQuery<{ id: string; cadence_slug: string }>(
+      this.pool,
+      orgId,
+      `UPDATE public.crm_cadence_runs
+       SET status = 'paused',
+           stopped_reason = $2,
+           updated_at = now()
+       WHERE person_id = $1::uuid
+         AND status = 'active'
+       RETURNING id, cadence_slug`,
+      [personId, reason],
+    );
+    return res.rows;
+  }
+
+  /** Resolves an identified website/product visitor to an existing person, company, and latest open deal. */
+  async findTrackerTarget(
+    orgId: string,
+    input: { email?: string; domain?: string },
+  ): Promise<{
+    person: Record<string, unknown> | null;
+    company: Record<string, unknown> | null;
+    openDeal: Record<string, unknown> | null;
+  }> {
+    const emailNorm = normalizeEmail(input.email);
+    const emailDomain = emailNorm ? emailNorm.split('@')[1] ?? null : null;
+    const FREE_DOMAINS = new Set(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'proton.me']);
+    const domainNorm =
+      normalizeDomain(input.domain) ?? (emailDomain && !FREE_DOMAINS.has(emailDomain) ? normalizeDomain(emailDomain) : null);
+
+    if (!emailNorm && !domainNorm) {
+      return { person: null, company: null, openDeal: null };
+    }
+
+    const res = await withOrgReadQuery<{
+      person: Record<string, unknown> | null;
+      company: Record<string, unknown> | null;
+      open_deal: Record<string, unknown> | null;
+    }>(
+      this.pool,
+      orgId,
+      `WITH matched_person AS (
+         SELECT * FROM public.crm_people
+         WHERE $1::text IS NOT NULL AND primary_email_norm = $1 AND archived_at IS NULL
+         LIMIT 1
+       ),
+       matched_company AS (
+         SELECT c.* FROM public.crm_companies c
+         WHERE c.archived_at IS NULL AND (
+           c.id = (SELECT company_id FROM matched_person LIMIT 1)
+           OR ($2::text IS NOT NULL AND c.domain_norm = $2)
+         )
+         ORDER BY (c.id = (SELECT company_id FROM matched_person LIMIT 1)) DESC NULLS LAST
+         LIMIT 1
+       ),
+       matched_deal AS (
+         SELECT d.* FROM public.crm_deals d
+         WHERE d.archived_at IS NULL AND d.status = 'open' AND (
+           d.primary_person_id = (SELECT id FROM matched_person LIMIT 1)
+           OR d.company_id = (SELECT id FROM matched_company LIMIT 1)
+         )
+         ORDER BY d.updated_at DESC
+         LIMIT 1
+       )
+       SELECT
+         (SELECT row_to_json(matched_person.*) FROM matched_person) AS person,
+         (SELECT row_to_json(matched_company.*) FROM matched_company) AS company,
+         (SELECT row_to_json(matched_deal.*) FROM matched_deal) AS open_deal`,
+      [emailNorm, domainNorm],
+    );
+
+    const row = res.rows[0];
+    return {
+      person: row?.person ?? null,
+      company: row?.company ?? null,
+      openDeal: row?.open_deal ?? null,
+    };
+  }
+
   // =========================================================================
   // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
   // =========================================================================

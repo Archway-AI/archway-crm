@@ -5,6 +5,9 @@ import {
   buildHeadlessHtmlSnippet,
   buildIframeEmbedSnippet,
   buildReactEmbedSnippet,
+  buildTrackerIdentifySnippet,
+  buildTrackerSaasEventsSnippet,
+  buildTrackerScriptSnippet,
   FALLBACK_STARTER_PACKS,
   findWebFormPreset,
   normalizeFormSlug,
@@ -12,6 +15,13 @@ import {
   parseCsvList,
   WEB_FORM_PRESETS,
 } from '../src/lib/web-forms.ts';
+import {
+  AGENCY_LAUNCH_MAP_TEMPLATE,
+  buildAgencyLaunchMap,
+  buildSaasPilotMap,
+  MAP_TEMPLATE_CATALOG,
+  SAAS_PILOT_MAP_TEMPLATE,
+} from '../src/lib/deal-room-helpers.ts';
 
 describe('Wave G website forms and embed helpers', () => {
   it('provides four GTM presets covering SaaS, Agency, Website Contact, and Wholesale', () => {
@@ -53,5 +63,20 @@ describe('Wave G website forms and embed helpers', () => {
     const bookingIframe = buildBookingIframeSnippet('https://portals.crm.archwayai.com/book/tok?embed=1', 'Book Demo');
     assert.ok(bookingIframe.includes('src="https://portals.crm.archwayai.com/book/tok?embed=1"'));
     assert.equal(FALLBACK_STARTER_PACKS.length, 3);
+
+    const trackerScript = buildTrackerScriptSnippet('https://api.crm.archwayai.com/v1/public/tracker/tok/archway.js');
+    assert.ok(trackerScript.includes('<script src="https://api.crm.archwayai.com/v1/public/tracker/tok/archway.js" defer></script>'));
+    assert.ok(buildTrackerIdentifySnippet().includes('window.archway?.identify'));
+    assert.ok(buildTrackerSaasEventsSnippet().includes('trial_activated'));
+  });
+
+  it('provides SaaS Pilot and Agency Launch Mutual Action Plan templates alongside Enterprise', () => {
+    assert.equal(MAP_TEMPLATE_CATALOG.length, 3);
+    assert.equal(SAAS_PILOT_MAP_TEMPLATE.length, 5);
+    assert.equal(AGENCY_LAUNCH_MAP_TEMPLATE.length, 5);
+    const saas = buildSaasPilotMap('2026-12-24');
+    assert.equal(saas[0]?.due_date, '2026-12-27');
+    const agency = buildAgencyLaunchMap('2026-12-24');
+    assert.equal(agency[0]?.due_date, '2026-12-27');
   });
 });

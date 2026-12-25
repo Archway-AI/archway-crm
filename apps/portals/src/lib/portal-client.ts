@@ -26,6 +26,7 @@ export interface PublicSigner {
 
 export interface PublicQuoteData {
   source: 'live' | 'preview';
+  portal_booking_url?: string | null;
   quote: {
     id: string;
     version_num: number;
@@ -85,6 +86,7 @@ export function getCrmApiUrl(): string {
 
 const PREVIEW_QUOTE: PublicQuoteData = {
   source: 'preview',
+  portal_booking_url: '/book/demo?company=Northstar%20Roasters',
   quote: {
     id: '01944444-5000-7000-8000-000000000001',
     version_num: 2,
@@ -232,6 +234,7 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
         ok: true,
         data: {
           source: 'live',
+          portal_booking_url: json.portal_booking_url ?? null,
           quote: json.quote,
           line_items: json.line_items ?? [],
           deal: json.deal!,

@@ -12,7 +12,7 @@ export const onRequest = defineMiddleware(async (context, next) => {
   const response = await next();
   const pathname = context.url.pathname;
   const isEmbedPortal =
-    (pathname.startsWith('/apply/') || pathname.startsWith('/book/')) &&
+    (pathname.startsWith('/apply/') || pathname.startsWith('/book/') || pathname.startsWith('/q/')) &&
     context.url.searchParams.get('embed') === '1';
 
   response.headers.set('X-Content-Type-Options', 'nosniff');

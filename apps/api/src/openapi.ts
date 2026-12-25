@@ -592,6 +592,21 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Routed inbound website lead'),
         },
       },
+      '/v1/public/tracker/{token}/archway.js': {
+        get: {
+          tags: ['Public Portals'],
+          summary: 'Serve the zero-dependency archway.js website and SaaS product intent tracking SDK for a signed portal token',
+          responses: okResponse('JavaScript tracker SDK'),
+        },
+      },
+      '/v1/public/tracker/{token}/events': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
+          requestBody: jsonBody('Tracker event or batch', { type: 'object' }),
+          responses: okResponse('Accepted intent events'),
+        },
+      },
       '/v1/public/bookings/{token}/slots': {
         get: { tags: ['Public Portals'], summary: 'Compute live free-busy meeting slots merging connected Google/M365 calendars and CRM bookings', responses: okResponse('Available slots') },
       },

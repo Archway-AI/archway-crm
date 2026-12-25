@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   CalendarClock,
   Check,
   Code2,
@@ -11,6 +12,7 @@ import {
   Layers,
   Link2,
   Plus,
+  Radar,
   RefreshCw,
   Rocket,
   ShieldCheck,
@@ -23,6 +25,9 @@ import {
   buildHeadlessHtmlSnippet,
   buildIframeEmbedSnippet,
   buildReactEmbedSnippet,
+  buildTrackerIdentifySnippet,
+  buildTrackerSaasEventsSnippet,
+  buildTrackerScriptSnippet,
   FALLBACK_STARTER_PACKS,
   findWebFormPreset,
   normalizeFormSlug,
@@ -61,6 +66,16 @@ interface MintedFormResult {
   portalUrl: string;
   embedIframeUrl: string;
   submitUrl: string;
+  trackerScriptUrl: string;
+  trackerEventsUrl: string;
+  previewOnly?: boolean;
+}
+
+interface MintedTrackerResult {
+  slug: string;
+  siteName: string;
+  scriptUrl: string;
+  eventsUrl: string;
   previewOnly?: boolean;
 }
 
@@ -88,13 +103,15 @@ const BOOKING_DURATION_OPTIONS: readonly CrmSelectOption[] = [
 
 const KIND_FILTER_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'lead_form', label: 'Website Forms' },
+  { value: 'site_tracker', label: 'Intent Trackers' },
   { value: 'booking_link', label: 'Booking Schedulers' },
   { value: 'all', label: 'All Portal Links' },
   { value: 'quote_room', label: 'Quote Rooms' },
 ];
 
-type EmbedTab = 'hosted' | 'iframe' | 'html' | 'react';
+type EmbedTab = 'hosted' | 'iframe' | 'html' | 'react' | 'tracker';
 type BookingEmbedTab = 'iframe' | 'direct';
+type TrackerEmbedTab = 'script' | 'identify' | 'events';
 
 export function WebFormsStudioPanel() {
   const defaultPreset = WEB_FORM_PRESETS[0]!;
@@ -132,13 +149,23 @@ export function WebFormsStudioPanel() {
   const [mintedBooking, setMintedBooking] = useState<MintedBookingResult | null>(null);
   const [bookingEmbedTab, setBookingEmbedTab] = useState<BookingEmbedTab>('iframe');
 
+  // Website & Product Intent Tracker state
+  const [trackerSlug, setTrackerSlug] = useState('marketing_site');
+  const [trackerSiteName, setTrackerSiteName] = useState('Marketing Site & SaaS App');
+  const [trackerOrigins, setTrackerOrigins] = useState('');
+  const [trackerIntentPaths, setTrackerIntentPaths] = useState('/pricing, /enterprise, /security, /demo');
+  const [mintingTracker, setMintingTracker] = useState(false);
+  const [pingingTracker, setPingingTracker] = useState(false);
+  const [mintedTracker, setMintedTracker] = useState<MintedTrackerResult | null>(null);
+  const [trackerEmbedTab, setTrackerEmbedTab] = useState<TrackerEmbedTab>('script');
+
   // Workspace Starter Packs state
   const [starterPacks, setStarterPacks] = useState<StarterPackCatalogItem[]>([...FALLBACK_STARTER_PACKS]);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
 
   const [pipelines, setPipelines] = useState<PipelineOptionRow[]>([]);
   const [portals, setPortals] = useState<PortalTokenRow[]>([]);
-  const [kindFilter, setKindFilter] = useState<'lead_form' | 'all' | 'booking_link' | 'quote_room'>('lead_form');
+  const [kindFilter, setKindFilter] = useState<'lead_form' | 'site_tracker' | 'all' | 'booking_link' | 'quote_room'>('lead_form');
   const [portalsBaseUrl, setPortalsBaseUrl] = useState('https://portals.crm.archwayai.com');
   const [apiBaseUrl, setApiBaseUrl] = useState('https://api.crm.archwayai.com');
   const [loading, setLoading] = useState(true);
@@ -214,7 +241,14 @@ export function WebFormsStudioPanel() {
         pipeline_slug?: string;
         pipeline_created?: boolean;
         knowledge_files_written?: string[];
-        lead_form?: { slug: string; portal_url: string; embed_iframe_url: string; submit_url: string };
+        lead_form?: {
+          slug: string;
+          portal_url: string;
+          embed_iframe_url: string;
+          submit_url: string;
+          tracker_script_url?: string;
+          tracker_events_url?: string;
+        };
         booking_link?: { slug: string; portal_url: string; embed_iframe_url: string };
         error?: { message?: string };
       } | null;
@@ -230,6 +264,8 @@ export function WebFormsStudioPanel() {
             portalUrl: demoFormUrl,
             embedIframeUrl: `${demoFormUrl}?embed=1`,
             submitUrl: `${apiBaseUrl}/v1/public/forms/<signed_token>/submit`,
+            trackerScriptUrl: `${apiBaseUrl}/v1/public/tracker/<signed_token>/archway.js`,
+            trackerEventsUrl: `${apiBaseUrl}/v1/public/tracker/<signed_token>/events`,
             previewOnly: true,
           });
           setMintedBooking({
@@ -255,6 +291,10 @@ export function WebFormsStudioPanel() {
           portalUrl: json.lead_form.portal_url,
           embedIframeUrl: json.lead_form.embed_iframe_url,
           submitUrl: json.lead_form.submit_url,
+          trackerScriptUrl:
+            json.lead_form.tracker_script_url ?? `${apiBaseUrl}/v1/public/tracker/<signed_token>/archway.js`,
+          trackerEventsUrl:
+            json.lead_form.tracker_events_url ?? `${apiBaseUrl}/v1/public/tracker/<signed_token>/events`,
         });
       }
       if (json.booking_link) {
@@ -342,6 +382,8 @@ export function WebFormsStudioPanel() {
         portal_url?: string;
         embed_iframe_url?: string;
         submit_url?: string;
+        tracker_script_url?: string;
+        tracker_events_url?: string;
         error?: { message?: string };
       } | null;
 
@@ -355,6 +397,8 @@ export function WebFormsStudioPanel() {
             portalUrl: demoUrl,
             embedIframeUrl: `${demoUrl}?embed=1`,
             submitUrl: `${apiBaseUrl}/v1/public/forms/<signed_token>/submit`,
+            trackerScriptUrl: `${apiBaseUrl}/v1/public/tracker/<signed_token>/archway.js`,
+            trackerEventsUrl: `${apiBaseUrl}/v1/public/tracker/<signed_token>/events`,
             previewOnly: true,
           });
           setNotice('Generated preview embed snippets. Connect live CRM API credentials to mint signed production tokens.');
@@ -373,6 +417,12 @@ export function WebFormsStudioPanel() {
         submitUrl:
           json.submit_url ??
           `${apiBaseUrl}/v1/public/forms/${encodeURIComponent(json.token ?? '')}/submit`,
+        trackerScriptUrl:
+          json.tracker_script_url ??
+          `${apiBaseUrl}/v1/public/tracker/${encodeURIComponent(json.token ?? '')}/archway.js`,
+        trackerEventsUrl:
+          json.tracker_events_url ??
+          `${apiBaseUrl}/v1/public/tracker/${encodeURIComponent(json.token ?? '')}/events`,
       });
       setNotice(`Minted live website lead capture form "${cleanSlug}". Copy your embed snippet below.`);
       await loadData();
@@ -447,6 +497,134 @@ export function WebFormsStudioPanel() {
     }
   };
 
+  const handleMintTracker = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setMintingTracker(true);
+    setNotice(null);
+    setErrorMsg(null);
+    const cleanSlug = normalizeFormSlug(trackerSlug || trackerSiteName);
+    const origins = parseAllowedOrigins(trackerOrigins);
+    const intentPaths = parseCsvList(trackerIntentPaths);
+    const cleanBooking = bookingHandoffUrl.trim();
+    if (cleanBooking && !cleanBooking.startsWith('https://')) {
+      setErrorMsg('Booking handoff URL must start with https://');
+      setMintingTracker(false);
+      return;
+    }
+
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'lead_form',
+          slug: cleanSlug,
+          expires_in_hours: 8760,
+          config: {
+            mode: 'site_tracker',
+            form_disabled: true,
+            tracker_enabled: true,
+            site_name: trackerSiteName.trim() || 'Website & App',
+            title: trackerSiteName.trim() || 'Website & App',
+            auto_page_view: true,
+            ...(origins.length > 0 ? { allowed_origins: origins } : {}),
+            ...(intentPaths.length > 0 ? { high_intent_paths: intentPaths } : {}),
+            ...(cleanBooking ? { booking_url: cleanBooking } : {}),
+          },
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        token?: string;
+        tracker_script_url?: string;
+        tracker_events_url?: string;
+        error?: { message?: string };
+      } | null;
+
+      if (!res.ok || !json?.ok || !json.token) {
+        if (res.status === 503 || res.status === 401) {
+          setMintedTracker({
+            slug: cleanSlug,
+            siteName: trackerSiteName.trim() || 'Website & App',
+            scriptUrl: `${apiBaseUrl}/v1/public/tracker/<signed_token>/archway.js`,
+            eventsUrl: `${apiBaseUrl}/v1/public/tracker/<signed_token>/events`,
+            previewOnly: true,
+          });
+          setNotice('Generated preview archway.js tracking snippets. Connect live CRM credentials to mint signed tracking keys.');
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not mint intent tracker (${res.status}).`);
+        return;
+      }
+
+      setMintedTracker({
+        slug: cleanSlug,
+        siteName: trackerSiteName.trim() || 'Website & App',
+        scriptUrl:
+          json.tracker_script_url ??
+          `${apiBaseUrl}/v1/public/tracker/${encodeURIComponent(json.token)}/archway.js`,
+        eventsUrl:
+          json.tracker_events_url ??
+          `${apiBaseUrl}/v1/public/tracker/${encodeURIComponent(json.token)}/events`,
+      });
+      setNotice(`Minted live archway.js intent tracker "${cleanSlug}". Paste the <script> tag into your site <head>.`);
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Network error minting intent tracker.');
+    } finally {
+      setMintingTracker(false);
+    }
+  };
+
+  const handleTestTrackerPing = async () => {
+    if (!mintedTracker || mintedTracker.previewOnly) {
+      setNotice('Preview snippet only. Mint a live tracker key while connected to the CRM API to send a live test ping.');
+      return;
+    }
+    setPingingTracker(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch(mintedTracker.eventsUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          events: [
+            {
+              event: 'pricing_view',
+              path: '/pricing',
+              email: 'demo.buyer@northstar-preview.io',
+              first_name: 'Jordan',
+              company_name: 'Northstar Preview',
+            },
+            {
+              event: 'security_review',
+              path: '/security',
+              email: 'demo.buyer@northstar-preview.io',
+            },
+          ],
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        accepted?: number;
+        high_intent_recorded?: boolean;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setErrorMsg(json?.error?.message ?? `Tracker ping failed (${res.status}).`);
+        return;
+      }
+      setNotice(
+        `Sent test high-intent burst (${json.accepted ?? 2} events). High-intent signal recorded: ${json.high_intent_recorded ? 'Yes (queued onto /today)' : 'Logged'}.`,
+      );
+      await loadData();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not reach tracker endpoint.');
+    } finally {
+      setPingingTracker(false);
+    }
+  };
+
   const handleRevoke = async (id: string) => {
     setRevokingId(id);
     setErrorMsg(null);
@@ -485,16 +663,23 @@ export function WebFormsStudioPanel() {
     [pipelines],
   );
 
-  const filteredPortals = useMemo(
-    () => (kindFilter === 'all' ? portals : portals.filter((p) => p.kind === kindFilter)),
-    [kindFilter, portals],
-  );
+  const filteredPortals = useMemo(() => {
+    if (kindFilter === 'all') return portals;
+    if (kindFilter === 'site_tracker') {
+      return portals.filter((p) => p.kind === 'lead_form' && (p.config_json ?? {}).mode === 'site_tracker');
+    }
+    if (kindFilter === 'lead_form') {
+      return portals.filter((p) => p.kind === 'lead_form' && (p.config_json ?? {}).mode !== 'site_tracker');
+    }
+    return portals.filter((p) => p.kind === kindFilter);
+  }, [kindFilter, portals]);
 
   const activeSnippet = useMemo(() => {
     if (!minted) return '';
     if (embedTab === 'hosted') return `${minted.portalUrl}?utm_source=website&utm_medium=cta&utm_campaign=${encodeURIComponent(minted.slug)}`;
     if (embedTab === 'iframe') return buildIframeEmbedSnippet(minted.embedIframeUrl, minted.title);
     if (embedTab === 'html') return buildHeadlessHtmlSnippet(minted.submitUrl, minted.submitLabel);
+    if (embedTab === 'tracker') return buildTrackerScriptSnippet(minted.trackerScriptUrl);
     return buildReactEmbedSnippet(minted.submitUrl, minted.submitLabel);
   }, [embedTab, minted]);
 
@@ -503,6 +688,13 @@ export function WebFormsStudioPanel() {
     if (bookingEmbedTab === 'direct') return mintedBooking.portalUrl;
     return buildBookingIframeSnippet(mintedBooking.embedIframeUrl, mintedBooking.title);
   }, [bookingEmbedTab, mintedBooking]);
+
+  const activeTrackerSnippet = useMemo(() => {
+    if (!mintedTracker) return '';
+    if (trackerEmbedTab === 'identify') return buildTrackerIdentifySnippet();
+    if (trackerEmbedTab === 'events') return buildTrackerSaasEventsSnippet();
+    return buildTrackerScriptSnippet(mintedTracker.scriptUrl);
+  }, [mintedTracker, trackerEmbedTab]);
 
   return (
     <div style={{ display: 'grid', gap: '1rem', minWidth: 0 }}>
@@ -858,6 +1050,7 @@ export function WebFormsStudioPanel() {
                   ['html', 'Headless HTML + JS'],
                   ['react', 'Next.js / React'],
                   ['hosted', 'Hosted Link + UTMs'],
+                  ['tracker', 'Intent Script (archway.js)'],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -1065,7 +1258,156 @@ export function WebFormsStudioPanel() {
         )}
       </section>
 
-      {/* Section 4: Active Forms & Portal Tokens Ledger */}
+      {/* Section 4: Website & Product Intent Tracker (archway.js) */}
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
+              <Radar size={15} style={{ flexShrink: 0 }} />
+              <span>
+                Website &amp; Product Intent Tracker (<span className="crm-mono">archway.js</span>)
+              </span>
+            </h2>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              Drop one script tag on your marketing site or SaaS app to score pricing, security, and product trial milestones in real time and queue warm follow-up drafts onto /today.
+            </p>
+          </div>
+          <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>DNT-Respecting · Zero Deps</span>
+        </div>
+
+        <form onSubmit={handleMintTracker} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="trk-slug" className="crm-form-label">Tracker slug</label>
+              <input
+                id="trk-slug"
+                className="crm-input crm-mono"
+                required
+                value={trackerSlug}
+                onChange={(e) => setTrackerSlug(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="trk-name" className="crm-form-label">Site or product name</label>
+              <input
+                id="trk-name"
+                className="crm-input"
+                required
+                value={trackerSiteName}
+                onChange={(e) => setTrackerSiteName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="trk-origins" className="crm-form-label">Allowed origins (CORS, optional)</label>
+              <input
+                id="trk-origins"
+                className="crm-input crm-mono"
+                placeholder="https://acme.com, https://app.acme.com"
+                value={trackerOrigins}
+                onChange={(e) => setTrackerOrigins(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="trk-paths" className="crm-form-label">High-intent URL paths</label>
+              <input
+                id="trk-paths"
+                className="crm-input crm-mono"
+                value={trackerIntentPaths}
+                onChange={(e) => setTrackerIntentPaths(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-footer">
+            <span className="crm-dim">
+              Auto-tracks SPA route changes and deduplicates high-intent <span className="crm-mono">/today</span> outreach drafts per account.
+            </span>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={mintingTracker}>
+              <Radar size={14} /> {mintingTracker ? 'Minting tracker...' : 'Mint Intent Tracker Tag'}
+            </button>
+          </div>
+        </form>
+
+        {mintedTracker && (
+          <div
+            style={{
+              border: '1px solid var(--ds-line)',
+              borderRadius: '10px',
+              padding: '0.875rem',
+              backgroundColor: 'var(--ds-ground)',
+              display: 'grid',
+              gridTemplateColumns: 'minmax(0, 1fr)',
+              gap: '0.75rem',
+            }}
+          >
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
+                <Activity size={15} /> Intent Tracker: <span className="crm-mono">{mintedTracker.slug}</span>
+                {mintedTracker.previewOnly && <span className="crm-pill">Preview snippet</span>}
+              </div>
+              <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  disabled={pingingTracker}
+                  onClick={() => void handleTestTrackerPing()}
+                >
+                  <Activity size={12} /> {pingingTracker ? 'Sending...' : 'Send Test High-Intent Ping'}
+                </button>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-primary crm-btn-sm"
+                  onClick={() => void copyText(`trk-${trackerEmbedTab}`, activeTrackerSnippet)}
+                >
+                  {copiedKey === `trk-${trackerEmbedTab}` ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedKey === `trk-${trackerEmbedTab}` ? 'Copied' : 'Copy Snippet'}
+                </button>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Tracker SDK snippets">
+              {(
+                [
+                  ['script', '<script> Tag'],
+                  ['identify', 'identify() on Login / Signup'],
+                  ['events', 'SaaS Product Events'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  aria-selected={trackerEmbedTab === id}
+                  className="crm-chip-toggle"
+                  data-active={trackerEmbedTab === id ? 'true' : undefined}
+                  onClick={() => setTrackerEmbedTab(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <pre
+              className="crm-mono"
+              style={{
+                margin: 0,
+                padding: '0.75rem',
+                borderRadius: '8px',
+                border: '1px solid var(--ds-line)',
+                backgroundColor: 'var(--ds-card)',
+                fontSize: '0.75rem',
+                lineHeight: 1.5,
+                overflowX: 'auto',
+                maxWidth: '100%',
+              }}
+            >
+              <code>{activeTrackerSnippet}</code>
+            </pre>
+          </div>
+        )}
+      </section>
+
+      {/* Section 5: Active Forms & Portal Tokens Ledger */}
       <section className="crm-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div>
@@ -1137,7 +1479,9 @@ export function WebFormsStudioPanel() {
                       </td>
                       <td>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
-                          <span className="crm-pill">{formatHumanLabel(row.kind)}</span>
+                          <span className="crm-pill">
+                            {cfg.mode === 'site_tracker' ? 'Intent Tracker' : formatHumanLabel(row.kind)}
+                          </span>
                           {typeof cfg.preset === 'string' && (
                             <span className="crm-pill crm-pill-agent">
                               <Sparkles size={10} /> {formatHumanLabel(cfg.preset)}

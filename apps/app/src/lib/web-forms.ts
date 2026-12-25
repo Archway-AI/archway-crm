@@ -155,6 +155,30 @@ export function buildBookingIframeSnippet(embedUrl: string, title: string): stri
 ></iframe>`;
 }
 
+export function buildTrackerScriptSnippet(scriptUrl: string): string {
+  return `<!-- Archway CRM Website & Product Intent SDK (place in <head>) -->
+<script src="${scriptUrl}" defer></script>`;
+}
+
+export function buildTrackerIdentifySnippet(): string {
+  return `// Call after signup, login, or newsletter/form capture to link visitor sessions to CRM records
+window.archway?.identify({
+  email: user.email,
+  first_name: user.firstName,
+  last_name: user.lastName,
+  company_name: user.companyName,
+  domain: user.companyDomain,
+  job_title: user.role,
+});`;
+}
+
+export function buildTrackerSaasEventsSnippet(): string {
+  return `// Trigger real-time buying intent alerts & /today agent drafts on key SaaS product milestones
+window.archway?.track('trial_activated', { plan: 'growth', seats: 12 });
+window.archway?.track('pricing_view', { tier: 'enterprise' });
+window.archway?.track('usage_limit_hit', { metric: 'seats', pct: 100 });`;
+}
+
 export interface StarterPackCatalogItem {
   id: 'saas_gtm' | 'digital_agency' | 'b2b_wholesale';
   name: string;

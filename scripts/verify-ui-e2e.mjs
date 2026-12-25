@@ -192,6 +192,18 @@ try {
   await new Promise((r) => setTimeout(r, 450));
   const hasIframeSnippet = await runB('js', `Boolean(document.querySelector('pre code')?.textContent?.includes('<iframe'))`);
   assert.equal(hasIframeSnippet, 'true', 'Expected Web Forms Studio to generate iframe embed snippet');
+
+  // Wave I: Website & Product Intent Tracker (archway.js) snippet generation
+  await runB('js', `
+    const trkBtn = [...document.querySelectorAll('button[type="submit"]')].find((b) => b.textContent?.includes('Mint Intent Tracker'));
+    if (trkBtn) trkBtn.click();
+  `);
+  await new Promise((r) => setTimeout(r, 450));
+  const hasTrackerSnippet = await runB(
+    'js',
+    `Boolean([...document.querySelectorAll('pre code')].some((el) => el.textContent?.includes('archway.js')))`,
+  );
+  assert.equal(hasTrackerSnippet, 'true', 'Expected Intent Tracker card to generate archway.js script snippet');
   await snap('01-web-forms-studio-desktop.png');
   await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
   await new Promise((r) => setTimeout(r, 150));

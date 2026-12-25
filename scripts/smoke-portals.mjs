@@ -134,7 +134,15 @@ try {
   assert.ok(bookEmbedHtml.includes('value="Maya Chen"'));
   assert.ok(bookEmbedHtml.includes('value="maya@northstar.io"'));
 
-  console.log(`Astro Portals Smoke OK: 4 GET pages + form/booking embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
+  const quoteEmbedRes = await fetch(`${baseUrl}/q/demo?embed=1`);
+  assert.equal(quoteEmbedRes.status, 200);
+  assert.equal(quoteEmbedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(quoteEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const quoteEmbedHtml = await quoteEmbedRes.text();
+  assert.ok(quoteEmbedHtml.includes('data-embed="true"'));
+  assert.ok(quoteEmbedHtml.includes('Book Q&amp;A / Kickoff'));
+
+  console.log(`Astro Portals Smoke OK: 4 GET pages + form/booking/quote embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

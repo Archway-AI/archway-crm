@@ -254,6 +254,7 @@ import {
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
+import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 
 export interface CrmApiConfig {
   repo: CrmRepository;
@@ -4574,6 +4575,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
           portal_url: formUrl,
           embed_iframe_url: `${formUrl}?embed=1`,
           submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(formMinted.rawToken)}/submit`,
+          tracker_script_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(formMinted.rawToken)}/archway.js`,
+          tracker_events_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(formMinted.rawToken)}/events`,
         },
         booking_link: {
           id: bookingPortal.id,
@@ -4632,12 +4635,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
           ? {
               embed_iframe_url: `${portalUrl}?embed=1`,
               submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(minted.rawToken)}/submit`,
+              tracker_script_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(minted.rawToken)}/archway.js`,
+              tracker_events_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(minted.rawToken)}/events`,
             }
           : parsed.kind === 'booking_link'
             ? {
                 embed_iframe_url: `${portalUrl}?embed=1`,
               }
-            : {}),
+            : parsed.kind === 'quote_room'
+              ? {
+                  embed_iframe_url: `${portalUrl}?embed=1`,
+                }
+              : {}),
         portal: record,
       },
       201,
@@ -4652,9 +4661,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const milestones = (room.milestones ?? []).map(({ org_id: _org, ...rest }) => rest);
     const comments = (room.comments ?? []).map(({ org_id: _org, author_email: _em, ...rest }) => rest);
     const signers = (room.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
+    const portalCfg = (room.portal?.config_json as Record<string, unknown> | undefined) ?? {};
+    const portalBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
     return c.json({
       ok: true,
       portal: room.portal,
+      portal_booking_url: portalBookingUrl,
       quote: room.quote,
       line_items: room.line_items,
       deal: room.deal,
@@ -5055,6 +5067,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256);
     const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (cfgJson.mode === 'site_tracker' && cfgJson.form_disabled === true) {
+      return c.json({ ok: false, error: { code: 'FORM_DISABLED', message: 'This token is configured for website tracking only' } }, 404);
+    }
     const safeRedirect = sanitizePublicHttpsUrl(cfgJson.redirect_url);
     const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
@@ -5129,6 +5144,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
     const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (portalCfg.mode === 'site_tracker' && portalCfg.form_disabled === true) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'TRACKER_ONLY_TOKEN', message: 'This token is configured for website tracking only' } }, 403);
+    }
     const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
       ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
       : [];
@@ -5492,11 +5511,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
       idempotencyKey: `booking_${String(out.booking.id)}`,
     });
 
+    const pausedCadences = out.personId
+      ? await phase2.pauseActiveCadencesForPerson(verified.orgId, out.personId, 'meeting_booked').catch(() => [])
+      : [];
+    for (const paused of pausedCadences) {
+      await events.emit(verified.orgId, 'crm_cadence_updated', {
+        cadence_run_id: paused.id,
+        cadence_slug: paused.cadence_slug,
+        action: 'pause',
+        status: 'paused',
+        reason: 'meeting_booked',
+        occurred_at: new Date().toISOString(),
+      });
+    }
+
     await events.emit(verified.orgId, 'crm_booking_created', {
       booking_id: String(out.booking.id),
       guest_name: parsed.guest_name,
       guest_email: parsed.guest_email,
       slot_start_at: parsed.slot_start_at,
+      cadences_paused: pausedCadences.length,
       calendar_event_id: calendarEvent?.externalEventId ?? null,
       occurred_at: new Date().toISOString(),
     });
@@ -5517,7 +5551,270 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
     );
 
-    return c.json({ ok: true, ...out, calendar_event: calendarEvent }, 201);
+    return c.json({ ok: true, ...out, cadences_paused: pausedCadences.length, calendar_event: calendarEvent }, 201);
+  });
+
+  // =========================================================================
+  // WAVE I: PUBLIC WEBSITE & SAAS PRODUCT INTENT TRACKER (archway.js)
+  // =========================================================================
+
+  app.get('/v1/public/tracker/:token/archway.js', async (c) => {
+    const rawToken = c.req.param('token');
+    const verified = verifySignedPortalToken(rawToken, portalSecret);
+    if (!verified.ok) {
+      return c.text('/* invalid archway tracker token */', 401, { 'content-type': 'application/javascript; charset=utf-8' });
+    }
+    const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256);
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (portalCfg.tracker_enabled === false) {
+      return c.text('/* tracker disabled for this token */', 403, { 'content-type': 'application/javascript; charset=utf-8' });
+    }
+    const siteName =
+      (typeof portalCfg.site_name === 'string' && portalCfg.site_name.trim()) ||
+      (typeof portalCfg.title === 'string' && portalCfg.title.trim()) ||
+      String(portal.slug ?? 'Website');
+    const ingestUrl = `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(rawToken)}/events`;
+    const script = renderArchwayTrackerScript({
+      ingestUrl,
+      siteName,
+      autoPageView: portalCfg.auto_page_view !== false,
+    });
+    c.header('Content-Type', 'application/javascript; charset=utf-8');
+    c.header('Cache-Control', 'public, max-age=300');
+    c.header('Cross-Origin-Resource-Policy', 'cross-origin');
+    c.header('X-Content-Type-Options', 'nosniff');
+    return c.body(script, 200);
+  });
+
+  app.options('/v1/public/tracker/:token/events', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    let allowedOrigins: string[] = [];
+    if (verified.ok) {
+      const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256).catch(() => null);
+      const portalCfg = (portal?.config_json as Record<string, unknown> | undefined) ?? {};
+      if (Array.isArray(portalCfg.allowed_origins)) {
+        allowedOrigins = portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0);
+      }
+    }
+    applyPublicFormCors(c, allowedOrigins);
+    return c.body(null, 204);
+  });
+
+  app.post('/v1/public/tracker/:token/events', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (portalCfg.tracker_enabled === false) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'TRACKER_DISABLED', message: 'Website tracking is disabled for this token' } }, 403);
+    }
+    const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
+      ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    applyPublicFormCors(c, allowedOrigins);
+    const reqOrigin = c.req.header('origin');
+    if (allowedOrigins.length > 0 && reqOrigin) {
+      const normalized = allowedOrigins.map((o) => o.trim().replace(/\/+$/, '').toLowerCase());
+      const cleanReq = reqOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (!normalized.includes(cleanReq)) {
+        return c.json({ ok: false, error: { code: 'ORIGIN_NOT_ALLOWED', message: 'Website origin is not allowlisted for this tracker' } }, 403);
+      }
+    }
+
+    const rawBody = await c.req.json();
+    const batch = parseTrackerEvents(rawBody);
+    const primaryEmail = batch.find((ev) => ev.email)?.email;
+    const primaryDomain = batch.find((ev) => ev.domain)?.domain;
+    const firstName = batch.find((ev) => ev.first_name)?.first_name;
+    const lastName = batch.find((ev) => ev.last_name)?.last_name;
+    const companyNameInput = batch.find((ev) => ev.company_name)?.company_name;
+    const jobTitle = batch.find((ev) => ev.job_title)?.job_title;
+    const utmSource = batch.find((ev) => ev.utm_source)?.utm_source;
+    const utmCampaign = batch.find((ev) => ev.utm_campaign)?.utm_campaign;
+
+    const routeCtx: ActorContext = {
+      orgId: verified.orgId,
+      actorId: String(portal.created_by ?? 'public-tracker'),
+      actorKind: 'flow',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    let target = await phase2.findTrackerTarget(verified.orgId, {
+      email: primaryEmail,
+      domain: primaryDomain,
+    });
+
+    // If an identified visitor with an email is not yet in CRM, upsert person + company cleanly (no spam deals)
+    if (!target.person && primaryEmail && portalCfg.auto_create_identified !== false) {
+      const routed = await cfg.repo
+        .routeInboundLead(routeCtx, {
+          email: primaryEmail,
+          first_name: firstName || primaryEmail.split('@')[0] || 'Visitor',
+          last_name: lastName,
+          title: jobTitle,
+          company_name: companyNameInput,
+          domain: primaryDomain,
+          source: `web_tracker:${String(portal.slug ?? 'site')}`,
+          create_deal: false,
+          round_robin_pool: Array.isArray(portalCfg.round_robin_pool)
+            ? (portalCfg.round_robin_pool as string[])
+            : undefined,
+        })
+        .catch(() => null);
+      if (routed) {
+        target = {
+          person: routed.person,
+          company: routed.company,
+          openDeal: target.openDeal,
+        };
+      }
+    }
+
+    const matchedRecordId = target.openDeal?.id
+      ? String(target.openDeal.id)
+      : target.company?.id
+        ? String(target.company.id)
+        : target.person?.id
+          ? String(target.person.id)
+          : null;
+    const matchedObjectSlug = target.openDeal?.id
+      ? 'deal'
+      : target.company?.id
+        ? 'company'
+        : target.person?.id
+          ? 'person'
+          : null;
+
+    const resolvedCompanyName =
+      (target.company?.name ? String(target.company.name) : null) ??
+      companyNameInput ??
+      primaryDomain ??
+      null;
+    const resolvedFirstName =
+      (target.person?.first_name ? String(target.person.first_name) : null) ??
+      firstName ??
+      null;
+    const resolvedOwner =
+      (target.openDeal?.owner_id ? String(target.openDeal.owner_id) : null) ??
+      (target.company?.owner_id ? String(target.company.owner_id) : null) ??
+      (target.person?.owner_id ? String(target.person.owner_id) : null) ??
+      String(portal.created_by ?? 'operator');
+
+    const siteName =
+      (typeof portalCfg.site_name === 'string' && portalCfg.site_name.trim()) ||
+      (typeof portalCfg.title === 'string' && portalCfg.title.trim()) ||
+      String(portal.slug ?? 'Website');
+    const customPaths = Array.isArray(portalCfg.high_intent_paths)
+      ? portalCfg.high_intent_paths.filter((p): p is string => typeof p === 'string')
+      : [];
+    const safeBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
+
+    const signal = computeWebIntentSignal(batch, {
+      firstName: resolvedFirstName,
+      companyName: resolvedCompanyName,
+      siteName,
+      assignedOwnerId: resolvedOwner,
+      customHighIntentPaths: customPaths,
+      bookingUrl: safeBookingUrl,
+    });
+
+    let highIntentRecorded = false;
+    if (matchedRecordId && matchedObjectSlug && (signal.tier === 'hot' || signal.tier === 'warm')) {
+      await cfg.repo
+        .createActivity(routeCtx, {
+          object_slug: matchedObjectSlug,
+          record_id: matchedRecordId,
+          kind: 'note',
+          summary: `${signal.summary.slice(0, 900)}`,
+        })
+        .catch(() => null);
+
+      if (signal.tier === 'hot') {
+        highIntentRecorded = true;
+        await workspace
+          .createAccountMemory(routeCtx, {
+            object_slug: matchedObjectSlug,
+            record_id: matchedRecordId,
+            category: 'enrichment',
+            summary: signal.summary,
+            details: {
+              source: 'web_tracker',
+              site_slug: portal.slug ?? 'site',
+              score: signal.score,
+              tier: signal.tier,
+              signals: signal.matchedSignals,
+              paths: signal.matchedPaths,
+              utm_source: utmSource ?? null,
+              utm_campaign: utmCampaign ?? null,
+            },
+            confidence_bps: signal.confidenceBps,
+          })
+          .catch(() => null);
+
+        // Deduplicate pending intent proposals for the same record so repeated clicks do not spam /today
+        const existingPending = await wave6
+          .listAgentProposals(routeCtx, { status: 'pending', limit: 50 })
+          .catch(() => []);
+        const alreadyQueued = existingPending.some(
+          (p) =>
+            String(p.intent) === 'web_intent_signal' &&
+            String(p.record_id) === matchedRecordId,
+        );
+        if (!alreadyQueued) {
+          await wave6
+            .createAgentProposal(routeCtx, {
+              kind: 'reply_response',
+              intent: 'web_intent_signal',
+              confidenceBps: signal.confidenceBps,
+              risk: 'low',
+              status: 'pending',
+              objectSlug: matchedObjectSlug,
+              recordId: matchedRecordId,
+              dealId: target.openDeal?.id ? String(target.openDeal.id) : undefined,
+              personId: target.person?.id ? String(target.person.id) : undefined,
+              headline: `High-intent signal (${signal.score}/100): ${resolvedCompanyName ?? primaryEmail ?? 'Website buyer'}`,
+              rationale: signal.summary,
+              draftReplySubject: signal.draftSubject,
+              draftReplyText: signal.draftReplyText,
+              payload: {
+                recipient_email: primaryEmail ?? (target.person?.primary_email_norm ? String(target.person.primary_email_norm) : null),
+                site_slug: portal.slug ?? 'site',
+                score: signal.score,
+                signals: signal.matchedSignals,
+                paths: signal.matchedPaths,
+              },
+            })
+            .catch(() => null);
+        }
+
+        await events.emit(verified.orgId, 'crm_intent_signal_detected', {
+          object_slug: matchedObjectSlug,
+          record_id: matchedRecordId,
+          company_id: target.company?.id ? String(target.company.id) : undefined,
+          person_id: target.person?.id ? String(target.person.id) : undefined,
+          deal_id: target.openDeal?.id ? String(target.openDeal.id) : undefined,
+          score: signal.score,
+          tier: signal.tier,
+          signals: signal.matchedSignals,
+          paths: signal.matchedPaths,
+          occurred_at: new Date().toISOString(),
+        });
+      }
+    }
+
+    return c.json(
+      {
+        ok: true,
+        accepted: batch.length,
+        high_intent_recorded: highIntentRecorded,
+      },
+      202,
+    );
   });
 
   // =========================================================================

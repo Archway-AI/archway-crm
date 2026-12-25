@@ -408,7 +408,117 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(String(qualProposal.headline).includes('Grade A'));
     assert.ok(String(qualProposal.draft_reply_text).includes('Velocity Cloud'));
 
-    // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation
+    // 3c. Wave I: Website & SaaS Product Intent Tracker (archway.js) + Deduplicated /today Proposals + Quote Booking URL
+    const trackerTok = await api('POST', '/v1/portals/tokens', {
+      kind: 'lead_form',
+      slug: 'velocity_site_tracker',
+      config: {
+        mode: 'site_tracker',
+        form_disabled: true,
+        tracker_enabled: true,
+        site_name: 'Velocity Cloud App',
+        allowed_origins: ['https://velocitycloud.io'],
+        high_intent_paths: ['/enterprise-pricing'],
+      },
+    });
+    assert.equal(trackerTok.status, 201, `Expected 201 minting tracker token: ${JSON.stringify(trackerTok.json)}`);
+    assert.ok(String(trackerTok.json.tracker_script_url).endsWith('/archway.js'));
+
+    // Serve archway.js script cleanly
+    const jsRes = await app.request(`/v1/public/tracker/${encodeURIComponent(trackerTok.json.token)}/archway.js`);
+    assert.equal(jsRes.status, 200);
+    assert.ok(String(jsRes.headers.get('content-type') ?? '').includes('application/javascript'));
+    const jsBody = await jsRes.text();
+    assert.ok(jsBody.includes('w.archway=api'));
+
+    // Tracker-only token refuses public form display and submission
+    const blockedFormGet = await api('GET', `/v1/public/forms/${trackerTok.json.token}`, undefined, { unauth: true });
+    assert.equal(blockedFormGet.status, 404);
+    const blockedFormPost = await api(
+      'POST',
+      `/v1/public/forms/${trackerTok.json.token}/submit`,
+      { first_name: 'Test', email: 'test@velocitycloud.io' },
+      { unauth: true },
+    );
+    assert.equal(blockedFormPost.status, 403);
+
+    // Disallowed CORS origin is blocked
+    const badOriginRes = await app.request(
+      `/v1/public/tracker/${encodeURIComponent(trackerTok.json.token)}/events`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://evil.example' },
+        body: JSON.stringify({ event: 'page_view', path: '/pricing', email: 'elena@velocitycloud.io' }),
+      },
+    );
+    assert.equal(badOriginRes.status, 403);
+
+    // High-intent burst from allowlisted origin records hot signal and queues deduplicated /today proposal
+    const hotPayload = JSON.stringify({
+      events: [
+        { event: 'page_view', path: '/pricing', email: 'elena@velocitycloud.io' },
+        { event: 'page_view', path: '/security/soc2', email: 'elena@velocitycloud.io' },
+        { event: 'trial_activated', path: '/app/onboarding', email: 'elena@velocitycloud.io' },
+      ],
+    });
+    const hotRes1 = await app.request(
+      `/v1/public/tracker/${encodeURIComponent(trackerTok.json.token)}/events`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://velocitycloud.io' },
+        body: hotPayload,
+      },
+    );
+    assert.equal(hotRes1.status, 202);
+    const hotJson1 = await hotRes1.json();
+    assert.equal(hotJson1.ok, true);
+    assert.equal(hotJson1.accepted, 3);
+    assert.equal(hotJson1.high_intent_recorded, true);
+    assert.equal('record_id' in hotJson1, false);
+
+    // Repeat burst must NOT duplicate pending web_intent_signal proposal
+    const hotRes2 = await app.request(
+      `/v1/public/tracker/${encodeURIComponent(trackerTok.json.token)}/events`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://velocitycloud.io' },
+        body: hotPayload,
+      },
+    );
+    assert.equal(hotRes2.status, 202);
+    const proposalsAfterIntent = await api('GET', '/v1/agent-proposals?limit=50');
+    const intentProposals = proposalsAfterIntent.json.proposals.filter(
+      (p) => String(p.intent) === 'web_intent_signal',
+    );
+    assert.equal(intentProposals.length, 1, 'Expected exactly one deduplicated web_intent_signal proposal');
+    assert.ok(String(intentProposals[0].headline).includes('High-intent signal'));
+
+    // Quote room exposes safe portal_booking_url when configured
+    const quoteRoomWithBook = await api('POST', '/v1/portals/tokens', {
+      kind: 'quote_room',
+      target_object_slug: 'quote',
+      target_record_id: quoteId,
+      config: { booking_url: 'https://portals.crm.archwayai.com/book/demo' },
+    });
+    assert.equal(quoteRoomWithBook.status, 201);
+    const publicQuoteWithBook = await api('GET', `/v1/public/quotes/${quoteRoomWithBook.json.token}`, undefined, { unauth: true });
+    assert.equal(publicQuoteWithBook.status, 200);
+    assert.equal(publicQuoteWithBook.json.portal_booking_url, 'https://portals.crm.archwayai.com/book/demo');
+
+    // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation + auto-pauses active outbound cadence
+    const cadenceEnroll = await api('POST', '/v1/cadences/enroll', {
+      cadence_slug: 'saas_outbound_auto_pause',
+      mailbox_id: mailboxId,
+      person_id: personId,
+      deal_id: dealId,
+      steps: [
+        { delay_hours: 0, subject: 'Quick demo intro', body_text: 'Hi Maya, want to connect?' },
+        { delay_hours: 72, subject: 'Following up', body_text: 'Bumping this note.' },
+      ],
+    });
+    assert.equal(cadenceEnroll.status, 201, `Expected 201 enrolling cadence: ${JSON.stringify(cadenceEnroll.json)}`);
+    const enrolledRunId = cadenceEnroll.json.run.id;
+
     const bookTok = await api('POST', '/v1/portals/tokens', {
       kind: 'booking_link',
       slug: 'alice_discovery',
@@ -418,9 +528,9 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       'POST',
       `/v1/public/bookings/${bookTok.json.token}`,
       {
-        guest_name: 'Taylor Brooks',
-        guest_email: 'taylor@cascadefoods.com',
-        company_name: 'Cascade Foods',
+        guest_name: 'Maya Chen',
+        guest_email: 'maya@northstar.io',
+        company_name: 'Northstar Roasters',
         slot_start_at: '2026-12-23T16:00:00.000Z',
         timezone: 'America/Chicago',
       },
@@ -428,6 +538,12 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     );
     assert.equal(bookRes.status, 201);
     assert.equal(bookRes.json.booking.status, 'confirmed');
+    assert.equal(bookRes.json.cadences_paused, 1, 'Expected booking a meeting to auto-pause Maya active cadence');
+
+    const cadencesAfterBook = await api('GET', '/v1/cadences');
+    const pausedRun = cadencesAfterBook.json.runs.find((r) => String(r.id) === String(enrolledRunId));
+    assert.equal(pausedRun?.status, 'paused');
+    assert.equal(pausedRun?.stopped_reason, 'meeting_booked');
     assert.ok(mail.sent.some((m) => m.category === 'booking_confirmation'));
     assert.ok(mail.sent.some((m) => m.category === 'form_auto_reply'));
 

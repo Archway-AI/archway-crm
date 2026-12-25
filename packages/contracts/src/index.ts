@@ -443,6 +443,32 @@ export const publicBookingSubmitSchema = z.object({
   notes: z.string().max(1000).optional(),
 }).strict();
 
+export const publicTrackerEventSchema = z.object({
+  event: z.string().trim().min(1).max(80).default('page_view'),
+  path: z.string().trim().max(500).optional(),
+  page_url: z.string().trim().max(1000).optional(),
+  title: z.string().trim().max(240).optional(),
+  referrer_url: z.string().trim().max(1000).optional(),
+  visitor_id: z.string().trim().max(128).optional(),
+  email: z.string().trim().email().max(254).optional(),
+  first_name: z.string().trim().max(128).optional(),
+  last_name: z.string().trim().max(128).optional(),
+  company_name: z.string().trim().max(160).optional(),
+  domain: z.string().trim().max(253).optional(),
+  job_title: z.string().trim().max(128).optional(),
+  utm_source: z.string().trim().max(128).optional(),
+  utm_medium: z.string().trim().max(128).optional(),
+  utm_campaign: z.string().trim().max(128).optional(),
+  properties: z.record(z.unknown()).optional(),
+}).strict();
+
+export type PublicTrackerEvent = z.infer<typeof publicTrackerEventSchema>;
+
+export const publicTrackerIngestSchema = z.union([
+  z.object({ events: z.array(publicTrackerEventSchema).min(1).max(20) }).strict(),
+  publicTrackerEventSchema,
+]);
+
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),
   company_name: z.string().min(1).max(256),
