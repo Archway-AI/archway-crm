@@ -1075,15 +1075,24 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(simRes.json.steps.length, 3);
 
     // 5j. Wave U: Multi-Inbox Sequence Rotation, Morning GTM Command Sweep & Unified Executive Digest under FORCE RLS
-    const mb2 = await api('POST', '/v1/mailboxes', {
+    const mbRotA = await api('POST', '/v1/mailboxes', {
       email_address: 'marcus.rotate@archwayai.com',
       provider: 'm365',
+      connect_binding_ref: 'connect:m365/rep-marcus',
       privacy_tier: 'full_content',
       daily_send_cap: 40,
     });
-    assert.equal(mb2.status, 201, `Expected 201 creating second mailbox for rotation: ${JSON.stringify(mb2.json)}`);
+    assert.equal(mbRotA.status, 201, `Expected 201 creating rotation mailbox A: ${JSON.stringify(mbRotA.json)}`);
+    const mbRotB = await api('POST', '/v1/mailboxes', {
+      email_address: 'priya.rotate@archwayai.com',
+      provider: 'gmail',
+      connect_binding_ref: 'connect:google-workspace/rep-priya',
+      privacy_tier: 'full_content',
+      daily_send_cap: 40,
+    });
+    assert.equal(mbRotB.status, 201, `Expected 201 creating rotation mailbox B: ${JSON.stringify(mbRotB.json)}`);
 
-    const seqTpl = await api('POST', '/v1/sequences/templates', {
+    const seqTpl = await api('POST', '/v1/sequence-templates', {
       slug: 'wave_u_rotation_test',
       name: 'Wave U Multi-Inbox Rotation Test',
       stop_on_reply: true,
@@ -1138,10 +1147,10 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(sweepRes.json.sweep.cadence_health.active >= 2);
     assert.ok(Array.isArray(sweepRes.json.sweep.top_actions) && sweepRes.json.sweep.top_actions.length >= 1);
 
-    const execDigest = await api('POST', '/v1/reports/executive-digest', { quarter: '2026-Q4' });
-    assert.equal(execDigest.status, 200, `Expected 200 generating unified executive digest: ${JSON.stringify(execDigest.json)}`);
-    assert.ok(execDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
-    assert.match(execDigest.json.digest.markdown, /GTM Command Center/);
+    const waveUExecDigest = await api('POST', '/v1/reports/executive-digest', { quarter: '2026-Q4' });
+    assert.equal(waveUExecDigest.status, 200, `Expected 200 generating unified executive digest: ${JSON.stringify(waveUExecDigest.json)}`);
+    assert.ok(waveUExecDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
+    assert.match(waveUExecDigest.json.digest.markdown, /GTM Command Center/);
 
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
