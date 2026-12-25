@@ -605,6 +605,20 @@ describe('ArchwayCrmExtensionClient saving', () => {
     });
   });
 
+  it('writes a refused field name as words', async () => {
+    const issues = [{ message: 'Invalid url', path: ['person', 'linkedin_url'] }];
+    const { client } = mcpClient({ crm_clip_upsert: () => toolRefusal('TOOL_ERROR', JSON.stringify(issues)) });
+
+    await assert.rejects(() => client.upsertClip(FULL_CLIP), /did not accept person linkedin url \(Invalid url\)/);
+  });
+
+  it('says "no domain" only of a company it sent', async () => {
+    const { client } = mcpClient({ crm_clip_upsert: storedClip });
+    const { company, ...personOnly } = FULL_CLIP;
+
+    assert.doesNotMatch(describeClipResult(await client.upsertClip(personOnly)).detail, /domain/);
+  });
+
   for (const [name, reply, code, message] of [
     ['a key that does not name the tool', () => toolRefusal('TOOL_NOT_ALLOWED'), 'TOOL_NOT_ALLOWED', /does not name crm_clip_upsert.*Nothing was saved/s],
     ['a key in shadow mode', () => toolRefusal('SHADOW_MODE_ONLY'), 'SHADOW_MODE_ONLY', /shadow mode.*Nothing was saved/s],

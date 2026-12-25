@@ -264,6 +264,21 @@ describe('popup company domain on a plain web page', () => {
     assert.equal(popup.calls.at(-1).args.query, 'Alpha Foods');
   });
 
+  for (const [name, end] of [['finds a record', 'release'], ['fails', 'fail']]) {
+    it(`ignores a lookup that ${name} after a newer one answered`, async () => {
+      const late = gate('directory.example');
+      const hits = (query) => (query === 'directory.example' ? [{ object_slug: 'company', title: 'Beta Banking' }] : []);
+      const popup = await open('popup', { ...ALPHA, hits, hold: late.hold });
+
+      popup.$('company-name').value = 'Alpha Foods';
+      await popup.$('company-name').dispatch('input');
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      late[end](new Error('offline'));
+      await settle();
+      assert.match(popup.$('duplicate-banner').textContent, /^No duplicate found/);
+    });
+  }
+
   it('does not put a match by a typed email down to the host', async () => {
     const hits = () => [{ object_slug: 'person', record_id: 'other', title: 'Sam' }];
     const popup = await open('popup', { ...ALPHA, hits });
@@ -409,6 +424,17 @@ describe('sidebar save of a plain web page', () => {
       assert.equal(sidebar.$('sp-record-name').textContent, 'Record acme');
     });
   }
+
+  it('keeps the saved record when a lookup started before the save answers after it', async () => {
+    const late = gate('directory.example');
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host, hold: late.hold });
+
+    await sidebar.click('sp-quick-clip-btn');
+    late.release();
+    await settle();
+    assert.equal(sidebar.$('sp-record-name').textContent, 'Record saved-company');
+    assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
+  });
 
   it('ignores a record that arrives after the tab changed', async () => {
     const late = gate('other');
