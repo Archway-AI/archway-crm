@@ -1411,6 +1411,132 @@ export class CrmPhase2Repository {
     return res.rows[0]?.payload ?? { companies: [], deals: [] };
   }
 
+  /** Reads people, companies, and deals in 1-RTT under FORCE RLS for GTM Origin-Bucket ROI and Motion Lane Calibration. */
+  async getGtmOriginBucketSourceData(ctx: ActorContext): Promise<{
+    people: Array<{
+      id: string;
+      primary_email_norm: string | null;
+      first_name: string | null;
+      last_name: string | null;
+      company_id: string | null;
+      custom_fields: Record<string, unknown>;
+      created_at: string;
+    }>;
+    companies: Array<{
+      id: string;
+      name: string;
+      domain_norm: string | null;
+      custom_fields: Record<string, unknown>;
+      created_at: string;
+    }>;
+    deals: Array<{
+      id: string;
+      title: string;
+      stage_slug: string;
+      status: 'open' | 'won' | 'lost';
+      amount_cents: number;
+      company_id: string | null;
+      primary_person_id: string | null;
+      custom_fields: Record<string, unknown>;
+      created_at: string;
+      updated_at: string;
+    }>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        people: Array<{
+          id: string;
+          primary_email_norm: string | null;
+          first_name: string | null;
+          last_name: string | null;
+          company_id: string | null;
+          custom_fields: Record<string, unknown>;
+          created_at: string;
+        }>;
+        companies: Array<{
+          id: string;
+          name: string;
+          domain_norm: string | null;
+          custom_fields: Record<string, unknown>;
+          created_at: string;
+        }>;
+        deals: Array<{
+          id: string;
+          title: string;
+          stage_slug: string;
+          status: 'open' | 'won' | 'lost';
+          amount_cents: number;
+          company_id: string | null;
+          primary_person_id: string | null;
+          custom_fields: Record<string, unknown>;
+          created_at: string;
+          updated_at: string;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'people', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', p.id,
+             'primary_email_norm', p.primary_email_norm,
+             'first_name', p.first_name,
+             'last_name', p.last_name,
+             'company_id', p.company_id,
+             'custom_fields', COALESCE(p.custom_fields, '{}'::jsonb),
+             'created_at', p.created_at
+           ) ORDER BY p.created_at DESC)
+           FROM (
+             SELECT id, primary_email_norm, first_name, last_name, company_id, custom_fields, created_at
+             FROM public.crm_people
+             WHERE archived_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 500
+           ) p
+         ), '[]'::jsonb),
+         'companies', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', c.id,
+             'name', c.name,
+             'domain_norm', c.domain_norm,
+             'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
+             'created_at', c.created_at
+           ) ORDER BY c.created_at DESC)
+           FROM (
+             SELECT id, name, domain_norm, custom_fields, created_at
+             FROM public.crm_companies
+             WHERE archived_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 300
+           ) c
+         ), '[]'::jsonb),
+         'deals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', d.id,
+             'title', d.title,
+             'stage_slug', d.stage_slug,
+             'status', d.status,
+             'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+             'company_id', d.company_id,
+             'primary_person_id', d.primary_person_id,
+             'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
+             'created_at', d.created_at,
+             'updated_at', d.updated_at
+           ) ORDER BY d.updated_at DESC)
+           FROM (
+             SELECT id, title, stage_slug, status, amount_cents, company_id, primary_person_id, custom_fields, created_at, updated_at
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 400
+           ) d
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    return res.rows[0]?.payload ?? { people: [], companies: [], deals: [] };
+  }
+
   // =========================================================================
   // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
   // =========================================================================

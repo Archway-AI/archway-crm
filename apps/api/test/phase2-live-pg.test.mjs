@@ -896,6 +896,75 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(readinessRes.json.readiness.checks.web_capture_live, true);
     assert.ok(readinessRes.json.readiness.score_pct >= 40);
 
+    // 5f. Wave Q: Middle-Out GTM Capture Router, Immutable origin_bucket, 4-Field Return Stroke & Bucket ROI
+    const firstCap = await api('POST', '/v1/gtm/capture', {
+      origin_bucket: 'linkedin_post_engager',
+      event_type: 'commented_on_post',
+      source_url: 'https://www.linkedin.com/in/karen-gtm',
+      person: {
+        first_name: 'Karen',
+        last_name: 'Vance',
+        email: 'karen.vance@gmail.com',
+        title: 'Growth Analyst',
+      },
+      note: 'Commented on 2027 agentic GTM post.',
+      auto_enrich: false,
+    });
+    assert.equal(firstCap.status, 201, `Expected 201 on first GTM capture: ${JSON.stringify(firstCap.json)}`);
+    assert.equal(firstCap.json.origin_bucket, 'linkedin_post_engager');
+    assert.equal(firstCap.json.origin_locked, false);
+    assert.equal(firstCap.json.router.motion_lane, 'LOW');
+
+    // Second touch from a DIFFERENT bucket must NEVER overwrite origin_bucket and promotes dynamically to HIGH
+    const secondCap = await api('POST', '/v1/gtm/capture', {
+      origin_bucket: 'pricing_estimator',
+      event_type: 'completed_pricing_calculator',
+      source_url: 'https://www.archwayai.com/pricing',
+      person: {
+        first_name: 'Karen',
+        last_name: 'Vance',
+        email: 'karen.vance@gmail.com',
+        title: 'VP of Revenue Operations',
+      },
+      company: {
+        name: 'Vance Cloud',
+        domain: 'vancecloud.io',
+        industry: 'SaaS',
+      },
+      estimated_budget_cents: 6_500_000,
+      auto_enrich: false,
+    });
+    assert.equal(secondCap.status, 201, `Expected 201 on second GTM capture: ${JSON.stringify(secondCap.json)}`);
+    assert.equal(secondCap.json.origin_bucket, 'linkedin_post_engager', 'Immutable origin_bucket must not be overwritten');
+    assert.equal(secondCap.json.origin_locked, true);
+    assert.equal(secondCap.json.distinct_bucket_count, 2);
+    assert.equal(secondCap.json.router.motion_lane, 'HIGH');
+    assert.equal(secondCap.json.router.promoted, true);
+    assert.equal(secondCap.json.proposal_queued, true);
+
+    // 4-Field Closed-Deal Return Stroke on an existing deal
+    const outcomeRes = await api('POST', `/v1/deals/${dealId}/outcome`, {
+      deal_outcome: 'lost',
+      reason_for_loss: 'Buyer locked into a 2-year Salesforce renewal until Q4 2027.',
+      origin_bucket: 'linkedin_dm',
+      competitor: 'Salesforce',
+      time_in_motion_days: 27,
+    });
+    assert.equal(outcomeRes.status, 200, `Expected 200 recording deal outcome: ${JSON.stringify(outcomeRes.json)}`);
+    assert.equal(outcomeRes.json.return_stroke.deal_outcome, 'lost');
+    assert.equal(outcomeRes.json.return_stroke.origin_bucket, 'linkedin_dm');
+    assert.equal(outcomeRes.json.return_stroke.time_in_motion_days, 27);
+
+    const originReport = await api('GET', '/v1/analytics/origin-buckets');
+    assert.equal(originReport.status, 200, `Expected 200 loading origin-bucket ROI: ${JSON.stringify(originReport.json)}`);
+    assert.ok(originReport.json.origin_buckets.motion_lanes.total_routed >= 1);
+    assert.ok(originReport.json.origin_buckets.motion_lanes.promoted_count >= 1);
+    assert.ok(
+      originReport.json.origin_buckets.recent_loss_reasons.some((r) =>
+        String(r.reason_for_loss).includes('2-year Salesforce renewal'),
+      ),
+    );
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);
@@ -906,6 +975,8 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
 
     const bRenewals = await api('GET', '/v1/analytics/renewals', undefined, { orgId: 'org_p2_b' });
     assert.equal(bRenewals.json.renewals.active_arr_cents, 0);
+    const bOriginBuckets = await api('GET', '/v1/analytics/origin-buckets', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bOriginBuckets.json.origin_buckets.motion_lanes.total_routed, 0);
     const bScoring = await api('GET', '/v1/workspace/gtm-scoring', undefined, { orgId: 'org_p2_b' });
     assert.equal(bScoring.json.policy.tier1_min_score, 78);
   } finally {

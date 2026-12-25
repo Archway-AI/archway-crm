@@ -28,6 +28,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Flag,
   FolderOpen,
   Handshake,
   History,
@@ -70,6 +71,7 @@ import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
+import { DealOutcomeDialog } from './DealOutcomeDialog';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -364,6 +366,7 @@ export function Record360View({
     return found ? found.visible : true;
   };
   const [linkOpen, setLinkOpen] = useState(false);
+  const [outcomeOpen, setOutcomeOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [crudNotice, setCrudNotice] = useState<string | null>(null);
@@ -1298,6 +1301,24 @@ export function Record360View({
                 {formatHumanLabel(String(record.lifecycle_stage ?? 'prospect'))}
               </span>
             )}
+            {typeof (record.custom_fields as Record<string, unknown> | undefined)?.gtm_motion_lane === 'string' && (
+              <span
+                className={`crm-pill ${
+                  String((record.custom_fields as Record<string, unknown>).gtm_motion_lane) === 'HIGH'
+                    ? 'crm-pill-brand'
+                    : String((record.custom_fields as Record<string, unknown>).gtm_motion_lane) === 'MID'
+                      ? 'crm-pill-agent'
+                      : ''
+                }`}
+              >
+                {String((record.custom_fields as Record<string, unknown>).gtm_motion_lane)} Lane
+              </span>
+            )}
+            {typeof (record.custom_fields as Record<string, unknown> | undefined)?.origin_bucket === 'string' && (
+              <span className="crm-pill crm-mono" title="Immutable first-touch origin bucket">
+                Origin: {formatHumanLabel(String((record.custom_fields as Record<string, unknown>).origin_bucket))}
+              </span>
+            )}
           </div>
         </div>
 
@@ -1350,6 +1371,15 @@ export function Record360View({
                 onClick={() => void handleMintAbmRoom()}
               >
                 <Sparkles size={13} /> 1:1 Buyer Room
+              </button>
+            )}
+            {slug === 'deal' && (
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                onClick={() => setOutcomeOpen(true)}
+              >
+                <Flag size={13} /> Log Outcome
               </button>
             )}
             {slug === 'deal' && Boolean(record.is_rotting) && (
@@ -2950,6 +2980,37 @@ export function Record360View({
               stage_slug: res.to_stage_slug,
             }));
             setTransferOpen(false);
+            router.refresh();
+          }}
+        />
+      )}
+      {slug === 'deal' && (
+        <DealOutcomeDialog
+          open={outcomeOpen}
+          dealId={recordId}
+          dealTitle={title}
+          defaultOutcome={
+            String(record.status ?? '') === 'won' || String(record.stage_slug ?? '') === 'closed_won'
+              ? 'won'
+              : 'lost'
+          }
+          existingCustomFields={(record.custom_fields as Record<string, unknown> | undefined) ?? undefined}
+          onClose={() => setOutcomeOpen(false)}
+          onRecorded={(res) => {
+            setRecord((prev) => ({
+              ...prev,
+              custom_fields: {
+                ...((prev.custom_fields as Record<string, unknown> | undefined) ?? {}),
+                deal_outcome: res.deal_outcome,
+                origin_bucket: res.origin_bucket,
+                reason_for_loss: res.reason_for_loss,
+                win_reason: res.win_reason,
+                competitor: res.competitor,
+                time_in_motion_days: res.time_in_motion_days,
+                outcome_recorded_at: res.recorded_at,
+              },
+            }));
+            setCrudNotice(`Recorded ${res.deal_outcome === 'won' ? 'Closed Won' : 'Closed Lost'} return stroke (${res.origin_bucket}, ${res.time_in_motion_days}d in motion).`);
             router.refresh();
           }}
         />

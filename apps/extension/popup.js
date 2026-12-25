@@ -2,7 +2,7 @@
  * Quick Clipper popup controller for Archway CRM Manifest V3 extension.
  */
 
-import { buildClipperPayload, detectPageContext, splitPersonName } from './src/extractors.js';
+import { buildClipperPayload, defaultOriginBucketForSourceKind, detectPageContext, splitPersonName } from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -22,6 +22,7 @@ const state = {
   },
   sourceUrl: '',
   sourceKind: 'webpage',
+  originBucket: 'website_intent',
   activeWindowId: undefined,
   lookupTimer: null,
   lookupSeq: 0,
@@ -100,9 +101,20 @@ async function saveSettings() {
   scheduleDuplicateLookup(0);
 }
 
+function setSelectedOriginBucket(bucket) {
+  state.originBucket = bucket || defaultOriginBucketForSourceKind(state.sourceKind);
+  const group = $('origin-bucket-group');
+  if (!group) return;
+  for (const btn of group.querySelectorAll('button[data-bucket]')) {
+    const active = btn.getAttribute('data-bucket') === state.originBucket;
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
 function populateForm(context) {
   state.sourceUrl = context?.source_url || '';
   state.sourceKind = context?.source_kind || 'webpage';
+  setSelectedOriginBucket(context?.origin_bucket || defaultOriginBucketForSourceKind(state.sourceKind));
 
   $('source-kind-pill').textContent = SOURCE_KIND_LABELS[state.sourceKind] || 'Webpage';
   $('source-url-preview').textContent = state.sourceUrl || 'No active URL';
@@ -127,6 +139,7 @@ function collectPayloadFromForm() {
   return buildClipperPayload({
     source_url: state.sourceUrl || 'https://app.crm.archwayai.com/',
     source_kind: state.sourceKind,
+    origin_bucket: state.originBucket,
     person: {
       first_name: split.first_name,
       last_name: split.last_name,
@@ -276,10 +289,17 @@ async function handleClipSubmit(event) {
     const createdParts = [];
     if (res?.person?.id || res?.person_id) createdParts.push(`Person ${res.person?.id ?? res.person_id}`);
     if (res?.company?.id || res?.company_id) createdParts.push(`Company ${res.company?.id ?? res.company_id}`);
-    const detail = createdParts.length > 0
-      ? `${createdParts.join(' • ')}${payload.auto_enrich ? ' (enrichment queued)' : ''}`
+    const lanePart = res?.router?.motion_lane
+      ? `Lane ${res.router.motion_lane} (${res.router.total_score ?? 0}/100${res.router.promoted ? ', PROMOTED' : ''})`
+      : '';
+    const originPart = res?.origin_bucket
+      ? `Origin: ${res.origin_bucket}${res.origin_locked ? ' (locked)' : ''}`
+      : '';
+    const summaryBits = [...createdParts, lanePart, originPart].filter(Boolean);
+    const detail = summaryBits.length > 0
+      ? `${summaryBits.join(' • ')}${payload.auto_enrich ? ' (enrichment queued)' : ''}`
       : 'Saved to Archway CRM.';
-    setBanner(submitBanner, 'is-success', 'Clipped to Archway CRM', detail);
+    setBanner(submitBanner, 'is-success', 'Routed to Archway CRM', detail);
     scheduleDuplicateLookup(150);
   } catch (err) {
     const detail = err instanceof ArchwayApiError
@@ -322,6 +342,16 @@ function bindEvents() {
 
   for (const fieldId of ['person-email', 'company-domain', 'person-full-name', 'company-name']) {
     $(fieldId).addEventListener('input', () => scheduleDuplicateLookup(350));
+  }
+
+  const bucketGroup = $('origin-bucket-group');
+  if (bucketGroup) {
+    bucketGroup.addEventListener('click', (event) => {
+      const target = event.target?.closest?.('button[data-bucket]');
+      if (!target) return;
+      const nextBucket = target.getAttribute('data-bucket');
+      if (nextBucket) setSelectedOriginBucket(nextBucket);
+    });
   }
 
   $('clipper-form').addEventListener('submit', handleClipSubmit);

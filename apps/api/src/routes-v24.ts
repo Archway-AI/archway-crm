@@ -37,6 +37,11 @@ import {
   type ActorContext,
 } from '@archwayai/crm-db';
 import {
+  computeGtmRouterDecision,
+  inferOriginBucketFromSourceKind,
+  mergeImmutableOriginBucket,
+} from './gtm-router.js';
+import {
   applyFieldBackfillProposals,
   applyScimPatchOperations,
   buildApprovalCardSlackBlocks,
@@ -1129,6 +1134,8 @@ export function registerV24Routes(
     let companyRecord: Record<string, unknown> | null = null;
     let personRecord: Record<string, unknown> | null = null;
     let enrichment: Record<string, unknown> | null = null;
+    const resolvedBucket = parsed.origin_bucket ?? inferOriginBucketFromSourceKind(parsed.source_kind);
+    const nowIso = new Date().toISOString();
 
     if (parsed.company) {
       const domain = parsed.company.domain?.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
@@ -1137,20 +1144,34 @@ export function registerV24Routes(
           name: parsed.company.name,
           domain,
           ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
-          custom_fields: {
-            source_url: parsed.source_url,
-            ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
-          },
         });
         companyRecord = upserted.record;
       } else {
         companyRecord = await repo.createRecord(actor, 'company', {
           name: parsed.company.name,
           ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
-          custom_fields: { source_url: parsed.source_url },
+        });
+      }
+      if (companyRecord?.id) {
+        const compCf = (companyRecord.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedComp = mergeImmutableOriginBucket(compCf, resolvedBucket, {
+          eventType: `clipper_${parsed.source_kind}`,
+          sourceUrl: parsed.source_url,
+          nowIso,
+          extraFields: {
+            source_url: parsed.source_url,
+            ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
+          },
+        });
+        companyRecord = await repo.updateRecord(actor, 'company', String(companyRecord.id), {
+          custom_fields: mergedComp.custom_fields,
         });
       }
     }
+
+    let routerDecision: ReturnType<typeof computeGtmRouterDecision> | null = null;
+    let lockedOriginBucket = resolvedBucket;
+    let originLocked = false;
 
     if (parsed.person) {
       const fullName = parsed.person.full_name?.trim() ?? '';
@@ -1163,11 +1184,6 @@ export function registerV24Routes(
         last_name: lastName,
         ...(parsed.person.title ? { title: parsed.person.title } : {}),
         ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
-        custom_fields: {
-          source_url: parsed.source_url,
-          source_kind: parsed.source_kind,
-          ...(parsed.person.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
-        },
       };
       if (email) {
         const upserted = await repo.upsertByUniqueField(actor, 'person', 'primary_email_norm', email, {
@@ -1178,6 +1194,44 @@ export function registerV24Routes(
       } else {
         personRecord = await repo.createRecord(actor, 'person', baseFields);
       }
+
+      if (personRecord?.id) {
+        const existingPersonCf = (personRecord.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedPerson = mergeImmutableOriginBucket(existingPersonCf, resolvedBucket, {
+          eventType: `clipper_${parsed.source_kind}`,
+          sourceUrl: parsed.source_url,
+          nowIso,
+          extraFields: {
+            source_url: parsed.source_url,
+            source_kind: parsed.source_kind,
+            ...(parsed.person.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
+          },
+        });
+        lockedOriginBucket = mergedPerson.origin_bucket;
+        originLocked = mergedPerson.origin_locked;
+        routerDecision = computeGtmRouterDecision({
+          originBucket: mergedPerson.origin_bucket,
+          latestBucket: resolvedBucket,
+          email: parsed.person.email ?? null,
+          title: parsed.person.title ?? null,
+          industry: parsed.company?.industry ?? null,
+          companyName: parsed.company?.name ?? null,
+          firstName,
+          distinctBucketCount: mergedPerson.distinct_bucket_count,
+          captureEventCount: mergedPerson.capture_event_count,
+          previousMotionLane: mergedPerson.previous_motion_lane,
+          priorScore: typeof existingPersonCf.gtm_score === 'number' ? existingPersonCf.gtm_score : null,
+          note: parsed.note ?? null,
+        });
+        personRecord = await repo.updateRecord(actor, 'person', String(personRecord.id), {
+          custom_fields: {
+            ...mergedPerson.custom_fields,
+            gtm_score: routerDecision.total_score,
+            gtm_motion_lane: routerDecision.motion_lane,
+            gtm_promoted: Boolean(existingPersonCf.gtm_promoted) || routerDecision.promoted,
+          },
+        });
+      }
     }
 
     if (parsed.note?.trim()) {
@@ -1187,7 +1241,7 @@ export function registerV24Routes(
         object_slug: targetSlug,
         record_id: targetId,
         kind: 'note',
-        summary: `Clipped from ${parsed.source_kind}`,
+        summary: `Clipped from ${parsed.source_kind} (${resolvedBucket})`,
         body_text: `${parsed.note.trim()}\nSource: ${parsed.source_url}`,
       });
     }
@@ -1216,6 +1270,9 @@ export function registerV24Routes(
       company: companyRecord,
       person: personRecord,
       enrichment,
+      origin_bucket: lockedOriginBucket,
+      origin_locked: originLocked,
+      router: routerDecision,
     }, 201);
   });
 

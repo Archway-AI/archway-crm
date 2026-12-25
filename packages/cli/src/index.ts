@@ -733,7 +733,52 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
-    console.error('Usage: archway-crm gtm <export|diff|apply> [gtm-config.json] [--out file] [--exit-code]');
+    if (sub === 'buckets') {
+      const res = await fetch(`${apiUrl}/v1/analytics/origin-buckets`, { headers });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
+    if (sub === 'capture') {
+      const bucket = typeof flags.bucket === 'string' && flags.bucket.trim() ? flags.bucket.trim() : args[1];
+      if (!bucket) {
+        console.error(
+          'Usage: archway-crm gtm capture --bucket <origin_bucket> [--email <email>] [--first-name <name>] [--last-name <name>] [--company <name>] [--domain <domain>] [--title <title>] [--note <text>]',
+        );
+        return 2;
+      }
+      const person: Record<string, string> = {};
+      if (typeof flags.email === 'string' && flags.email.trim()) person.email = flags.email.trim();
+      if (typeof flags['first-name'] === 'string' && flags['first-name'].trim()) person.first_name = flags['first-name'].trim();
+      if (typeof flags['last-name'] === 'string' && flags['last-name'].trim()) person.last_name = flags['last-name'].trim();
+      if (typeof flags.name === 'string' && flags.name.trim()) person.full_name = flags.name.trim();
+      if (typeof flags.title === 'string' && flags.title.trim()) person.title = flags.title.trim();
+      if (typeof flags.linkedin === 'string' && flags.linkedin.trim()) person.linkedin_url = flags.linkedin.trim();
+      const company: Record<string, string> = {};
+      if (typeof flags.company === 'string' && flags.company.trim()) company.name = flags.company.trim();
+      if (typeof flags.domain === 'string' && flags.domain.trim()) company.domain = flags.domain.trim();
+      if (typeof flags.industry === 'string' && flags.industry.trim()) company.industry = flags.industry.trim();
+
+      const payload: Record<string, unknown> = {
+        origin_bucket: bucket,
+        ...(typeof flags.event === 'string' && flags.event.trim() ? { event_type: flags.event.trim() } : {}),
+        ...(typeof flags.url === 'string' && flags.url.trim() ? { source_url: flags.url.trim() } : {}),
+        ...(Object.keys(person).length > 0 ? { person } : {}),
+        ...(company.name ? { company } : {}),
+        ...(typeof flags.note === 'string' && flags.note.trim() ? { note: flags.note.trim() } : {}),
+      };
+      const res = await fetch(`${apiUrl}/v1/gtm/capture`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
+    console.error('Usage: archway-crm gtm <export|diff|apply|capture|buckets> [args] [--out file] [--exit-code]');
     return 2;
   }
 
@@ -753,7 +798,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'ask "<question>" [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty] [--transform <path>]',
         'fs <ls|get|put|rm> [path] [localFile] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
         'pipelines <list|get|create|transfer> [args] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
-        'gtm <export|diff|apply> [gtm-config.json] [--out file] [--exit-code] [--api-url <url>] [--token <token>]',
+        'gtm <export|diff|apply|capture|buckets> [args] [--out file] [--exit-code] [--api-url <url>] [--token <token>]',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
         'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
       ],

@@ -36,6 +36,7 @@ import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import { DealOutcomeDialog } from './DealOutcomeDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
@@ -373,6 +374,12 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [createTargetStage, setCreateTargetStage] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [builderView, setBuilderView] = useState<'customize' | 'create'>('customize');
+  const [outcomePrompt, setOutcomePrompt] = useState<{
+    dealId: string;
+    dealTitle: string;
+    defaultOutcome: 'won' | 'lost';
+    existingCustomFields?: Record<string, unknown>;
+  } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -602,6 +609,21 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       setFeedback(null);
       setRemediateValues({});
       applyOptimisticStageMove(deal, targetStageSlug, { ...extraPatch, ...(json.record ?? {}) });
+      const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
+      const isWon = targetMeta?.stageCategory === 'won' || targetStageSlug === 'closed_won';
+      const isLost =
+        !isWon &&
+        (targetMeta?.stageCategory === 'lost' ||
+          targetStageSlug === 'closed_lost' ||
+          targetStageSlug === 'declined');
+      if (isWon || isLost) {
+        setOutcomePrompt({
+          dealId,
+          dealTitle: String(deal.title ?? 'Deal'),
+          defaultOutcome: isWon ? 'won' : 'lost',
+          existingCustomFields: ((json.record?.custom_fields ?? deal.custom_fields) as Record<string, unknown> | undefined) ?? undefined,
+        });
+      }
     } finally {
       setBusyDealId(null);
     }
@@ -2264,6 +2286,21 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             } else {
               router.refresh();
             }
+          }}
+        />
+      )}
+
+      {outcomePrompt && (
+        <DealOutcomeDialog
+          open={Boolean(outcomePrompt)}
+          dealId={outcomePrompt.dealId}
+          dealTitle={outcomePrompt.dealTitle}
+          defaultOutcome={outcomePrompt.defaultOutcome}
+          existingCustomFields={outcomePrompt.existingCustomFields}
+          onClose={() => setOutcomePrompt(null)}
+          onRecorded={() => {
+            setOutcomePrompt(null);
+            router.refresh();
           }}
         />
       )}

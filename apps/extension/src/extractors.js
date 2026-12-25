@@ -11,6 +11,42 @@ const VALID_SOURCE_KINDS = new Set([
   'webpage',
 ]);
 
+export const VALID_ORIGIN_BUCKETS = new Set([
+  'linkedin_profile_viewer',
+  'linkedin_post_engager',
+  'linkedin_connection',
+  'linkedin_dm',
+  'linkedin_company_page',
+  'website_intent',
+  'website_form',
+  'pricing_estimator',
+  'mcp_install',
+  'cold_outbound',
+  'gmail_thread',
+  'referral',
+  'other',
+]);
+
+export const LINKEDIN_AUDIENCE_BUCKETS = Object.freeze([
+  { id: 'linkedin_profile_viewer', label: 'Profile Viewer' },
+  { id: 'linkedin_post_engager', label: 'Post Engager' },
+  { id: 'linkedin_connection', label: 'New Connection' },
+  { id: 'linkedin_dm', label: 'Inbound DM' },
+]);
+
+export function defaultOriginBucketForSourceKind(sourceKind) {
+  switch (sourceKind) {
+    case 'linkedin_person':
+      return 'linkedin_profile_viewer';
+    case 'linkedin_company':
+      return 'linkedin_company_page';
+    case 'gmail_thread':
+      return 'gmail_thread';
+    default:
+      return 'website_intent';
+  }
+}
+
 const GENERIC_CONSUMER_DOMAINS = new Set([
   'gmail.com',
   'googlemail.com',
@@ -374,6 +410,8 @@ export function sanitizeCompany(raw) {
 export function buildClipperPayload(input) {
   const source_url = normalizeUrl(input?.source_url, 1000) ?? 'https://app.crm.archwayai.com/';
   const source_kind = VALID_SOURCE_KINDS.has(input?.source_kind) ? input.source_kind : 'webpage';
+  const rawBucket = typeof input?.origin_bucket === 'string' ? input.origin_bucket.trim().toLowerCase() : '';
+  const origin_bucket = VALID_ORIGIN_BUCKETS.has(rawBucket) ? rawBucket : undefined;
   const person = sanitizePerson(input?.person);
   const company = sanitizeCompany(input?.company);
   const note = cleanText(input?.note, 4000);
@@ -383,6 +421,7 @@ export function buildClipperPayload(input) {
     source_url,
     source_kind,
   };
+  if (origin_bucket) payload.origin_bucket = origin_bucket;
   if (person) payload.person = person;
   if (company) payload.company = company;
   if (note) payload.note = note;

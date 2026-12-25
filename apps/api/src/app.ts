@@ -31,6 +31,7 @@ import {
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
   csvBulkRequestSchema,
+  dealOutcomeReturnStrokeSchema,
   decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
   enrichRecordRequestSchema,
@@ -62,6 +63,7 @@ import {
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
   portalBrandingSchema,
+  gtmCaptureRequestSchema,
   gtmConfigBundleSchema,
   gtmScoringPolicySchema,
   type GtmConfigBundle,
@@ -262,6 +264,14 @@ import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
 import { diffGtmConfigBundles, hashGtmConfigBundle } from './gtm-config-bundle.js';
+import {
+  computeGtmRouterDecision,
+  computeOriginBucketAnalytics,
+  computeTimeInMotionDays,
+  GTM_ORIGIN_BUCKET_CATALOG,
+  mergeImmutableOriginBucket,
+  normalizeOriginBucket,
+} from './gtm-router.js';
 import {
   computeEstimatorTotals,
   extractViewedSkippedCallPrepContext,
@@ -5824,6 +5834,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
 
+    // Lock immutable first-touch origin_bucket ('website_form') without overwriting prior origins
+    {
+      const personCf = (routed.person.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const mergedPerson = mergeImmutableOriginBucket(personCf, 'website_form', {
+        eventType: 'form_submitted',
+        signalScore: 72,
+        sourceUrl: parsed.page_url ?? undefined,
+        extraFields: { web_form_slug: formSlug },
+      });
+      await cfg.repo
+        .updateRecord(routeCtx, 'person', String(routed.person.id), { custom_fields: mergedPerson.custom_fields })
+        .catch(() => null);
+      if (routed.deal?.id) {
+        const dealCf = (routed.deal.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedDeal = mergeImmutableOriginBucket(dealCf, mergedPerson.origin_bucket, {
+          eventType: 'form_submitted',
+          signalScore: 72,
+          extraFields: { web_form_slug: formSlug },
+        });
+        await cfg.repo
+          .updateRecord(routeCtx, 'deal', String(routed.deal.id), { custom_fields: mergedDeal.custom_fields })
+          .catch(() => null);
+      }
+    }
+
     // Record multi-touch channel & UTM attribution on the routed deal
     if (routed.deal?.id) {
       const channel = (parsed.utm_medium || parsed.utm_source || 'website_form')
@@ -6400,6 +6435,32 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
 
     let highIntentRecorded = false;
+    if (target.person?.id) {
+      const pCf = (target.person.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const merged = mergeImmutableOriginBucket(pCf, 'website_intent', {
+        eventType: 'archway_js_signal',
+        signalScore: signal.score,
+        sourceUrl: batch[0]?.page_url ?? undefined,
+        extraFields: {
+          tracker_slug: portal.slug ?? 'site',
+          gtm_tier: signal.gtmTier,
+          gtm_motion_lane: signal.gtmTier === 'tier_1' ? 'HIGH' : signal.gtmTier === 'tier_2' ? 'MID' : 'LOW',
+          gtm_score: signal.score,
+        },
+      });
+      const promoted =
+        merged.previous_motion_lane !== null &&
+        ((merged.previous_motion_lane === 'LOW' && (signal.gtmTier === 'tier_2' || signal.gtmTier === 'tier_1')) ||
+          (merged.previous_motion_lane === 'MID' && signal.gtmTier === 'tier_1'));
+      await cfg.repo
+        .updateRecord(routeCtx, 'person', String(target.person.id), {
+          custom_fields: {
+            ...merged.custom_fields,
+            ...(promoted ? { gtm_promoted: true } : {}),
+          },
+        })
+        .catch(() => null);
+    }
     if (matchedRecordId && matchedObjectSlug && (signal.tier === 'hot' || signal.tier === 'warm')) {
       await cfg.repo
         .createActivity(routeCtx, {
@@ -6654,6 +6715,33 @@ export function createCrmApp(cfg: CrmApiConfig) {
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
 
+    // Lock immutable first-touch origin_bucket ('pricing_estimator') without overwriting prior origins
+    {
+      const personCf = (routed.person.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const mergedPerson = mergeImmutableOriginBucket(personCf, 'pricing_estimator', {
+        eventType: 'pricing_estimator_submitted',
+        signalScore: 86,
+        extraFields: {
+          estimator_slug: formSlug,
+          gtm_motion_lane: 'HIGH',
+        },
+      });
+      await cfg.repo
+        .updateRecord(routeCtx, 'person', String(routed.person.id), { custom_fields: mergedPerson.custom_fields })
+        .catch(() => null);
+      if (routed.deal?.id) {
+        const dealCf = (routed.deal.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedDeal = mergeImmutableOriginBucket(dealCf, mergedPerson.origin_bucket, {
+          eventType: 'pricing_estimator_submitted',
+          signalScore: 86,
+          extraFields: { estimator_slug: formSlug },
+        });
+        await cfg.repo
+          .updateRecord(routeCtx, 'deal', String(routed.deal.id), { custom_fields: mergedDeal.custom_fields })
+          .catch(() => null);
+      }
+    }
+
     const safeBookingBase = sanitizePublicHttpsUrl(portalCfg.booking_url);
     let bookingHandoffUrl: string | null = null;
     if (safeBookingBase) {
@@ -6906,6 +6994,375 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const source = await phase2.getRenewalRadarSourceData(actor);
     const renewals = computeRenewalRadar(source);
     return c.json({ ok: true, renewals });
+  });
+
+  // =========================================================================
+  // WAVE Q: MIDDLE-OUT GTM CAPTURE ROUTER, 4-FIELD RETURN STROKE & BUCKET ROI
+  // =========================================================================
+
+  app.post('/v1/gtm/capture', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot capture GTM router leads');
+    }
+    const parsed = gtmCaptureRequestSchema.parse(await c.req.json().catch(() => ({})));
+    if (!parsed.person && !parsed.company) {
+      throw new CrmDomainError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
+    }
+
+    const nowIso = new Date().toISOString();
+    const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
+
+    let companyRecord: Record<string, unknown> | null = null;
+    let personRecord: Record<string, unknown> | null = null;
+
+    if (parsed.company) {
+      const domain = parsed.company.domain
+        ?.trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/^www\./, '')
+        .split('/')[0];
+      if (domain && domain.includes('.')) {
+        const upserted = await cfg.repo.upsertByUniqueField(actor, 'company', 'domain_norm', domain, {
+          name: parsed.company.name,
+          domain,
+          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
+        });
+        companyRecord = upserted.record;
+      } else {
+        companyRecord = await cfg.repo.createRecord(actor, 'company', {
+          name: parsed.company.name,
+          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
+        });
+      }
+      if (companyRecord?.id) {
+        const existingCompCf = (companyRecord.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedComp = mergeImmutableOriginBucket(existingCompCf, parsed.origin_bucket, {
+          eventType: parsed.event_type,
+          sourceUrl: parsed.source_url,
+          nowIso,
+          extraFields: {
+            ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
+            ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
+          },
+        });
+        companyRecord = await cfg.repo.updateRecord(actor, 'company', String(companyRecord.id), {
+          custom_fields: mergedComp.custom_fields,
+        });
+      }
+    }
+
+    if (parsed.person) {
+      const fullName = parsed.person.full_name?.trim() ?? '';
+      const nameParts = fullName ? fullName.split(/\s+/) : [];
+      const firstName = parsed.person.first_name?.trim() || nameParts[0] || 'Contact';
+      const lastName = parsed.person.last_name?.trim() || nameParts.slice(1).join(' ') || '';
+      const email = parsed.person.email?.trim().toLowerCase();
+      const baseFields: Record<string, unknown> = {
+        first_name: firstName,
+        last_name: lastName,
+        ...(parsed.person.title ? { title: parsed.person.title } : {}),
+        ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
+      };
+      if (email) {
+        const upserted = await cfg.repo.upsertByUniqueField(actor, 'person', 'primary_email_norm', email, {
+          ...baseFields,
+          primary_email: email,
+        });
+        personRecord = upserted.record;
+      } else {
+        personRecord = await cfg.repo.createRecord(actor, 'person', baseFields);
+      }
+    }
+
+    const primaryRecord = personRecord ?? companyRecord;
+    const primarySlug = personRecord ? 'person' : 'company';
+    const primaryId = String(primaryRecord!.id);
+    const existingCf = (primaryRecord!.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const priorScore = typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : null;
+
+    const mergedOrigin = mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
+      eventType: parsed.event_type,
+      sourceUrl: parsed.source_url,
+      nowIso,
+      extraFields: {
+        ...(parsed.person?.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
+        ...(parsed.heard_about_us?.trim() ? { heard_about_us: parsed.heard_about_us.trim() } : {}),
+        ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
+      },
+    });
+
+    const decision = computeGtmRouterDecision({
+      originBucket: mergedOrigin.origin_bucket,
+      latestBucket: parsed.origin_bucket,
+      email: parsed.person?.email ?? (personRecord?.primary_email ? String(personRecord.primary_email) : null),
+      title: parsed.person?.title ?? (personRecord?.title ? String(personRecord.title) : null),
+      industry: parsed.company?.industry ?? (companyRecord?.industry ? String(companyRecord.industry) : null),
+      companyName: parsed.company?.name ?? (companyRecord?.name ? String(companyRecord.name) : null),
+      firstName: parsed.person?.first_name ?? (personRecord?.first_name ? String(personRecord.first_name) : null),
+      estimatedBudgetCents: parsed.estimated_budget_cents ?? null,
+      distinctBucketCount: mergedOrigin.distinct_bucket_count,
+      captureEventCount: mergedOrigin.capture_event_count,
+      previousMotionLane: mergedOrigin.previous_motion_lane,
+      priorScore,
+      note: parsed.note ?? null,
+      scoringRules: scoringPolicy,
+    });
+
+    // Stamp latest decision & score onto the record's custom_fields + capture history tail
+    const historyArr = Array.isArray(mergedOrigin.custom_fields.capture_history)
+      ? [...(mergedOrigin.custom_fields.capture_history as Array<Record<string, unknown>>)]
+      : [];
+    if (historyArr.length > 0) {
+      historyArr[historyArr.length - 1] = {
+        ...historyArr[historyArr.length - 1],
+        signal_score: decision.total_score,
+      };
+    }
+
+    const updatedCustomFields: Record<string, unknown> = {
+      ...mergedOrigin.custom_fields,
+      capture_history: historyArr,
+      gtm_score: decision.total_score,
+      gtm_fit_score: decision.fit_score,
+      gtm_intent_score: decision.intent_score,
+      gtm_motion_lane: decision.motion_lane,
+      ...(decision.previous_motion_lane ? { gtm_previous_motion_lane: decision.previous_motion_lane } : {}),
+      gtm_promoted: Boolean(existingCf.gtm_promoted) || decision.promoted,
+      gtm_tier: decision.motion_lane === 'HIGH' ? 'tier_1' : decision.motion_lane === 'MID' ? 'tier_2' : 'tier_3',
+    };
+
+    const updatedPrimary = await cfg.repo.updateRecord(actor, primarySlug, primaryId, {
+      custom_fields: updatedCustomFields,
+    });
+    if (primarySlug === 'person') {
+      personRecord = updatedPrimary;
+    } else {
+      companyRecord = updatedPrimary;
+    }
+
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: primarySlug,
+        record_id: primaryId,
+        kind: 'note',
+        summary: `GTM Router (${decision.motion_lane} lane · ${decision.total_score}/100 · origin=${mergedOrigin.origin_bucket}${decision.promoted ? ' · PROMOTED' : ''})`,
+        body_text: [
+          `Latest capture bucket: ${parsed.origin_bucket} (${parsed.event_type})`,
+          `Immutable origin bucket: ${mergedOrigin.origin_bucket}`,
+          `Signals: ${decision.reasons.join(' · ')}`,
+          ...(parsed.note?.trim() ? [`Note: ${parsed.note.trim()}`] : []),
+          ...(parsed.source_url ? [`Source: ${parsed.source_url}`] : []),
+        ].join('\n'),
+      })
+      .catch(() => null);
+
+    let proposalQueued = false;
+    if (decision.motion_lane === 'HIGH') {
+      const existingPending = await wave6.listAgentProposals(actor, { status: 'pending', limit: 50 }).catch(() => []);
+      const alreadyPending = existingPending.some(
+        (p) => String(p.record_id) === primaryId && String(p.intent) === 'gtm_router_high_lane',
+      );
+      if (!alreadyPending) {
+        const createdProposal = await wave6
+          .createAgentProposal(actor, {
+            kind: 'reply_response',
+            intent: 'gtm_router_high_lane',
+            confidenceBps: Math.min(9600, Math.max(7200, decision.total_score * 96)),
+            risk: 'low',
+            status: 'pending',
+            objectSlug: primarySlug,
+            recordId: primaryId,
+            personId: personRecord?.id ? String(personRecord.id) : undefined,
+            headline: decision.promoted
+              ? `Promoted to HIGH lane (${decision.total_score}/100): ${parsed.company?.name ?? parsed.person?.full_name ?? parsed.person?.email ?? 'Lead'}`
+              : `HIGH lane manual touch (${decision.total_score}/100): ${parsed.company?.name ?? parsed.person?.full_name ?? parsed.person?.email ?? 'Lead'}`,
+            rationale: `${decision.reasons.join(' · ')}. Origin bucket locked as ${mergedOrigin.origin_bucket}.`,
+            draftReplySubject: decision.draft_subject,
+            draftReplyText: decision.draft_reply_text,
+            payload: {
+              origin_bucket: mergedOrigin.origin_bucket,
+              latest_bucket: parsed.origin_bucket,
+              motion_lane: decision.motion_lane,
+              promoted: decision.promoted,
+              score: decision.total_score,
+            },
+          })
+          .catch(() => null);
+        proposalQueued = Boolean(createdProposal);
+      }
+
+      if (scoringPolicy?.speed_to_lead_webhooks !== false) {
+        await events.emit(actor.orgId, 'crm_lead_routed', {
+          origin_bucket: mergedOrigin.origin_bucket,
+          latest_bucket: parsed.origin_bucket,
+          motion_lane: decision.motion_lane,
+          promoted: decision.promoted,
+          score: decision.total_score,
+          person_id: personRecord?.id ? String(personRecord.id) : null,
+          company_id: companyRecord?.id ? String(companyRecord.id) : null,
+          message: decision.slack_alert_text,
+          occurred_at: nowIso,
+        });
+      }
+    }
+
+    return c.json(
+      {
+        ok: true,
+        person: personRecord,
+        company: companyRecord,
+        origin_bucket: mergedOrigin.origin_bucket,
+        origin_locked: mergedOrigin.origin_locked,
+        origin_captured_at: mergedOrigin.origin_captured_at,
+        capture_event_count: mergedOrigin.capture_event_count,
+        distinct_bucket_count: mergedOrigin.distinct_bucket_count,
+        router: decision,
+        proposal_queued: proposalQueued,
+      },
+      201,
+    );
+  });
+
+  app.post('/v1/deals/:id/outcome', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot record deal outcomes');
+    }
+    const dealId = c.req.param('id');
+    const parsed = dealOutcomeReturnStrokeSchema.parse(await c.req.json().catch(() => ({})));
+    const { record: existingDeal } = await cfg.repo.getRecord(actor, 'deal', dealId);
+
+    const linkedPerson = existingDeal.primary_person_id
+      ? await cfg.repo.getRecord(actor, 'person', String(existingDeal.primary_person_id)).catch(() => null)
+      : null;
+    const linkedCompany = existingDeal.company_id
+      ? await cfg.repo.getRecord(actor, 'company', String(existingDeal.company_id)).catch(() => null)
+      : null;
+
+    const dealCf = (existingDeal.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const personCf = (linkedPerson?.record?.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const companyCf = (linkedCompany?.record?.custom_fields as Record<string, unknown> | undefined) ?? {};
+
+    const lockedOriginRaw =
+      (typeof dealCf.origin_bucket === 'string' && dealCf.origin_bucket) ||
+      (typeof personCf.origin_bucket === 'string' && personCf.origin_bucket) ||
+      (typeof companyCf.origin_bucket === 'string' && companyCf.origin_bucket) ||
+      null;
+    const resolvedOrigin = lockedOriginRaw
+      ? normalizeOriginBucket(lockedOriginRaw)
+      : normalizeOriginBucket(parsed.origin_bucket, 'other');
+
+    const firstSeenIso =
+      (typeof personCf.first_seen_at === 'string' && personCf.first_seen_at) ||
+      (typeof companyCf.first_seen_at === 'string' && companyCf.first_seen_at) ||
+      (typeof dealCf.first_seen_at === 'string' && dealCf.first_seen_at) ||
+      (linkedPerson?.record?.created_at ? String(linkedPerson.record.created_at) : null) ||
+      (existingDeal.created_at ? String(existingDeal.created_at) : null);
+
+    const closedAtIso = parsed.closed_at?.trim() || new Date().toISOString();
+    const timeInMotionDays =
+      typeof parsed.time_in_motion_days === 'number'
+        ? parsed.time_in_motion_days
+        : computeTimeInMotionDays(firstSeenIso, closedAtIso);
+
+    const reasonForLoss = parsed.reason_for_loss?.trim() || null;
+    const winReason = parsed.win_reason?.trim() || null;
+    const competitor = parsed.competitor?.trim() || null;
+
+    const nextCustomFields: Record<string, unknown> = {
+      ...dealCf,
+      origin_bucket: resolvedOrigin,
+      origin_captured_at:
+        (typeof dealCf.origin_captured_at === 'string' && dealCf.origin_captured_at) ||
+        (typeof personCf.origin_captured_at === 'string' && personCf.origin_captured_at) ||
+        firstSeenIso ||
+        closedAtIso,
+      deal_outcome: parsed.deal_outcome,
+      ...(reasonForLoss ? { reason_for_loss: reasonForLoss } : {}),
+      ...(winReason ? { win_reason: winReason } : {}),
+      ...(competitor ? { competitor } : {}),
+      time_in_motion_days: timeInMotionDays,
+      outcome_recorded_at: closedAtIso,
+      outcome_recorded_by: actor.actorId,
+    };
+
+    const updatedDeal = await cfg.repo.updateRecord(actor, 'deal', dealId, {
+      custom_fields: nextCustomFields,
+    });
+
+    // Lock origin onto primary person if not yet locked so attribution stays consistent
+    if (linkedPerson?.record?.id && !personCf.origin_bucket && resolvedOrigin !== 'other') {
+      const mergedPerson = mergeImmutableOriginBucket(personCf, resolvedOrigin, {
+        eventType: `deal_${parsed.deal_outcome}`,
+        nowIso: closedAtIso,
+      });
+      await cfg.repo
+        .updateRecord(actor, 'person', String(linkedPerson.record.id), {
+          custom_fields: mergedPerson.custom_fields,
+        })
+        .catch(() => null);
+    }
+
+    const summaryText =
+      parsed.deal_outcome === 'lost'
+        ? `Closed-Lost Return Stroke (${resolvedOrigin}, ${timeInMotionDays}d in motion): ${reasonForLoss ?? 'No buyer reason entered'}${competitor ? ` (vs. ${competitor})` : ''}`
+        : `Closed-Won Return Stroke (${resolvedOrigin}, ${timeInMotionDays}d in motion): ${winReason ?? 'Deal won'}${competitor ? ` (beat ${competitor})` : ''}`;
+
+    await workspace
+      .createAccountMemory(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        category: parsed.deal_outcome === 'lost' ? 'objection' : 'commitment',
+        summary: summaryText.slice(0, 500),
+        details: {
+          source: 'gtm_return_stroke',
+          deal_outcome: parsed.deal_outcome,
+          reason_for_loss: reasonForLoss,
+          win_reason: winReason,
+          origin_bucket: resolvedOrigin,
+          competitor,
+          time_in_motion_days: timeInMotionDays,
+          recorded_at: closedAtIso,
+        },
+        confidence_bps: 9800,
+      })
+      .catch(() => null);
+
+    return c.json({
+      ok: true,
+      deal_id: dealId,
+      return_stroke: {
+        deal_outcome: parsed.deal_outcome,
+        reason_for_loss: reasonForLoss,
+        win_reason: winReason,
+        origin_bucket: resolvedOrigin,
+        origin_locked: Boolean(lockedOriginRaw),
+        competitor,
+        time_in_motion_days: timeInMotionDays,
+        recorded_at: closedAtIso,
+      },
+      deal: updatedDeal,
+    });
+  });
+
+  app.get('/v1/analytics/origin-buckets', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide GTM origin-bucket analytics',
+      );
+    }
+    const source = await phase2.getGtmOriginBucketSourceData(actor);
+    const report = computeOriginBucketAnalytics(source);
+    return c.json({
+      ok: true,
+      origin_buckets: report,
+      catalog: GTM_ORIGIN_BUCKET_CATALOG,
+    });
   });
 
   app.post('/v1/renewals/queue-proposals', async (c) => {
@@ -9210,17 +9667,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getRenewalRadarSourceData(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getGtmOriginBucketSourceData(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
     const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
+    const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
     if (widgets.length > 0) {
       await Promise.all(
@@ -9267,6 +9726,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       attribution: attrFiltered,
       funnel: funnelRaw,
       renewals,
+      origin_buckets: originBuckets,
       widgets,
       widget_results: widgetResults,
       objects: Array.from(objectMap.values()),

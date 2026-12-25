@@ -2,7 +2,7 @@
  * Gmail & LinkedIn Record 360 Sidebar controller for Archway CRM Manifest V3 extension.
  */
 
-import { detectPageContext } from './src/extractors.js';
+import { defaultOriginBucketForSourceKind, detectPageContext } from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -29,6 +29,7 @@ const state = {
     orgId: '',
   },
   detectedContext: null,
+  selectedBucket: 'linkedin_profile_viewer',
   activeRecord: null, // { object_slug, record_id, title }
 };
 
@@ -302,6 +303,13 @@ async function syncActiveTab() {
   }
 
   state.detectedContext = detected;
+  state.selectedBucket = detected ? defaultOriginBucketForSourceKind(detected.source_kind) : 'linkedin_profile_viewer';
+  const spBucketGroup = $('sp-bucket-group');
+  if (spBucketGroup) {
+    for (const btn of spBucketGroup.querySelectorAll('button[data-bucket]')) {
+      btn.setAttribute('aria-pressed', btn.getAttribute('data-bucket') === state.selectedBucket ? 'true' : 'false');
+    }
+  }
   $('sp-context-pill').textContent = detected ? (SOURCE_LABELS[detected.source_kind] || 'Webpage') : 'No active page';
   $('sp-tab-url').textContent = detected?.source_url || '';
 
@@ -329,14 +337,14 @@ async function handleQuickClip() {
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    await client.upsertClip(state.detectedContext);
+    await client.upsertClip({ ...state.detectedContext, origin_bucket: state.selectedBucket });
     await syncActiveTab();
   } catch (err) {
     const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Clip failed');
     setBanner($('sp-record-status'), 'is-error', 'Quick clip failed', detail);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Save & Enrich Current Page to Archway CRM';
+    btn.textContent = 'Save & Route Current Page to Archway CRM';
   }
 }
 
@@ -490,6 +498,20 @@ function bindEvents() {
   $('sp-quick-clip-btn').addEventListener('click', () => {
     handleQuickClip();
   });
+
+  const spBucketGroup = $('sp-bucket-group');
+  if (spBucketGroup) {
+    spBucketGroup.addEventListener('click', (event) => {
+      const target = event.target?.closest?.('button[data-bucket]');
+      if (!target) return;
+      const next = target.getAttribute('data-bucket');
+      if (!next) return;
+      state.selectedBucket = next;
+      for (const btn of spBucketGroup.querySelectorAll('button[data-bucket]')) {
+        btn.setAttribute('aria-pressed', btn.getAttribute('data-bucket') === next ? 'true' : 'false');
+      }
+    });
+  }
 
   $('sp-note-form').addEventListener('submit', handleLogNote);
   $('sp-ask-form').addEventListener('submit', handleAskSubmit);

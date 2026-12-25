@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Check, Copy, Download, ExternalLink, Radar, RefreshCw, Repeat, Send, Sparkles, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Camera, Check, Copy, Download, ExternalLink, GitBranch, Radar, RefreshCw, Repeat, Send, Sparkles, Target, TrendingUp } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
@@ -135,6 +135,63 @@ interface RenewalRadarData {
   }>;
 }
 
+interface OriginBucketsData {
+  generated_at: string;
+  motion_lanes: {
+    high_count: number;
+    high_share_pct: number;
+    target_high_share_pct: number;
+    mid_count: number;
+    low_count: number;
+    total_routed: number;
+    promoted_count: number;
+  };
+  totals: {
+    active_buckets: number;
+    total_leads: number;
+    total_won_deals: number;
+    total_lost_deals: number;
+    total_won_revenue_cents: number;
+    overall_win_rate_bps: number;
+  };
+  buckets: Array<{
+    bucket: string;
+    label: string;
+    category: string;
+    leads_count: number;
+    high_lane_count: number;
+    mid_lane_count: number;
+    low_lane_count: number;
+    promoted_count: number;
+    open_deals_count: number;
+    open_pipeline_cents: number;
+    won_deals_count: number;
+    won_revenue_cents: number;
+    lost_deals_count: number;
+    win_rate_bps: number;
+    revenue_per_lead_cents: number;
+    avg_won_days_in_motion: number | null;
+    avg_lost_days_in_motion: number | null;
+  }>;
+  calibration_alerts: Array<{
+    severity: 'info' | 'warn';
+    code: string;
+    title: string;
+    detail: string;
+  }>;
+  recent_loss_reasons: Array<{
+    deal_id: string;
+    deal_title: string;
+    origin_bucket: string;
+    origin_label: string;
+    reason_for_loss: string;
+    competitor: string | null;
+    time_in_motion_days: number;
+    amount_cents: number;
+    recorded_at: string;
+  }>;
+}
+
 interface ExecutiveDigestPayload {
   quarter: string;
   currency: string;
@@ -210,6 +267,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [renewals, setRenewals] = useState<RenewalRadarData | null>(
     hasInitial && initialData?.renewals ? (initialData.renewals as RenewalRadarData) : null,
   );
+  const [originBuckets, setOriginBuckets] = useState<OriginBucketsData | null>(
+    hasInitial && initialData?.origin_buckets ? (initialData.origin_buckets as OriginBucketsData) : null,
+  );
   const [queueingRenewals, setQueueingRenewals] = useState(false);
   const [loading, setLoading] = useState(!hasInitial);
   const [capturing, setCapturing] = useState(false);
@@ -262,6 +322,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         if (bootRes.renewals) {
           setRenewals(bootRes.renewals as RenewalRadarData);
         }
+        if (bootRes.origin_buckets) {
+          setOriginBuckets(bootRes.origin_buckets as OriginBucketsData);
+        }
         setWidgetBoot({
           loaded: true,
           widgets: Array.isArray(bootRes.widgets) ? bootRes.widgets : null,
@@ -272,13 +335,14 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       setWidgetBoot({ loaded: true });
 
-      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes] = await Promise.all([
+      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes, originRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`/api/crm/forecast?quarter=${encodeURIComponent(quarter)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/web-funnel').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/renewals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/analytics/origin-buckets').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
@@ -293,6 +357,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       if (renewalRes?.renewals) {
         setRenewals(renewalRes.renewals as RenewalRadarData);
+      }
+      if (originRes?.origin_buckets) {
+        setOriginBuckets(originRes.origin_buckets as OriginBucketsData);
       }
     } finally {
       setLoading(false);
@@ -886,6 +953,200 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             </div>
           </div>
         </div>
+      </div>
+
+      {/* GTM Router, Motion Lanes & Immutable Origin-Bucket ROI (Wave Q) */}
+      <div className="crm-card" style={{ gap: '0.875rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <GitBranch size={15} />
+              <span>GTM Router, Motion Lanes &amp; Origin-Bucket ROI</span>
+            </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              Immutable first-touch capture buckets, conservative top-5% HIGH manual routing, and closed-deal return stroke calibration.
+            </p>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+            <Link href="/catalog?tab=forms" className="crm-btn crm-btn-sm">
+              Tune Tier 1 Cutoff
+            </Link>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              onClick={() =>
+                dispatchRevenueAgentAsk({
+                  question:
+                    'Analyze our GTM Origin-Bucket ROI, HIGH/MID/LOW motion lane shares against the 5% manual target, and buyer-verbatim closed-lost reasons. Recommend scoring threshold and channel budget adjustments.',
+                  routeContext: '/reports',
+                })
+              }
+            >
+              <Sparkles size={12} /> Calibrate Scoring
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))', gap: '0.625rem' }}>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">HIGH Manual Lane</span>
+            <strong
+              className="crm-num"
+              style={{
+                fontSize: '1.125rem',
+                color: (originBuckets?.motion_lanes.high_share_pct ?? 0) > 15 ? 'var(--ds-warning)' : 'var(--ds-brand)',
+              }}
+            >
+              {originBuckets?.motion_lanes.high_count ?? 0}{' '}
+              <span style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
+                ({originBuckets?.motion_lanes.high_share_pct ?? 0}%)
+              </span>
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              Target ~{originBuckets?.motion_lanes.target_high_share_pct ?? 5}% top-fit manual
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">MID Assisted Lane</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {originBuckets?.motion_lanes.mid_count ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              Assisted sequences + review
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">LOW Nurture Lane</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {originBuckets?.motion_lanes.low_count ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              Auto-re-evaluated on touch
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Dynamic Promotions</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-success)' }}>
+              {originBuckets?.motion_lanes.promoted_count ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {originBuckets?.totals.active_buckets ?? 0} active capture buckets
+            </span>
+          </div>
+        </div>
+
+        {originBuckets && originBuckets.calibration_alerts.length > 0 && (
+          <div style={{ display: 'grid', gap: '0.375rem' }}>
+            {originBuckets.calibration_alerts.map((alert) => (
+              <div
+                key={alert.code}
+                className="crm-subtle-banner"
+                style={{
+                  backgroundColor: alert.severity === 'warn' ? 'var(--ds-warning-soft)' : 'var(--ds-brand-soft)',
+                  color: alert.severity === 'warn' ? 'var(--ds-warning)' : 'var(--ds-brand)',
+                }}
+              >
+                <div>
+                  <strong>{alert.title}.</strong> {alert.detail}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {!originBuckets || originBuckets.buckets.length === 0 ? (
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            No routed capture buckets recorded yet. Clip LinkedIn audiences from the Chrome extension, embed website forms, or send events to the GTM capture endpoint to populate revenue-per-bucket metrics.
+          </p>
+        ) : (
+          <div style={{ overflowX: 'auto', maxWidth: '100%' }}>
+            <table className="crm-table" style={{ width: '100%', minWidth: '38rem' }}>
+              <thead>
+                <tr>
+                  <th>Immutable Origin Bucket</th>
+                  <th style={{ textAlign: 'right' }}>Leads</th>
+                  <th style={{ textAlign: 'right' }}>H / M / L</th>
+                  <th style={{ textAlign: 'right' }}>Won / Lost</th>
+                  <th style={{ textAlign: 'right' }}>Win Rate</th>
+                  <th style={{ textAlign: 'right' }}>Won Rev</th>
+                  <th style={{ textAlign: 'right' }}>Rev / Lead</th>
+                  <th style={{ textAlign: 'right' }}>Avg Motion</th>
+                </tr>
+              </thead>
+              <tbody>
+                {originBuckets.buckets.map((row) => (
+                  <tr key={row.bucket}>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{row.label}</div>
+                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{row.bucket}</span>
+                    </td>
+                    <td className="crm-num" style={{ textAlign: 'right' }}>{row.leads_count}</td>
+                    <td className="crm-num crm-dim" style={{ textAlign: 'right' }}>
+                      {row.high_lane_count} / {row.mid_lane_count} / {row.low_lane_count}
+                    </td>
+                    <td className="crm-num" style={{ textAlign: 'right' }}>
+                      <span style={{ color: 'var(--ds-success)' }}>{row.won_deals_count}W</span>
+                      {' · '}
+                      <span className="crm-dim">{row.lost_deals_count}L</span>
+                    </td>
+                    <td className="crm-num" style={{ textAlign: 'right' }}>
+                      {row.won_deals_count + row.lost_deals_count > 0 ? `${Math.round(row.win_rate_bps / 100)}%` : '—'}
+                    </td>
+                    <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                      {formatCurrencyCents(row.won_revenue_cents)}
+                    </td>
+                    <td className="crm-num" style={{ textAlign: 'right', color: 'var(--ds-brand)' }}>
+                      {row.leads_count > 0 ? formatCurrencyCents(row.revenue_per_lead_cents) : '—'}
+                    </td>
+                    <td className="crm-num crm-dim" style={{ textAlign: 'right' }}>
+                      {row.avg_won_days_in_motion !== null
+                        ? `${row.avg_won_days_in_motion}d won`
+                        : row.avg_lost_days_in_motion !== null
+                          ? `${row.avg_lost_days_in_motion}d lost`
+                          : '—'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {originBuckets && originBuckets.recent_loss_reasons.length > 0 && (
+          <div style={{ display: 'grid', gap: '0.4375rem', paddingTop: '0.25rem' }}>
+            <div style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Closed-Lost Return Stroke (Buyer Verbatim Reasons)</div>
+            {originBuckets.recent_loss_reasons.slice(0, 4).map((item) => (
+              <Link
+                key={`${item.deal_id}:${item.recorded_at}`}
+                href={`/records/deal/${encodeURIComponent(item.deal_id)}`}
+                style={{
+                  display: 'grid',
+                  gap: '0.25rem',
+                  padding: '0.625rem 0.75rem',
+                  borderRadius: '8px',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-subtle)',
+                  textDecoration: 'none',
+                  color: 'inherit',
+                }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.375rem' }}>
+                  <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                    <strong style={{ fontSize: '0.8125rem' }}>{item.deal_title}</strong>
+                    <span className="crm-pill">{item.origin_label}</span>
+                    {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
+                  </div>
+                  <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
+                    {formatCurrencyCents(item.amount_cents)} · {item.time_in_motion_days}d in motion
+                  </span>
+                </div>
+                <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--ds-ink-2)' }}>
+                  &ldquo;{item.reason_for_loss}&rdquo;
+                </p>
+              </Link>
+            ))}
+          </div>
+        )}
       </div>
 
       {/* SaaS Recurring Revenue & 30/60/90-Day Renewal / Expansion Radar */}

@@ -224,9 +224,9 @@ try {
   await new Promise((r) => setTimeout(r, 400));
   const hasFunnelCard = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar'))`,
+    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar') && document.body.textContent?.includes('GTM Router, Motion Lanes & Origin-Bucket ROI') && document.body.textContent?.includes('Closed-Lost Return Stroke'))`,
   );
-  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, and Renewal Radar cards on /reports');
+  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, Renewal Radar, and GTM Origin-Bucket ROI cards on /reports');
   await runB('js', `
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Executive Brief'));
     if (btn) btn.click();

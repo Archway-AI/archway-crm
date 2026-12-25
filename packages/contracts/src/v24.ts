@@ -244,9 +244,62 @@ export const mailboxLimitsUpdateSchema = z.object({
   tracking_clicks_enabled: z.boolean().optional(),
 }).strict();
 
+export const gtmOriginBucketSchema = z.enum([
+  'linkedin_profile_viewer',
+  'linkedin_post_engager',
+  'linkedin_connection',
+  'linkedin_dm',
+  'linkedin_company_page',
+  'website_intent',
+  'website_form',
+  'pricing_estimator',
+  'mcp_install',
+  'cold_outbound',
+  'gmail_thread',
+  'referral',
+  'other',
+]);
+
+export const gtmMotionLaneSchema = z.enum(['HIGH', 'MID', 'LOW']);
+
+export const gtmCaptureRequestSchema = z.object({
+  origin_bucket: gtmOriginBucketSchema,
+  event_type: z.string().min(1).max(80).default('signal_captured'),
+  source_url: z.string().url().max(1000).optional(),
+  person: z.object({
+    first_name: z.string().max(120).optional(),
+    last_name: z.string().max(120).optional(),
+    full_name: z.string().max(240).optional(),
+    email: z.string().email().max(240).optional(),
+    title: z.string().max(200).optional(),
+    linkedin_url: z.string().url().max(500).optional(),
+  }).strict().optional(),
+  company: z.object({
+    name: z.string().min(1).max(200),
+    domain: z.string().max(200).optional(),
+    industry: z.string().max(120).optional(),
+    linkedin_url: z.string().url().max(500).optional(),
+  }).strict().optional(),
+  estimated_budget_cents: z.number().int().min(0).max(1_000_000_000_000).optional(),
+  heard_about_us: z.string().max(240).optional(),
+  note: z.string().max(4000).optional(),
+  auto_enrich: z.boolean().default(true),
+}).strict();
+
+export const dealOutcomeReturnStrokeSchema = z.object({
+  deal_outcome: z.enum(['won', 'lost']),
+  reason_for_loss: z.string().max(2000).optional().nullable(),
+  win_reason: z.string().max(2000).optional().nullable(),
+  origin_bucket: gtmOriginBucketSchema.optional().nullable(),
+  competitor: z.string().max(160).optional().nullable(),
+  time_in_motion_days: z.number().int().min(0).max(3650).optional().nullable(),
+  closed_at: z.string().max(64).optional(),
+}).strict();
+
 export const clipperUpsertRequestSchema = z.object({
   source_url: z.string().url().max(1000),
   source_kind: z.enum(['linkedin_person', 'linkedin_company', 'gmail_thread', 'webpage']).default('webpage'),
+  origin_bucket: gtmOriginBucketSchema.optional(),
   person: z.object({
     first_name: z.string().max(120).optional(),
     last_name: z.string().max(120).optional(),
@@ -360,6 +413,10 @@ export type ReorderReportWidgetsInput = z.input<typeof reorderReportWidgetsSchem
 export type ReportWidgetV24Upsert = z.infer<typeof reportWidgetV24UpsertSchema>;
 export type AnalyticsQueryV24 = z.infer<typeof analyticsQueryV24Schema>;
 export type MailboxLimitsUpdate = z.infer<typeof mailboxLimitsUpdateSchema>;
+export type GtmOriginBucket = z.infer<typeof gtmOriginBucketSchema>;
+export type GtmMotionLane = z.infer<typeof gtmMotionLaneSchema>;
+export type GtmCaptureRequest = z.infer<typeof gtmCaptureRequestSchema>;
+export type DealOutcomeReturnStroke = z.infer<typeof dealOutcomeReturnStrokeSchema>;
 export type ClipperUpsertRequest = z.infer<typeof clipperUpsertRequestSchema>;
 export type TeamUpsert = z.infer<typeof teamUpsertSchema>;
 export type TerritoryRuleUpsert = z.infer<typeof territoryRuleUpsertSchema>;

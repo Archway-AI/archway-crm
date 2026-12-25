@@ -56,6 +56,27 @@ describe('@archwayai/crm-cli', () => {
           res.end(JSON.stringify({ ok: true, applied: { portal_branding: true } }));
           return;
         }
+        if (req.url === '/v1/gtm/capture' && req.method === 'POST') {
+          const payload = JSON.parse(body || '{}');
+          res.statusCode = 201;
+          res.end(
+            JSON.stringify({
+              ok: true,
+              origin_bucket: payload.origin_bucket,
+              router: { motion_lane: 'HIGH', total_score: 88, promoted: false },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/v1/analytics/origin-buckets' && req.method === 'GET') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              origin_buckets: { motion_lanes: { high_count: 1, mid_count: 2, low_count: 10, total_routed: 13 }, buckets: [] },
+            }),
+          );
+          return;
+        }
         res.statusCode = 404;
         res.end(JSON.stringify({ ok: false }));
       });
@@ -81,6 +102,25 @@ describe('@archwayai/crm-cli', () => {
 
       const cleanCode = await runCli(['gtm', 'diff', outFile, '--exit-code', '--api-url', apiUrl, '--token', 'test_tok']);
       assert.equal(cleanCode, 0, 'Expected exit code 0 once zero drift');
+
+      const capCode = await runCli([
+        'gtm',
+        'capture',
+        '--bucket',
+        'linkedin_dm',
+        '--email',
+        'maya@northstar.io',
+        '--company',
+        'Northstar',
+        '--api-url',
+        apiUrl,
+        '--token',
+        'test_tok',
+      ]);
+      assert.equal(capCode, 0, 'Expected exit code 0 for gtm capture');
+
+      const bucketsCode = await runCli(['gtm', 'buckets', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(bucketsCode, 0, 'Expected exit code 0 for gtm buckets');
     } finally {
       server.closeAllConnections?.();
       server.close();

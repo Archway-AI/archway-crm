@@ -512,6 +512,42 @@ export function createCrmClient(cfg: CrmClientConfig) {
       request('POST', '/v1/gtm/config/diff', { body: { bundle } }),
     applyGtmConfig: (bundle: Record<string, unknown>) =>
       request('POST', '/v1/gtm/config/apply', { body: { bundle } }),
+    captureGtmLead: (input: {
+      origin_bucket: string;
+      event_type?: string;
+      source_url?: string;
+      person?: {
+        first_name?: string;
+        last_name?: string;
+        full_name?: string;
+        email?: string;
+        title?: string;
+        linkedin_url?: string;
+      };
+      company?: {
+        name: string;
+        domain?: string;
+        industry?: string;
+        linkedin_url?: string;
+      };
+      estimated_budget_cents?: number;
+      heard_about_us?: string;
+      note?: string;
+      auto_enrich?: boolean;
+    }) => request('POST', '/v1/gtm/capture', { body: input }),
+    recordDealOutcome: (
+      dealId: string,
+      input: {
+        deal_outcome: 'won' | 'lost';
+        reason_for_loss?: string | null;
+        win_reason?: string | null;
+        origin_bucket?: string | null;
+        competitor?: string | null;
+        time_in_motion_days?: number | null;
+        closed_at?: string;
+      },
+    ) => request('POST', `/v1/deals/${encodeURIComponent(dealId)}/outcome`, { body: input }),
+    getOriginBucketAnalytics: () => request('GET', '/v1/analytics/origin-buckets'),
     getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
     queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
       request('POST', '/v1/renewals/queue-proposals', { body: opts }),

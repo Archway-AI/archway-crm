@@ -3,7 +3,7 @@
  * Zero external dependencies; uses standard Fetch API.
  */
 
-import { buildClipperPayload } from './extractors.js';
+import { buildClipperPayload, defaultOriginBucketForSourceKind } from './extractors.js';
 
 export const DEFAULT_BASE_URL = 'https://api.crm.archwayai.com';
 
@@ -209,6 +209,28 @@ export class ArchwayCrmExtensionClient {
     const strictPayload = buildClipperPayload(payload);
     return this.request('POST', '/v1/clipper/upsert', {
       body: strictPayload,
+      idempotencyKey,
+    });
+  }
+
+  /**
+   * Routes a captured contact/company through the middle-out GTM Router (`POST /v1/gtm/capture`),
+   * locking immutable `origin_bucket` and evaluating dynamic HIGH / MID / LOW motion lanes.
+   */
+  async captureToRouter(payload, { idempotencyKey = undefined } = {}) {
+    const strict = buildClipperPayload(payload);
+    const originBucket = strict.origin_bucket ?? defaultOriginBucketForSourceKind(strict.source_kind);
+    const body = {
+      origin_bucket: originBucket,
+      event_type: `extension_${strict.source_kind}`,
+      source_url: strict.source_url,
+      ...(strict.person ? { person: strict.person } : {}),
+      ...(strict.company ? { company: strict.company } : {}),
+      ...(strict.note ? { note: strict.note } : {}),
+      auto_enrich: strict.auto_enrich,
+    };
+    return this.request('POST', '/v1/gtm/capture', {
+      body,
       idempotencyKey,
     });
   }

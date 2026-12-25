@@ -2383,6 +2383,53 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json(getPreviewReportsBootstrap(q));
   }
 
+  if (joined === 'analytics/origin-buckets' && req.method === 'GET') {
+    const boot = getPreviewReportsBootstrap('2026-Q4');
+    return NextResponse.json({ ok: true, previewMode: true, origin_buckets: boot.origin_buckets });
+  }
+
+  if (joined === 'gtm/capture' && req.method === 'POST') {
+    const bucket = String(parsedBody.origin_bucket ?? 'linkedin_post_engager');
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        origin_bucket: bucket,
+        origin_locked: false,
+        router: {
+          fit_score: 41,
+          intent_score: 28,
+          recency_bonus: 14,
+          total_score: 83,
+          motion_lane: 'HIGH',
+          previous_motion_lane: 'LOW',
+          promoted: true,
+        },
+        proposal_queued: true,
+      },
+      { status: 201 },
+    );
+  }
+
+  const dealOutcomeMatch = joined.match(/^deals\/([^/]+)\/outcome$/);
+  if (dealOutcomeMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      deal_id: dealOutcomeMatch[1],
+      return_stroke: {
+        deal_outcome: parsedBody.deal_outcome === 'won' ? 'won' : 'lost',
+        reason_for_loss: typeof parsedBody.reason_for_loss === 'string' ? parsedBody.reason_for_loss : null,
+        win_reason: typeof parsedBody.win_reason === 'string' ? parsedBody.win_reason : null,
+        origin_bucket: typeof parsedBody.origin_bucket === 'string' && parsedBody.origin_bucket ? parsedBody.origin_bucket : 'website_form',
+        origin_locked: false,
+        competitor: typeof parsedBody.competitor === 'string' && parsedBody.competitor ? parsedBody.competitor : null,
+        time_in_motion_days: typeof parsedBody.time_in_motion_days === 'number' ? parsedBody.time_in_motion_days : 21,
+        recorded_at: new Date().toISOString(),
+      },
+    });
+  }
+
   if (joined === 'deleted-items' && req.method === 'GET') {
     return NextResponse.json({
       ok: true,

@@ -1891,6 +1891,31 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Transferred deal'),
         },
       },
+      '/v1/deals/{id}/outcome': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Record the 4-field closed-deal return stroke (deal_outcome, buyer-verbatim reason_for_loss, immutable origin_bucket, time_in_motion_days)',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Recorded deal outcome return stroke'),
+        },
+      },
+      '/v1/gtm/capture': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Middle-out GTM capture router: deduplicates to 1 row per human, locks immutable origin_bucket, re-scores 3 dynamic motion lanes (HIGH/MID/LOW), and queues HITL Slack/Today briefs on HIGH',
+          responses: okResponse('Captured and routed lead'),
+        },
+      },
+      '/v1/analytics/origin-buckets': {
+        get: {
+          tags: ['Analytics', 'GTM Router'],
+          security: bearerSecurity,
+          summary: 'Compute revenue-per-bucket attribution, 3-lane HIGH/MID/LOW calibration diagnostics, and buyer-verbatim closed-lost reasons',
+          responses: okResponse('Origin-bucket ROI and motion lane calibration report'),
+        },
+      },
       '/v1/agent/ask/apply-pipeline': {
         post: {
           tags: ['Agents'],
