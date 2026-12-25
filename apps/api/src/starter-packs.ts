@@ -377,6 +377,8 @@ export function findStarterPack(id: string): StarterPackDefinition | null {
   return WORKSPACE_STARTER_PACKS.find((p) => p.id === id) ?? null;
 }
 
+import type { GtmScoringPolicy } from '@archwayai/crm-contracts';
+
 const FREEMAIL_DOMAINS = new Set([
   'gmail.com',
   'yahoo.com',
@@ -392,12 +394,29 @@ const HIGH_INTENT_NOTES_REGEX = /\b(demo|pricing|budget|timeline|launch|q[1-4]|s
 
 export interface WebLeadQualificationResult {
   grade: 'A' | 'B' | 'C';
+  gtmTier: 'tier_1' | 'tier_2' | 'tier_3';
   score: number;
   confidenceBps: number;
   signals: string[];
+  selfReportedBucket: string | null;
   rationale: string;
   draftSubject: string;
   draftReplyText: string;
+  slackAlertText: string;
+}
+
+export function normalizeSelfReportedSource(raw?: string | null): string | null {
+  if (!raw || !raw.trim()) return null;
+  const s = raw.trim().toLowerCase();
+  if (/\b(youtube|yt|video|walkthrough)\b/.test(s)) return 'YouTube';
+  if (/\b(twitter|x\.com|\bx\b|tweet)\b/.test(s)) return 'X / Twitter';
+  if (/\b(chatgpt|claude|perplexity|gemini|mcp|ai search|llm|openai|anthropic)\b/.test(s)) return 'AI Search / MCP';
+  if (/\b(linkedin|li)\b/.test(s)) return 'LinkedIn';
+  if (/\b(refer|friend|colleague|investor|founder|agency|word of mouth|intro)\b/.test(s)) return 'Referral';
+  if (/\b(podcast|slack|discord|community|newsletter|substack|hacker news|hn|reddit)\b/.test(s)) return 'Community / Podcast';
+  if (/\b(github|open source|oss|npm|repo)\b/.test(s)) return 'GitHub / OSS';
+  if (/\b(google|bing|search|seo|blog)\b/.test(s)) return 'Search / Organic';
+  return 'Other';
 }
 
 export function computeWebLeadQualification(input: {
@@ -410,19 +429,32 @@ export function computeWebLeadQualification(input: {
   industry?: string;
   estimatedAnnualCents?: number;
   notes?: string;
+  heardAboutUs?: string;
   utmSource?: string;
   utmCampaign?: string;
   formTitle?: string;
   assignedOwnerId: string;
   bookingUrl?: string | null;
+  scoringPolicy?: Partial<GtmScoringPolicy> | null;
 }): WebLeadQualificationResult {
+  const tier1Min = input.scoringPolicy?.tier1_min_score ?? 78;
+  const tier2Min = input.scoringPolicy?.tier2_min_score ?? 58;
+  const workEmailBonus = input.scoringPolicy?.work_email_bonus ?? 14;
+  const seniorTitleBonus = input.scoringPolicy?.senior_title_bonus ?? 16;
+  const enterpriseBudgetCents = input.scoringPolicy?.enterprise_budget_cents ?? 5_000_000;
+  const enterpriseBudgetBonus = input.scoringPolicy?.enterprise_budget_bonus ?? 18;
+  const targetIndustries = (input.scoringPolicy?.target_industries ?? ['saas', 'software', 'ecommerce', 'agency', 'fintech'])
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+  const targetIndustryBonus = input.scoringPolicy?.target_industry_bonus ?? 10;
+
   let score = 46;
   const signals: string[] = [];
 
   const emailDomain = (input.email.split('@')[1] ?? '').trim().toLowerCase();
   const hasWorkEmail = Boolean(emailDomain && !FREEMAIL_DOMAINS.has(emailDomain));
   if (hasWorkEmail) {
-    score += 14;
+    score += workEmailBonus;
     signals.push(`Verified corporate domain (${emailDomain})`);
   } else {
     signals.push('Personal email domain (verify company fit)');
@@ -432,22 +464,30 @@ export function computeWebLeadQualification(input: {
     score += 4;
   }
 
+  if (input.industry?.trim()) {
+    const indLower = input.industry.trim().toLowerCase();
+    if (targetIndustries.some((t) => indLower.includes(t) || t.includes(indLower))) {
+      score += targetIndustryBonus;
+      signals.push(`Target ICP industry (${input.industry.trim()})`);
+    }
+  }
+
   if (input.title?.trim()) {
     if (SENIOR_TITLE_REGEX.test(input.title)) {
-      score += 16;
+      score += seniorTitleBonus;
       signals.push(`Senior decision-maker role (${input.title.trim()})`);
     } else {
-      score += 6;
+      score += Math.min(6, seniorTitleBonus);
       signals.push(`Role provided (${input.title.trim()})`);
     }
   }
 
   const annualCents = Number(input.estimatedAnnualCents ?? 0);
-  if (annualCents >= 5_000_000) {
-    score += 18;
+  if (enterpriseBudgetCents > 0 && annualCents >= enterpriseBudgetCents) {
+    score += enterpriseBudgetBonus;
     signals.push(`Enterprise budget tier ($${Math.round(annualCents / 100).toLocaleString()})`);
-  } else if (annualCents >= 1_500_000) {
-    score += 12;
+  } else if (annualCents >= Math.max(1_000_000, Math.round(enterpriseBudgetCents * 0.3))) {
+    score += Math.min(12, enterpriseBudgetBonus);
     signals.push(`Growth budget tier ($${Math.round(annualCents / 100).toLocaleString()})`);
   } else if (annualCents > 0) {
     score += 6;
@@ -464,12 +504,18 @@ export function computeWebLeadQualification(input: {
     }
   }
 
+  const selfReportedBucket = normalizeSelfReportedSource(input.heardAboutUs);
+  if (input.heardAboutUs?.trim()) {
+    signals.push(`Self-reported source: ${selfReportedBucket ?? 'Other'} ("${input.heardAboutUs.trim().slice(0, 60)}")`);
+  }
+
   if (input.utmSource?.trim()) {
     signals.push(`Attributed channel (${input.utmSource.trim()}${input.utmCampaign ? ` / ${input.utmCampaign.trim()}` : ''})`);
   }
 
   score = Math.max(20, Math.min(98, score));
-  const grade: 'A' | 'B' | 'C' = score >= 78 ? 'A' : score >= 58 ? 'B' : 'C';
+  const grade: 'A' | 'B' | 'C' = score >= tier1Min ? 'A' : score >= tier2Min ? 'B' : 'C';
+  const gtmTier: 'tier_1' | 'tier_2' | 'tier_3' = score >= tier1Min ? 'tier_1' : score >= tier2Min ? 'tier_2' : 'tier_3';
   const confidenceBps = Math.min(9600, Math.max(6200, Math.round(score * 96)));
 
   const formContext = input.formTitle?.trim() || 'your inquiry';
@@ -483,15 +529,25 @@ export function computeWebLeadQualification(input: {
   const draftSubject = `Re: ${formContext} — ${input.companyName}`;
   const draftReplyText = `Hi ${input.firstName},\n\nThanks for reaching out regarding ${input.companyName}.${notesPreview}${bookingLine}\n\nBest,\n${input.assignedOwnerId}`;
 
-  const rationale = `Grade ${grade} (${score}/100) inbound website lead for ${input.companyName}. ${signals.join(' · ')}.`;
+  const tierLabel = gtmTier === 'tier_1' ? 'Tier 1' : gtmTier === 'tier_2' ? 'Tier 2' : 'Tier 3';
+  const rationale = `${tierLabel} · Grade ${grade} (${score}/100) inbound website lead for ${input.companyName}. ${signals.join(' · ')}.`;
+  const slackAlertText = [
+    `Speed-to-Lead (${tierLabel}, ${score}/100): ${input.firstName}${input.lastName ? ` ${input.lastName}` : ''} at ${input.companyName}`,
+    `Owner: ${input.assignedOwnerId} | Form: ${formContext}${selfReportedBucket ? ` | Heard via: ${selfReportedBucket}` : ''}`,
+    `Signals: ${signals.slice(0, 4).join(' · ')}`,
+    'Draft reply queued on /today for human approval.',
+  ].join('\n');
 
   return {
     grade,
+    gtmTier,
     score,
     confidenceBps,
     signals,
+    selfReportedBucket,
     rationale,
     draftSubject,
     draftReplyText,
+    slackAlertText,
   };
 }

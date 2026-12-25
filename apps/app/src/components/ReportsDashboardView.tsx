@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Check, Copy, Download, ExternalLink, Radar, RefreshCw, Send, Sparkles, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Camera, Check, Copy, Download, ExternalLink, Radar, RefreshCw, Repeat, Send, Sparkles, Target, TrendingUp } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
@@ -78,10 +78,20 @@ interface WebsiteFunnelData {
     summary: string;
     source: 'web_tracker' | 'web_form';
     grade: string | null;
+    gtm_tier?: 'tier_1' | 'tier_2' | 'tier_3' | null;
     score: number | null;
     signals: string[];
+    viewed_paths?: string[];
+    skipped_paths?: string[];
+    stuck_signal?: string | null;
+    self_reported_source?: string | null;
     utm_source: string | null;
     created_at: string;
+  }>;
+  self_reported_sources?: Array<{
+    bucket: string;
+    count: number;
+    tier_1_count: number;
   }>;
   top_forms: Array<{
     id: string;
@@ -90,6 +100,38 @@ interface WebsiteFunnelData {
     mode: 'lead_form' | 'site_tracker' | 'booking_link';
     access_count: number;
     last_accessed_at: string | null;
+  }>;
+}
+
+interface RenewalRadarData {
+  generated_at: string;
+  active_arr_cents: number;
+  implied_mrr_cents: number;
+  expansion_pipeline_cents: number;
+  renewal_pipeline_cents: number;
+  at_risk_renewal_arr_cents: number;
+  net_dollar_retention_bps: number;
+  customer_count: number;
+  counts: {
+    overdue: number;
+    next_30d: number;
+    next_60d: number;
+    next_90d: number;
+    total_upcoming: number;
+  };
+  upcoming_renewals: Array<{
+    company_id: string | null;
+    company_name: string;
+    deal_id: string | null;
+    deal_title: string | null;
+    owner_id: string | null;
+    arr_cents: number;
+    renewal_date: string;
+    days_until_renewal: number;
+    window: 'overdue' | '30d' | '60d' | '90d';
+    risk_level: 'high' | 'medium' | 'low';
+    risk_reasons: string[];
+    has_open_renewal_deal: boolean;
   }>;
 }
 
@@ -165,6 +207,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [funnel, setFunnel] = useState<WebsiteFunnelData | null>(
     hasInitial && initialData?.funnel ? (initialData.funnel as WebsiteFunnelData) : null,
   );
+  const [renewals, setRenewals] = useState<RenewalRadarData | null>(
+    hasInitial && initialData?.renewals ? (initialData.renewals as RenewalRadarData) : null,
+  );
+  const [queueingRenewals, setQueueingRenewals] = useState(false);
   const [loading, setLoading] = useState(!hasInitial);
   const [capturing, setCapturing] = useState(false);
   const [generatingDigest, setGeneratingDigest] = useState(false);
@@ -213,6 +259,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         if (bootRes.funnel) {
           setFunnel(bootRes.funnel as WebsiteFunnelData);
         }
+        if (bootRes.renewals) {
+          setRenewals(bootRes.renewals as RenewalRadarData);
+        }
         setWidgetBoot({
           loaded: true,
           widgets: Array.isArray(bootRes.widgets) ? bootRes.widgets : null,
@@ -223,12 +272,13 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       setWidgetBoot({ loaded: true });
 
-      const [revRes, boardRes, fcRes, attrRes, funnelRes] = await Promise.all([
+      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`/api/crm/forecast?quarter=${encodeURIComponent(quarter)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/web-funnel').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/analytics/renewals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
@@ -240,6 +290,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       if (funnelRes?.funnel) {
         setFunnel(funnelRes.funnel as WebsiteFunnelData);
+      }
+      if (renewalRes?.renewals) {
+        setRenewals(renewalRes.renewals as RenewalRadarData);
       }
     } finally {
       setLoading(false);
@@ -732,8 +785,16 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       <span className={`crm-pill ${sig.source === 'web_tracker' ? 'crm-pill-agent' : 'crm-pill-ok'}`}>
                         {sig.source === 'web_tracker' ? 'Intent Signal' : sig.grade ? `Grade ${sig.grade}` : 'Web Lead'}
                       </span>
+                      {sig.gtm_tier && (
+                        <span className={`crm-pill ${sig.gtm_tier === 'tier_1' ? 'crm-pill-warn' : ''}`}>
+                          {sig.gtm_tier === 'tier_1' ? 'Tier 1' : sig.gtm_tier === 'tier_2' ? 'Tier 2' : 'Tier 3'}
+                        </span>
+                      )}
                       {typeof sig.score === 'number' && (
                         <span className="crm-pill crm-mono">{sig.score}/100</span>
+                      )}
+                      {sig.self_reported_source && (
+                        <span className="crm-pill">Heard: {sig.self_reported_source.slice(0, 32)}</span>
                       )}
                       {sig.utm_source && <span className="crm-pill crm-mono">utm:{sig.utm_source}</span>}
                       <span className="crm-dim" style={{ marginLeft: 'auto', fontSize: '0.75rem' }}>
@@ -743,6 +804,21 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     <span style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
                       {sig.summary}
                     </span>
+                    {((sig.viewed_paths && sig.viewed_paths.length > 0) ||
+                      (sig.skipped_paths && sig.skipped_paths.length > 0) ||
+                      sig.stuck_signal) && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
+                        {sig.viewed_paths && sig.viewed_paths.length > 0 && (
+                          <span className="crm-dim crm-mono">Viewed: {sig.viewed_paths.slice(0, 3).join(', ')}</span>
+                        )}
+                        {sig.skipped_paths && sig.skipped_paths.length > 0 && (
+                          <span className="crm-dim crm-mono">Skipped: {sig.skipped_paths.slice(0, 3).join(', ')}</span>
+                        )}
+                        {sig.stuck_signal && (
+                          <span style={{ color: 'var(--ds-warn)', fontWeight: 600 }}>{sig.stuck_signal}</span>
+                        )}
+                      </div>
+                    )}
                   </Link>
                 ))}
               </div>
@@ -790,8 +866,185 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 ))}
               </div>
             )}
+
+            <div style={{ marginTop: '0.5rem', display: 'grid', gap: '0.375rem' }}>
+              <div style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Self-Reported Attribution (Dark Social &amp; AI Search)</div>
+              {!funnel?.self_reported_sources || funnel.self_reported_sources.length === 0 ? (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+                  Enabled on public lead forms. Responses like YouTube, X, ChatGPT / Claude, and founder referrals group here automatically.
+                </p>
+              ) : (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                  {funnel.self_reported_sources.map((src) => (
+                    <span key={src.bucket} className="crm-pill">
+                      {src.bucket}: {src.count}
+                      {src.tier_1_count > 0 ? ` (${src.tier_1_count} Tier 1)` : ''}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
           </div>
         </div>
+      </div>
+
+      {/* SaaS Recurring Revenue & 30/60/90-Day Renewal / Expansion Radar */}
+      <div className="crm-card" style={{ gap: '0.875rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+            <Repeat size={15} />
+            <span>Recurring Revenue &amp; Renewal Radar (30 / 60 / 90d)</span>
+          </h2>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={queueingRenewals}
+              onClick={async () => {
+                setQueueingRenewals(true);
+                setNotice(null);
+                try {
+                  const res = await fetch('/api/crm/renewals/queue-proposals', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ max_days: 60, max_count: 5 }),
+                  });
+                  const json = (await res.json().catch(() => null)) as {
+                    ok?: boolean;
+                    queued?: number;
+                    skipped?: number;
+                    error?: { message?: string };
+                  } | null;
+                  if (res.ok && json?.ok) {
+                    setNotice(
+                      json.queued
+                        ? `Queued ${json.queued} renewal check-in draft${json.queued === 1 ? '' : 's'} onto /today for human approval.`
+                        : 'All upcoming 60-day renewals are either already queued on /today or have no accounts in window.',
+                    );
+                  } else {
+                    setNotice(json?.error?.message ?? 'Could not queue renewal proposals right now.');
+                  }
+                } finally {
+                  setQueueingRenewals(false);
+                }
+              }}
+            >
+              <Sparkles size={12} /> {queueingRenewals ? 'Queueing...' : 'Queue Renewal Check-ins to Today'}
+            </button>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              onClick={() =>
+                dispatchRevenueAgentAsk({
+                  question:
+                    'Review our active ARR, upcoming 30-60-90 day renewals, and expansion pipeline. Identify which accounts need executive QBR check-ins first.',
+                  routeContext: '/reports',
+                })
+              }
+            >
+              Ask Agent
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))', gap: '0.625rem' }}>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Active Tracked ARR</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {formatCurrencyCents(renewals?.active_arr_cents ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {renewals?.customer_count ?? 0} active accounts
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Implied MRR</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-brand)' }}>
+              {formatCurrencyCents(renewals?.implied_mrr_cents ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              NDR {((renewals?.net_dollar_retention_bps ?? 10000) / 100).toFixed(0)}% implied
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Expansion Pipeline</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-success)' }}>
+              {formatCurrencyCents(renewals?.expansion_pipeline_cents ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {formatCurrencyCents(renewals?.renewal_pipeline_cents ?? 0)} open renewals
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Renewals (Next 90d)</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: (renewals?.counts.overdue ?? 0) > 0 ? 'var(--ds-danger)' : undefined }}>
+              {renewals?.counts.total_upcoming ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {formatCurrencyCents(renewals?.at_risk_renewal_arr_cents ?? 0)} at risk
+            </span>
+          </div>
+        </div>
+
+        {!renewals || renewals.upcoming_renewals.length === 0 ? (
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            No customer renewals fall inside the next 90 days yet. Track renewal dates on company records, recurring quote line items, or renewal deals to populate the radar automatically.
+          </p>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.4375rem' }}>
+            {renewals.upcoming_renewals.slice(0, 6).map((item) => {
+              const targetHref = item.deal_id
+                ? `/records/deal/${encodeURIComponent(item.deal_id)}`
+                : item.company_id
+                  ? `/records/company/${encodeURIComponent(item.company_id)}`
+                  : '/directory/company';
+              const windowLabel =
+                item.window === 'overdue'
+                  ? `Overdue (${Math.abs(item.days_until_renewal)}d)`
+                  : `In ${item.days_until_renewal}d`;
+              return (
+                <Link
+                  key={`${item.company_id ?? ''}:${item.deal_id ?? ''}:${item.renewal_date}`}
+                  href={targetHref}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                    padding: '0.5625rem 0.75rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--ds-line)',
+                    backgroundColor: 'var(--ds-card)',
+                    textDecoration: 'none',
+                    color: 'inherit',
+                  }}
+                >
+                  <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                      <strong style={{ fontSize: '0.8125rem' }}>{item.company_name}</strong>
+                      <span className={`crm-pill ${item.risk_level === 'high' ? 'crm-pill-warn' : item.risk_level === 'medium' ? 'crm-pill-agent' : 'crm-pill-ok'}`}>
+                        {windowLabel}
+                      </span>
+                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                        {item.renewal_date}
+                      </span>
+                    </div>
+                    <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                      {item.risk_reasons.join(' · ')}
+                    </span>
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
+                    {item.owner_id && <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{item.owner_id}</span>}
+                    <strong className="crm-num" style={{ fontSize: '0.875rem' }}>
+                      {formatCurrencyCents(item.arr_cents)}
+                    </strong>
+                  </div>
+                </Link>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div className="crm-card" style={{ gap: '0.875rem' }}>

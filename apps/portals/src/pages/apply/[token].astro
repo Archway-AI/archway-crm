@@ -14,6 +14,8 @@ interface PublicFormConfig {
   show_budget: boolean;
   show_company_website: boolean;
   show_job_title: boolean;
+  show_self_reported_attribution: boolean;
+  self_reported_label: string;
   notes_label: string;
   notes_placeholder: string;
   redirect_url: string | null;
@@ -33,6 +35,8 @@ const DEFAULT_DEMO_FORM: PublicFormConfig = {
   show_budget: true,
   show_company_website: true,
   show_job_title: false,
+  show_self_reported_attribution: true,
+  self_reported_label: 'How did you hear about us?',
   notes_label: 'Additional Notes',
   notes_placeholder: 'Store locations, preferred delivery cadence, or Net-30 terms...',
   redirect_url: null,
@@ -94,6 +98,7 @@ if (Astro.request.method === 'POST' && !invalidFormError) {
     industry: String(form.get('industry') ?? '').trim() || undefined,
     estimated_annual_cents: Number.isFinite(estRaw) && estRaw > 0 ? Math.round(estRaw * 100) : undefined,
     notes: String(form.get('notes') ?? '').trim() || undefined,
+    heard_about_us: String(form.get('heard_about_us') ?? '').trim() || undefined,
     utm_source: String(form.get('utm_source') ?? '').trim() || undefined,
     utm_medium: String(form.get('utm_medium') ?? '').trim() || undefined,
     utm_campaign: String(form.get('utm_campaign') ?? '').trim() || undefined,
@@ -270,6 +275,17 @@ if (Astro.request.method === 'POST' && !invalidFormError) {
           <span class="field-label">{formConfig.notes_label} <span class="field-optional">(optional)</span></span>
           <textarea name="notes" placeholder={formConfig.notes_placeholder}></textarea>
         </label>
+
+        {formConfig.show_self_reported_attribution && (
+          <label class="field">
+            <span class="field-label">{formConfig.self_reported_label} <span class="field-optional">(optional)</span></span>
+            <input
+              type="text"
+              name="heard_about_us"
+              placeholder="YouTube walkthrough, X / Twitter, ChatGPT / Claude, podcast, or referral..."
+            />
+          </label>
+        )}
 
         <div class="turnstile-slot" data-turnstile-slot>
           <span>Anti-abuse verification ready</span>

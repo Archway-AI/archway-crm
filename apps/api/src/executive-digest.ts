@@ -1,3 +1,5 @@
+import type { RenewalRadarSummary } from './renewal-radar.js';
+
 export interface ExecutiveDigestDealRisk {
   id: string;
   title: string;
@@ -24,7 +26,16 @@ export interface ExecutiveDigestOutput {
     grade_a_leads: number;
     hot_intent_signals: number;
     bookings_confirmed: number;
+    active_arr_cents: number;
+    implied_mrr_cents: number;
+    upcoming_renewals_90d: number;
+    at_risk_renewal_arr_cents: number;
   };
+  self_reported_sources: Array<{
+    bucket: string;
+    count: number;
+    tier_1_count: number;
+  }>;
   at_risk_deals: ExecutiveDigestDealRisk[];
   top_channels: Array<{
     channel: string;
@@ -59,6 +70,7 @@ export function buildExecutivePipelineDigest(input: {
   forecast?: Record<string, unknown> | null;
   attribution?: Record<string, unknown> | null;
   funnel?: Record<string, unknown> | null;
+  renewals?: RenewalRadarSummary | null;
   nowIso?: string;
 }): ExecutiveDigestOutput {
   const currency = input.currency && /^[A-Z]{3}$/.test(input.currency) ? input.currency : 'USD';
@@ -77,6 +89,17 @@ export function buildExecutivePipelineDigest(input: {
   const gradeALeads = Number(f.grade_a_leads ?? 0);
   const hotIntentSignals = Number(f.hot_intent_signals ?? 0);
   const bookingsConfirmed = Number(f.bookings_confirmed ?? m.bookings_confirmed ?? 0);
+  const activeArrCents = Number(input.renewals?.active_arr_cents ?? 0);
+  const impliedMrrCents = Number(input.renewals?.implied_mrr_cents ?? 0);
+  const upcomingRenewals90d = Number(input.renewals?.counts?.total_upcoming ?? 0);
+  const atRiskRenewalArrCents = Number(input.renewals?.at_risk_renewal_arr_cents ?? 0);
+  const selfReportedSources = Array.isArray(f.self_reported_sources)
+    ? (f.self_reported_sources as Array<Record<string, unknown>>).slice(0, 5).map((s) => ({
+        bucket: String(s.bucket ?? 'Other'),
+        count: Number(s.count ?? 0),
+        tier_1_count: Number(s.tier_1_count ?? 0),
+      }))
+    : [];
 
   // Extract open deals from board columns or stages to identify top coaching risks
   const atRiskDeals: ExecutiveDigestDealRisk[] = [];
@@ -157,6 +180,11 @@ export function buildExecutivePipelineDigest(input: {
       `Approve pending /today outreach drafts for ${gradeALeads} Grade A web ${gradeALeads === 1 ? 'lead' : 'leads'} and ${hotIntentSignals} hot archway.js intent ${hotIntentSignals === 1 ? 'signal' : 'signals'}.`,
     );
   }
+  if (upcomingRenewals90d > 0) {
+    recommendedActions.push(
+      `Review ${upcomingRenewals90d} upcoming 90-day ${upcomingRenewals90d === 1 ? 'renewal' : 'renewals'} (${fmtUsd(atRiskRenewalArrCents, currency)} at risk) and approve renewal check-in drafts on /today.`,
+    );
+  }
   if (topChannels.length > 0) {
     const best = topChannels[0]!;
     recommendedActions.push(
@@ -178,7 +206,13 @@ export function buildExecutivePipelineDigest(input: {
     `- **Closed Won:** ${fmtUsd(closedWonCents, currency)} (${(winRateBps / 100).toFixed(1)}% win rate)`,
     `- **Open / Weighted Pipeline:** ${fmtUsd(openPipelineCents, currency)} open · ${fmtUsd(weightedPipelineCents, currency)} weighted · ${fmtUsd(commitCents, currency)} commit`,
     `- **Quote Acceptance:** ${(quoteAcceptanceBps / 100).toFixed(1)}%`,
+    `- **Recurring Revenue & Renewals:** ${fmtUsd(activeArrCents, currency)} ARR (${fmtUsd(impliedMrrCents, currency)}/mo MRR) · ${upcomingRenewals90d} upcoming renewals (${fmtUsd(atRiskRenewalArrCents, currency)} at risk)`,
     `- **Website & Intent Funnel:** ${qualifiedWebLeads} qualified leads (${gradeALeads} Grade A) · ${hotIntentSignals} hot archway.js signals · ${bookingsConfirmed} meetings booked`,
+    ...(selfReportedSources.length > 0
+      ? [
+          `- **Self-Reported Attribution (Dark Social / AI Search):** ${selfReportedSources.map((s) => `${s.bucket} (${s.count})`).join(', ')}`,
+        ]
+      : []),
     '',
     '## Deals Requiring Executive Coaching',
   ];
@@ -212,7 +246,12 @@ export function buildExecutivePipelineDigest(input: {
       grade_a_leads: gradeALeads,
       hot_intent_signals: hotIntentSignals,
       bookings_confirmed: bookingsConfirmed,
+      active_arr_cents: activeArrCents,
+      implied_mrr_cents: impliedMrrCents,
+      upcoming_renewals_90d: upcomingRenewals90d,
+      at_risk_renewal_arr_cents: atRiskRenewalArrCents,
     },
+    self_reported_sources: selfReportedSources,
     at_risk_deals: topRisks,
     top_channels: topChannels,
     recent_intent_highlights: recentIntentHighlights,

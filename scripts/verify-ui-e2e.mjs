@@ -206,9 +206,9 @@ try {
   assert.equal(hasTrackerSnippet, 'true', 'Expected Intent Tracker card to generate archway.js script snippet');
   const hasLiveBrandPreview = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed'))`,
+    `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed') && document.body.textContent?.includes('GTM ICP Scoring, Viewed vs. Skipped Pages'))`,
   );
-  assert.equal(hasLiveBrandPreview, 'true', 'Expected Live Buyer Portal Preview card on /catalog?tab=forms');
+  assert.equal(hasLiveBrandPreview, 'true', 'Expected Live Buyer Portal Preview and GTM ICP Scoring card on /catalog?tab=forms');
   await snap('01-web-forms-studio-desktop.png');
   await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
   await new Promise((r) => setTimeout(r, 150));
@@ -221,9 +221,9 @@ try {
   await new Promise((r) => setTimeout(r, 400));
   const hasFunnelCard = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Recent Hot Intent & Qualified Leads'))`,
+    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar'))`,
   );
-  assert.equal(hasFunnelCard, 'true', 'Expected Website Capture, Intent & Booking Funnel card on /reports');
+  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, and Renewal Radar cards on /reports');
   await runB('js', `
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Executive Brief'));
     if (btn) btn.click();

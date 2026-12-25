@@ -728,6 +728,57 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(analytics.json.measures.bookings_confirmed, 1);
     assert.ok(analytics.json.measures.open_pipeline_cents >= 7_700_000);
 
+    // 5b. Wave M: GTM ICP Scoring Policy, Self-Reported Attribution, Viewed/Skipped Intent & Renewal Radar
+    const putScoring = await api('PUT', '/v1/workspace/gtm-scoring', {
+      tier1_min_score: 76,
+      tier2_min_score: 56,
+      work_email_bonus: 15,
+      senior_title_bonus: 16,
+      enterprise_budget_cents: 5_000_000,
+      enterprise_budget_bonus: 18,
+      target_industries: ['saas', 'ecommerce', 'agency'],
+      target_industry_bonus: 10,
+      key_buyer_paths: ['/pricing', '/security', '/demo', '/case-studies'],
+      speed_to_lead_webhooks: true,
+    });
+    assert.equal(putScoring.status, 200, `Expected 200 saving GTM scoring: ${JSON.stringify(putScoring.json)}`);
+    assert.equal(putScoring.json.policy.tier1_min_score, 76);
+
+    const selfReportedSubmit = await api(
+      'POST',
+      `/v1/public/forms/${applyPack.json.lead_form.token}/submit`,
+      {
+        first_name: 'Riley',
+        last_name: 'Kwon',
+        email: 'riley@cobalt-saas.io',
+        company_name: 'Cobalt SaaS',
+        title: 'VP of Growth',
+        industry: 'B2B SaaS',
+        estimated_annual_cents: 6_500_000,
+        heard_about_us: 'YouTube lo-fi build walkthrough',
+        notes: 'Evaluating CRM and buyer quote rooms for Q1 rollout.',
+      },
+      { unauth: true },
+    );
+    assert.equal(selfReportedSubmit.status, 201, `Expected 201 submitting self-reported lead: ${JSON.stringify(selfReportedSubmit.json)}`);
+
+    const funnelAfter = await api('GET', '/v1/analytics/web-funnel');
+    assert.equal(funnelAfter.status, 200);
+    assert.ok(
+      Array.isArray(funnelAfter.json.funnel.self_reported_sources) &&
+        funnelAfter.json.funnel.self_reported_sources.some((s) => s.bucket === 'YouTube' && s.count >= 1),
+      `Expected YouTube in self_reported_sources: ${JSON.stringify(funnelAfter.json.funnel.self_reported_sources)}`,
+    );
+
+    const renewalsRes = await api('GET', '/v1/analytics/renewals');
+    assert.equal(renewalsRes.status, 200, `Expected 200 loading renewal radar: ${JSON.stringify(renewalsRes.json)}`);
+    assert.ok(renewalsRes.json.renewals.active_arr_cents > 0);
+    assert.ok(renewalsRes.json.renewals.implied_mrr_cents > 0);
+
+    const queueRenewals = await api('POST', '/v1/renewals/queue-proposals', { max_days: 90, max_count: 3 });
+    assert.equal(queueRenewals.status, 200, `Expected 200 queueing renewal proposals: ${JSON.stringify(queueRenewals.json)}`);
+    assert.equal(typeof queueRenewals.json.queued, 'number');
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);
@@ -735,6 +786,11 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const bAnalytics = await api('GET', '/v1/analytics/revenue', undefined, { orgId: 'org_p2_b' });
     assert.equal(bAnalytics.json.measures.deals_created, 0);
     assert.equal(bAnalytics.json.measures.bookings_confirmed, 0);
+
+    const bRenewals = await api('GET', '/v1/analytics/renewals', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bRenewals.json.renewals.active_arr_cents, 0);
+    const bScoring = await api('GET', '/v1/workspace/gtm-scoring', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bScoring.json.policy.tier1_min_score, 78);
   } finally {
     await appPool.end();
   }

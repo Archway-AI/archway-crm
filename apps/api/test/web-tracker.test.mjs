@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { formatWebhookBodyForTarget } from '@archwayai/crm-db';
 import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
+import { buildRenewalCheckinProposal, computeRenewalRadar } from '../dist/renewal-radar.js';
+import { computeWebLeadQualification, normalizeSelfReportedSource } from '../dist/starter-packs.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from '../dist/web-tracker.js';
 
 describe('Wave I website and product intent tracker (archway.js)', () => {
@@ -125,5 +127,128 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     assert.ok(digest.markdown.includes('Pacific Craft Renewal'));
     assert.ok(digest.slack_summary.includes('6 Grade A leads'));
     assert.ok(digest.recommended_actions.length >= 2);
+  });
+
+  it('computes Viewed vs. Skipped pages, Stuck signals, and Tier 1 Speed-to-Lead briefs (Wave M)', () => {
+    const res = computeWebIntentSignal(
+      [
+        { event: 'page_view', path: '/pricing' },
+        { event: 'page_view', path: '/pricing' },
+        { event: 'page_view', path: '/docs/api' },
+      ],
+      {
+        firstName: 'Sam',
+        companyName: 'Cobalt Commerce',
+        siteName: 'Archway',
+        assignedOwnerId: 'alice',
+        keyBuyerPaths: ['/pricing', '/security', '/demo', '/docs', '/case-studies'],
+        tier1MinScore: 75,
+        tier2MinScore: 55,
+      },
+    );
+    assert.equal(res.tier, 'hot');
+    assert.equal(res.gtmTier, 'tier_1');
+    assert.ok(res.skippedKeyPaths.includes('/security'));
+    assert.ok(res.skippedKeyPaths.includes('/demo'));
+    assert.ok(res.skippedKeyPaths.includes('/case-studies'));
+    assert.equal(res.skippedKeyPaths.includes('/pricing'), false);
+    assert.equal(res.skippedKeyPaths.includes('/docs'), false);
+    assert.ok(res.stuckSignal && res.stuckSignal.includes('2x'));
+    assert.ok(res.slackAlertText.includes('Skipped key pages:'));
+  });
+
+  it('normalizes self-reported dark social sources and applies custom GTM ICP scoring rules (Wave M)', () => {
+    assert.equal(normalizeSelfReportedSource('Found your YouTube build walkthrough'), 'YouTube');
+    assert.equal(normalizeSelfReportedSource('Asked Claude / ChatGPT for an OSS CRM'), 'AI Search / MCP');
+    assert.equal(normalizeSelfReportedSource('Saw a thread on x.com'), 'X / Twitter');
+    assert.equal(normalizeSelfReportedSource('Founder referral from Maya'), 'Referral');
+    assert.equal(normalizeSelfReportedSource('GitHub trending repo'), 'GitHub / OSS');
+
+    const qual = computeWebLeadQualification({
+      firstName: 'Devon',
+      email: 'devon@acme-saas.io',
+      companyName: 'Acme SaaS',
+      industry: 'B2B SaaS',
+      title: 'VP of Revenue',
+      estimatedAnnualCents: 6_000_000,
+      heardAboutUs: 'YouTube lo-fi walkthrough',
+      assignedOwnerId: 'alice',
+      scoringPolicy: {
+        tier1_min_score: 80,
+        tier2_min_score: 60,
+        work_email_bonus: 15,
+        senior_title_bonus: 18,
+        enterprise_budget_cents: 5_000_000,
+        enterprise_budget_bonus: 20,
+        target_industries: ['saas'],
+        target_industry_bonus: 12,
+        key_buyer_paths: ['/pricing', '/security'],
+        speed_to_lead_webhooks: true,
+      },
+    });
+    assert.equal(qual.gtmTier, 'tier_1');
+    assert.equal(qual.grade, 'A');
+    assert.equal(qual.selfReportedBucket, 'YouTube');
+    assert.ok(qual.signals.some((s) => s.includes('Target ICP industry')));
+    assert.ok(qual.slackAlertText.includes('Heard via: YouTube'));
+  });
+
+  it('computes SaaS ARR, MRR, expansion pipeline, and 30/60/90-day renewal radar with HITL drafts (Wave M)', () => {
+    const radar = computeRenewalRadar({
+      nowIso: '2026-12-24T00:00:00Z',
+      companies: [
+        {
+          id: 'co_1',
+          name: 'Northstar Roasters',
+          arr_cents: 12_000_000,
+          owner_id: 'alice',
+          lifecycle_stage: 'customer',
+          custom_fields: { renewal_date: '2027-01-10' },
+          updated_at: '2026-11-01T00:00:00Z',
+        },
+        {
+          id: 'co_2',
+          name: 'Cobalt Cloud',
+          arr_cents: 24_000_000,
+          owner_id: 'marcus',
+          lifecycle_stage: 'customer',
+          custom_fields: { renewal_date: '2026-12-10' },
+          updated_at: '2026-12-20T00:00:00Z',
+        },
+      ],
+      deals: [
+        {
+          id: 'd_exp',
+          title: 'Northstar Seat Expansion',
+          stage_slug: 'proposal',
+          status: 'open',
+          amount_cents: 4_800_000,
+          company_id: 'co_1',
+          owner_id: 'alice',
+        },
+        {
+          id: 'd_ren',
+          title: 'Cobalt Annual Renewal',
+          stage_slug: 'negotiation',
+          status: 'open',
+          amount_cents: 24_000_000,
+          close_date: '2026-12-10',
+          company_id: 'co_2',
+          owner_id: 'marcus',
+        },
+      ],
+    });
+    assert.equal(radar.active_arr_cents, 36_000_000);
+    assert.equal(radar.implied_mrr_cents, 3_000_000);
+    assert.equal(radar.expansion_pipeline_cents, 4_800_000);
+    assert.equal(radar.counts.overdue, 1);
+    assert.equal(radar.counts.next_30d, 1);
+    assert.equal(radar.upcoming_renewals[0].company_name, 'Cobalt Cloud');
+    assert.equal(radar.upcoming_renewals[0].window, 'overdue');
+    assert.equal(radar.upcoming_renewals[1].risk_level, 'high');
+
+    const draft = buildRenewalCheckinProposal(radar.upcoming_renewals[1]);
+    assert.ok(draft.headline.includes('Northstar Roasters'));
+    assert.ok(draft.rationale.includes('Human approval required'));
   });
 });

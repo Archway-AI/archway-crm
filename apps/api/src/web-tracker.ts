@@ -15,9 +15,13 @@ export interface WebIntentSignalResult {
   score: number;
   confidenceBps: number;
   tier: 'hot' | 'warm' | 'ambient';
+  gtmTier: 'tier_1' | 'tier_2' | 'tier_3';
   matchedSignals: string[];
   matchedPaths: string[];
+  skippedKeyPaths: string[];
+  stuckSignal: string | null;
   summary: string;
+  slackAlertText: string;
   draftSubject: string;
   draftReplyText: string;
 }
@@ -69,15 +73,29 @@ export function computeWebIntentSignal(
     siteName?: string | null;
     assignedOwnerId?: string | null;
     customHighIntentPaths?: readonly string[];
+    keyBuyerPaths?: readonly string[];
+    tier1MinScore?: number;
+    tier2MinScore?: number;
     bookingUrl?: string | null;
   } = {},
 ): WebIntentSignalResult {
   let score = 12;
   const signalSet = new Set<string>();
   const pathSet = new Set<string>();
+  const pathCounts = new Map<string, number>();
   const customPatterns = (opts.customHighIntentPaths ?? [])
     .map((p) => p.trim().toLowerCase())
     .filter((p) => p.length >= 2);
+  const keyBuyerPaths = (
+    opts.keyBuyerPaths && opts.keyBuyerPaths.length > 0
+      ? opts.keyBuyerPaths
+      : ['/pricing', '/security', '/demo', '/docs', '/case-studies']
+  )
+    .map((p) => {
+      const t = p.trim();
+      return t.startsWith('/') ? t : `/${t}`;
+    })
+    .filter((p) => p.length > 1);
 
   let scoredPricing = false;
   let scoredSecurity = false;
@@ -91,7 +109,10 @@ export function computeWebIntentSignal(
     const eventName = ev.event.trim().toLowerCase();
     const pathname = extractPath(ev);
     const pathnameLower = pathname.toLowerCase();
-    if (pathname) pathSet.add(pathname);
+    if (pathname) {
+      pathSet.add(pathname);
+      pathCounts.set(pathnameLower, (pathCounts.get(pathnameLower) ?? 0) + 1);
+    }
 
     if (pathname && PRICING_PATH_RE.test(pathname)) {
       signalSet.add(`Viewed pricing/billing (${pathname})`);
@@ -151,12 +172,38 @@ export function computeWebIntentSignal(
   if (signalSet.size >= 2) {
     score += 12;
   }
+
+  // Detect repeated views on pricing, checkout, or booking pages ("stuck" call-prep signal)
+  let stuckSignal: string | null = null;
+  for (const [pLower, count] of pathCounts.entries()) {
+    if (count >= 2 && (PRICING_PATH_RE.test(pLower) || BUYING_ACTION_PATH_RE.test(pLower))) {
+      stuckSignal = `Repeated ${count}x views on ${pLower} without completing step`;
+      signalSet.add(stuckSignal);
+      score += 8;
+      break;
+    }
+  }
+  if (!stuckSignal && events.some((ev) => ev.event.trim().toLowerCase() === 'checkout_started' || ev.event.trim().toLowerCase() === 'usage_limit_hit')) {
+    const stuckEv = events.find((ev) => ev.event.trim().toLowerCase() === 'checkout_started' || ev.event.trim().toLowerCase() === 'usage_limit_hit');
+    stuckSignal = `High-friction product moment (${stuckEv?.event})`;
+  }
+
   score = Math.max(10, Math.min(99, score));
 
   const tier: 'hot' | 'warm' | 'ambient' = score >= 65 ? 'hot' : score >= 35 ? 'warm' : 'ambient';
+  const tier1Min = opts.tier1MinScore ?? 78;
+  const tier2Min = opts.tier2MinScore ?? 58;
+  const gtmTier: 'tier_1' | 'tier_2' | 'tier_3' = score >= tier1Min ? 'tier_1' : score >= tier2Min ? 'tier_2' : 'tier_3';
   const confidenceBps = Math.min(9600, Math.max(5800, Math.round(score * 96)));
   const matchedSignals = Array.from(signalSet);
   const matchedPaths = Array.from(pathSet).slice(0, 6);
+  const visitedLower = matchedPaths.map((p) => p.toLowerCase());
+  const skippedKeyPaths = keyBuyerPaths
+    .filter((kp) => {
+      const needle = kp.toLowerCase();
+      return !visitedLower.some((vp) => vp === needle || vp.startsWith(`${needle}/`) || vp.includes(needle));
+    })
+    .slice(0, 5);
 
   const companyLabel = opts.companyName?.trim() || 'your team';
   const greetingName = opts.firstName?.trim() || 'there';
@@ -167,23 +214,41 @@ export function computeWebIntentSignal(
     matchedSignals.length > 0
       ? matchedSignals.slice(0, 3).join(' · ')
       : `Visited ${matchedPaths[0] || siteLabel}`;
-  const summary = `Buying intent (${tier.toUpperCase()}, ${score}/100) for ${companyLabel}: ${summarySignals}.`;
+  const skippedSummary = skippedKeyPaths.length > 0 ? ` · Skipped: ${skippedKeyPaths.slice(0, 3).join(', ')}` : '';
+  const summary = `Buying intent (${tier.toUpperCase()}, ${score}/100) for ${companyLabel}: ${summarySignals}${skippedSummary}.`;
 
   const topSignal = matchedSignals[0] ?? `recent activity on ${siteLabel}`;
+  const skippedHelpfulHint =
+    skippedKeyPaths.length > 0
+      ? ` I also noticed you have not had a chance to check ${skippedKeyPaths.slice(0, 2).join(' or ')} yet, so I can include a quick summary.`
+      : '';
   const bookingLine = opts.bookingUrl
     ? `\n\nIf a quick 20-minute walkthrough would be useful, you can pick a slot directly here: ${opts.bookingUrl}`
     : '\n\nHappy to jump on a quick 15-minute call or send over concrete numbers if helpful.';
 
   const draftSubject = `Quick note for ${companyLabel} re: ${siteLabel}`;
-  const draftReplyText = `Hi ${greetingName},\n\nWanted to send a quick note in case ${companyLabel} is actively evaluating next steps (${topSignal.toLowerCase()}). I can share pricing tiers, security/SOC 2 documentation, or a tailored walkthrough whenever the timing fits.${bookingLine}\n\nBest,\n${ownerLabel}`;
+  const draftReplyText = `Hi ${greetingName},\n\nWanted to send a quick note in case ${companyLabel} is actively evaluating next steps (${topSignal.toLowerCase()}).${skippedHelpfulHint} I can share pricing tiers, security/SOC 2 documentation, or a tailored walkthrough whenever the timing fits.${bookingLine}\n\nBest,\n${ownerLabel}`;
+
+  const tierLabel = gtmTier === 'tier_1' ? 'Tier 1' : gtmTier === 'tier_2' ? 'Tier 2' : 'Tier 3';
+  const slackAlertText = [
+    `Speed-to-Lead Intent (${tierLabel}, ${score}/100): ${companyLabel} on ${siteLabel}`,
+    `Viewed: ${matchedPaths.length > 0 ? matchedPaths.join(', ') : '(event only)'}`,
+    `Skipped key pages: ${skippedKeyPaths.length > 0 ? skippedKeyPaths.join(', ') : 'none'}`,
+    ...(stuckSignal ? [`Stuck signal: ${stuckSignal}`] : []),
+    `Owner: ${ownerLabel} | Draft outreach queued on /today for human approval.`,
+  ].join('\n');
 
   return {
     score,
     confidenceBps,
     tier,
+    gtmTier,
     matchedSignals,
     matchedPaths,
+    skippedKeyPaths,
+    stuckSignal,
     summary,
+    slackAlertText,
     draftSubject,
     draftReplyText,
   };

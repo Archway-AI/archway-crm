@@ -423,6 +423,7 @@ export const publicLeadFormSubmitSchema = z.object({
   industry: z.string().max(128).optional(),
   estimated_annual_cents: z.number().int().min(0).optional(),
   notes: z.string().max(2000).optional(),
+  heard_about_us: z.string().trim().max(240).optional(),
   utm_source: z.string().max(128).optional(),
   utm_medium: z.string().max(128).optional(),
   utm_campaign: z.string().max(128).optional(),
@@ -507,6 +508,40 @@ export const portalBrandingSchema = z.object({
 }).strict();
 
 export type PortalBranding = z.infer<typeof portalBrandingSchema>;
+
+export const gtmScoringPolicySchema = z.object({
+  tier1_min_score: z.number().int().min(50).max(99).default(78),
+  tier2_min_score: z.number().int().min(20).max(95).default(58),
+  work_email_bonus: z.number().int().min(0).max(40).default(14),
+  senior_title_bonus: z.number().int().min(0).max(40).default(16),
+  enterprise_budget_cents: z.number().int().min(0).max(100_000_000_00).default(5_000_000),
+  enterprise_budget_bonus: z.number().int().min(0).max(40).default(18),
+  target_industries: z
+    .array(z.string().trim().min(1).max(64))
+    .max(20)
+    .default(['saas', 'software', 'ecommerce', 'agency', 'fintech']),
+  target_industry_bonus: z.number().int().min(0).max(30).default(10),
+  key_buyer_paths: z
+    .array(z.string().trim().min(1).max(120))
+    .max(12)
+    .default(['/pricing', '/security', '/demo', '/docs', '/case-studies']),
+  speed_to_lead_webhooks: z.boolean().default(true),
+}).strict();
+
+export type GtmScoringPolicy = z.infer<typeof gtmScoringPolicySchema>;
+
+export const DEFAULT_GTM_SCORING_POLICY: GtmScoringPolicy = {
+  tier1_min_score: 78,
+  tier2_min_score: 58,
+  work_email_bonus: 14,
+  senior_title_bonus: 16,
+  enterprise_budget_cents: 5_000_000,
+  enterprise_budget_bonus: 18,
+  target_industries: ['saas', 'software', 'ecommerce', 'agency', 'fintech'],
+  target_industry_bonus: 10,
+  key_buyer_paths: ['/pricing', '/security', '/demo', '/docs', '/case-studies'],
+  speed_to_lead_webhooks: true,
+};
 
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),

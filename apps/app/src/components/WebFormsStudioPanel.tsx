@@ -129,6 +129,7 @@ export function WebFormsStudioPanel() {
   const [dealTitlePrefix, setDealTitlePrefix] = useState(defaultPreset.dealTitlePrefix);
   const [showBudget, setShowBudget] = useState(defaultPreset.showBudget);
   const [showJobTitle, setShowJobTitle] = useState(defaultPreset.showJobTitle);
+  const [showSelfReported, setShowSelfReported] = useState(true);
   const [createDeal, setCreateDeal] = useState(true);
   const [sendAutoReply, setSendAutoReply] = useState(true);
   const [autoQualify, setAutoQualify] = useState(true);
@@ -169,6 +170,17 @@ export function WebFormsStudioPanel() {
   const [savingBranding, setSavingBranding] = useState(false);
   const [previewMode, setPreviewMode] = useState<'hosted' | 'embed'>('hosted');
 
+  // 2026-2027 GTM ICP Scoring, Viewed/Skipped & Speed-to-Lead Policy state
+  const [tier1MinScore, setTier1MinScore] = useState('78');
+  const [tier2MinScore, setTier2MinScore] = useState('58');
+  const [workEmailBonus, setWorkEmailBonus] = useState('14');
+  const [seniorTitleBonus, setSeniorTitleBonus] = useState('16');
+  const [enterpriseBudgetUsd, setEnterpriseBudgetUsd] = useState('50000');
+  const [targetIndustriesText, setTargetIndustriesText] = useState('saas, software, ecommerce, agency, fintech');
+  const [keyBuyerPathsText, setKeyBuyerPathsText] = useState('/pricing, /security, /demo, /docs, /case-studies');
+  const [speedToLeadWebhooks, setSpeedToLeadWebhooks] = useState(true);
+  const [savingGtmRules, setSavingGtmRules] = useState(false);
+
   // Workspace Starter Packs state
   const [starterPacks, setStarterPacks] = useState<StarterPackCatalogItem[]>([...FALLBACK_STARTER_PACKS]);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
@@ -190,12 +202,32 @@ export function WebFormsStudioPanel() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [tokRes, pipRes, packRes, brandRes] = await Promise.all([
+      const [tokRes, pipRes, packRes, brandRes, gtmRes] = await Promise.all([
         fetch('/api/crm/portals/tokens').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/workspace/starter-packs').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/workspace/portal-branding').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/workspace/gtm-scoring').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
+      if (gtmRes?.ok && gtmRes.policy) {
+        const g = gtmRes.policy as Record<string, unknown>;
+        if (typeof g.tier1_min_score === 'number') setTier1MinScore(String(g.tier1_min_score));
+        if (typeof g.tier2_min_score === 'number') setTier2MinScore(String(g.tier2_min_score));
+        if (typeof g.work_email_bonus === 'number') setWorkEmailBonus(String(g.work_email_bonus));
+        if (typeof g.senior_title_bonus === 'number') setSeniorTitleBonus(String(g.senior_title_bonus));
+        if (typeof g.enterprise_budget_cents === 'number') {
+          setEnterpriseBudgetUsd(String(Math.round(g.enterprise_budget_cents / 100)));
+        }
+        if (Array.isArray(g.target_industries)) {
+          setTargetIndustriesText((g.target_industries as string[]).join(', '));
+        }
+        if (Array.isArray(g.key_buyer_paths)) {
+          setKeyBuyerPathsText((g.key_buyer_paths as string[]).join(', '));
+        }
+        if (typeof g.speed_to_lead_webhooks === 'boolean') {
+          setSpeedToLeadWebhooks(g.speed_to_lead_webhooks);
+        }
+      }
       if (brandRes?.ok && brandRes.branding) {
         const b = brandRes.branding as Record<string, unknown>;
         if (typeof b.brand_name === 'string' && b.brand_name) setBrandName(b.brand_name);
@@ -369,6 +401,8 @@ export function WebFormsStudioPanel() {
       budget_label: budgetLabel.trim() || 'Estimated Annual Budget (USD)',
       show_budget: showBudget,
       show_job_title: showJobTitle,
+      show_self_reported_attribution: showSelfReported,
+      self_reported_label: 'How did you hear about us?',
       show_company_website: true,
       notes_label: notesLabel.trim() || 'How can we help?',
       notes_placeholder: notesPlaceholder.trim(),
@@ -684,6 +718,52 @@ export function WebFormsStudioPanel() {
       setErrorMsg('Network error saving portal branding.');
     } finally {
       setSavingBranding(false);
+    }
+  };
+
+  const handleSaveGtmRules = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingGtmRules(true);
+    setNotice(null);
+    setErrorMsg(null);
+    const t1 = Math.max(50, Math.min(99, Number(tier1MinScore) || 78));
+    const t2 = Math.max(20, Math.min(t1 - 5, Number(tier2MinScore) || 58));
+    const payload = {
+      tier1_min_score: t1,
+      tier2_min_score: t2,
+      work_email_bonus: Math.max(0, Math.min(40, Number(workEmailBonus) || 14)),
+      senior_title_bonus: Math.max(0, Math.min(40, Number(seniorTitleBonus) || 16)),
+      enterprise_budget_cents: Math.max(0, Math.round((Number(enterpriseBudgetUsd) || 50000) * 100)),
+      enterprise_budget_bonus: 18,
+      target_industries: parseCsvList(targetIndustriesText).slice(0, 20),
+      target_industry_bonus: 10,
+      key_buyer_paths: parseCsvList(keyBuyerPathsText)
+        .map((p) => (p.startsWith('/') ? p : `/${p}`))
+        .slice(0, 12),
+      speed_to_lead_webhooks: speedToLeadWebhooks,
+    };
+    try {
+      const res = await fetch('/api/crm/workspace/gtm-scoring', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok) {
+        if (res.status === 503 || res.status === 401) {
+          setNotice('Previewed 2026-2027 GTM ICP scoring and Viewed/Skipped call-prep rules. Connect live CRM credentials to persist.');
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not save GTM scoring rules (${res.status}).`);
+        return;
+      }
+      setNotice(
+        `Saved GTM ICP scoring rules (Tier 1 >= ${t1}, Tier 2 >= ${t2}, ${payload.key_buyer_paths.length} key buyer pages tracked for Viewed vs. Skipped alerts).`,
+      );
+    } catch {
+      setErrorMsg('Network error saving GTM scoring rules.');
+    } finally {
+      setSavingGtmRules(false);
     }
   };
 
@@ -1052,6 +1132,10 @@ export function WebFormsStudioPanel() {
             <label className="crm-checkbox-label">
               <input type="checkbox" checked={showJobTitle} onChange={(e) => setShowJobTitle(e.target.checked)} />
               Ask for role / job title
+            </label>
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={showSelfReported} onChange={(e) => setShowSelfReported(e.target.checked)} />
+              Ask &ldquo;How did you hear about us?&rdquo; (Dark Social / AI Search)
             </label>
             <label className="crm-checkbox-label">
               <input type="checkbox" checked={createDeal} onChange={(e) => setCreateDeal(e.target.checked)} />
@@ -1687,6 +1771,11 @@ export function WebFormsStudioPanel() {
                         {budgetLabel || 'Expected Budget (USD)'}
                       </div>
                     )}
+                    {showSelfReported && (
+                      <div style={{ padding: '0.4375rem 0.625rem', borderRadius: '6px', border: '1px solid var(--ds-line)', fontSize: '0.75rem', gridColumn: '1 / -1' }} className="crm-dim">
+                        How did you hear about us? (YouTube, X, ChatGPT / Claude, Referral...)
+                      </div>
+                    )}
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                     <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
@@ -1732,6 +1821,143 @@ export function WebFormsStudioPanel() {
             );
           })()}
         </div>
+      </section>
+
+      {/* Section 5B: 2026-2027 GTM ICP Scoring, Viewed/Skipped Pages & Speed-to-Lead Rules */}
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <ShieldCheck size={15} />
+              <span>GTM ICP Scoring, Viewed vs. Skipped Pages &amp; Speed-to-Lead</span>
+            </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              Configure Tier 1, Tier 2, and Tier 3 qualification cutoffs, key buyer pages for Viewed vs. Skipped call prep, and instant HITL Slack/Webhook alerts.
+            </p>
+          </div>
+          <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Human-in-the-Loop Safe</span>
+        </div>
+
+        <form onSubmit={handleSaveGtmRules} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-t1" className="crm-form-label">Tier 1 cutoff (50-99)</label>
+              <input
+                id="gtm-t1"
+                type="number"
+                min={50}
+                max={99}
+                className="crm-input crm-mono"
+                value={tier1MinScore}
+                onChange={(e) => setTier1MinScore(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-t2" className="crm-form-label">Tier 2 cutoff (20-95)</label>
+              <input
+                id="gtm-t2"
+                type="number"
+                min={20}
+                max={95}
+                className="crm-input crm-mono"
+                value={tier2MinScore}
+                onChange={(e) => setTier2MinScore(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-work" className="crm-form-label">Work email bonus</label>
+              <input
+                id="gtm-work"
+                type="number"
+                min={0}
+                max={40}
+                className="crm-input crm-mono"
+                value={workEmailBonus}
+                onChange={(e) => setWorkEmailBonus(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-senior" className="crm-form-label">Senior title bonus</label>
+              <input
+                id="gtm-senior"
+                type="number"
+                min={0}
+                max={40}
+                className="crm-input crm-mono"
+                value={seniorTitleBonus}
+                onChange={(e) => setSeniorTitleBonus(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-budget" className="crm-form-label">Enterprise budget ($ USD)</label>
+              <input
+                id="gtm-budget"
+                type="number"
+                min={0}
+                step={5000}
+                className="crm-input crm-mono"
+                value={enterpriseBudgetUsd}
+                onChange={(e) => setEnterpriseBudgetUsd(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 15rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-ind" className="crm-form-label">Target ICP industries (comma-separated)</label>
+              <input
+                id="gtm-ind"
+                className="crm-input"
+                placeholder="saas, ecommerce, agency, fintech"
+                value={targetIndustriesText}
+                onChange={(e) => setTargetIndustriesText(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gtm-paths" className="crm-form-label">Key buyer pages for Viewed vs. Skipped call prep</label>
+              <input
+                id="gtm-paths"
+                className="crm-input crm-mono"
+                placeholder="/pricing, /security, /demo, /docs, /case-studies"
+                value={keyBuyerPathsText}
+                onChange={(e) => setKeyBuyerPathsText(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <label className="crm-checkbox-label">
+            <input
+              type="checkbox"
+              checked={speedToLeadWebhooks}
+              onChange={(e) => setSpeedToLeadWebhooks(e.target.checked)}
+            />
+            Send instant Slack / Webhook Speed-to-Lead alerts on Tier 1 form submissions and hot archway.js bursts (never auto-blasts email without /today approval)
+          </label>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))', gap: '0.5rem' }}>
+            <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+              <strong style={{ fontSize: '0.75rem', color: 'var(--ds-brand)' }}>Tier 1 (Score &gt;= {tier1MinScore})</strong>
+              <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Instant Slack/Webhook Speed-to-Lead alert + /today HITL reply draft</span>
+            </div>
+            <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+              <strong style={{ fontSize: '0.75rem' }}>Tier 2 (Score &gt;= {tier2MinScore})</strong>
+              <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Queued personalized draft on /today with Viewed/Skipped brief</span>
+            </div>
+            <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+              <strong style={{ fontSize: '0.75rem' }}>Tier 3 (Below {tier2MinScore})</strong>
+              <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Logged to CRM account timeline &amp; eligible for self-serve nurture</span>
+            </div>
+          </div>
+
+          <div className="crm-form-footer">
+            <span className="crm-dim">
+              Stored in <span className="crm-mono">crm_workspace_policies</span> and applied immediately to forms and <span className="crm-mono">archway.js</span>.
+            </span>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={savingGtmRules}>
+              <ShieldCheck size={14} /> {savingGtmRules ? 'Saving rules...' : 'Save GTM Scoring Rules'}
+            </button>
+          </div>
+        </form>
       </section>
 
       {/* Section 6: Active Forms & Portal Tokens Ledger */}

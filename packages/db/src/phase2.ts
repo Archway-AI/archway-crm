@@ -917,10 +917,20 @@ export class CrmPhase2Repository {
       summary: string;
       source: 'web_tracker' | 'web_form';
       grade: string | null;
+      gtm_tier: 'tier_1' | 'tier_2' | 'tier_3' | null;
       score: number | null;
       signals: string[];
+      viewed_paths: string[];
+      skipped_paths: string[];
+      stuck_signal: string | null;
+      self_reported_source: string | null;
       utm_source: string | null;
       created_at: string;
+    }>;
+    self_reported_sources: Array<{
+      bucket: string;
+      count: number;
+      tier_1_count: number;
     }>;
     top_forms: Array<{
       id: string;
@@ -948,10 +958,20 @@ export class CrmPhase2Repository {
           summary: string;
           source: 'web_tracker' | 'web_form';
           grade: string | null;
+          gtm_tier: 'tier_1' | 'tier_2' | 'tier_3' | null;
           score: number | null;
           signals: string[];
+          viewed_paths: string[];
+          skipped_paths: string[];
+          stuck_signal: string | null;
+          self_reported_source: string | null;
           utm_source: string | null;
           created_at: string;
+        }>;
+        self_reported_sources: Array<{
+          bucket: string;
+          count: number;
+          tier_1_count: number;
         }>;
         top_forms: Array<{
           id: string;
@@ -1008,8 +1028,18 @@ export class CrmPhase2Repository {
              'summary', m.summary,
              'source', CASE WHEN m.details_json->>'source' = 'web_tracker' THEN 'web_tracker' ELSE 'web_form' END,
              'grade', m.details_json->>'grade',
+             'gtm_tier', CASE
+               WHEN m.details_json->>'gtm_tier' IN ('tier_1', 'tier_2', 'tier_3') THEN m.details_json->>'gtm_tier'
+               WHEN m.details_json->>'grade' = 'A' THEN 'tier_1'
+               WHEN m.details_json->>'grade' = 'B' THEN 'tier_2'
+               ELSE NULL
+             END,
              'score', CASE WHEN (m.details_json->>'score') ~ '^[0-9]+$' THEN (m.details_json->>'score')::int ELSE NULL END,
              'signals', COALESCE(m.details_json->'signals', '[]'::jsonb),
+             'viewed_paths', COALESCE(m.details_json->'paths', '[]'::jsonb),
+             'skipped_paths', COALESCE(m.details_json->'skipped_paths', '[]'::jsonb),
+             'stuck_signal', m.details_json->>'stuck_signal',
+             'self_reported_source', m.details_json->>'self_reported_source',
              'utm_source', m.details_json->>'utm_source',
              'created_at', m.created_at
            ) ORDER BY m.created_at DESC)
@@ -1021,6 +1051,25 @@ export class CrmPhase2Repository {
              ORDER BY created_at DESC
              LIMIT 10
            ) m
+         ), '[]'::jsonb),
+         'self_reported_sources', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'bucket', s.bucket,
+             'count', s.cnt,
+             'tier_1_count', s.t1_cnt
+           ) ORDER BY s.cnt DESC, s.bucket ASC)
+           FROM (
+             SELECT
+               COALESCE(NULLIF(details_json->>'self_reported_bucket', ''), NULLIF(details_json->>'self_reported_source', '')) AS bucket,
+               COUNT(*)::int AS cnt,
+               COUNT(*) FILTER (WHERE details_json->>'gtm_tier' = 'tier_1' OR details_json->>'grade' = 'A')::int AS t1_cnt
+             FROM public.crm_account_memories
+             WHERE category = 'enrichment'
+               AND COALESCE(NULLIF(details_json->>'self_reported_bucket', ''), NULLIF(details_json->>'self_reported_source', '')) IS NOT NULL
+             GROUP BY 1
+             ORDER BY 2 DESC, 1 ASC
+             LIMIT 8
+           ) s
          ), '[]'::jsonb),
          'top_forms', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
@@ -1120,6 +1169,246 @@ export class CrmPhase2Repository {
       [ctx.orgId, JSON.stringify(clean), ctx.actorId],
     );
     return clean;
+  }
+
+  /** Reads workspace 2026-2027 GTM ICP scoring & Speed-to-Lead policy from crm_workspace_policies. */
+  async getGtmScoringPolicy(orgId: string): Promise<{
+    tier1_min_score: number;
+    tier2_min_score: number;
+    work_email_bonus: number;
+    senior_title_bonus: number;
+    enterprise_budget_cents: number;
+    enterprise_budget_bonus: number;
+    target_industries: string[];
+    target_industry_bonus: number;
+    key_buyer_paths: string[];
+    speed_to_lead_webhooks: boolean;
+  }> {
+    const defaults = {
+      tier1_min_score: 78,
+      tier2_min_score: 58,
+      work_email_bonus: 14,
+      senior_title_bonus: 16,
+      enterprise_budget_cents: 5_000_000,
+      enterprise_budget_bonus: 18,
+      target_industries: ['saas', 'software', 'ecommerce', 'agency', 'fintech'],
+      target_industry_bonus: 10,
+      key_buyer_paths: ['/pricing', '/security', '/demo', '/docs', '/case-studies'],
+      speed_to_lead_webhooks: true,
+    };
+    const res = await withOrgReadQuery<{ policy_json: Record<string, unknown> }>(
+      this.pool,
+      orgId,
+      `SELECT policy_json
+       FROM public.crm_workspace_policies
+       WHERE policy_key = 'gtm_scoring_rules'
+       LIMIT 1`,
+    ).catch(() => ({ rows: [] as Array<{ policy_json: Record<string, unknown> }> }));
+    const raw = res.rows[0]?.policy_json;
+    if (!raw || typeof raw !== 'object') return defaults;
+    const cleanNum = (v: unknown, min: number, max: number, fallback: number): number =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fallback;
+    const cleanStrList = (v: unknown, maxLen: number, fallback: string[]): string[] =>
+      Array.isArray(v)
+        ? v
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+            .slice(0, maxLen)
+        : fallback;
+    const tier1 = cleanNum(raw.tier1_min_score, 50, 99, defaults.tier1_min_score);
+    const tier2 = Math.min(tier1 - 5, cleanNum(raw.tier2_min_score, 20, 95, defaults.tier2_min_score));
+    return {
+      tier1_min_score: tier1,
+      tier2_min_score: tier2,
+      work_email_bonus: cleanNum(raw.work_email_bonus, 0, 40, defaults.work_email_bonus),
+      senior_title_bonus: cleanNum(raw.senior_title_bonus, 0, 40, defaults.senior_title_bonus),
+      enterprise_budget_cents: cleanNum(raw.enterprise_budget_cents, 0, 100_000_000_00, defaults.enterprise_budget_cents),
+      enterprise_budget_bonus: cleanNum(raw.enterprise_budget_bonus, 0, 40, defaults.enterprise_budget_bonus),
+      target_industries: cleanStrList(raw.target_industries, 20, defaults.target_industries),
+      target_industry_bonus: cleanNum(raw.target_industry_bonus, 0, 30, defaults.target_industry_bonus),
+      key_buyer_paths: cleanStrList(raw.key_buyer_paths, 12, defaults.key_buyer_paths),
+      speed_to_lead_webhooks: raw.speed_to_lead_webhooks !== false,
+    };
+  }
+
+  async upsertGtmScoringPolicy(
+    ctx: ActorContext,
+    policy: {
+      tier1_min_score: number;
+      tier2_min_score: number;
+      work_email_bonus: number;
+      senior_title_bonus: number;
+      enterprise_budget_cents: number;
+      enterprise_budget_bonus: number;
+      target_industries: string[];
+      target_industry_bonus: number;
+      key_buyer_paths: string[];
+      speed_to_lead_webhooks: boolean;
+    },
+  ): Promise<{
+    tier1_min_score: number;
+    tier2_min_score: number;
+    work_email_bonus: number;
+    senior_title_bonus: number;
+    enterprise_budget_cents: number;
+    enterprise_budget_bonus: number;
+    target_industries: string[];
+    target_industry_bonus: number;
+    key_buyer_paths: string[];
+    speed_to_lead_webhooks: boolean;
+  }> {
+    const tier1 = Math.max(50, Math.min(99, Math.round(policy.tier1_min_score)));
+    const tier2 = Math.max(20, Math.min(tier1 - 5, Math.round(policy.tier2_min_score)));
+    const clean = {
+      tier1_min_score: tier1,
+      tier2_min_score: tier2,
+      work_email_bonus: Math.max(0, Math.min(40, Math.round(policy.work_email_bonus))),
+      senior_title_bonus: Math.max(0, Math.min(40, Math.round(policy.senior_title_bonus))),
+      enterprise_budget_cents: Math.max(0, Math.round(policy.enterprise_budget_cents)),
+      enterprise_budget_bonus: Math.max(0, Math.min(40, Math.round(policy.enterprise_budget_bonus))),
+      target_industries: policy.target_industries.map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 20),
+      target_industry_bonus: Math.max(0, Math.min(30, Math.round(policy.target_industry_bonus))),
+      key_buyer_paths: policy.key_buyer_paths
+        .map((p) => {
+          const t = p.trim();
+          return t.startsWith('/') ? t : `/${t}`;
+        })
+        .filter((p) => p.length > 1)
+        .slice(0, 12),
+      speed_to_lead_webhooks: policy.speed_to_lead_webhooks !== false,
+    };
+    await withOrgWriteQuery(
+      this.pool,
+      ctx.orgId,
+      `INSERT INTO public.crm_workspace_policies (org_id, policy_key, policy_json, updated_by)
+       VALUES ($1, 'gtm_scoring_rules', $2::jsonb, $3)
+       ON CONFLICT (org_id, policy_key) DO UPDATE SET
+         policy_json = EXCLUDED.policy_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = now()`,
+      [ctx.orgId, JSON.stringify(clean), ctx.actorId],
+    );
+    return clean;
+  }
+
+  /** Reads companies, deals, and recurring line-item values in 1-RTT under FORCE RLS for SaaS Renewal & Expansion Radar. */
+  async getRenewalRadarSourceData(ctx: ActorContext): Promise<{
+    companies: Array<{
+      id: string;
+      name: string;
+      domain_norm: string | null;
+      arr_cents: number;
+      owner_id: string | null;
+      lifecycle_stage: string;
+      custom_fields: Record<string, unknown>;
+      updated_at: string;
+    }>;
+    deals: Array<{
+      id: string;
+      title: string;
+      stage_slug: string;
+      status: 'open' | 'won' | 'lost';
+      amount_cents: number;
+      recurring_arr_cents: number;
+      close_date: string | null;
+      company_id: string | null;
+      primary_person_id: string | null;
+      owner_id: string | null;
+      subscription_contract_id: string | null;
+      custom_fields: Record<string, unknown>;
+      updated_at: string;
+    }>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        companies: Array<{
+          id: string;
+          name: string;
+          domain_norm: string | null;
+          arr_cents: number;
+          owner_id: string | null;
+          lifecycle_stage: string;
+          custom_fields: Record<string, unknown>;
+          updated_at: string;
+        }>;
+        deals: Array<{
+          id: string;
+          title: string;
+          stage_slug: string;
+          status: 'open' | 'won' | 'lost';
+          amount_cents: number;
+          recurring_arr_cents: number;
+          close_date: string | null;
+          company_id: string | null;
+          primary_person_id: string | null;
+          owner_id: string | null;
+          subscription_contract_id: string | null;
+          custom_fields: Record<string, unknown>;
+          updated_at: string;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'companies', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', c.id,
+             'name', c.name,
+             'domain_norm', c.domain_norm,
+             'arr_cents', COALESCE(c.arr_cents, 0)::bigint,
+             'owner_id', c.owner_id,
+             'lifecycle_stage', c.lifecycle_stage,
+             'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
+             'updated_at', c.updated_at
+           ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC)
+           FROM (
+             SELECT id, name, domain_norm, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
+             FROM public.crm_companies
+             WHERE archived_at IS NULL
+             ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC
+             LIMIT 200
+           ) c
+         ), '[]'::jsonb),
+         'deals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', d.id,
+             'title', d.title,
+             'stage_slug', d.stage_slug,
+             'status', d.status,
+             'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+             'recurring_arr_cents', COALESCE(li.recurring_arr_cents, 0)::bigint,
+             'close_date', d.close_date,
+             'company_id', d.company_id,
+             'primary_person_id', d.primary_person_id,
+             'owner_id', d.owner_id,
+             'subscription_contract_id', d.subscription_contract_id,
+             'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
+             'updated_at', d.updated_at
+           ) ORDER BY d.updated_at DESC)
+           FROM (
+             SELECT id, title, stage_slug, status, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 300
+           ) d
+           LEFT JOIN (
+             SELECT
+               deal_id,
+               SUM(
+                 ROUND(
+                   quantity * unit_price_cents * ((10000 - discount_bps) / 10000.0) *
+                   CASE billing_interval WHEN 'monthly' THEN 12 WHEN 'annual' THEN 1 ELSE 0 END
+                 )
+               )::bigint AS recurring_arr_cents
+             FROM public.crm_deal_line_items
+             GROUP BY deal_id
+           ) li ON li.deal_id = d.id
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    return res.rows[0]?.payload ?? { companies: [], deals: [] };
   }
 
   // =========================================================================

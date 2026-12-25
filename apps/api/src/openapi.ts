@@ -458,7 +458,29 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Multi-touch campaign & channel revenue attribution report', responses: okResponse('Attribution breakdown') },
       },
       '/v1/analytics/web-funnel': {
-        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, archway.js hot buying intent signals, and booking funnel rollup', responses: okResponse('Website funnel analytics') },
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, archway.js hot buying intent signals, self-reported attribution, and booking funnel rollup', responses: okResponse('Website funnel analytics') },
+      },
+      '/v1/analytics/renewals': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Recurring revenue (ARR/MRR), expansion pipeline, net dollar retention, and 30/60/90-day renewal radar', responses: okResponse('Renewal radar analytics') },
+      },
+      '/v1/renewals/queue-proposals': {
+        post: {
+          tags: ['Revenue & CPQ'],
+          security: bearerSecurity,
+          summary: 'Queue deduplicated human-in-the-loop renewal check-in proposals to /today for upcoming 30-60 day renewals',
+          requestBody: jsonBody('Renewal queue options', { type: 'object' }),
+          responses: okResponse('Queued renewal proposals'),
+        },
+      },
+      '/v1/workspace/gtm-scoring': {
+        get: { tags: ['Portals & Capture'], security: bearerSecurity, summary: 'Read workspace 2026-2027 GTM ICP scoring rules, key buyer pages for Viewed/Skipped call prep, and Speed-to-Lead toggles', responses: okResponse('GTM scoring policy') },
+        put: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Update workspace GTM ICP scoring weights, Tier 1/2 cutoffs, key buyer pages, and Speed-to-Lead webhook alerts (admin only)',
+          requestBody: jsonBody('GTM scoring policy', { type: 'object' }),
+          responses: okResponse('Saved GTM scoring policy'),
+        },
       },
       '/v1/reports/executive-digest': {
         post: {

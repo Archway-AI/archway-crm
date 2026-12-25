@@ -61,6 +61,7 @@ import {
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
   portalBrandingSchema,
+  gtmScoringPolicySchema,
   priceQuotePreviewSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
@@ -256,6 +257,7 @@ import {
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
+import { buildRenewalCheckinProposal, computeRenewalRadar } from './renewal-radar.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 
@@ -4485,6 +4487,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, branding });
   });
 
+  app.get('/v1/workspace/gtm-scoring', async (c) => {
+    const actor = c.get('actor');
+    const policy = await phase2.getGtmScoringPolicy(actor.orgId);
+    return c.json({ ok: true, policy });
+  });
+
+  app.put('/v1/workspace/gtm-scoring', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can update GTM ICP scoring rules');
+    }
+    const parsed = gtmScoringPolicySchema.parse(await c.req.json());
+    const policy = await phase2.upsertGtmScoringPolicy(actor, parsed);
+    return c.json({ ok: true, policy });
+  });
+
   app.get('/v1/workspace/starter-packs', async (c) => {
     const actor = c.get('actor');
     const existingPipelines = await pipelinesRepo.listPipelines(actor).catch(() => []);
@@ -5194,6 +5212,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
         show_budget: cfgJson.show_budget !== false,
         show_company_website: cfgJson.show_company_website !== false,
         show_job_title: cfgJson.show_job_title !== false,
+        show_self_reported_attribution: cfgJson.show_self_reported_attribution !== false,
+        self_reported_label:
+          typeof cfgJson.self_reported_label === 'string' && cfgJson.self_reported_label.trim()
+            ? cfgJson.self_reported_label.trim()
+            : 'How did you hear about us?',
         notes_label:
           typeof cfgJson.notes_label === 'string' && cfgJson.notes_label.trim()
             ? cfgJson.notes_label.trim()
@@ -5335,6 +5358,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     // Persist buyer notes, phone, page URL, referrer, and UTM metadata onto the CRM timeline
     const noteParts: string[] = [];
     if (parsed.notes?.trim()) noteParts.push(`Inquiry notes: ${parsed.notes.trim()}`);
+    if (parsed.heard_about_us?.trim()) noteParts.push(`How they heard about us: ${parsed.heard_about_us.trim()}`);
     if (parsed.phone?.trim()) noteParts.push(`Phone: ${parsed.phone.trim()}`);
     const utmBits = [
       parsed.utm_source ? `utm_source=${parsed.utm_source.trim()}` : null,
@@ -5375,8 +5399,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
     // Autonomous AI Lead Qualification + /today first-reply draft + optional domain enrichment
     let qualificationQueued = false;
     let qualificationGrade: 'A' | 'B' | 'C' | undefined;
+    let qualificationTier: 'tier_1' | 'tier_2' | 'tier_3' | undefined;
     let qualificationScore: number | undefined;
+    let selfReportedBucket: string | null = null;
     if (portalCfg.auto_qualify !== false) {
+      const scoringPolicy = await phase2.getGtmScoringPolicy(verified.orgId).catch(() => null);
       const qual = computeWebLeadQualification({
         firstName: parsed.first_name,
         lastName: parsed.last_name,
@@ -5387,14 +5414,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
         industry: parsed.industry,
         estimatedAnnualCents: parsed.estimated_annual_cents,
         notes: parsed.notes,
+        heardAboutUs: parsed.heard_about_us,
         utmSource: parsed.utm_source,
         utmCampaign: parsed.utm_campaign,
         formTitle: typeof portalCfg.title === 'string' ? portalCfg.title : undefined,
         assignedOwnerId: routed.assignedOwnerId,
         bookingUrl: bookingHandoffUrl,
+        scoringPolicy,
       });
       qualificationGrade = qual.grade;
+      qualificationTier = qual.gtmTier;
       qualificationScore = qual.score;
+      selfReportedBucket = qual.selfReportedBucket;
 
       await workspace
         .createAccountMemory(routeCtx, {
@@ -5404,9 +5435,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
           summary: qual.rationale,
           details: {
             grade: qual.grade,
+            gtm_tier: qual.gtmTier,
             score: qual.score,
             signals: qual.signals,
             form_slug: formSlug,
+            self_reported_source: parsed.heard_about_us?.trim() || null,
+            self_reported_bucket: qual.selfReportedBucket,
             utm_source: parsed.utm_source ?? null,
             utm_campaign: parsed.utm_campaign ?? null,
           },
@@ -5425,7 +5459,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           recordId: String(routed.deal?.id ?? routed.person.id),
           dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
           personId: String(routed.person.id),
-          headline: `Grade ${qual.grade} (${qual.score}/100) web lead: reply to ${parsed.first_name} at ${inferredCompany}`,
+          headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : qual.gtmTier === 'tier_2' ? 'Tier 2' : 'Tier 3'} · Grade ${qual.grade} (${qual.score}/100) web lead: reply to ${parsed.first_name} at ${inferredCompany}`,
           rationale: qual.rationale,
           draftReplySubject: qual.draftSubject,
           draftReplyText: qual.draftReplyText,
@@ -5433,12 +5467,30 @@ export function createCrmApp(cfg: CrmApiConfig) {
             recipient_email: parsed.email,
             form_slug: formSlug,
             grade: qual.grade,
+            gtm_tier: qual.gtmTier,
             score: qual.score,
+            self_reported_source: parsed.heard_about_us?.trim() || null,
+            self_reported_bucket: qual.selfReportedBucket,
             booking_handoff_url: bookingHandoffUrl,
           },
         })
         .catch(() => null);
       qualificationQueued = Boolean(proposal);
+
+      if (qual.gtmTier === 'tier_1' && scoringPolicy?.speed_to_lead_webhooks !== false) {
+        await events.emit(verified.orgId, 'crm_speed_to_lead_alert', {
+          source: 'web_form',
+          gtm_tier: qual.gtmTier,
+          grade: qual.grade,
+          score: qual.score,
+          company_id: String(routed.company.id),
+          person_id: String(routed.person.id),
+          deal_id: routed.deal ? String(routed.deal.id) : undefined,
+          self_reported_bucket: qual.selfReportedBucket,
+          message: qual.slackAlertText,
+          occurred_at: new Date().toISOString(),
+        });
+      }
     }
 
     if (portalCfg.auto_enrich !== false && routed.company?.id && process.env.CRM_LIVE_DOMAIN_ENRICH !== '0') {
@@ -5492,7 +5544,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       utm_campaign: parsed.utm_campaign ?? undefined,
       page_url: parsed.page_url ?? undefined,
       qualification_grade: qualificationGrade,
+      qualification_tier: qualificationTier,
       qualification_score: qualificationScore,
+      self_reported_bucket: selfReportedBucket ?? undefined,
       occurred_at: new Date().toISOString(),
     });
 
@@ -5816,12 +5870,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
       : [];
     const safeBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
 
+    const scoringPolicy = await phase2.getGtmScoringPolicy(verified.orgId).catch(() => null);
     const signal = computeWebIntentSignal(batch, {
       firstName: resolvedFirstName,
       companyName: resolvedCompanyName,
       siteName,
       assignedOwnerId: resolvedOwner,
       customHighIntentPaths: customPaths,
+      keyBuyerPaths: scoringPolicy?.key_buyer_paths,
+      tier1MinScore: scoringPolicy?.tier1_min_score,
+      tier2MinScore: scoringPolicy?.tier2_min_score,
       bookingUrl: safeBookingUrl,
     });
 
@@ -5849,8 +5907,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
               site_slug: portal.slug ?? 'site',
               score: signal.score,
               tier: signal.tier,
+              gtm_tier: signal.gtmTier,
               signals: signal.matchedSignals,
               paths: signal.matchedPaths,
+              skipped_paths: signal.skippedKeyPaths,
+              stuck_signal: signal.stuckSignal,
               utm_source: utmSource ?? null,
               utm_campaign: utmCampaign ?? null,
             },
@@ -5887,8 +5948,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
                 recipient_email: primaryEmail ?? (target.person?.primary_email_norm ? String(target.person.primary_email_norm) : null),
                 site_slug: portal.slug ?? 'site',
                 score: signal.score,
+                gtm_tier: signal.gtmTier,
                 signals: signal.matchedSignals,
                 paths: signal.matchedPaths,
+                skipped_paths: signal.skippedKeyPaths,
+                stuck_signal: signal.stuckSignal,
               },
             })
             .catch(() => null);
@@ -5902,10 +5966,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
           deal_id: target.openDeal?.id ? String(target.openDeal.id) : undefined,
           score: signal.score,
           tier: signal.tier,
+          gtm_tier: signal.gtmTier,
           signals: signal.matchedSignals,
           paths: signal.matchedPaths,
+          skipped_paths: signal.skippedKeyPaths,
+          stuck_signal: signal.stuckSignal,
           occurred_at: new Date().toISOString(),
         });
+
+        if (signal.gtmTier === 'tier_1' && scoringPolicy?.speed_to_lead_webhooks !== false) {
+          await events.emit(verified.orgId, 'crm_speed_to_lead_alert', {
+            source: 'web_tracker',
+            gtm_tier: signal.gtmTier,
+            score: signal.score,
+            object_slug: matchedObjectSlug,
+            record_id: matchedRecordId,
+            viewed_paths: signal.matchedPaths,
+            skipped_paths: signal.skippedKeyPaths,
+            stuck_signal: signal.stuckSignal,
+            message: signal.slackAlertText,
+            occurred_at: new Date().toISOString(),
+          });
+        }
       }
     }
 
@@ -5959,6 +6041,97 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const analytics = await phase2.getRevenueAnalytics(actor);
     const filtered = filterAndMaskRevenueReport(analytics as unknown as Record<string, unknown>, policy);
     return c.json({ ok: true, ...filtered });
+  });
+
+  app.get('/v1/analytics/renewals', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide renewal analytics',
+      );
+    }
+    const source = await phase2.getRenewalRadarSourceData(actor);
+    const renewals = computeRenewalRadar(source);
+    return c.json({ ok: true, renewals });
+  });
+
+  app.post('/v1/renewals/queue-proposals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue renewal check-in proposals');
+    }
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts queuing org-wide renewal proposals',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { max_count?: number; max_days?: number };
+    const maxCount = Math.max(1, Math.min(10, Number(body.max_count ?? 5) || 5));
+    const maxDays = Math.max(7, Math.min(90, Number(body.max_days ?? 60) || 60));
+
+    const [source, existingPending] = await Promise.all([
+      phase2.getRenewalRadarSourceData(actor),
+      wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
+    ]);
+    const radar = computeRenewalRadar(source);
+    const queuedKeys = new Set(
+      existingPending
+        .filter((p) => String(p.intent) === 'renewal_expansion_checkin')
+        .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+    );
+
+    const eligible = radar.upcoming_renewals
+      .filter((item) => item.days_until_renewal <= maxDays)
+      .slice(0, maxCount);
+
+    let queued = 0;
+    let skipped = 0;
+    for (const item of eligible) {
+      const objectSlug = item.deal_id ? 'deal' : 'company';
+      const recordId = item.deal_id ?? item.company_id;
+      if (!recordId) continue;
+      const key = `${objectSlug}:${recordId}`;
+      if (queuedKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const draft = buildRenewalCheckinProposal(item);
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'renewal_expansion_checkin',
+          confidenceBps: item.risk_level === 'high' ? 9100 : 8400,
+          risk: 'low',
+          status: 'pending',
+          objectSlug,
+          recordId,
+          dealId: item.deal_id ?? undefined,
+          personId: item.primary_person_id ?? undefined,
+          headline: draft.headline,
+          rationale: draft.rationale,
+          draftReplySubject: draft.draftSubject,
+          draftReplyText: draft.draftReplyText,
+          payload: {
+            company_id: item.company_id,
+            company_name: item.company_name,
+            renewal_date: item.renewal_date,
+            days_until_renewal: item.days_until_renewal,
+            arr_cents: item.arr_cents,
+            risk_level: item.risk_level,
+          },
+        })
+        .catch(() => null);
+      if (created) {
+        queuedKeys.add(key);
+        queued += 1;
+      }
+    }
+
+    return c.json({ ok: true, queued, skipped, eligible_count: eligible.length });
   });
 
   // =========================================================================
@@ -8131,12 +8304,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ? body.currency.trim().toUpperCase()
         : 'USD';
 
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource] = await Promise.all([
       phase2.getRevenueAnalytics(actor).catch(() => null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
       revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
       phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
+      phase2.getRenewalRadarSourceData(actor).catch(() => null),
     ]);
 
     const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
@@ -8149,6 +8323,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const attrFiltered = attrRaw
       ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: Record<string, unknown> }).attribution
       : null;
+    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
 
     const digest = buildExecutivePipelineDigest({
       quarter,
@@ -8158,6 +8333,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecast: forecastFiltered,
       attribution: attrFiltered,
       funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
+      renewals,
     });
 
     let webhooksDispatched = false;
@@ -8183,15 +8359,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getRenewalRadarSourceData(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
+    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
     if (widgets.length > 0) {
       await Promise.all(
@@ -8237,6 +8415,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       forecast: forecastFiltered,
       attribution: attrFiltered,
       funnel: funnelRaw,
+      renewals,
       widgets,
       widget_results: widgetResults,
       objects: Array.from(objectMap.values()),
