@@ -271,11 +271,9 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
         await adminPool.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM crm_app`);
         await adminPool.query(`REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM crm_app`);
         await adminPool.query(`REVOKE ALL ON DATABASE ${scratch} FROM crm_app`);
-        // Parallel test databases may hold grants on the cluster-global `crm_app` role;
-        // drop only when no sibling scratch database still depends on it.
-        await adminPool.query(`DROP ROLE IF EXISTS crm_app`).catch((err) => {
-          if (err?.code !== '2BP01') throw err;
-        });
+        // Never DROP the cluster-global `crm_app` role here: parallel test suites run
+        // migrations that check `pg_roles` and GRANT to `crm_app`, so dropping it creates
+        // a cross-database TOCTOU race (42704). Revoking grants on `${scratch}` is sufficient.
       }
     }
   });
