@@ -651,6 +651,20 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(slackCall, 'Expected Slack test webhook HTTP call');
     assert.ok(JSON.parse(slackCall.body).text.includes('[Archway CRM]'));
 
+    // 3g. Wave L: Executive Pipeline Review & Weekly GTM Digest with webhook dispatch
+    const execDigest = await api('POST', '/v1/reports/executive-digest', {
+      quarter: '2026-Q4',
+      currency: 'USD',
+      dispatch_webhooks: true,
+    });
+    assert.equal(execDigest.status, 200, `Expected 200 generating executive digest: ${JSON.stringify(execDigest.json)}`);
+    assert.equal(execDigest.json.webhooks_dispatched, true);
+    assert.ok(String(execDigest.json.digest.headline).includes('2026-Q4'));
+    assert.ok(execDigest.json.digest.kpis.hot_intent_signals >= 1);
+    assert.ok(execDigest.json.digest.kpis.grade_a_leads >= 1);
+    assert.ok(String(execDigest.json.digest.markdown).includes('Executive GTM Pipeline Digest'));
+    assert.ok(execDigest.json.digest.recommended_actions.length >= 1);
+
     // 4. Deep Archway Estate Mesh (Commerce B2B, Subscriptions Renewal, Helpdesk Ticket)
     const commRes = await api('POST', '/v1/estate/commerce/order', {
       commerce_company_id: 'com_co_42',

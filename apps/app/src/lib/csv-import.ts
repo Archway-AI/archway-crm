@@ -1,0 +1,274 @@
+export type CsvImportSource = 'generic' | 'hubspot' | 'salesforce' | 'folk';
+
+export interface ParsedCsvPreview {
+  headers: string[];
+  rows: string[][];
+}
+
+export interface CsvTargetField {
+  slug: string;
+  label: string;
+  required?: boolean;
+}
+
+export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly CsvTargetField[]> = {
+  company: [
+    { slug: 'name', label: 'Company Name', required: true },
+    { slug: 'domain_norm', label: 'Domain (dedup key)', required: true },
+    { slug: 'industry', label: 'Industry' },
+    { slug: 'arr_cents', label: 'Annual Revenue / ARR (USD or cents)' },
+    { slug: 'lifecycle_stage', label: 'Lifecycle Stage' },
+    { slug: 'owner_id', label: 'Owner ID' },
+  ],
+  person: [
+    { slug: 'primary_email_norm', label: 'Work Email (dedup key)', required: true },
+    { slug: 'first_name', label: 'First Name', required: true },
+    { slug: 'last_name', label: 'Last Name' },
+    { slug: 'title', label: 'Job Title' },
+    { slug: 'phone', label: 'Phone' },
+    { slug: 'owner_id', label: 'Owner ID' },
+  ],
+  deal: [
+    { slug: 'title', label: 'Deal Name', required: true },
+    { slug: 'amount_cents', label: 'Amount (USD or cents)' },
+    { slug: 'stage_slug', label: 'Stage Slug' },
+    { slug: 'pipeline_slug', label: 'Pipeline Slug' },
+    { slug: 'close_date', label: 'Close Date (YYYY-MM-DD)' },
+    { slug: 'owner_id', label: 'Owner ID' },
+  ],
+};
+
+const ALIAS_MAP: Record<string, Record<string, string>> = {
+  company: {
+    name: 'name',
+    'company name': 'name',
+    company: 'name',
+    'account name': 'name',
+    organization: 'name',
+    domain: 'domain_norm',
+    domain_norm: 'domain_norm',
+    'company domain name': 'domain_norm',
+    website: 'domain_norm',
+    'website url': 'domain_norm',
+    industry: 'industry',
+    'annual revenue': 'arr_cents',
+    arr: 'arr_cents',
+    arr_cents: 'arr_cents',
+    'lifecycle stage': 'lifecycle_stage',
+    lifecycle_stage: 'lifecycle_stage',
+    owner: 'owner_id',
+    owner_id: 'owner_id',
+    'company owner': 'owner_id',
+    'account owner': 'owner_id',
+  },
+  person: {
+    email: 'primary_email_norm',
+    'work email': 'primary_email_norm',
+    'email address': 'primary_email_norm',
+    primary_email_norm: 'primary_email_norm',
+    'first name': 'first_name',
+    first_name: 'first_name',
+    firstname: 'first_name',
+    'last name': 'last_name',
+    last_name: 'last_name',
+    lastname: 'last_name',
+    title: 'title',
+    'job title': 'title',
+    role: 'title',
+    phone: 'phone',
+    'phone number': 'phone',
+    owner: 'owner_id',
+    owner_id: 'owner_id',
+    'contact owner': 'owner_id',
+  },
+  deal: {
+    title: 'title',
+    'deal name': 'title',
+    'opportunity name': 'title',
+    name: 'title',
+    amount: 'amount_cents',
+    amount_cents: 'amount_cents',
+    value: 'amount_cents',
+    stage: 'stage_slug',
+    'deal stage': 'stage_slug',
+    stage_slug: 'stage_slug',
+    pipeline: 'pipeline_slug',
+    pipeline_slug: 'pipeline_slug',
+    'close date': 'close_date',
+    close_date: 'close_date',
+    owner: 'owner_id',
+    owner_id: 'owner_id',
+    'deal owner': 'owner_id',
+  },
+};
+
+/** RFC-4180 CSV parser supporting quoted fields, escaped double quotes, and CRLF/LF newlines. */
+export function parsePreviewCsv(rawText: string): ParsedCsvPreview {
+  const text = rawText.replace(/^\uFEFF/, '').trim();
+  if (!text) return { headers: [], rows: [] };
+
+  const records: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field.trim());
+      field = '';
+    } else if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i += 1;
+      row.push(field.trim());
+      if (row.some((cell) => cell.length > 0)) records.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field.trim());
+  if (row.some((cell) => cell.length > 0)) records.push(row);
+
+  if (records.length === 0) return { headers: [], rows: [] };
+  const [headers, ...rows] = records;
+  return { headers: headers!, rows };
+}
+
+export function autoMapCsvHeaders(
+  headers: readonly string[],
+  objectSlug: 'company' | 'person' | 'deal',
+): Record<string, string> {
+  const aliases = ALIAS_MAP[objectSlug] ?? {};
+  const mapping: Record<string, string> = {};
+  const usedTargets = new Set<string>();
+  for (const h of headers) {
+    const key = h.trim().toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ');
+    const exactKey = h.trim().toLowerCase();
+    const target = aliases[exactKey] ?? aliases[key] ?? '';
+    if (target && !usedTargets.has(target)) {
+      mapping[h] = target;
+      usedTargets.add(target);
+    } else {
+      mapping[h] = '';
+    }
+  }
+  return mapping;
+}
+
+function escapeCsvCell(val: string): string {
+  if (/[",\r\n]/.test(val)) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
+function normalizeCellValue(targetField: string, raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (targetField === 'domain_norm') {
+    return trimmed
+      .toLowerCase()
+      .replace(/^https?:\/\//, '')
+      .replace(/^www\./, '')
+      .split(/[/?#]/)[0]!;
+  }
+  if (targetField === 'primary_email_norm') {
+    return trimmed.toLowerCase();
+  }
+  if (targetField === 'amount_cents' || targetField === 'arr_cents') {
+    const cleaned = trimmed.replace(/[$,\s]/g, '');
+    const num = Number(cleaned);
+    if (!Number.isFinite(num)) return '';
+    // Treat decimal or typical dollar amounts (< 10M without explicit cents header) cleanly as USD -> cents
+    if (trimmed.includes('$') || trimmed.includes('.') || (num > 0 && num < 10_000_000 && !trimmed.endsWith('00'))) {
+      return String(Math.round(num * 100));
+    }
+    return String(Math.round(num));
+  }
+  return trimmed;
+}
+
+export function buildNormalizedCsv(
+  parsed: ParsedCsvPreview,
+  mapping: Record<string, string>,
+  dedupKey: string,
+): {
+  csvText: string;
+  mappedColumns: string[];
+  validRowCount: number;
+  duplicateKeyCount: number;
+  missingDedupCount: number;
+  previewRows: Array<Record<string, string>>;
+} {
+  const activePairs = parsed.headers
+    .map((h, idx) => ({ header: h, idx, target: mapping[h] ?? '' }))
+    .filter((p) => p.target.length > 0);
+
+  const mappedColumns = activePairs.map((p) => p.target);
+  if (mappedColumns.length === 0) {
+    return { csvText: '', mappedColumns: [], validRowCount: 0, duplicateKeyCount: 0, missingDedupCount: parsed.rows.length, previewRows: [] };
+  }
+
+  const seenKeys = new Set<string>();
+  let duplicateKeyCount = 0;
+  let missingDedupCount = 0;
+  const outLines: string[] = [mappedColumns.map(escapeCsvCell).join(',')];
+  const previewRows: Array<Record<string, string>> = [];
+
+  for (const row of parsed.rows) {
+    const obj: Record<string, string> = {};
+    for (const pair of activePairs) {
+      obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '');
+    }
+    const keyVal = (obj[dedupKey] ?? '').trim().toLowerCase();
+    if (!keyVal) {
+      missingDedupCount += 1;
+      continue;
+    }
+    if (seenKeys.has(keyVal)) {
+      duplicateKeyCount += 1;
+    } else {
+      seenKeys.add(keyVal);
+    }
+    outLines.push(mappedColumns.map((col) => escapeCsvCell(obj[col] ?? '')).join(','));
+    if (previewRows.length < 5) previewRows.push(obj);
+  }
+
+  return {
+    csvText: outLines.join('\n'),
+    mappedColumns,
+    validRowCount: outLines.length - 1,
+    duplicateKeyCount,
+    missingDedupCount,
+    previewRows,
+  };
+}
+
+export const SAMPLE_CSV_BY_OBJECT: Record<'company' | 'person' | 'deal', string> = {
+  company: `Company Name,Website URL,Industry,Annual Revenue,Company Owner
+Velocity Cloud,https://velocitycloud.io,SaaS,$120000,alice
+Northstar Studio,https://northstarstudio.co,Digital Agency,$85000,marcus
+Harborline Coffee,https://harborline.com,Specialty Food,$240000,alice`,
+  person: `First Name,Last Name,Work Email,Job Title,Contact Owner
+Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,alice
+Devon,Brooks,devon@northstarstudio.co,Managing Partner,marcus`,
+  deal: `Deal Name,Amount,Deal Stage,Close Date,Deal Owner
+Velocity Cloud Annual Platform,$68000,proposal,2027-02-15,alice
+Northstar Website Redesign Sprint,$28000,discovery,2027-01-30,marcus`,
+};

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { formatWebhookBodyForTarget } from '@archwayai/crm-db';
+import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from '../dist/web-tracker.js';
 
 describe('Wave I website and product intent tracker (archway.js)', () => {
@@ -82,5 +83,47 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     const generic = JSON.parse(formatWebhookBodyForTarget('https://hooks.zapier.com/hooks/catch/1/2/', base, 'crm_intent_signal_detected', base.properties));
     assert.equal('text' in generic, false);
     assert.equal('content' in generic, false);
+  });
+
+  it('builds a board-ready executive pipeline digest with at-risk deals and weekly actions', () => {
+    const digest = buildExecutivePipelineDigest({
+      quarter: '2026-Q4',
+      currency: 'USD',
+      measures: {
+        open_pipeline_cents: 20_500_000,
+        weighted_pipeline_cents: 14_625_000,
+        closed_won_revenue_cents: 34_200_000,
+        win_rate_bps: 7140,
+        quote_acceptance_rate_bps: 6670,
+      },
+      board: {
+        columns: [
+          {
+            stage: { slug: 'negotiation', name: 'Negotiation', stage_category: 'open' },
+            deals: [
+              { id: 'd1', title: 'Pacific Craft Renewal', amount_cents: 12_500_000, days_in_stage: 19, is_rotting: true, linked_count: 1, close_date: '2026-12-28' },
+            ],
+          },
+        ],
+      },
+      funnel: {
+        qualified_web_leads: 14,
+        grade_a_leads: 6,
+        hot_intent_signals: 4,
+        bookings_confirmed: 8,
+      },
+      attribution: {
+        by_channel: [
+          { channel: 'linkedin', deal_count: 5, closed_won_credit_cents: 18_500_000, open_pipeline_credit_cents: 6_000_000 },
+        ],
+      },
+    });
+    assert.ok(digest.headline.includes('2026-Q4'));
+    assert.ok(digest.headline.includes('$342,000'));
+    assert.equal(digest.at_risk_deals.length, 1);
+    assert.equal(digest.at_risk_deals[0].id, 'd1');
+    assert.ok(digest.markdown.includes('Pacific Craft Renewal'));
+    assert.ok(digest.slack_summary.includes('6 Grade A leads'));
+    assert.ok(digest.recommended_actions.length >= 2);
   });
 });

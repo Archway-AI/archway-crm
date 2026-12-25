@@ -255,6 +255,7 @@ import {
 } from './agent-discovery.js';
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
+import { buildExecutivePipelineDigest } from './executive-digest.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 
@@ -8108,6 +8109,72 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
     const funnel = canViewOrgAnalytics ? await phase2.getWebsiteFunnelAnalytics(actor) : null;
     return c.json({ ok: true, funnel });
+  });
+
+  app.post('/v1/reports/executive-digest', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide executive pipeline digests');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      quarter?: string;
+      currency?: string;
+      dispatch_webhooks?: boolean;
+    };
+    const quarter =
+      typeof body.quarter === 'string' && /^\d{4}-Q[1-4]$/.test(body.quarter.trim())
+        ? body.quarter.trim()
+        : '2026-Q4';
+    const currency =
+      typeof body.currency === 'string' && /^[A-Z]{3}$/.test(body.currency.trim().toUpperCase())
+        ? body.currency.trim().toUpperCase()
+        : 'USD';
+
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw] = await Promise.all([
+      phase2.getRevenueAnalytics(actor).catch(() => null),
+      cfg.repo.getPipelineBoard(actor).catch(() => null),
+      revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
+      revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
+      phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
+    ]);
+
+    const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
+    const boardFiltered = boardRaw
+      ? filterAndMaskPipelineBoard(boardRaw as unknown as Record<string, unknown>, policy, actor.actorId, actor.teamIds ?? [])
+      : null;
+    const forecastFiltered = forecastRaw
+      ? (filterAndMaskRevenueReport({ forecast: forecastRaw }, policy) as { forecast: Record<string, unknown> }).forecast
+      : null;
+    const attrFiltered = attrRaw
+      ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: Record<string, unknown> }).attribution
+      : null;
+
+    const digest = buildExecutivePipelineDigest({
+      quarter,
+      currency,
+      measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
+      board: (boardFiltered as Record<string, unknown> | null) ?? null,
+      forecast: forecastFiltered,
+      attribution: attrFiltered,
+      funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
+    });
+
+    let webhooksDispatched = false;
+    if (body.dispatch_webhooks === true && actor.role !== 'read_only') {
+      await events.emit(actor.orgId, 'crm_executive_digest_published', {
+        quarter: digest.quarter,
+        headline: digest.headline,
+        at_risk_count: digest.at_risk_deals.length,
+        hot_intent_signals: digest.kpis.hot_intent_signals,
+        grade_a_leads: digest.kpis.grade_a_leads,
+        message: digest.slack_summary,
+        occurred_at: digest.generated_at,
+      });
+      webhooksDispatched = true;
+    }
+
+    return c.json({ ok: true, digest, webhooks_dispatched: webhooksDispatched });
   });
 
   app.get('/v1/reports/bootstrap', async (c) => {

@@ -1,0 +1,223 @@
+export interface ExecutiveDigestDealRisk {
+  id: string;
+  title: string;
+  company_name: string | null;
+  stage_name: string;
+  amount_cents: number;
+  days_in_stage: number;
+  reason: string;
+}
+
+export interface ExecutiveDigestOutput {
+  quarter: string;
+  currency: string;
+  generated_at: string;
+  headline: string;
+  kpis: {
+    open_pipeline_cents: number;
+    weighted_pipeline_cents: number;
+    closed_won_cents: number;
+    commit_cents: number;
+    win_rate_bps: number;
+    quote_acceptance_bps: number;
+    qualified_web_leads: number;
+    grade_a_leads: number;
+    hot_intent_signals: number;
+    bookings_confirmed: number;
+  };
+  at_risk_deals: ExecutiveDigestDealRisk[];
+  top_channels: Array<{
+    channel: string;
+    deal_count: number;
+    closed_won_credit_cents: number;
+    open_pipeline_credit_cents: number;
+  }>;
+  recent_intent_highlights: Array<{
+    summary: string;
+    source: string;
+    score: number | null;
+    grade: string | null;
+  }>;
+  recommended_actions: string[];
+  markdown: string;
+  slack_summary: string;
+}
+
+function fmtUsd(cents: number, currency = 'USD'): string {
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: /^[A-Z]{3}$/.test(currency) ? currency : 'USD',
+    maximumFractionDigits: 0,
+  }).format((Number.isFinite(cents) ? cents : 0) / 100);
+}
+
+export function buildExecutivePipelineDigest(input: {
+  quarter: string;
+  currency?: string;
+  measures?: Record<string, unknown> | null;
+  board?: Record<string, unknown> | null;
+  forecast?: Record<string, unknown> | null;
+  attribution?: Record<string, unknown> | null;
+  funnel?: Record<string, unknown> | null;
+  nowIso?: string;
+}): ExecutiveDigestOutput {
+  const currency = input.currency && /^[A-Z]{3}$/.test(input.currency) ? input.currency : 'USD';
+  const generatedAt = input.nowIso ?? new Date().toISOString();
+  const m = input.measures ?? {};
+  const fcTotals = ((input.forecast?.totals ?? {}) as Record<string, unknown>) ?? {};
+  const f = input.funnel ?? {};
+
+  const openPipelineCents = Number(m.open_pipeline_cents ?? fcTotals.pipeline_cents ?? 0);
+  const weightedPipelineCents = Number(m.weighted_pipeline_cents ?? fcTotals.weighted_pipeline_cents ?? 0);
+  const closedWonCents = Number(m.closed_won_revenue_cents ?? fcTotals.closed_won_cents ?? 0);
+  const commitCents = Number(fcTotals.commit_cents ?? 0);
+  const winRateBps = Number(m.win_rate_bps ?? 0);
+  const quoteAcceptanceBps = Number(m.quote_acceptance_rate_bps ?? 0);
+  const qualifiedWebLeads = Number(f.qualified_web_leads ?? 0);
+  const gradeALeads = Number(f.grade_a_leads ?? 0);
+  const hotIntentSignals = Number(f.hot_intent_signals ?? 0);
+  const bookingsConfirmed = Number(f.bookings_confirmed ?? m.bookings_confirmed ?? 0);
+
+  // Extract open deals from board columns or stages to identify top coaching risks
+  const atRiskDeals: ExecutiveDigestDealRisk[] = [];
+  const rawColumns = Array.isArray(input.board?.columns)
+    ? (input.board!.columns as Array<Record<string, unknown>>)
+    : Array.isArray(input.board?.stages)
+      ? (input.board!.stages as Array<Record<string, unknown>>)
+      : [];
+
+  for (const col of rawColumns) {
+    const stageObj = (col.stage ?? col) as Record<string, unknown>;
+    const stageSlug = String(stageObj.slug ?? '');
+    const stageName = String(stageObj.name ?? stageSlug);
+    const stageCategory = String(stageObj.stage_category ?? '');
+    if (stageSlug === 'closed_won' || stageSlug === 'closed_lost' || stageCategory === 'won' || stageCategory === 'lost') {
+      continue;
+    }
+    const deals = Array.isArray(col.deals) ? (col.deals as Array<Record<string, unknown>>) : [];
+    for (const d of deals) {
+      const days = Number(d.days_in_stage ?? 0);
+      const linked = Number(d.linked_count ?? 0);
+      const amount = Number(d.amount_cents ?? 0);
+      const isRotting = Boolean(d.is_rotting);
+      const missingClose = !d.close_date;
+      const reasons: string[] = [];
+      if (isRotting) reasons.push(`rotting (${days}d in stage)`);
+      if (linked <= 1) reasons.push(linked === 0 ? 'no contacts linked' : 'single-threaded');
+      if (missingClose) reasons.push('missing close date');
+      if (reasons.length > 0) {
+        atRiskDeals.push({
+          id: String(d.id ?? ''),
+          title: String(d.title ?? 'Untitled deal'),
+          company_name: d.company_name ? String(d.company_name) : null,
+          stage_name: stageName,
+          amount_cents: amount,
+          days_in_stage: days,
+          reason: reasons.join(', '),
+        });
+      }
+    }
+  }
+  atRiskDeals.sort((a, b) => b.amount_cents - a.amount_cents || b.days_in_stage - a.days_in_stage);
+  const topRisks = atRiskDeals.slice(0, 5);
+
+  const byChannel = Array.isArray(input.attribution?.by_channel)
+    ? (input.attribution!.by_channel as Array<Record<string, unknown>>)
+    : [];
+  const topChannels = byChannel
+    .map((c) => ({
+      channel: String(c.channel ?? 'direct'),
+      deal_count: Number(c.deal_count ?? 0),
+      closed_won_credit_cents: Number(c.closed_won_credit_cents ?? 0),
+      open_pipeline_credit_cents: Number(c.open_pipeline_credit_cents ?? 0),
+    }))
+    .sort(
+      (a, b) =>
+        b.closed_won_credit_cents + b.open_pipeline_credit_cents - (a.closed_won_credit_cents + a.open_pipeline_credit_cents),
+    )
+    .slice(0, 3);
+
+  const rawSignals = Array.isArray(f.recent_signals) ? (f.recent_signals as Array<Record<string, unknown>>) : [];
+  const recentIntentHighlights = rawSignals.slice(0, 3).map((s) => ({
+    summary: String(s.summary ?? ''),
+    source: String(s.source ?? 'web_form'),
+    score: typeof s.score === 'number' ? s.score : null,
+    grade: typeof s.grade === 'string' ? s.grade : null,
+  }));
+
+  const recommendedActions: string[] = [];
+  if (topRisks.length > 0) {
+    const leadRisk = topRisks[0]!;
+    recommendedActions.push(
+      `Unblock "${leadRisk.title}" (${fmtUsd(leadRisk.amount_cents, currency)}, ${leadRisk.reason}) with a direct Mutual Action Plan check-in.`,
+    );
+  }
+  if (hotIntentSignals > 0 || gradeALeads > 0) {
+    recommendedActions.push(
+      `Approve pending /today outreach drafts for ${gradeALeads} Grade A web ${gradeALeads === 1 ? 'lead' : 'leads'} and ${hotIntentSignals} hot archway.js intent ${hotIntentSignals === 1 ? 'signal' : 'signals'}.`,
+    );
+  }
+  if (topChannels.length > 0) {
+    const best = topChannels[0]!;
+    recommendedActions.push(
+      `Double down on top-performing channel "${best.channel}" (${best.deal_count} deals, ${fmtUsd(best.closed_won_credit_cents + best.open_pipeline_credit_cents, currency)} influenced).`,
+    );
+  }
+  if (recommendedActions.length === 0) {
+    recommendedActions.push('Keep pipeline stages current, review open /today decisions, and publish a web lead form to accelerate inbound.');
+  }
+
+  const headline = `${input.quarter} GTM Review: ${fmtUsd(closedWonCents, currency)} Closed Won · ${fmtUsd(weightedPipelineCents, currency)} Weighted Pipeline · ${(winRateBps / 100).toFixed(1)}% Win Rate`;
+
+  const lines: string[] = [
+    `# Executive GTM Pipeline Digest (${input.quarter})`,
+    '',
+    `**${headline}**`,
+    '',
+    '## Pipeline & Revenue KPIs',
+    `- **Closed Won:** ${fmtUsd(closedWonCents, currency)} (${(winRateBps / 100).toFixed(1)}% win rate)`,
+    `- **Open / Weighted Pipeline:** ${fmtUsd(openPipelineCents, currency)} open · ${fmtUsd(weightedPipelineCents, currency)} weighted · ${fmtUsd(commitCents, currency)} commit`,
+    `- **Quote Acceptance:** ${(quoteAcceptanceBps / 100).toFixed(1)}%`,
+    `- **Website & Intent Funnel:** ${qualifiedWebLeads} qualified leads (${gradeALeads} Grade A) · ${hotIntentSignals} hot archway.js signals · ${bookingsConfirmed} meetings booked`,
+    '',
+    '## Deals Requiring Executive Coaching',
+  ];
+  if (topRisks.length === 0) {
+    lines.push('- All open pipeline deals are inside SLA with clean close hygiene.');
+  } else {
+    for (const r of topRisks) {
+      lines.push(`- **${r.title}** (${fmtUsd(r.amount_cents, currency)} · ${r.stage_name}) — ${r.reason}`);
+    }
+  }
+  lines.push('', '## Priority Actions This Week');
+  for (const act of recommendedActions) {
+    lines.push(`- ${act}`);
+  }
+
+  const slackSummary = `${headline} | ${topRisks.length} at-risk deals | ${gradeALeads} Grade A leads & ${hotIntentSignals} hot intent signals. Top priority: ${recommendedActions[0]}`;
+
+  return {
+    quarter: input.quarter,
+    currency,
+    generated_at: generatedAt,
+    headline,
+    kpis: {
+      open_pipeline_cents: openPipelineCents,
+      weighted_pipeline_cents: weightedPipelineCents,
+      closed_won_cents: closedWonCents,
+      commit_cents: commitCents,
+      win_rate_bps: winRateBps,
+      quote_acceptance_bps: quoteAcceptanceBps,
+      qualified_web_leads: qualifiedWebLeads,
+      grade_a_leads: gradeALeads,
+      hot_intent_signals: hotIntentSignals,
+      bookings_confirmed: bookingsConfirmed,
+    },
+    at_risk_deals: topRisks,
+    top_channels: topChannels,
+    recent_intent_highlights: recentIntentHighlights,
+    recommended_actions: recommendedActions,
+    markdown: lines.join('\n'),
+    slack_summary: slackSummary,
+  };
+}

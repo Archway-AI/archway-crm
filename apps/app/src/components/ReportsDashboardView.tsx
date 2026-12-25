@@ -2,9 +2,10 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Download, ExternalLink, Radar, RefreshCw, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Camera, Check, Copy, Download, ExternalLink, Radar, RefreshCw, Send, Sparkles, Target, TrendingUp } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
 
 interface RevenueMeasures {
@@ -92,6 +93,25 @@ interface WebsiteFunnelData {
   }>;
 }
 
+interface ExecutiveDigestPayload {
+  quarter: string;
+  currency: string;
+  generated_at: string;
+  headline: string;
+  at_risk_deals: Array<{
+    id: string;
+    title: string;
+    company_name: string | null;
+    stage_name: string;
+    amount_cents: number;
+    days_in_stage: number;
+    reason: string;
+  }>;
+  recommended_actions: string[];
+  markdown: string;
+  slack_summary: string;
+}
+
 const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 const QUARTER_OPTIONS: readonly CrmSelectOption[] = QUARTERS.map((q) => ({ value: q, label: q }));
 
@@ -147,6 +167,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   );
   const [loading, setLoading] = useState(!hasInitial);
   const [capturing, setCapturing] = useState(false);
+  const [generatingDigest, setGeneratingDigest] = useState(false);
+  const [sendingDigest, setSendingDigest] = useState(false);
+  const [digest, setDigest] = useState<ExecutiveDigestPayload | null>(null);
+  const [copiedDigest, setCopiedDigest] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [widgetBoot, setWidgetBoot] = useState<{
     loaded: boolean;
@@ -248,6 +272,63 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
     }
   };
 
+  const handleGenerateDigest = async (dispatchWebhooks = false) => {
+    if (dispatchWebhooks) setSendingDigest(true);
+    else setGeneratingDigest(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/crm/reports/executive-digest', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          quarter,
+          currency: forecast?.currency ?? 'USD',
+          dispatch_webhooks: dispatchWebhooks,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        digest?: ExecutiveDigestPayload;
+        webhooks_dispatched?: boolean;
+      } | null;
+      if (res.ok && json?.ok && json.digest) {
+        setDigest(json.digest);
+        if (dispatchWebhooks && json.webhooks_dispatched) {
+          setNotice('Dispatched Executive GTM Digest to subscribed Slack, Discord, and webhook channels.');
+        }
+        return;
+      }
+      // Graceful preview synthesis when running without live CRM credentials
+      const wonStr = formatCurrencyCents(measures?.closed_won_revenue_cents ?? 0);
+      const wtStr = formatCurrencyCents(measures?.weighted_pipeline_cents ?? 0);
+      const winPct = ((measures?.win_rate_bps ?? 0) / 100).toFixed(1);
+      const headline = `${quarter} GTM Review: ${wonStr} Closed Won · ${wtStr} Weighted Pipeline · ${winPct}% Win Rate`;
+      const fallbackActions = [
+        `Review open deals across ${stages.length} active pipeline stages and unblock any aging opportunities.`,
+        `Follow up on ${funnel?.grade_a_leads ?? 0} Grade A web leads and ${funnel?.hot_intent_signals ?? 0} hot archway.js intent signals.`,
+        attribution[0]
+          ? `Double down on top channel "${formatHumanLabel(attribution[0].channel)}" (${attribution[0].deal_count} deals influenced).`
+          : 'Enable website form UTM attribution to measure top-performing channels.',
+      ];
+      setDigest({
+        quarter,
+        currency: forecast?.currency ?? 'USD',
+        generated_at: new Date().toISOString(),
+        headline,
+        at_risk_deals: [],
+        recommended_actions: fallbackActions,
+        markdown: `# Executive GTM Pipeline Digest (${quarter})\n\n**${headline}**\n\n## Priority Actions This Week\n${fallbackActions.map((a) => `- ${a}`).join('\n')}`,
+        slack_summary: headline,
+      });
+      if (dispatchWebhooks) {
+        setNotice('Preview digest generated. Connect live CRM credentials to dispatch to Slack or webhook channels.');
+      }
+    } finally {
+      setGeneratingDigest(false);
+      setSendingDigest(false);
+    }
+  };
+
   const maxStageRaw = Math.max(1, ...stages.map((s) => s.raw_cents));
   const maxAttrCredit = Math.max(
     1,
@@ -281,6 +362,14 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
           <button
             type="button"
+            className="crm-btn crm-btn-primary crm-btn-sm"
+            disabled={generatingDigest}
+            onClick={() => void handleGenerateDigest(false)}
+          >
+            <Sparkles size={13} /> {generatingDigest ? 'Generating...' : 'Executive Brief'}
+          </button>
+          <button
+            type="button"
             className="crm-btn crm-btn-sm"
             disabled={capturing}
             onClick={() => void handleCaptureSnapshot()}
@@ -304,6 +393,104 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         >
           <span>{notice}</span>
         </div>
+      )}
+
+      {digest && (
+        <section className="crm-card" aria-label="Executive GTM Pipeline Brief" style={{ gap: '0.75rem' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+            <div style={{ display: 'grid', gap: '0.1875rem', flex: '1 1 18rem', minWidth: 0 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                <strong style={{ fontSize: '0.9375rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                  <Sparkles size={15} /> Executive GTM Review &amp; Weekly Digest ({digest.quarter})
+                </strong>
+                <span className="crm-pill crm-pill-agent">Board &amp; Slack Ready</span>
+              </div>
+              <span style={{ fontSize: '0.875rem', fontWeight: 600 }}>{digest.headline}</span>
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', flexShrink: 0 }}>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(digest.markdown);
+                  setCopiedDigest(true);
+                  window.setTimeout(() => setCopiedDigest(false), 2000);
+                }}
+              >
+                {copiedDigest ? <Check size={12} /> : <Copy size={12} />} {copiedDigest ? 'Copied' : 'Copy Markdown'}
+              </button>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={sendingDigest}
+                onClick={() => void handleGenerateDigest(true)}
+              >
+                <Send size={12} /> {sendingDigest ? 'Sending...' : 'Send to Slack / Webhooks'}
+              </button>
+              <button
+                type="button"
+                className="crm-btn crm-btn-ghost crm-btn-sm"
+                onClick={() =>
+                  dispatchRevenueAgentAsk({
+                    question: `Deep-dive into this executive brief and give me a concrete action plan for the top risks: ${digest.headline}`,
+                    routeContext: '/reports',
+                  })
+                }
+              >
+                Ask Agent
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.75rem' }}>
+            <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.4375rem', alignContent: 'start' }}>
+              <strong style={{ fontSize: '0.8125rem' }}>Priority Actions This Week</strong>
+              <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.3125rem', fontSize: '0.8125rem' }}>
+                {digest.recommended_actions.map((act, idx) => (
+                  <li key={idx}>{act}</li>
+                ))}
+              </ul>
+            </div>
+
+            <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.4375rem', alignContent: 'start' }}>
+              <strong style={{ fontSize: '0.8125rem' }}>
+                At-Risk Deals to Coach ({digest.at_risk_deals.length})
+              </strong>
+              {digest.at_risk_deals.length === 0 ? (
+                <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
+                  No overdue or single-threaded open deals flagged in this snapshot.
+                </span>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.3125rem' }}>
+                  {digest.at_risk_deals.slice(0, 4).map((d) => (
+                    <Link
+                      key={d.id}
+                      href={`/records/deal/${encodeURIComponent(d.id)}`}
+                      style={{
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        justifyContent: 'space-between',
+                        gap: '0.375rem',
+                        fontSize: '0.8125rem',
+                        textDecoration: 'none',
+                        color: 'inherit',
+                        padding: '0.375rem 0.5rem',
+                        borderRadius: '6px',
+                        backgroundColor: 'var(--ds-card)',
+                        border: '1px solid var(--ds-line)',
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>{d.title}</span>
+                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                        {formatCurrencyCents(d.amount_cents, digest.currency)} · {d.reason}
+                      </span>
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
       )}
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr))', gap: '0.875rem' }}>

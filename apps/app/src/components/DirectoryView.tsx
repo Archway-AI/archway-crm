@@ -89,6 +89,7 @@ import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReasoningCell';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
+import { CsvImportWizardDialog } from './CsvImportWizardDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { CsvImportDialog } from './CsvImportDialog';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
@@ -4832,12 +4833,24 @@ export function DirectoryView({
             );
           })()}
 
-          <CsvImportDialog
-            objectSlug={activeSlug}
-            open={csvOpen}
-            onClose={() => setCsvOpen(false)}
-            onImported={() => runQuery(filterAst)}
-          />
+          {activeSlug === 'company' || activeSlug === 'person' || activeSlug === 'deal' ? (
+            <CsvImportWizardDialog
+              objectSlug={activeSlug}
+              open={csvOpen}
+              onClose={() => setCsvOpen(false)}
+              onImported={(summary) => {
+                setBulkNotice(summary);
+                void runQuery(filterAst);
+              }}
+            />
+          ) : (
+            <CsvImportDialog
+              objectSlug={activeSlug}
+              open={csvOpen}
+              onClose={() => setCsvOpen(false)}
+              onImported={() => runQuery(filterAst)}
+            />
+          )}
 
           <DuplicateMergeDialog
             open={dupOpen}

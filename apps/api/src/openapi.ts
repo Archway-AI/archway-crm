@@ -460,6 +460,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       '/v1/analytics/web-funnel': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, archway.js hot buying intent signals, and booking funnel rollup', responses: okResponse('Website funnel analytics') },
       },
+      '/v1/reports/executive-digest': {
+        post: {
+          tags: ['Revenue & CPQ'],
+          security: bearerSecurity,
+          summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
+          requestBody: jsonBody('Executive digest options', { type: 'object' }),
+          responses: okResponse('Executive GTM digest'),
+        },
+      },
       '/v1/products': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ product catalog items with volume tiers', responses: okResponse('Products') },
         post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ product SKU', responses: okResponse('Created product') },

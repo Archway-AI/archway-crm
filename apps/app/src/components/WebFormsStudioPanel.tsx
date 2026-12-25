@@ -167,6 +167,7 @@ export function WebFormsStudioPanel() {
   const [brandSupportEmail, setBrandSupportEmail] = useState('');
   const [brandFooter, setBrandFooter] = useState('');
   const [savingBranding, setSavingBranding] = useState(false);
+  const [previewMode, setPreviewMode] = useState<'hosted' | 'embed'>('hosted');
 
   // Workspace Starter Packs state
   const [starterPacks, setStarterPacks] = useState<StarterPackCatalogItem[]>([...FALLBACK_STARTER_PACKS]);
@@ -1574,6 +1575,163 @@ export function WebFormsStudioPanel() {
             </button>
           </div>
         </form>
+
+        {/* Live Branded Portal & Website Embed Preview */}
+        <div
+          style={{
+            border: '1px solid var(--ds-line)',
+            borderRadius: '10px',
+            padding: '0.875rem',
+            backgroundColor: 'var(--ds-ground)',
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1fr)',
+            gap: '0.75rem',
+          }}
+        >
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <strong style={{ fontSize: '0.8125rem' }}>Live Buyer Portal Preview</strong>
+            <div style={{ display: 'inline-flex', gap: '0.375rem' }} role="tablist" aria-label="Portal preview mode">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={previewMode === 'hosted'}
+                className="crm-chip-toggle"
+                data-active={previewMode === 'hosted' ? 'true' : undefined}
+                onClick={() => setPreviewMode('hosted')}
+              >
+                Hosted Portal
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={previewMode === 'embed'}
+                className="crm-chip-toggle"
+                data-active={previewMode === 'embed' ? 'true' : undefined}
+                onClick={() => setPreviewMode('embed')}
+              >
+                Chromeless Embed (?embed=1)
+              </button>
+            </div>
+          </div>
+
+          {(() => {
+            const accentHex = /^#[0-9a-fA-F]{6}$/.test(brandAccent) ? brandAccent : '#0f766e';
+            const cleanBrand = brandName.trim() || 'Archway CRM';
+            return (
+              <div
+                style={{
+                  borderRadius: '10px',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-card)',
+                  overflow: 'hidden',
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(0, 1fr)',
+                }}
+              >
+                {previewMode === 'hosted' && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.5rem',
+                      padding: '0.625rem 0.875rem',
+                      borderBottom: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-subtle)',
+                    }}
+                  >
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontWeight: 700, fontSize: '0.8125rem' }}>
+                      <span
+                        style={{
+                          width: '1.375rem',
+                          height: '1.375rem',
+                          borderRadius: '6px',
+                          backgroundColor: accentHex,
+                          color: '#ffffff',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          fontSize: '0.6875rem',
+                          flexShrink: 0,
+                        }}
+                      >
+                        {cleanBrand.slice(0, 1).toUpperCase()}
+                      </span>
+                      <span>{cleanBrand}</span>
+                    </div>
+                    <span className="crm-pill">{eyebrow || 'Website Inquiry'}</span>
+                  </div>
+                )}
+
+                <div style={{ padding: '1rem', display: 'grid', gap: '0.625rem' }}>
+                  <div style={{ display: 'grid', gap: '0.1875rem' }}>
+                    <strong style={{ fontSize: '0.9375rem' }}>{title || 'Book a Live Product Demo'}</strong>
+                    <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                      {description || 'Share a few details and pick a time immediately on the next step.'}
+                    </span>
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))', gap: '0.5rem' }}>
+                    <div style={{ padding: '0.4375rem 0.625rem', borderRadius: '6px', border: '1px solid var(--ds-line)', fontSize: '0.75rem' }} className="crm-dim">
+                      First name *
+                    </div>
+                    <div style={{ padding: '0.4375rem 0.625rem', borderRadius: '6px', border: '1px solid var(--ds-line)', fontSize: '0.75rem' }} className="crm-dim">
+                      Work email *
+                    </div>
+                    {showJobTitle && (
+                      <div style={{ padding: '0.4375rem 0.625rem', borderRadius: '6px', border: '1px solid var(--ds-line)', fontSize: '0.75rem' }} className="crm-dim">
+                        Job title / Role
+                      </div>
+                    )}
+                    {showBudget && (
+                      <div style={{ padding: '0.4375rem 0.625rem', borderRadius: '6px', border: '1px solid var(--ds-line)', fontSize: '0.75rem' }} className="crm-dim">
+                        {budgetLabel || 'Expected Budget (USD)'}
+                      </div>
+                    )}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                    <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                      {bookingHandoffUrl.trim() ? 'Instant Booking Scheduler handoff enabled' : 'Routes directly into CRM pipeline'}
+                    </span>
+                    <span
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        padding: '0.375rem 0.75rem',
+                        borderRadius: '6px',
+                        backgroundColor: accentHex,
+                        color: '#ffffff',
+                        fontWeight: 600,
+                        fontSize: '0.75rem',
+                      }}
+                    >
+                      {submitLabel || 'Request Demo'}
+                    </span>
+                  </div>
+                </div>
+
+                {previewMode === 'hosted' && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.5rem',
+                      padding: '0.5rem 0.875rem',
+                      borderTop: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-subtle)',
+                      fontSize: '0.75rem',
+                    }}
+                    className="crm-dim"
+                  >
+                    <span>{brandFooter.trim() || `${cleanBrand} · Verified Customer Portal`}</span>
+                    <span>{brandSupportEmail.trim() ? `Need help? ${brandSupportEmail.trim()}` : 'Encrypted session · Instant sync'}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
       </section>
 
       {/* Section 6: Active Forms & Portal Tokens Ledger */}
