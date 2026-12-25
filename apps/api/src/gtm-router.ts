@@ -601,8 +601,16 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     const outcomeField = typeof deal.custom_fields?.deal_outcome === 'string'
       ? deal.custom_fields.deal_outcome.toLowerCase()
       : null;
-    const isWon = deal.status === 'won' || outcomeField === 'won' || deal.stage_slug === 'closed_won';
-    const isLost = !isWon && (deal.status === 'lost' || outcomeField === 'lost' || deal.stage_slug === 'closed_lost');
+    const isWon =
+      outcomeField === 'won'
+        ? true
+        : outcomeField === 'lost'
+          ? false
+          : deal.status === 'won' || deal.stage_slug === 'closed_won';
+    const isLost =
+      outcomeField === 'lost'
+        ? true
+        : !isWon && (deal.status === 'lost' || deal.stage_slug === 'closed_lost');
 
     const firstSeenIso =
       (typeof person?.custom_fields?.first_seen_at === 'string' && person.custom_fields.first_seen_at) ||

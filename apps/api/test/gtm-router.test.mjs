@@ -188,5 +188,34 @@ describe('Wave Q Middle-Out GTM Router, Immutable Origin Bucket & Return Stroke'
     assert.equal(report.recent_loss_reasons.length, 1);
     assert.match(report.recent_loss_reasons[0].reason_for_loss, /18-month HubSpot Enterprise/);
     assert.equal(report.recent_loss_reasons[0].competitor, 'HubSpot');
+
+    // Explicit return-stroke deal_outcome overrides prior deal.status so buyer loss reasons are never dropped
+    const overrideReport = computeOriginBucketAnalytics({
+      people: [],
+      companies: [],
+      deals: [
+        {
+          id: 'd-override',
+          title: 'Re-opened & Lost',
+          stage_slug: 'closed_won',
+          status: 'won',
+          amount_cents: 1_500_000,
+          company_id: null,
+          primary_person_id: null,
+          custom_fields: {
+            origin_bucket: 'linkedin_dm',
+            deal_outcome: 'lost',
+            reason_for_loss: 'Budget frozen after Q4 audit.',
+            time_in_motion_days: 19,
+          },
+          created_at: '2026-11-01T00:00:00.000Z',
+          updated_at: '2026-11-20T00:00:00.000Z',
+        },
+      ],
+    });
+    assert.equal(overrideReport.totals.total_lost_deals, 1);
+    assert.equal(overrideReport.totals.total_won_deals, 0);
+    assert.equal(overrideReport.recent_loss_reasons.length, 1);
+    assert.equal(overrideReport.recent_loss_reasons[0].reason_for_loss, 'Budget frozen after Q4 audit.');
   });
 });
