@@ -233,6 +233,7 @@ const nextOrder = chainDeclined ? undefined : signers.find((s) => s.status === '
 
 const OWNER_LABELS = { buyer: 'Your team', seller: 'Deal team', joint: 'Joint' };
 const MILESTONE_LABELS = { pending: 'Not started', in_progress: 'In progress', completed: 'Done', blocked: 'Blocked' };
+const DOC_KIND_LABELS: Record<string, string> = { w9: 'W-9', msa: 'MSA', soc2: 'SOC 2', proposal_pdf: 'Proposal PDF', order_form: 'Order form', other: 'Other' };
 const ROLE_LABELS = { business: 'Business', legal: 'Legal', finance: 'Finance', executive: 'Executive' };
 
 function formatDay(value: string): string {
@@ -546,7 +547,7 @@ const safeBookingHref =
                   <div>
                     <strong style="font-size: 0.875rem;">{doc.title}</strong>
                     <div style="font-size: 0.75rem; color: var(--muted);">
-                      {doc.doc_kind.replaceAll('_', ' ')}, <span class="mono">{doc.content_type}</span>
+                      {DOC_KIND_LABELS[doc.doc_kind] ?? doc.doc_kind.replaceAll('_', ' ')}, <span class="mono">{doc.content_type}</span>
                     </div>
                   </div>
                   {isBlob ? (

@@ -109,6 +109,8 @@ const ACTIVITY_KIND_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'meeting', label: 'Meeting' },
 ];
 
+const DOC_KIND_LABELS: Record<string, string> = { w9: 'W-9', msa: 'MSA', soc2: 'SOC 2', proposal_pdf: 'Proposal PDF', order_form: 'Order form', other: 'Other' };
+
 const DOC_KIND_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'msa', label: 'MSA / Agreement' },
   { value: 'w9', label: 'W-9 Tax Form' },
@@ -1371,7 +1373,7 @@ export function Record360View({
                 disabled={mintingPortal}
                 onClick={() => void handleMintAbmRoom()}
               >
-                <ExternalLink size={13} /> 1:1 Buyer Room
+                <Link2 size={13} /> 1:1 Buyer Room
               </button>
             )}
             {slug === 'deal' && (
@@ -2200,7 +2202,7 @@ export function Record360View({
                           <div>
                             <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(doc.title)}</div>
                             <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                              {formatHumanLabel(String(doc.doc_kind))}
+                              {DOC_KIND_LABELS[String(doc.doc_kind)] ?? formatHumanLabel(String(doc.doc_kind))}
                               {bytes > 0 ? `, ${Math.max(1, Math.round(bytes / 1024))} KB` : ''}, {String(doc.storage_ref)}
                             </div>
                           </div>

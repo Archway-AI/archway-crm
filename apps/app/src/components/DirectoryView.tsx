@@ -4078,15 +4078,15 @@ export function DirectoryView({
                   {!loading && activeSlug === 'deal' && directorySummary.count > 0 && (
                     <span className="crm-pill crm-num">
                       <span>Sum {formatCurrencyCents(directorySummary.totalAmountCents)}</span>{' '}
-                    <span>Avg {formatCurrencyCents(directorySummary.avgAmountCents)}</span>{' '}
-                    <span>Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}</span>
+                      <span>Avg {formatCurrencyCents(directorySummary.avgAmountCents)}</span>{' '}
+                      <span>Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}</span>
                     </span>
                   )}
                   {!loading && activeSlug === 'company' && directorySummary.count > 0 && (
                     <span className="crm-pill crm-num">
                       <span>ARR {formatCurrencyCents(directorySummary.totalArrCents)}</span>{' '}
-                    <span>MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo</span>{' '}
-                    <span>{directorySummary.customerCount} customers</span>
+                      <span>MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo</span>{' '}
+                      <span>{directorySummary.customerCount} customers</span>
                     </span>
                   )}
                 </div>

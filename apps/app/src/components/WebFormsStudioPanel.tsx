@@ -1473,6 +1473,9 @@ export function WebFormsStudioPanel() {
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
               <span>Interactive Pricing Estimator &amp; Instant 1:1 Proposal Room</span>
             </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              A submission creates a draft quote and action plan and opens a proposal room.
+            </p>
           </div>
           <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Self-Serve CPQ + ABM</span>
         </div>

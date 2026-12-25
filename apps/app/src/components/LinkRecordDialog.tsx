@@ -377,9 +377,8 @@ export function LinkRecordDialog({
 
           <div
             className="crm-cmd-footer"
-            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem' }}
+            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem', justifyContent: 'flex-end' }}
           >
-            <span />
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
                 Cancel

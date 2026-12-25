@@ -583,7 +583,7 @@ export function CustomWidgetsSection({
 
       {orderedWidgets.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-          No custom widgets on this tab yet. Add an time-series chart, stacked cohort bar, funnel, or cross-object pivot.
+          No custom widgets on this tab yet. Add a time-series chart, stacked cohort bar, funnel, or cross-object pivot.
         </p>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.75rem' }}>

@@ -375,7 +375,7 @@ export function TeamAlertsStudioPanel() {
             />
           </div>
         </div>
-        <div className="crm-form-footer">
+        <div className="crm-form-footer" style={{ justifyContent: 'flex-end' }}>
           <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
             <Plus size={14} /> {saving ? 'Adding alert...' : 'Add Team Alert Webhook'}
           </button>

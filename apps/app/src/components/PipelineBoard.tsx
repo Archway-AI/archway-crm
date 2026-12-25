@@ -1302,7 +1302,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             const stageSlug = String(st.slug);
             const stageCategory = String(st.stage_category ?? 'open');
             const probPct = stageCategory === 'lost' ? 0 : Math.round(Number(st.probability_bps ?? 0) / 100);
-            const slaSuffix = rottingDays !== null ? `, ${rottingDays}d SLA` : '';
             const isDropTarget = dragOverStage === stageSlug && draggingDealId !== null;
             return (
               <div
@@ -1423,11 +1422,20 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         whiteSpace: 'nowrap',
                       }}
                     >
-                      {stageCategory === 'lost'
-                        ? `0%${slaSuffix}`
-                        : col.dealCount > 0
-                          ? `Wt ${formatCurrencyCents(col.weightedCents, initialBoard.totals.currency)}, ${probPct}%${slaSuffix}`
-                          : `${probPct}%${slaSuffix}`}
+                      {stageCategory !== 'lost' && col.dealCount > 0 && (
+                        <>
+                          <span style={{ marginRight: '0.5rem' }}>
+                            Wt {formatCurrencyCents(col.weightedCents, initialBoard.totals.currency)}
+                          </span>{' '}
+                        </>
+                      )}
+                      <span>{probPct}%</span>
+                      {rottingDays !== null && (
+                        <>
+                          {' '}
+                          <span style={{ marginLeft: '0.5rem' }}>{rottingDays}d SLA</span>
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>

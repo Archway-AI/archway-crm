@@ -502,6 +502,7 @@ export function EnrichmentProvidersPanel({
             <div style={SPREAD_ROW}>
               <div style={{ minWidth: 0 }}>
                 <strong style={{ fontSize: '0.8125rem' }}>Auto-enrich on capture</strong>
+                <div className="crm-dim">Enrich records captured from inbound mail, calendar, and Clipper.</div>
               </div>
               <TabButtons
                 label="Auto-enrich on capture"

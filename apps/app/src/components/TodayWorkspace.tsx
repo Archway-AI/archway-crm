@@ -690,7 +690,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               <span className="crm-pill crm-pill-agent">Human-Approved</span>
             </div>
             <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-              Checks revivals, buying committee gaps, knowledge drift, and sequences.
+              Checks revivals, buying committee gaps, knowledge drift, and sequences, then queues drafts for your approval.
             </span>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
@@ -1511,7 +1511,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                             }}
                           >
                             {isPendingLedger
-                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}). Approving re-checks the approval and dispatches via transactional email.`
+                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}). Approving verifies the Action Ledger approval, then sends by transactional email.`
                               : 'Proposes to Action Ledger, sends via transactional email, and writes an immutable receipt.'}
                           </div>
                           {typeof q.approval_url === 'string' && q.approval_url && (
