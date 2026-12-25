@@ -26,7 +26,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const EXTENSION_ROOT = path.resolve(TEST_DIR, '..');
 const DIST_DIR = path.join(EXTENSION_ROOT, 'dist');
 
-const ALLOWED_TOP_KEYS = new Set(['source_url', 'source_kind', 'person', 'company', 'note', 'auto_enrich']);
+const ALLOWED_TOP_KEYS = new Set(['source_url', 'source_kind', 'origin_bucket', 'person', 'company', 'note', 'auto_enrich']);
 const ALLOWED_PERSON_KEYS = new Set(['first_name', 'last_name', 'full_name', 'email', 'title', 'linkedin_url']);
 const ALLOWED_COMPANY_KEYS = new Set(['name', 'domain', 'industry', 'linkedin_url']);
 const VALID_SOURCE_KINDS = new Set(['linkedin_person', 'linkedin_company', 'gmail_thread', 'webpage']);
@@ -715,6 +715,45 @@ describe('ArchwayCrmExtensionClient lookup, ask, and notes', () => {
       { code: 'NETWORK_ERROR', status: 0 },
     );
     assert.equal(await answering(() => error(404, 'NOT_FOUND')).getRelationshipScore('person', ID.person), null);
+  });
+
+  it('supports 4-audience LinkedIn origin_bucket selection and captureToRouter() (Wave Q)', async () => {
+    const built = buildClipperPayload({
+      source_url: 'https://www.linkedin.com/in/maya-patel/',
+      source_kind: 'linkedin_person',
+      origin_bucket: 'linkedin_post_engager',
+      person: { full_name: 'Maya Patel', email: 'maya@northstar.io', title: 'VP Sales' },
+      company: { name: 'Northstar', domain: 'northstar.io' },
+    });
+    assertMatchesClipperSchema(built);
+    assert.equal(built.origin_bucket, 'linkedin_post_engager');
+
+    let capturedRequest = null;
+    const client = new ArchwayCrmExtensionClient({
+      baseUrl: DEFAULT_BASE_URL,
+      bearerToken: 'tok_q',
+      fetch: async (url, init) => {
+        capturedRequest = { url, method: init.method, body: JSON.parse(init.body) };
+        return mockResponse({
+          status: 201,
+          json: {
+            ok: true,
+            origin_bucket: 'linkedin_dm',
+            origin_locked: false,
+            router: { motion_lane: 'HIGH', total_score: 89, promoted: false },
+          },
+        });
+      },
+    });
+    const out = await client.captureToRouter({
+      source_url: 'https://www.linkedin.com/in/maya-patel/',
+      source_kind: 'linkedin_person',
+      origin_bucket: 'linkedin_dm',
+      person: { full_name: 'Maya Patel', email: 'maya@northstar.io', title: 'VP Sales' },
+    });
+    assert.equal(out.router.motion_lane, 'HIGH');
+    assert.equal(capturedRequest.url, `${DEFAULT_BASE_URL}/v1/gtm/capture`);
+    assert.equal(capturedRequest.body.origin_bucket, 'linkedin_dm');
   });
 });
 

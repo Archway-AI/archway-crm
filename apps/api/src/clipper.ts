@@ -1,5 +1,12 @@
 import type { ClipperUpsertRequest } from '@archwayai/crm-contracts';
 import type { ActorContext, CrmRepository } from '@archwayai/crm-db';
+import {
+  computeGtmRouterDecision,
+  inferOriginBucketFromSourceKind,
+  mergeImmutableOriginBucket,
+  type GtmOriginBucket,
+  type GtmRouterDecision,
+} from './gtm-router.js';
 
 type Row = Record<string, unknown>;
 
@@ -10,33 +17,68 @@ const blank = (value: unknown) => !String(value ?? '').trim();
 
 /**
  * Stores a clip for the REST route and the MCP tool. A company matches on its
- * domain and a person on their email. A match keeps the names it already has.
+ * domain and a person on their email. A match keeps the names it already has,
+ * preserves first-touch origin_bucket immutability, and evaluates GTM routing.
  */
 export async function storeClip(
   repo: CrmRepository,
   actor: ActorContext,
   clip: ClipperUpsertRequest,
-): Promise<{ company: Row | null; person: Row | null; note: Row | null }> {
+): Promise<{
+  company: Row | null;
+  person: Row | null;
+  note: Row | null;
+  origin_bucket: GtmOriginBucket;
+  origin_locked: boolean;
+  router: GtmRouterDecision | null;
+}> {
   let company: Row | null = null;
   let person: Row | null = null;
+  const sourceKind = clip.source_kind ?? 'webpage';
+  const resolvedBucket = clip.origin_bucket ?? inferOriginBucketFromSourceKind(sourceKind);
+  const nowIso = new Date().toISOString();
+  let lockedOriginBucket: GtmOriginBucket = resolvedBucket;
+  let originLocked = false;
+  let routerDecision: GtmRouterDecision | null = null;
 
   if (clip.company) {
     const { name, industry, linkedin_url } = clip.company;
     const domain = clip.company.domain?.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
+    const extraFields: Row = {
+      source_url: clip.source_url,
+      // A person carries the source kind when the clip has one.
+      ...(clip.person ? {} : { source_kind: sourceKind }),
+      ...(linkedin_url ? { linkedin_url } : {}),
+    };
+    const buildCompanyCustomFields = (existingCf: Row | null | undefined) => {
+      const merged = mergeImmutableOriginBucket(existingCf, resolvedBucket, {
+        eventType: `clipper_${sourceKind}`,
+        sourceUrl: clip.source_url,
+        nowIso,
+        extraFields,
+      });
+      lockedOriginBucket = merged.origin_bucket;
+      originLocked = merged.origin_locked;
+      return merged.custom_fields;
+    };
     const fields = {
       name,
       ...(industry ? { industry } : {}),
-      custom_fields: {
-        source_url: clip.source_url,
-        // A person carries the source kind when the clip has one.
-        ...(clip.person ? {} : { source_kind: clip.source_kind }),
-        ...(linkedin_url ? { linkedin_url } : {}),
-      },
+      custom_fields: buildCompanyCustomFields(null),
     };
     company = domain && domain.includes('.')
-      ? await upsertMatch(repo, actor, 'company', 'domain_norm', domain, { ...fields, domain }, (stored) => ({
-          name: blank(stored.name) ? name : stored.name,
-        }))
+      ? await upsertMatch(
+          repo,
+          actor,
+          'company',
+          'domain_norm',
+          domain,
+          { ...fields, domain },
+          (stored) => ({
+            name: blank(stored.name) ? name : stored.name,
+            custom_fields: buildCompanyCustomFields(stored.custom_fields as Row | undefined),
+          }),
+        )
       : await repo.createRecord(actor, 'company', fields);
   }
 
@@ -46,20 +88,61 @@ export async function storeClip(
     const last = clip.person.last_name?.trim() || parts.slice(1).join(' ');
     const email = clip.person.email?.trim().toLowerCase();
     const { title, linkedin_url } = clip.person;
+    const extraFields: Row = {
+      source_url: clip.source_url,
+      source_kind: sourceKind,
+      ...(linkedin_url ? { linkedin_url } : {}),
+    };
+    const buildPersonCustomFields = (existingCf: Row | null | undefined) => {
+      const merged = mergeImmutableOriginBucket(existingCf, resolvedBucket, {
+        eventType: `clipper_${sourceKind}`,
+        sourceUrl: clip.source_url,
+        nowIso,
+        extraFields,
+      });
+      const router = computeGtmRouterDecision({
+        originBucket: merged.origin_bucket,
+        latestBucket: resolvedBucket,
+        email: clip.person?.email ?? null,
+        title: clip.person?.title ?? null,
+        industry: clip.company?.industry ?? null,
+        companyName: clip.company?.name ?? null,
+        firstName: first || NO_NAME,
+        distinctBucketCount: merged.distinct_bucket_count,
+        captureEventCount: merged.capture_event_count,
+        previousMotionLane: merged.previous_motion_lane,
+        priorScore: typeof existingCf?.gtm_score === 'number' ? existingCf.gtm_score : null,
+        note: clip.note ?? null,
+      });
+      lockedOriginBucket = merged.origin_bucket;
+      originLocked = merged.origin_locked;
+      routerDecision = router;
+      return {
+        ...merged.custom_fields,
+        gtm_score: router.total_score,
+        gtm_motion_lane: router.motion_lane,
+        gtm_promoted: Boolean(existingCf?.gtm_promoted) || router.promoted,
+      };
+    };
     const fields = {
       first_name: first || NO_NAME,
       last_name: last,
       ...(title ? { title } : {}),
       ...(company?.id ? { company_id: String(company.id) } : {}),
-      custom_fields: {
-        source_url: clip.source_url,
-        source_kind: clip.source_kind,
-        ...(linkedin_url ? { linkedin_url } : {}),
-      },
+      custom_fields: buildPersonCustomFields(null),
     };
     person = email
-      ? await upsertMatch(repo, actor, 'person', 'primary_email_norm', email, { ...fields, primary_email: email }, (stored) =>
-          keepPersonName(stored, first, last),
+      ? await upsertMatch(
+          repo,
+          actor,
+          'person',
+          'primary_email_norm',
+          email,
+          { ...fields, primary_email: email },
+          (stored) => ({
+            ...keepPersonName(stored, first, last),
+            custom_fields: buildPersonCustomFields(stored.custom_fields as Row | undefined),
+          }),
         )
       : await repo.createRecord(actor, 'person', fields);
   }
@@ -71,12 +154,19 @@ export async function storeClip(
         object_slug: person ? 'person' : 'company',
         record_id: String(target.id),
         kind: 'note',
-        summary: `Clipped from ${clip.source_kind}`,
+        summary: `Clipped from ${sourceKind} (${resolvedBucket})`,
         body_text: `${text}\nSource: ${clip.source_url}`,
       })
     : null;
 
-  return { company, person, note };
+  return {
+    company,
+    person,
+    note,
+    origin_bucket: lockedOriginBucket,
+    origin_locked: originLocked,
+    router: routerDecision,
+  };
 }
 
 /**
@@ -95,8 +185,8 @@ function keepPersonName(stored: Row, first: string, last: string): Row {
 }
 
 /**
- * Upserts one clipped record. A match takes the names `keepNames` returns and
- * adds the clip's custom fields to the stored ones.
+ * Upserts one clipped record. A match applies `reviseMatch` to preserve stored
+ * names and merge custom fields with immutable first-touch attribution.
  */
 async function upsertMatch(
   repo: CrmRepository,
@@ -105,13 +195,12 @@ async function upsertMatch(
   uniqueField: string,
   value: string,
   data: Row & { custom_fields: Row },
-  keepNames: (stored: Row) => Row,
+  reviseMatch: (stored: Row) => Row,
 ): Promise<Row> {
   const upsert = () =>
     repo.upsertByUniqueField(actor, objectSlug, uniqueField, value, data, (stored, patch) => ({
       ...patch,
-      ...keepNames(stored),
-      custom_fields: { ...(stored.custom_fields as Row), ...data.custom_fields },
+      ...reviseMatch(stored),
     }));
   // The unique index rejects the later of two concurrent creates once the first
   // has committed, so a second try finds that record and updates it.

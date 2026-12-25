@@ -286,6 +286,36 @@ export function assertSafeWebhookUrl(rawUrl: string, opts: { allowPrivateUrls?: 
   return parsed;
 }
 
+export function formatWebhookBodyForTarget(
+  targetUrl: string,
+  payloadObj: Record<string, unknown>,
+  eventName: string,
+  properties: Record<string, unknown>,
+): string {
+  const lower = targetUrl.toLowerCase();
+  const isSlack = lower.includes('hooks.slack.com/');
+  const isDiscord = lower.includes('discord.com/api/webhooks/') || lower.includes('discordapp.com/api/webhooks/');
+  if (!isSlack && !isDiscord) return JSON.stringify(payloadObj);
+
+  const label = eventName
+    .replace(/^crm_/, '')
+    .split('_')
+    .map((w) => (w ? w[0]!.toUpperCase() + w.slice(1) : ''))
+    .join(' ');
+  const detailParts = [
+    typeof properties.title === 'string' ? properties.title : null,
+    typeof properties.company_name === 'string' ? properties.company_name : null,
+    typeof properties.guest_name === 'string' ? properties.guest_name : null,
+    typeof properties.submitted_by_name === 'string' ? `by ${properties.submitted_by_name}` : null,
+    typeof properties.score === 'number' ? `score ${properties.score}/100` : null,
+    typeof properties.source === 'string' ? properties.source : null,
+    typeof properties.message === 'string' ? properties.message : null,
+  ].filter(Boolean);
+  const summary = detailParts.length > 0 ? ` — ${detailParts.join(' · ')}` : '';
+  const line = `[Archway CRM] ${label}${summary}`;
+  return JSON.stringify(isSlack ? { ...payloadObj, text: line } : { ...payloadObj, content: line });
+}
+
 export function matchesWebhookEvent(patterns: string[], eventName: string): boolean {
   for (const raw of patterns) {
     const p = raw.trim();
@@ -593,8 +623,9 @@ export class CrmEnterpriseRepository {
             allowPrivateUrls: opts.allowPrivateUrls,
             skipDnsCheck: Boolean(opts.fetchImpl),
           });
+          const deliveryBody = formatWebhookBodyForTarget(sub.target_url, payloadObj, event.event_name, event.properties);
           const signingKey = deriveWebhookSigningKey(masterSecret, orgId, sub.id);
-          const signature = signOutboundWebhookPayload(rawBody, signingKey);
+          const signature = signOutboundWebhookPayload(deliveryBody, signingKey);
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), timeoutMs);
           try {
@@ -608,7 +639,7 @@ export class CrmEnterpriseRepository {
                 'x-archway-event': event.event_name,
                 'x-archway-delivery-id': deliveryId,
               },
-              body: rawBody,
+              body: deliveryBody,
               signal: controller.signal,
             });
             httpStatus = resp.status;
@@ -687,6 +718,123 @@ export class CrmEnterpriseRepository {
       params,
     );
     return res.rows;
+  }
+
+  async testWebhookSubscription(
+    ctx: ActorContext,
+    subscriptionId: string,
+    masterSecret: string,
+    opts: {
+      fetchImpl?: typeof fetch;
+      allowPrivateUrls?: boolean;
+      timeoutMs?: number;
+      shadow?: CrmWebhookShadowConfig;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    const subRes = await withOrgReadQuery<{ id: string; name: string; target_url: string; status: string }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, name, target_url, status FROM public.crm_webhook_subscriptions WHERE id = $1 LIMIT 1`,
+      [subscriptionId],
+    );
+    const sub = subRes.rows[0];
+    if (!sub) {
+      throw new CrmDomainError(404, 'NOT_FOUND', `Webhook subscription '${subscriptionId}' not found`);
+    }
+    const eventId = `test_${randomUUID()}`;
+    const occurredAt = new Date().toISOString();
+    const properties = {
+      subscription_name: sub.name,
+      triggered_by: ctx.actorId,
+      message: 'Live test ping from Archway CRM Team Alerts Studio',
+    };
+    const payloadObj = {
+      schema: 'archway.webhook.v1',
+      event_id: eventId,
+      org_id: ctx.orgId,
+      event_name: 'crm_webhook_test',
+      occurred_at: occurredAt,
+      source: 'archway-crm',
+      properties,
+    };
+    const deliveryBody = formatWebhookBodyForTarget(sub.target_url, payloadObj, 'crm_webhook_test', properties);
+    const deliveryId = await withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const ins = await client.query<{ id: string }>(
+        `INSERT INTO public.crm_webhook_deliveries
+          (org_id, subscription_id, event_id, event_name, payload_json, status, attempts, max_attempts)
+         VALUES ($1, $2, $3, 'crm_webhook_test', $4::jsonb, 'pending', 1, 1)
+         RETURNING id`,
+        [ctx.orgId, sub.id, eventId, deliveryBody],
+      );
+      return ins.rows[0]!.id;
+    });
+
+    const effectiveShadow = opts.shadow ?? this.defaultShadow;
+    const fetchImpl = effectiveShadow?.enabled
+      ? (opts.fetchImpl ?? this.defaultShadowFetch ?? fetch)
+      : (opts.fetchImpl ?? fetch);
+    const timeoutMs = opts.timeoutMs ?? 8000;
+    let status: 'delivered' | 'dead_letter' = 'delivered';
+    let httpStatus: number | null = null;
+    let lastError: string | null = null;
+
+    if (effectiveShadow?.enabled && !effectiveShadow.sinkUrl) {
+      httpStatus = 200;
+    } else {
+      try {
+        await assertSafeWebhookUrlResolved(sub.target_url, {
+          allowPrivateUrls: opts.allowPrivateUrls,
+          skipDnsCheck: Boolean(opts.fetchImpl),
+        });
+        const signingKey = deriveWebhookSigningKey(masterSecret, ctx.orgId, sub.id);
+        const signature = signOutboundWebhookPayload(deliveryBody, signingKey);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const resp = await fetchImpl(sub.target_url, {
+            method: 'POST',
+            redirect: 'manual',
+            headers: {
+              'content-type': 'application/json',
+              'user-agent': 'Archway-CRM-Webhooks/0.8',
+              'x-archway-signature': signature,
+              'x-archway-event': 'crm_webhook_test',
+              'x-archway-delivery-id': deliveryId,
+            },
+            body: deliveryBody,
+            signal: controller.signal,
+          });
+          httpStatus = resp.status;
+          if (resp.status >= 300 && resp.status < 400) {
+            lastError = `REDIRECT_BLOCKED (HTTP ${resp.status})`;
+            status = 'dead_letter';
+          } else if (!resp.ok) {
+            lastError = `HTTP ${resp.status}`;
+            status = 'dead_letter';
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        status = 'dead_letter';
+      }
+    }
+
+    const updated = await withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const u = await client.query<Record<string, unknown>>(
+        `UPDATE public.crm_webhook_deliveries
+         SET status = $2,
+             http_status = $3,
+             last_error = $4,
+             delivered_at = CASE WHEN $2 = 'delivered' THEN now() ELSE delivered_at END
+         WHERE id = $1
+         RETURNING id, subscription_id, event_id, event_name, status, http_status, last_error, delivered_at, created_at`,
+        [deliveryId, status, httpStatus, lastError],
+      );
+      return u.rows[0]!;
+    });
+    return updated;
   }
 
   async replayWebhookDelivery(

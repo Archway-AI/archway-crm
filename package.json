@@ -16,6 +16,7 @@
     "verify:estate": "node scripts/verify-estate-contracts.mjs",
     "smoke:app": "node scripts/smoke-ssr.mjs",
     "smoke:portals": "node scripts/smoke-portals.mjs",
+    "verify:e2e": "node scripts/verify-ui-e2e.mjs",
     "verify": "pnpm run build && pnpm run typecheck && pnpm run check && pnpm run verify:estate && pnpm run smoke:app && pnpm run smoke:portals",
     "wasm:build": "node packages/kernel-wasm/scripts/build.mjs"
   }

@@ -393,7 +393,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
       {errorMsg && <div className="crm-pill crm-pill-danger" style={{ width: 'fit-content' }}>{errorMsg}</div>}
 
       <form onSubmit={handleSaveRule} className="crm-form-panel">
-        <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(13.5rem, 1fr))' }}>
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' }}>
           <div className="crm-form-field">
             <label htmlFor="rule-name" className="crm-form-label">Rule name</label>
             <input
@@ -427,7 +427,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
           </div>
         </div>
 
-        <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(10rem, 0.85fr) minmax(10rem, 0.85fr) minmax(16rem, 1.8fr) auto' }}>
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))' }}>
           <div className="crm-form-field">
             <label htmlFor="rule-if-field" className="crm-form-label">If field</label>
             <input

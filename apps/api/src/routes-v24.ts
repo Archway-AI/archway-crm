@@ -1127,9 +1127,14 @@ export function registerV24Routes(
       throw new CrmDomainError(422, 'INVALID_CLIP', 'Clip payload must include at least a company or person');
     }
 
-    const { company: companyRecord, person: personRecord } = await storeClip(repo, actor, parsed);
+    const {
+      company: companyRecord,
+      person: personRecord,
+      origin_bucket: lockedOriginBucket,
+      origin_locked: originLocked,
+      router: routerDecision,
+    } = await storeClip(repo, actor, parsed);
     let enrichment: Record<string, unknown> | null = null;
-
     if (parsed.auto_enrich) {
       const policy = await v24.getEnrichmentPolicy(actor).catch(() => null);
       const providers = policy ? resolveEnrichmentProvidersFromPolicy(policy) : [];
@@ -1154,6 +1159,9 @@ export function registerV24Routes(
       company: companyRecord,
       person: personRecord,
       enrichment,
+      origin_bucket: lockedOriginBucket,
+      origin_locked: originLocked,
+      router: routerDecision,
     }, 201);
   });
 

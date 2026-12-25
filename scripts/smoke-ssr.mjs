@@ -72,6 +72,7 @@ try {
     ['/directory/wholesale_contract', 'WC-2026-014'],
     ['/reports', 'Reports'],
     ['/catalog', 'Catalog &amp; Settings'],
+    ['/catalog?tab=forms', 'Web Forms &amp; Embeds'],
     ['/governance', 'Governance'],
     ['/records/deal/01944444-3000-7000-8000-000000000001', 'Buying Committee'],
     ['/records/company/01944444-1000-7000-8000-000000000001', 'northstarroasters.com'],

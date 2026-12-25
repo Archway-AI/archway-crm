@@ -12,7 +12,8 @@ import {
   type DeclineReasonCode,
   type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, Plus, Radio, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, ListOrdered, Plus, Radio, Send, Sparkles, X } from 'lucide-react';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   formatBookingSlot,
   formatCurrencyCents,
@@ -74,6 +75,14 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [busyQuoteId, setBusyQuoteId] = useState<string | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
+  const [enrollingProposalId, setEnrollingProposalId] = useState<string | null>(null);
+  const [sendingSlackProposalId, setSendingSlackProposalId] = useState<string | null>(null);
+  const [sequenceCatalog, setSequenceCatalog] = useState<Array<{ slug: string; name: string }> | null>(null);
+  const [mailboxCatalog, setMailboxCatalog] = useState<Array<{ id: string; email_address: string }> | null>(null);
+  const [loadingEnrollMeta, setLoadingEnrollMeta] = useState(false);
+  const [selectedSeqSlug, setSelectedSeqSlug] = useState('');
+  const [selectedMailboxId, setSelectedMailboxId] = useState('');
+  const [submittingEnroll, setSubmittingEnroll] = useState(false);
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -247,6 +256,116 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
     } finally {
       setBusyQuoteId(null);
+    }
+  };
+
+  const sendProposalToSlack = async (prop: Record<string, unknown>) => {
+    const pid = String(prop.id);
+    setSendingSlackProposalId(pid);
+    setStatusBanner(null);
+    setErrorBanner(null);
+    try {
+      const res = await fetch('/api/crm/integrations/slack/notify', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          event_kind: 'approval_card',
+          proposal_id: pid,
+          headline: String(prop.headline ?? 'Proposal approval required'),
+          body_markdown: String(prop.rationale ?? prop.draft_reply_text ?? ''),
+          related_object_slug: prop.deal_id ? 'deal' : prop.object_slug ? String(prop.object_slug) : undefined,
+          related_record_id: prop.deal_id ? String(prop.deal_id) : prop.record_id ? String(prop.record_id) : undefined,
+          dedupe_key: `today_card:${pid}`,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok) {
+        setErrorBanner(
+          json?.error?.message ??
+            'Configure a Slack webhook or bot under Catalog & Settings -> Governance / Integrations to dispatch interactive approval cards.',
+        );
+        return;
+      }
+      setStatusBanner({
+        tone: 'success',
+        text: 'Dispatched interactive Slack Approval Card with Approve and Dismiss buttons.',
+      });
+    } catch {
+      setErrorBanner('Could not reach Slack notification endpoint.');
+    } finally {
+      setSendingSlackProposalId(null);
+    }
+  };
+
+  const openEnrollPanel = async (pid: string) => {
+    if (enrollingProposalId === pid) {
+      setEnrollingProposalId(null);
+      return;
+    }
+    setEnrollingProposalId(pid);
+    setErrorBanner(null);
+    if (sequenceCatalog && mailboxCatalog) return;
+    setLoadingEnrollMeta(true);
+    try {
+      const [tplRes, mbRes] = await Promise.all([
+        fetch('/api/crm/sequence-templates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      const tpls = Array.isArray(tplRes?.templates)
+        ? (tplRes.templates as Array<Record<string, unknown>>)
+            .filter((t) => String(t.status ?? 'active') === 'active')
+            .map((t) => ({ slug: String(t.slug), name: String(t.name ?? t.slug) }))
+        : [];
+      const mbs = Array.isArray(mbRes?.mailboxes)
+        ? (mbRes.mailboxes as Array<Record<string, unknown>>).map((m) => ({
+            id: String(m.id),
+            email_address: String(m.email_address ?? m.id),
+          }))
+        : [];
+      setSequenceCatalog(tpls);
+      setMailboxCatalog(mbs);
+      if (tpls[0] && !selectedSeqSlug) setSelectedSeqSlug(tpls[0].slug);
+      if (mbs[0] && !selectedMailboxId) setSelectedMailboxId(mbs[0].id);
+    } finally {
+      setLoadingEnrollMeta(false);
+    }
+  };
+
+  const submitProposalSequenceEnroll = async (proposal: Record<string, unknown>) => {
+    const personId = proposal.person_id ? String(proposal.person_id) : '';
+    if (!personId || !selectedSeqSlug || !selectedMailboxId) {
+      setErrorBanner('Choose both a sequence template and a connected mailbox to enroll.');
+      return;
+    }
+    setSubmittingEnroll(true);
+    setStatusBanner(null);
+    setErrorBanner(null);
+    try {
+      const res = await fetch('/api/crm/cadences/enroll', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sequence_slug: selectedSeqSlug,
+          mailbox_id: selectedMailboxId,
+          person_id: personId,
+          ...(proposal.deal_id ? { deal_id: String(proposal.deal_id) } : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok) {
+        setErrorBanner(json?.error?.message ?? `Could not enroll contact in sequence (${res.status}).`);
+        return;
+      }
+      const seqLabel = sequenceCatalog?.find((s) => s.slug === selectedSeqSlug)?.name ?? selectedSeqSlug;
+      setEnrollingProposalId(null);
+      setStatusBanner({
+        tone: 'success',
+        text: `Enrolled ${String(proposal.person_name || proposal.person_email || 'buyer')} into "${seqLabel}". Auto-pauses on reply or booked meeting.`,
+      });
+    } catch {
+      setErrorBanner('Could not reach Archway CRM API. Sequence enrollment did not complete.');
+    } finally {
+      setSubmittingEnroll(false);
     }
   };
 
@@ -747,12 +866,101 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                       onDecline={() => setDecliningId(decliningId === pid ? null : pid)}
                       detailsHref={detailsHref}
                     />
-                    {approvalUrl && (
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', gap: '0.5rem' }}>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={sendingSlackProposalId === pid}
+                        onClick={() => void sendProposalToSlack(prop)}
+                      >
+                        <Send size={12} /> {sendingSlackProposalId === pid ? 'Sending...' : 'Send to Slack'}
+                      </button>
+                      {Boolean(prop.person_id) && (
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-sm"
+                          onClick={() => void openEnrollPanel(pid)}
+                        >
+                          <ListOrdered size={12} /> {enrollingProposalId === pid ? 'Close Sequence' : 'Enroll in Sequence'}
+                        </button>
+                      )}
+                      {approvalUrl && (
                         <a href={approvalUrl} target="_blank" rel="noreferrer" className="crm-btn crm-btn-sm">
                           Open Action Ledger approval
                           <ExternalLink size={12} />
                         </a>
+                      )}
+                    </div>
+                    {enrollingProposalId === pid && (
+                      <div
+                        style={{
+                          padding: '0.75rem',
+                          borderRadius: '10px',
+                          border: '1px solid var(--ds-line)',
+                          backgroundColor: 'var(--ds-subtle)',
+                          display: 'grid',
+                          gridTemplateColumns: 'minmax(0, 1fr)',
+                          gap: '0.625rem',
+                        }}
+                      >
+                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.375rem' }}>
+                          <strong style={{ fontSize: '0.8125rem' }}>
+                            Enroll {String(prop.person_name || prop.person_email || 'contact')} in outbound sequence
+                          </strong>
+                          <span className="crm-pill crm-pill-ok">Auto-pauses on reply or booked call</span>
+                        </div>
+                        {loadingEnrollMeta ? (
+                          <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>Loading sequences and mailboxes...</span>
+                        ) : !sequenceCatalog || sequenceCatalog.length === 0 || !mailboxCatalog || mailboxCatalog.length === 0 ? (
+                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', fontSize: '0.8125rem' }}>
+                            <span className="crm-muted">
+                              {!mailboxCatalog || mailboxCatalog.length === 0
+                                ? 'Connect a rep mailbox first to send sequence steps.'
+                                : 'Create a vertical sequence template first (SaaS Demo Follow-Up or Agency Audit).'}
+                            </span>
+                            <Link href="/catalog?tab=playbooks" className="crm-btn crm-btn-sm">
+                              Open Sequences &amp; Playbooks
+                            </Link>
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              display: 'grid',
+                              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))',
+                              gap: '0.5rem',
+                              alignItems: 'end',
+                            }}
+                          >
+                            <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+                              <span className="crm-form-label">Sequence template</span>
+                              <CrmSelect
+                                ariaLabel="Sequence template to enroll"
+                                size="sm"
+                                value={selectedSeqSlug}
+                                options={sequenceCatalog.map((s): CrmSelectOption => ({ value: s.slug, label: s.name }))}
+                                onChange={setSelectedSeqSlug}
+                              />
+                            </div>
+                            <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+                              <span className="crm-form-label">Sender mailbox</span>
+                              <CrmSelect
+                                ariaLabel="Sender mailbox"
+                                size="sm"
+                                value={selectedMailboxId}
+                                options={mailboxCatalog.map((m): CrmSelectOption => ({ value: m.id, label: m.email_address }))}
+                                onChange={setSelectedMailboxId}
+                              />
+                            </div>
+                            <button
+                              type="button"
+                              className="crm-btn crm-btn-primary crm-btn-sm"
+                              disabled={submittingEnroll}
+                              onClick={() => void submitProposalSequenceEnroll(prop)}
+                            >
+                              {submittingEnroll ? 'Enrolling...' : 'Start Sequence'}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                     {decliningId === pid && (

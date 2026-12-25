@@ -1127,9 +1127,34 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, snapshot_date: new Date().toISOString().slice(0, 10), deal_count: 3 }, { status: 201 });
   }
 
+  if (joined === 'workspace/sync-readiness' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      readiness: {
+        score_pct: 40,
+        completed_count: 2,
+        total_count: 5,
+        next_action: 'connect_mailbox',
+        checks: {
+          mailbox_connected: false,
+          calendar_connected: false,
+          auto_enrich_enabled: true,
+          slack_connected: false,
+          web_capture_live: true,
+        },
+        counts: { mailboxes: 0, calendars: 0, active_forms_or_trackers: 2 },
+        mailboxes: [],
+        oauth_providers: { google: { configured: false }, microsoft: { configured: false } },
+      },
+    });
+  }
+
   if (joined === 'portals/tokens' && req.method === 'POST') {
     const kind = String(parsedBody.kind ?? 'quote_room');
-    const prefix = kind === 'quote_room' ? '/q/' : kind === 'lead_form' ? '/apply/' : '/book/';
+    const cfgObj = (parsedBody.config && typeof parsedBody.config === 'object' ? parsedBody.config : {}) as Record<string, unknown>;
+    const isEstimator = kind === 'lead_form' && cfgObj.mode === 'pricing_estimator';
+    const prefix = kind === 'quote_room' ? '/q/' : isEstimator ? '/estimate/' : kind === 'lead_form' ? '/apply/' : '/book/';
     const portalBase = (
       process.env.PORTALS_URL ??
       process.env.CRM_PORTALS_URL ??
@@ -1143,6 +1168,12 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         token: 'demo',
         portal_path: portalPath,
         portal_url: `${portalBase}${portalPath}`,
+        ...(kind === 'lead_form'
+          ? {
+              estimator_url: `${portalBase}/estimate/demo`,
+              estimator_embed_url: `${portalBase}/estimate/demo?embed=1`,
+            }
+          : {}),
         portal: {
           id: `preview-portal-${Date.now()}`,
           kind,
@@ -2350,6 +2381,194 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   if (joined === 'reports/bootstrap' && req.method === 'GET') {
     const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
     return NextResponse.json(getPreviewReportsBootstrap(q));
+  }
+
+  if (joined === 'analytics/origin-buckets' && req.method === 'GET') {
+    const boot = getPreviewReportsBootstrap('2026-Q4');
+    return NextResponse.json({ ok: true, previewMode: true, origin_buckets: boot.origin_buckets });
+  }
+
+  if (joined === 'analytics/revival-radar' && req.method === 'GET') {
+    const boot = getPreviewReportsBootstrap('2026-Q4');
+    return NextResponse.json({ ok: true, previewMode: true, revival_radar: boot.revival_radar });
+  }
+
+  if (joined === 'revivals/queue-proposals' && req.method === 'POST') {
+    const explicit = Array.isArray(parsedBody.deal_ids) ? parsedBody.deal_ids.length : 0;
+    const queued = explicit > 0 ? explicit : 2;
+    return NextResponse.json({ ok: true, previewMode: true, queued, skipped: 0, eligible_count: queued });
+  }
+
+  if (joined === 'reports/evidence-drop' && req.method === 'POST') {
+    const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : '2026-Q4';
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      evidence_drop: {
+        generated_at: new Date().toISOString(),
+        quarter: q,
+        zero_pii_verified: true,
+        headline: `GTM Evidence Drop (${q}): LinkedIn Post Engager converts at 100% across 50 routed leads`,
+        stats: {
+          sample_leads: 50,
+          active_buckets: 4,
+          decided_deals: 7,
+          overall_win_rate_pct: 71,
+          quote_acceptance_pct: 67,
+          high_lane_share_pct: 6,
+          dynamic_promotions: 4,
+          revival_opportunities: 2,
+          top_bucket_label: 'LinkedIn Post Engager',
+          top_bucket_win_rate_pct: 100,
+          top_bucket_avg_motion_days: 19,
+        },
+        bucket_benchmarks: [
+          { bucket_label: 'LinkedIn Post Engager', category: 'linkedin_profile', leads_count: 14, win_rate_pct: 100, avg_won_days_in_motion: 19, high_lane_share_pct: 14 },
+          { bucket_label: 'Interactive Pricing Estimator', category: 'website', leads_count: 6, win_rate_pct: 50, avg_won_days_in_motion: 14, high_lane_share_pct: 17 },
+          { bucket_label: 'Website Lead Form', category: 'website', leads_count: 12, win_rate_pct: 100, avg_won_days_in_motion: 31, high_lane_share_pct: 0 },
+          { bucket_label: 'Outbound Sequence', category: 'product_other', leads_count: 18, win_rate_pct: 0, avg_won_days_in_motion: null, high_lane_share_pct: 0 },
+        ],
+        loss_themes: [
+          { theme: 'Incumbent Contract Lock-in', count: 1, share_pct: 50 },
+          { theme: 'Budget Freeze or Pricing Fit', count: 1, share_pct: 50 },
+        ],
+        linkedin_post: `We pulled 50 routed leads and 7 decided deals from our ${q} GTM telemetry (zero customer PII).\n\nThree numbers stood out:\n1. Top origin bucket: LinkedIn Post Engager at 100% win rate (19d avg cycle).\n2. Manual focus discipline: 6% of leads reached the HIGH manual lane, including 4 leads promoted automatically after a second intent touch.\n3. Top loss driver: Incumbent Contract Lock-in accounted for 50% of recorded closed-lost reasons. 2 closed-lost accounts now sit on timed revival alerts.\n\nLocking immutable first-touch origin buckets on Day 1 changes where you spend GTM hours.`,
+        markdown: `# GTM Evidence Drop (${q}): LinkedIn Post Engager converts at 100% across 50 routed leads\n\nAggregated from anonymized CRM pipeline telemetry with zero customer PII.\n\n## Key findings\n- Routed lead sample: 50 deduplicated contacts across 4 active origin buckets.\n- Overall win rate: 71% across 7 decided opportunities (quote acceptance 67%).\n- Manual HIGH lane share: 6% of routed leads against a 5% focus target (4 dynamic promotions).`,
+      },
+    });
+  }
+
+  if (joined === 'agent/proposals' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        proposal: {
+          id: `prop-prev-${Date.now()}`,
+          status: 'pending',
+          headline: String(parsedBody.headline ?? 'Follow-up draft queued'),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined === 'abm/rooms' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        room_url: 'https://portals.crm.archwayai.com/q/demo',
+        room_embed_url: 'https://portals.crm.archwayai.com/q/demo?embed=1',
+      },
+      { status: 201 },
+    );
+  }
+
+  const gtmJourneyMatch = joined.match(/^records\/(person|company|deal)\/([^/]+)\/gtm-journey$/);
+  if (gtmJourneyMatch && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      journey: {
+        object_slug: gtmJourneyMatch[1],
+        record_id: gtmJourneyMatch[2],
+        origin_bucket: 'linkedin_post_engager',
+        origin_label: 'LinkedIn Post Engager',
+        origin_captured_at: new Date(Date.now() - 86_400_000 * 14).toISOString(),
+        first_seen_at: new Date(Date.now() - 86_400_000 * 14).toISOString(),
+        last_seen_at: new Date(Date.now() - 3_600_000 * 4).toISOString(),
+        motion_lane: 'MID',
+        previous_motion_lane: 'LOW',
+        promoted: true,
+        gtm_score: 74,
+        fit_score: 36,
+        intent_score: 26,
+        capture_event_count: 3,
+        distinct_bucket_count: 2,
+        heard_about_us: 'YouTube + Claude search',
+        viewed_paths: ['/pricing', '/docs'],
+        skipped_paths: ['/security', '/case-studies'],
+        stuck_signal: 'Repeated 2x views on /pricing without completing step',
+        return_stroke: null,
+        touches: [
+          {
+            bucket: 'linkedin_post_engager',
+            bucket_label: 'LinkedIn Post Engager',
+            event: 'commented_on_post',
+            signal_score: 48,
+            captured_at: new Date(Date.now() - 86_400_000 * 14).toISOString(),
+            source_url: 'https://www.linkedin.com/in/maya-chen',
+          },
+          {
+            bucket: 'website_intent',
+            bucket_label: 'Website Intent (archway.js)',
+            event: 'archway_js_intent_burst',
+            signal_score: 74,
+            captured_at: new Date(Date.now() - 3_600_000 * 4).toISOString(),
+            source_url: 'https://www.archwayai.com/pricing',
+          },
+        ],
+      },
+    });
+  }
+
+  const promoteLaneMatch = joined.match(/^records\/(person|company|deal)\/([^/]+)\/promote-lane$/);
+  if (promoteLaneMatch && req.method === 'POST') {
+    const lane = String(parsedBody.target_lane ?? 'HIGH').toUpperCase();
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      object_slug: promoteLaneMatch[1],
+      record_id: promoteLaneMatch[2],
+      previous_lane: 'MID',
+      motion_lane: lane,
+      promoted: lane === 'HIGH',
+      origin_bucket: 'linkedin_post_engager',
+      proposal_queued: lane === 'HIGH',
+    });
+  }
+
+  if (joined === 'gtm/capture' && req.method === 'POST') {
+    const bucket = String(parsedBody.origin_bucket ?? 'linkedin_post_engager');
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        origin_bucket: bucket,
+        origin_locked: false,
+        router: {
+          fit_score: 41,
+          intent_score: 28,
+          recency_bonus: 14,
+          total_score: 83,
+          motion_lane: 'HIGH',
+          previous_motion_lane: 'LOW',
+          promoted: true,
+        },
+        proposal_queued: true,
+      },
+      { status: 201 },
+    );
+  }
+
+  const dealOutcomeMatch = joined.match(/^deals\/([^/]+)\/outcome$/);
+  if (dealOutcomeMatch && req.method === 'POST') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      deal_id: dealOutcomeMatch[1],
+      return_stroke: {
+        deal_outcome: parsedBody.deal_outcome === 'won' ? 'won' : 'lost',
+        reason_for_loss: typeof parsedBody.reason_for_loss === 'string' ? parsedBody.reason_for_loss : null,
+        win_reason: typeof parsedBody.win_reason === 'string' ? parsedBody.win_reason : null,
+        origin_bucket: typeof parsedBody.origin_bucket === 'string' && parsedBody.origin_bucket ? parsedBody.origin_bucket : 'website_form',
+        origin_locked: false,
+        competitor: typeof parsedBody.competitor === 'string' && parsedBody.competitor ? parsedBody.competitor : null,
+        time_in_motion_days: typeof parsedBody.time_in_motion_days === 'number' ? parsedBody.time_in_motion_days : 21,
+        recorded_at: new Date().toISOString(),
+      },
+    });
   }
 
   if (joined === 'deleted-items' && req.method === 'GET') {

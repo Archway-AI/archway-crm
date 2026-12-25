@@ -8,6 +8,7 @@ import {
   enrichBatchRequestSchema,
   enrichmentPolicyUpsertSchema,
   enrichmentProviderSlugSchema,
+  gtmOriginBucketSchema,
   reindexEmbeddingsRequestSchema,
   semanticSourceKindSchema,
   slackNotifyRequestSchema,
@@ -299,6 +300,7 @@ export const CRM_V24_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         source_url: { type: 'string', format: 'uri' },
         source_kind: { type: 'string', enum: clipperUpsertRequestSchema.shape.source_kind.removeDefault().options },
+        origin_bucket: { type: 'string', enum: gtmOriginBucketSchema.options },
         person: {
           type: 'object',
           properties: {

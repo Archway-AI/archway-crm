@@ -3,7 +3,7 @@
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import { ArrowRight, Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Globe, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -36,12 +36,20 @@ const RolesAndRulesPanel = dynamic(
   () => import('./RolesAndRulesPanel').then((m) => m.RolesAndRulesPanel),
   { ssr: false },
 );
+const WebFormsStudioPanel = dynamic(
+  () => import('./WebFormsStudioPanel').then((m) => m.WebFormsStudioPanel),
+  { ssr: false },
+);
+const TeamAlertsStudioPanel = dynamic(
+  () => import('./TeamAlertsStudioPanel').then((m) => m.TeamAlertsStudioPanel),
+  { ssr: false },
+);
 const WorkspaceStudioPanel = dynamic(
   () => import('./WorkspaceStudioPanel').then((m) => m.WorkspaceStudioPanel),
   { ssr: false },
 );
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'forms' | 'playbooks' | 'rbac';
 
 interface VolumeTier {
   min_qty: number;
@@ -133,6 +141,7 @@ const VALID_TABS: readonly SettingsTab[] = [
   'studio',
   'knowledge',
   'capture_rules',
+  'forms',
   'playbooks',
   'rbac',
 ];
@@ -492,6 +501,16 @@ export function CatalogSettingsView({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'forms'}
+              data-active={tab === 'forms'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('forms')}
+            >
+              <span className="crm-settings-nav-item-left"><Globe size={14} /> Web Forms &amp; Embeds</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'playbooks'}
               data-active={tab === 'playbooks'}
               className="crm-settings-nav-item"
@@ -630,7 +649,7 @@ export function CatalogSettingsView({
           <form className="crm-card" onSubmit={handleCreateProduct} style={{ display: 'grid', gap: '0.875rem' }}>
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Add Catalog SKU</h2>
             <div className="crm-form-panel">
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(10rem, 1.1fr) minmax(12rem, 1.4fr) minmax(8.5rem, 0.9fr) minmax(7.5rem, 0.8fr) minmax(6.5rem, 0.7fr)' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="cat-sku" className="crm-form-label">SKU</label>
                   <input
@@ -899,7 +918,7 @@ export function CatalogSettingsView({
               </p>
             </div>
             <div className="crm-form-panel">
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr)) auto' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="fx-from" className="crm-form-label">From currency</label>
                   <CrmSelect
@@ -1056,7 +1075,7 @@ export function CatalogSettingsView({
                 </div>
               </div>
 
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(8.5rem, 1fr))' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="cal-start" className="crm-form-label">Start hour (0-23)</label>
                   <input
@@ -1109,7 +1128,7 @@ export function CatalogSettingsView({
                 </div>
               </div>
 
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(16rem, 1fr) auto' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
                 <div className="crm-form-field">
                   <label htmlFor="cal-link" className="crm-form-label">Meeting link template</label>
                   <input
@@ -1181,8 +1200,10 @@ export function CatalogSettingsView({
       {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
       {tab === 'knowledge' && <KnowledgeSkillsPanel />}
       {tab === 'capture_rules' && <CaptureRulesStudioPanel />}
+      {tab === 'forms' && <WebFormsStudioPanel />}
       {tab === 'playbooks' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
+          <TeamAlertsStudioPanel />
           <RolesAndRulesPanel mode="rules" />
           <WorkspaceStudioPanel mode="playbooks" />
         </div>

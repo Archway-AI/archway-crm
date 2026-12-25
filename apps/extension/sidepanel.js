@@ -2,7 +2,7 @@
  * Gmail & LinkedIn Record 360 Sidebar controller for Archway CRM Manifest V3 extension.
  */
 
-import { detectPageContext, domainToCompanyName, pageHost } from './src/extractors.js';
+import { defaultOriginBucketForSourceKind, detectPageContext, domainToCompanyName, pageHost } from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -29,6 +29,7 @@ const state = {
     orgId: '',
   },
   detectedContext: null,
+  selectedBucket: 'linkedin_profile_viewer',
   pageHost: undefined,
   lookupSeq: 0,
   activeRecord: null, // { object_slug, record_id, title }
@@ -336,6 +337,13 @@ async function syncActiveTab() {
 
   state.detectedContext = detected;
   offerHost(pageHost(detected));
+  state.selectedBucket = detected ? defaultOriginBucketForSourceKind(detected.source_kind) : 'linkedin_profile_viewer';
+  const spBucketGroup = $('sp-bucket-group');
+  if (spBucketGroup) {
+    for (const btn of spBucketGroup.querySelectorAll?.('button[data-bucket]') ?? []) {
+      btn.setAttribute('aria-pressed', btn.getAttribute('data-bucket') === state.selectedBucket ? 'true' : 'false');
+    }
+  }
   $('sp-context-pill').textContent = detected ? (SOURCE_LABELS[detected.source_kind] || 'Webpage') : 'No active page';
   $('sp-tab-url').textContent = detected?.source_url || '';
 
@@ -371,7 +379,9 @@ async function handleQuickClip() {
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
     const company = { ...context.company, domain: host, name: domainToCompanyName(host) };
-    const clip = host ? { ...context, company } : context;
+    const clip = host
+      ? { ...context, company, origin_bucket: state.selectedBucket }
+      : { ...context, origin_bucket: state.selectedBucket };
     const result = await client.upsertClip(clip);
     const outcome = describeClipResult(result);
     // Searching again could bring up another company that shares the page host.
@@ -539,6 +549,20 @@ function bindEvents() {
   $('sp-quick-clip-btn').addEventListener('click', () => {
     handleQuickClip();
   });
+
+  const spBucketGroup = $('sp-bucket-group');
+  if (spBucketGroup) {
+    spBucketGroup.addEventListener('click', (event) => {
+      const target = event.target?.closest?.('button[data-bucket]');
+      if (!target) return;
+      const next = target.getAttribute('data-bucket');
+      if (!next) return;
+      state.selectedBucket = next;
+      for (const btn of spBucketGroup.querySelectorAll?.('button[data-bucket]') ?? []) {
+        btn.setAttribute('aria-pressed', btn.getAttribute('data-bucket') === next ? 'true' : 'false');
+      }
+    });
+  }
 
   $('sp-note-form').addEventListener('submit', handleLogNote);
   $('sp-ask-form').addEventListener('submit', handleAskSubmit);

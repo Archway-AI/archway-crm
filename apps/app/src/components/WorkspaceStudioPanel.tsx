@@ -359,7 +359,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
   if (mode === 'playbooks') {
     return (
       <div style={{ display: 'grid', gap: '1rem' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(18rem, 1fr))', gap: '0.875rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.875rem' }}>
           {playbooks.map((pb) => (
             <div key={pb.slug} className="crm-card">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
@@ -439,7 +439,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
       )}
       {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(20rem, 1fr))', gap: '1rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '1rem' }}>
         <form className="crm-card" onSubmit={handleCreateCustomObject}>
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Blocks size={15} /> Create Custom Object
@@ -461,7 +461,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
               }}
             />
           </div>
-          <div className="crm-form-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
             <div className="crm-form-field">
               <label htmlFor="studio-obj-plural" className="crm-form-label">Plural name</label>
               <input
@@ -507,7 +507,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
               onChange={setTargetObjSlug}
             />
           </div>
-          <div className="crm-form-grid" style={{ gridTemplateColumns: '1fr 1fr' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
             <div className="crm-form-field">
               <label htmlFor="studio-field-label" className="crm-form-label">Field label</label>
               <input
@@ -534,7 +534,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
               />
             </div>
           </div>
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(9rem, 1fr) auto' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))' }}>
             <div className="crm-form-field">
               <label htmlFor="studio-field-type" className="crm-form-label">Field type</label>
               <CrmSelect
@@ -668,7 +668,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
           </div>
 
           <form onSubmit={handleAddStage} className="crm-form-panel">
-            <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(14rem, 1.8fr) minmax(6rem, 0.7fr) minmax(7rem, 0.7fr) auto auto' }}>
+            <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr))' }}>
               <div className="crm-form-field">
                 <label htmlFor="studio-stage-name" className="crm-form-label">New stage name</label>
                 <input

@@ -422,6 +422,13 @@ body.sidepanel-surface {
   color: var(--archway-text);
 }
 
+.chip-btn[aria-pressed="true"] {
+  background: var(--archway-success-bg);
+  color: var(--archway-success-fg);
+  border-color: var(--archway-success-border);
+  font-weight: 600;
+}
+
 .ask-answer {
   padding: 10px;
   border: 1px solid var(--archway-border);

@@ -4,7 +4,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, ChevronLeft, ChevronRight, GripVertical, Plus, RotateCcw, Send, Trash2 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
-import { applyWidgetOrder, readWidgetOrder, reorderKeys, writeWidgetOrder } from '@/lib/power-user';
+import {
+  applyWidgetOrder,
+  hasServerWidgetOrder,
+  readWidgetOrder,
+  reorderKeys,
+  writeWidgetOrder,
+} from '@/lib/power-user';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
 
@@ -46,6 +52,7 @@ interface ReportWidget {
   join_object?: 'company' | null;
   join_field?: 'industry' | 'lifecycle_stage' | 'currency' | 'owner_id' | 'domain_norm' | null;
   filter_json?: Record<string, unknown> | null;
+  display_order?: number;
 }
 
 interface ReportDashboard {
@@ -138,12 +145,6 @@ export function CustomWidgetsSection({
   const [widgetOrder, setWidgetOrder] = useState<string[]>([]);
   const [draggingSlug, setDraggingSlug] = useState<string | null>(null);
   const [dropSlug, setDropSlug] = useState<string | null>(null);
-
-  useEffect(() => {
-    setWidgetOrder(readWidgetOrder(activeDashboard));
-    setDraggingSlug(null);
-    setDropSlug(null);
-  }, [activeDashboard]);
 
   const loadWidgets = useCallback(async () => {
     const [wRes, mRes, dRes] = await Promise.all([
@@ -316,9 +317,46 @@ export function CustomWidgetsSection({
     () => widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard),
     [widgets, activeDashboard],
   );
+  const serverOrdered = useMemo(() => hasServerWidgetOrder(visibleWidgets), [visibleWidgets]);
   const orderedWidgets = useMemo(
     () => applyWidgetOrder(visibleWidgets, widgetOrder),
     [visibleWidgets, widgetOrder],
+  );
+
+  useEffect(() => {
+    const serverTabWidgets = widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard);
+    const nextOrder = hasServerWidgetOrder(serverTabWidgets)
+      ? [...serverTabWidgets]
+          .sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0) || a.slug.localeCompare(b.slug))
+          .map((w) => w.slug)
+      : readWidgetOrder(activeDashboard);
+    if (hasServerWidgetOrder(serverTabWidgets)) {
+      writeWidgetOrder(activeDashboard, nextOrder);
+    }
+    setWidgetOrder((prev) => (prev.join('|') === nextOrder.join('|') ? prev : nextOrder));
+    setDraggingSlug(null);
+    setDropSlug(null);
+  }, [activeDashboard, widgets]);
+
+  const persistWidgetOrder = useCallback(
+    (dashboardSlug: string, nextOrder: string[]) => {
+      setWidgetOrder(nextOrder);
+      writeWidgetOrder(dashboardSlug, nextOrder.length > 0 ? nextOrder : null);
+      setWidgets((prev) =>
+        prev.map((w) => {
+          if ((w.dashboard_slug ?? 'overview') !== dashboardSlug) return w;
+          if (nextOrder.length === 0) return { ...w, display_order: 0 };
+          const pos = nextOrder.indexOf(w.slug);
+          return { ...w, display_order: pos >= 0 ? pos + 1 : nextOrder.length + 1 };
+        }),
+      );
+      void fetch('/api/crm/reports/widgets/reorder', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ dashboard_slug: dashboardSlug, slugs: nextOrder }),
+      }).catch(() => null);
+    },
+    [],
   );
 
   const handleMoveWidget = useCallback(
@@ -329,16 +367,14 @@ export function CustomWidgetsSection({
       const targetSlug = slugs[idx + delta];
       if (!targetSlug) return;
       const nextOrder = reorderKeys(slugs, slug, targetSlug);
-      setWidgetOrder(nextOrder);
-      writeWidgetOrder(activeDashboard, nextOrder);
+      persistWidgetOrder(activeDashboard, nextOrder);
     },
-    [activeDashboard, orderedWidgets],
+    [activeDashboard, orderedWidgets, persistWidgetOrder],
   );
 
   const handleResetOrder = useCallback(() => {
-    setWidgetOrder([]);
-    writeWidgetOrder(activeDashboard, null);
-  }, [activeDashboard]);
+    persistWidgetOrder(activeDashboard, []);
+  }, [activeDashboard, persistWidgetOrder]);
 
   return (
     <div className="crm-card" style={{ gap: '0.875rem' }}>
@@ -347,7 +383,7 @@ export function CustomWidgetsSection({
           <BarChart3 size={15} /> Interactive Dashboards &amp; Cross-Object Charts
         </h2>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-          {widgetOrder.length > 0 && (
+          {(widgetOrder.length > 0 || serverOrdered) && (
             <button
               type="button"
               className="crm-btn crm-btn-ghost crm-btn-sm"
@@ -404,7 +440,7 @@ export function CustomWidgetsSection({
 
       {showDashForm && (
         <form onSubmit={handleCreateDashboard} className="crm-form-panel">
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(14rem, 1.5fr) minmax(12rem, 1fr) auto' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
             <div className="crm-form-field">
               <label htmlFor="new-dash-name" className="crm-form-label">Dashboard name</label>
               <input
@@ -493,7 +529,7 @@ export function CustomWidgetsSection({
             </div>
           </div>
 
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(11.5rem, 1fr))' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
             {widgetType !== 'kpi' && (
               <>
                 <div className="crm-form-field">
@@ -587,8 +623,7 @@ export function CustomWidgetsSection({
                     sourceSlug,
                     w.slug,
                   );
-                  setWidgetOrder(nextOrder);
-                  writeWidgetOrder(activeDashboard, nextOrder);
+                  persistWidgetOrder(activeDashboard, nextOrder);
                 }}
                 onDragEnd={() => {
                   setDraggingSlug(null);

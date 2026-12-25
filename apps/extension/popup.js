@@ -4,6 +4,7 @@
 
 import {
   buildClipperPayload,
+  defaultOriginBucketForSourceKind,
   detectPageContext,
   domainToCompanyName,
   normalizeDomain,
@@ -30,6 +31,7 @@ const state = {
   },
   sourceUrl: '',
   sourceKind: 'webpage',
+  originBucket: 'website_intent',
   pageHost: undefined,
   activeWindowId: undefined,
   lookupTimer: null,
@@ -115,9 +117,20 @@ function offerHost(host) {
   $('use-host-btn').textContent = host ? `Use ${host}` : '';
 }
 
+function setSelectedOriginBucket(bucket) {
+  state.originBucket = bucket || defaultOriginBucketForSourceKind(state.sourceKind);
+  const group = $('origin-bucket-group');
+  if (!group) return;
+  for (const btn of group.querySelectorAll?.('button[data-bucket]') ?? []) {
+    const active = btn.getAttribute('data-bucket') === state.originBucket;
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
 function populateForm(context) {
   state.sourceUrl = context?.source_url || '';
   state.sourceKind = context?.source_kind || 'webpage';
+  setSelectedOriginBucket(context?.origin_bucket || defaultOriginBucketForSourceKind(state.sourceKind));
 
   $('source-kind-pill').textContent = SOURCE_KIND_LABELS[state.sourceKind] || 'Webpage';
   $('source-url-preview').textContent = state.sourceUrl || 'No active URL';
@@ -147,6 +160,7 @@ function collectPayloadFromForm() {
   return buildClipperPayload({
     source_url: state.sourceUrl || 'https://app.crm.archwayai.com/',
     source_kind: state.sourceKind,
+    origin_bucket: state.originBucket,
     person: {
       first_name: split.first_name,
       last_name: split.last_name,
@@ -366,6 +380,16 @@ function bindEvents() {
 
   for (const fieldId of ['person-email', 'company-domain', 'person-full-name', 'company-name']) {
     $(fieldId).addEventListener('input', () => scheduleDuplicateLookup(350));
+  }
+
+  const bucketGroup = $('origin-bucket-group');
+  if (bucketGroup) {
+    bucketGroup.addEventListener('click', (event) => {
+      const target = event.target?.closest?.('button[data-bucket]');
+      if (!target) return;
+      const nextBucket = target.getAttribute('data-bucket');
+      if (nextBucket) setSelectedOriginBucket(nextBucket);
+    });
   }
 
   $('clipper-form').addEventListener('submit', handleClipSubmit);

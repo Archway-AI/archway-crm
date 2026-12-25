@@ -428,6 +428,7 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.ok(openapiJson.paths['/v1/rbac/policies']);
     assert.ok(openapiJson.paths['/v1/playbook-rules']);
     assert.ok(openapiJson.paths['/v1/reports/widgets']);
+    assert.ok(openapiJson.paths['/v1/reports/widgets/reorder']);
     assert.ok(openapiJson.paths['/v1/analytics/query']);
     assert.ok(openapiJson.paths['/v1/mail/inbound/reply']);
     assert.ok(openapiJson.paths['/v1/views']);

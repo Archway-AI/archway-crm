@@ -3,8 +3,11 @@ import { describe, it } from 'node:test';
 import {
   applyColumnOrder,
   applyWidgetOrder,
+  buildViewColumnsPayload,
   clampColumnWidth,
+  extractSavedViewColumnLayout,
   GO_SHORTCUTS,
+  hasServerWidgetOrder,
   isTypingTarget,
   MAX_COL_WIDTH,
   MIN_COL_WIDTH,
@@ -81,5 +84,51 @@ describe('Wave E power-user helpers', () => {
       }),
       true,
     );
+  });
+
+  it('serializes and restores saved view column layouts while clamping widths and respecting locked columns', () => {
+    const rawCols = [
+      { key: 'name', label: 'Company', locked: true },
+      { key: 'industry', label: 'Industry' },
+      { key: 'arr_cents', label: 'ARR' },
+      { key: 'owner_id', label: 'Owner' },
+    ];
+    const payload = buildViewColumnsPayload(
+      rawCols,
+      { order: ['owner_id', 'arr_cents', 'industry'], widths: { name: 280, arr_cents: 999 }, hidden: ['industry'] },
+      ['name'],
+    );
+    assert.deepEqual(
+      payload.columns.map((c) => c.key),
+      ['name', 'owner_id', 'arr_cents', 'industry'],
+    );
+    assert.equal(payload.columns.find((c) => c.key === 'arr_cents')?.width, MAX_COL_WIDTH);
+    assert.equal(payload.columns.find((c) => c.key === 'industry')?.visible, false);
+    assert.equal(payload.columns.find((c) => c.key === 'name')?.visible, true);
+
+    const restored = extractSavedViewColumnLayout(
+      {
+        columns: [
+          { key: 'name', visible: false, width: 280 },
+          { key: 'owner_id', visible: true, width: 140 },
+          { key: 'deleted_col', visible: true, width: 200 },
+          { key: 'industry', visible: false },
+          { key: 'arr_cents', visible: true, width: 40 },
+        ],
+      },
+      rawCols,
+    );
+    assert.deepEqual(restored, {
+      order: ['owner_id', 'industry', 'arr_cents'],
+      widths: { name: 280, owner_id: 140, arr_cents: MIN_COL_WIDTH },
+      hidden: ['industry'],
+    });
+    assert.equal(extractSavedViewColumnLayout(null, rawCols), null);
+  });
+
+  it('detects whether report widgets carry explicit server display_order', () => {
+    assert.equal(hasServerWidgetOrder([{ display_order: 0 }, { display_order: 0 }]), false);
+    assert.equal(hasServerWidgetOrder([{ display_order: 0 }, { display_order: 2 }]), true);
+    assert.equal(hasServerWidgetOrder([]), false);
   });
 });

@@ -31,10 +31,12 @@ import {
   X,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { computeDealHealthScore } from '@/lib/deal-health';
 import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import { DealOutcomeDialog } from './DealOutcomeDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
@@ -372,6 +374,12 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   const [createTargetStage, setCreateTargetStage] = useState<string | null>(null);
   const [builderOpen, setBuilderOpen] = useState(false);
   const [builderView, setBuilderView] = useState<'customize' | 'create'>('customize');
+  const [outcomePrompt, setOutcomePrompt] = useState<{
+    dealId: string;
+    dealTitle: string;
+    defaultOutcome: 'won' | 'lost';
+    existingCustomFields?: Record<string, unknown>;
+  } | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -601,6 +609,21 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       setFeedback(null);
       setRemediateValues({});
       applyOptimisticStageMove(deal, targetStageSlug, { ...extraPatch, ...(json.record ?? {}) });
+      const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
+      const isWon = targetMeta?.stageCategory === 'won' || targetStageSlug === 'closed_won';
+      const isLost =
+        !isWon &&
+        (targetMeta?.stageCategory === 'lost' ||
+          targetStageSlug === 'closed_lost' ||
+          targetStageSlug === 'declined');
+      if (isWon || isLost) {
+        setOutcomePrompt({
+          dealId,
+          dealTitle: String(deal.title ?? 'Deal'),
+          defaultOutcome: isWon ? 'won' : 'lost',
+          existingCustomFields: ((json.record?.custom_fields ?? deal.custom_fields) as Record<string, unknown> | undefined) ?? undefined,
+        });
+      }
     } finally {
       setBusyDealId(null);
     }
@@ -1438,6 +1461,17 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     const ownerLabel = deal.owner_id ? String(deal.owner_id).trim() : 'Unassigned';
                     const daysInStage = Number(deal.days_in_stage ?? 0);
                     const linkedCount = Number(deal.linked_count ?? 0);
+                    const health = computeDealHealthScore({
+                      title: String(deal.title ?? ''),
+                      stageSlug: String(deal.stage_slug ?? col.stage.slug ?? ''),
+                      status: String(deal.status ?? 'open'),
+                      amountCents,
+                      closeDate: closeDate ? String(closeDate) : null,
+                      daysInStage,
+                      rottingDays: Number(col.stage.rotting_days ?? 14),
+                      isRotting: Boolean(deal.is_rotting),
+                      committeeCount: linkedCount,
+                    });
                     return (
                       <article
                         key={dealId}
@@ -1577,13 +1611,27 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                             {linkedCount > 0 && (
                               <span
                                 className="crm-mono"
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', marginLeft: 'auto' }}
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                                 title={`${linkedCount} buying committee ${linkedCount === 1 ? 'contact' : 'contacts'}`}
                               >
                                 <Users size={11} />
                                 {linkedCount}
                               </span>
                             )}
+
+                            <span
+                              className={`crm-pill crm-mono ${
+                                health.band === 'healthy'
+                                  ? 'crm-pill-ok'
+                                  : health.band === 'watch'
+                                    ? 'crm-pill-warn'
+                                    : 'crm-pill-danger'
+                              }`}
+                              style={{ fontSize: '0.6875rem', padding: '0 0.375rem', marginLeft: 'auto' }}
+                              title={`Deal Health ${health.score}/100 (${health.label}): ${health.topCue}`}
+                            >
+                              {health.score}
+                            </span>
                           </div>
                         </div>
 
@@ -2142,7 +2190,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
       {allDeals.length > 0 && (viewMode === 'board' || viewMode === 'list') && (
         <div
-          className="crm-dim"
+          className="crm-dim crm-kbd-hint-bar"
           aria-label="Keyboard shortcuts"
           style={{
             display: 'flex',
@@ -2238,6 +2286,21 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             } else {
               router.refresh();
             }
+          }}
+        />
+      )}
+
+      {outcomePrompt && (
+        <DealOutcomeDialog
+          open={Boolean(outcomePrompt)}
+          dealId={outcomePrompt.dealId}
+          dealTitle={outcomePrompt.dealTitle}
+          defaultOutcome={outcomePrompt.defaultOutcome}
+          existingCustomFields={outcomePrompt.existingCustomFields}
+          onClose={() => setOutcomePrompt(null)}
+          onRecorded={() => {
+            setOutcomePrompt(null);
+            router.refresh();
           }}
         />
       )}

@@ -28,6 +28,7 @@ import {
   Download,
   ExternalLink,
   FileText,
+  Flag,
   FolderOpen,
   Handshake,
   History,
@@ -58,17 +59,20 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { computeDealHealthScore } from '@/lib/deal-health';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { DealRoomSellerPanel } from './DealRoomSellerPanel';
 import { EstateSignalsCard, type EstateSignalsPayload } from './EstateSignalsCard';
+import { AccountSignalBriefCard } from './AccountSignalBriefCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
+import { DealOutcomeDialog } from './DealOutcomeDialog';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -363,6 +367,7 @@ export function Record360View({
     return found ? found.visible : true;
   };
   const [linkOpen, setLinkOpen] = useState(false);
+  const [outcomeOpen, setOutcomeOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [crudNotice, setCrudNotice] = useState<string | null>(null);
@@ -865,6 +870,48 @@ export function Record360View({
     }
   };
 
+  const handleMintAbmRoom = async () => {
+    setMintingPortal(true);
+    setCrudNotice(null);
+    try {
+      const res = await fetch('/api/crm/abm/rooms', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...(slug === 'deal' ? { deal_id: recordId } : { company_id: recordId }),
+          headline: `Prepared exclusively for ${title}`,
+          package_preset: 'saas_growth',
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        portal_url?: string;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok || !json.portal_url) {
+        if (res.status === 503 || res.status === 401) {
+          const demoUrl = `${portalsBaseUrl.replace(/\/+$/, '')}/q/demo`;
+          setSharedPortal({ label: `1:1 ABM Buyer Room for ${title} (preview)`, url: demoUrl, copied: false });
+          return;
+        }
+        setCrudNotice(json?.error?.message ?? 'Could not generate 1:1 ABM Buyer Room.');
+        return;
+      }
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(json.portal_url);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+      setSharedPortal({ label: `1:1 ABM Buyer Room for ${title}`, url: json.portal_url, copied });
+    } catch (err) {
+      setCrudNotice(err instanceof Error ? err.message : 'Network error creating 1:1 ABM Buyer Room.');
+    } finally {
+      setMintingPortal(false);
+    }
+  };
+
   const handleCopySharedPortal = async () => {
     if (!sharedPortal) return;
     try {
@@ -1255,6 +1302,24 @@ export function Record360View({
                 {formatHumanLabel(String(record.lifecycle_stage ?? 'prospect'))}
               </span>
             )}
+            {typeof (record.custom_fields as Record<string, unknown> | undefined)?.gtm_motion_lane === 'string' && (
+              <span
+                className={`crm-pill ${
+                  String((record.custom_fields as Record<string, unknown>).gtm_motion_lane) === 'HIGH'
+                    ? 'crm-pill-brand'
+                    : String((record.custom_fields as Record<string, unknown>).gtm_motion_lane) === 'MID'
+                      ? 'crm-pill-agent'
+                      : ''
+                }`}
+              >
+                {String((record.custom_fields as Record<string, unknown>).gtm_motion_lane)} Lane
+              </span>
+            )}
+            {typeof (record.custom_fields as Record<string, unknown> | undefined)?.origin_bucket === 'string' && (
+              <span className="crm-pill crm-mono" title="Immutable first-touch origin bucket">
+                Origin: {formatHumanLabel(String((record.custom_fields as Record<string, unknown>).origin_bucket))}
+              </span>
+            )}
           </div>
         </div>
 
@@ -1299,6 +1364,25 @@ export function Record360View({
             >
               <CalendarPlus size={13} /> Share Booking
             </button>
+            {(slug === 'company' || slug === 'deal') && (
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={mintingPortal}
+                onClick={() => void handleMintAbmRoom()}
+              >
+                <Sparkles size={13} /> 1:1 Buyer Room
+              </button>
+            )}
+            {slug === 'deal' && (
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                onClick={() => setOutcomeOpen(true)}
+              >
+                <Flag size={13} /> Log Outcome
+              </button>
+            )}
             {slug === 'deal' && Boolean(record.is_rotting) && (
               <StaleDealRescueButton
                 dealId={recordId}
@@ -1484,6 +1568,117 @@ export function Record360View({
               ))}
             </div>
           </section>
+
+          {slug === 'deal' && (() => {
+            const dealHealth = computeDealHealthScore({
+              title,
+              stageSlug: String(record.stage_slug ?? ''),
+              status: String(record.status ?? 'open'),
+              amountCents: Number(record.amount_cents ?? 0),
+              closeDate: record.close_date ? String(record.close_date) : null,
+              daysInStage: Number(record.days_in_stage ?? 0),
+              rottingDays: Number(record.rotting_days ?? 14),
+              isRotting: Boolean(record.is_rotting),
+              committeeCount: related.people.length,
+              recentActivityCount: activities.length,
+              latestActivityAt: activities[0]?.occurred_at ? String(activities[0].occurred_at) : null,
+              quotesCount: quotes.length,
+              intentMemoryCount: memories.filter((m) => String(m.category ?? '') === 'enrichment').length,
+              openTasksCount: tasks.filter((t) => String(t.status ?? '') !== 'completed').length,
+            });
+            return (
+              <section
+                className="crm-card"
+                aria-label="Deal health and coaching brief"
+                style={{ gap: '0.75rem', padding: '0.875rem 1rem' }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                      <Brain size={15} /> AI Deal Health &amp; Coaching Brief
+                    </strong>
+                    <span
+                      className={`crm-pill crm-mono ${
+                        dealHealth.band === 'healthy'
+                          ? 'crm-pill-ok'
+                          : dealHealth.band === 'watch'
+                            ? 'crm-pill-warn'
+                            : 'crm-pill-danger'
+                      }`}
+                    >
+                      {dealHealth.score}/100 · {dealHealth.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-sm"
+                    onClick={() =>
+                      dispatchRevenueAgentAsk({
+                        question: dealHealth.agentPrompt,
+                        routeContext: `/records/deal/${recordId}`,
+                        recordObjectSlug: 'deal',
+                        recordId,
+                        recordTitle: title,
+                      })
+                    }
+                  >
+                    <Sparkles size={12} /> Ask Agent to Coach
+                  </button>
+                </div>
+
+                <div style={{ height: '0.375rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${dealHealth.score}%`,
+                      height: '100%',
+                      backgroundColor:
+                        dealHealth.band === 'healthy'
+                          ? 'var(--ds-success)'
+                          : dealHealth.band === 'watch'
+                            ? 'var(--ds-warning)'
+                            : 'var(--ds-danger)',
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))', gap: '0.5rem' }}>
+                  {dealHealth.dimensions.map((dim) => (
+                    <div
+                      key={dim.key}
+                      style={{
+                        padding: '0.5rem 0.625rem',
+                        borderRadius: '8px',
+                        border: '1px solid var(--ds-line)',
+                        backgroundColor: 'var(--ds-subtle)',
+                        display: 'grid',
+                        gap: '0.1875rem',
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.25rem' }}>
+                        <span className="crm-dim" style={{ fontSize: '0.75rem' }}>{dim.label}</span>
+                        <span
+                          className={`crm-pill ${
+                            dim.status === 'good' ? 'crm-pill-ok' : dim.status === 'warn' ? 'crm-pill-warn' : 'crm-pill-danger'
+                          }`}
+                          style={{ fontSize: '0.625rem', padding: '0 0.3125rem' }}
+                        >
+                          {dim.status === 'good' ? 'Good' : dim.status === 'warn' ? 'Watch' : 'Risk'}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: '0.75rem', fontWeight: 500, overflowWrap: 'anywhere' }}>{dim.detail}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', color: 'var(--ds-muted)' }}>
+                  {dealHealth.recommendations.map((rec, i) => (
+                    <li key={i}>{rec}</li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })()}
 
           <section style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
             <div className="crm-underline-bar">
@@ -2482,7 +2677,26 @@ export function Record360View({
             </section>
           )}
 
-          {/* 4. Account Signals */}
+          {/* 4. Living GTM Journey & Signal Brief + Account Signals */}
+          {!isCustom && (
+            <div className="crm-inspector-section">
+              <AccountSignalBriefCard
+                objectSlug={slug}
+                recordId={recordId}
+                onLanePromoted={(lane) => {
+                  setRecord((prev) => ({
+                    ...prev,
+                    custom_fields: {
+                      ...((prev.custom_fields as Record<string, unknown> | undefined) ?? {}),
+                      gtm_motion_lane: lane,
+                      gtm_promoted: true,
+                    },
+                  }));
+                }}
+              />
+            </div>
+          )}
+
           {!isCustom && isSectionVisible('estate_signals') && (
             <div className="crm-inspector-section">
               <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
@@ -2786,6 +3000,37 @@ export function Record360View({
               stage_slug: res.to_stage_slug,
             }));
             setTransferOpen(false);
+            router.refresh();
+          }}
+        />
+      )}
+      {slug === 'deal' && (
+        <DealOutcomeDialog
+          open={outcomeOpen}
+          dealId={recordId}
+          dealTitle={title}
+          defaultOutcome={
+            String(record.status ?? '') === 'won' || String(record.stage_slug ?? '') === 'closed_won'
+              ? 'won'
+              : 'lost'
+          }
+          existingCustomFields={(record.custom_fields as Record<string, unknown> | undefined) ?? undefined}
+          onClose={() => setOutcomeOpen(false)}
+          onRecorded={(res) => {
+            setRecord((prev) => ({
+              ...prev,
+              custom_fields: {
+                ...((prev.custom_fields as Record<string, unknown> | undefined) ?? {}),
+                deal_outcome: res.deal_outcome,
+                origin_bucket: res.origin_bucket,
+                reason_for_loss: res.reason_for_loss,
+                win_reason: res.win_reason,
+                competitor: res.competitor,
+                time_in_motion_days: res.time_in_motion_days,
+                outcome_recorded_at: res.recorded_at,
+              },
+            }));
+            setCrudNotice(`Recorded ${res.deal_outcome === 'won' ? 'Closed Won' : 'Closed Lost'} return stroke (${res.origin_bucket}, ${res.time_in_motion_days}d in motion).`);
             router.refresh();
           }}
         />

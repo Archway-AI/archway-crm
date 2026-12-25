@@ -3,7 +3,7 @@
  * Zero external dependencies; uses standard Fetch API.
  */
 
-import { buildClipperPayload } from './extractors.js';
+import { buildClipperPayload, defaultOriginBucketForSourceKind } from './extractors.js';
 
 export const DEFAULT_BASE_URL = 'https://api.crm.archwayai.com';
 
@@ -116,8 +116,15 @@ function namesKept({ company, person }, saved) {
 }
 
 /** Turns an `upsertClip` result into the banner text shown after a save. */
-export function describeClipResult({ person, company, notStored, keptNames, noDomain }) {
-  const lines = [`${[person && `Person ${person.id}`, company && `Company ${company.id}`].filter(Boolean).join(' • ')}.`];
+export function describeClipResult({ person, company, notStored, keptNames, noDomain, origin_bucket, origin_locked, router }) {
+  const lanePart = router?.motion_lane
+    ? `Lane ${router.motion_lane} (${router.total_score ?? 0}/100${router.promoted ? ', PROMOTED' : ''})`
+    : '';
+  const originPart = origin_bucket
+    ? `Origin: ${origin_bucket}${origin_locked ? ' (locked)' : ''}`
+    : '';
+  const summaryBits = [person && `Person ${person.id}`, company && `Company ${company.id}`, lanePart, originPart].filter(Boolean);
+  const lines = [`${summaryBits.join(' • ')}.`];
   if (noDomain) lines.push('No domain was stored.');
   if (keptNames.length > 0) lines.push(`The CRM kept the name it had: ${keptNames.join(', ')}.`);
   if (notStored.length > 0) lines.push(`Not stored: ${notStored.join(', ')}.`);
@@ -137,7 +144,7 @@ export class ArchwayCrmExtensionClient {
     this._fetch = typeof options.fetch === 'function' ? options.fetch : (...args) => globalThis.fetch(...args);
   }
 
-  buildHeaders({ hasBody = false } = {}) {
+  buildHeaders({ hasBody = false, idempotencyKey = undefined } = {}) {
     const headers = {
       Accept: 'application/json',
       'x-archway-channel': 'browser_extension',
@@ -151,13 +158,16 @@ export class ArchwayCrmExtensionClient {
     if (this.orgId) {
       headers['x-archway-org-id'] = this.orgId;
     }
+    if (typeof idempotencyKey === 'string' && idempotencyKey.trim()) {
+      headers['Idempotency-Key'] = idempotencyKey.trim();
+    }
     return headers;
   }
 
-  async request(method, path, { body = undefined } = {}) {
+  async request(method, path, { body = undefined, idempotencyKey = undefined } = {}) {
     const url = `${this.baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
     const hasBody = body !== undefined;
-    const headers = this.buildHeaders({ hasBody });
+    const headers = this.buildHeaders({ hasBody, idempotencyKey });
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), this.timeoutMs) : null;
@@ -298,7 +308,32 @@ export class ArchwayCrmExtensionClient {
       notStored: fieldsNotStored(clip, saved),
       keptNames: namesKept(clip, saved),
       noDomain: Boolean(clip.company) && !clip.company.domain,
+      ...(saved.origin_bucket !== undefined ? { origin_bucket: saved.origin_bucket } : {}),
+      ...(saved.origin_locked !== undefined ? { origin_locked: saved.origin_locked } : {}),
+      ...(saved.router !== undefined ? { router: saved.router } : {}),
     };
+  }
+
+  /**
+   * Routes a captured contact/company through the middle-out GTM Router (`POST /v1/gtm/capture`),
+   * locking immutable `origin_bucket` and evaluating dynamic HIGH / MID / LOW motion lanes.
+   */
+  async captureToRouter(payload, { idempotencyKey = undefined } = {}) {
+    const strict = buildClipperPayload(payload);
+    const originBucket = strict.origin_bucket ?? defaultOriginBucketForSourceKind(strict.source_kind);
+    const body = {
+      origin_bucket: originBucket,
+      event_type: `extension_${strict.source_kind}`,
+      source_url: strict.source_url,
+      ...(strict.person ? { person: strict.person } : {}),
+      ...(strict.company ? { company: strict.company } : {}),
+      ...(strict.note ? { note: strict.note } : {}),
+      auto_enrich: strict.auto_enrich,
+    };
+    return this.request('POST', '/v1/gtm/capture', {
+      body,
+      idempotencyKey,
+    });
   }
 
   /**

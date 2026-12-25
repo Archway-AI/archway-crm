@@ -7,6 +7,7 @@ import {
   customRolePolicySchema,
   getObjectRule,
   RbacDeniedError,
+  reorderReportWidgetsSchema,
   resolveEffectiveRolePolicy,
   upsertPlaybookRuleSchema,
   upsertReportWidgetSchema,
@@ -16,6 +17,7 @@ import {
   type CustomRolePolicy,
   type CustomRolePolicyInput,
   type EffectiveRolePolicy,
+  type ReorderReportWidgetsInput,
   type UpsertPlaybookRule,
   type UpsertPlaybookRuleInput,
   type UpsertReportWidget,
@@ -408,6 +410,45 @@ export class CrmV17Repository {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const res = await client.query(`DELETE FROM public.crm_report_widgets WHERE slug = $1`, [slug]);
       return { slug, deleted: (res.rowCount ?? 0) > 0 };
+    });
+  }
+
+  async reorderReportWidgets(
+    ctx: ActorContext,
+    input: ReorderReportWidgetsInput,
+  ): Promise<{ dashboard_slug: string; updated: number; slugs: string[] }> {
+    assertWidgetEditor(ctx);
+    const parsed = reorderReportWidgetsSchema.parse(input);
+    const uniqueSlugs = Array.from(new Set(parsed.slugs));
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      if (uniqueSlugs.length === 0) {
+        const res = await client.query(
+          `UPDATE public.crm_report_widgets
+           SET display_order = 0, updated_at = now()
+           WHERE org_id = $1 AND COALESCE(dashboard_slug, 'overview') = $2`,
+          [ctx.orgId, parsed.dashboard_slug],
+        );
+        return { dashboard_slug: parsed.dashboard_slug, updated: res.rowCount ?? 0, slugs: [] };
+      }
+
+      const res = await client.query(
+        `UPDATE public.crm_report_widgets AS w
+         SET display_order = v.ord::int, updated_at = now()
+         FROM unnest($3::text[]) WITH ORDINALITY AS v(slug, ord)
+         WHERE w.org_id = $1
+           AND COALESCE(w.dashboard_slug, 'overview') = $2
+           AND w.slug = v.slug`,
+        [ctx.orgId, parsed.dashboard_slug, uniqueSlugs],
+      );
+      await client.query(
+        `UPDATE public.crm_report_widgets
+         SET display_order = $4, updated_at = now()
+         WHERE org_id = $1
+           AND COALESCE(dashboard_slug, 'overview') = $2
+           AND NOT (slug = ANY($3::text[]))`,
+        [ctx.orgId, parsed.dashboard_slug, uniqueSlugs, uniqueSlugs.length + 1],
+      );
+      return { dashboard_slug: parsed.dashboard_slug, updated: res.rowCount ?? 0, slugs: uniqueSlugs };
     });
   }
 

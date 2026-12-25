@@ -118,6 +118,14 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
     auto_enrich: false,
   };
 
+  const pickClipFields = (cf) => {
+    const out = {};
+    for (const key of ['source_url', 'source_kind', 'linkedin_url', 'tier', 'origin_bucket']) {
+      if (key in cf) out[key] = cf[key];
+    }
+    return out;
+  };
+
   const SHAPES = {
     'company with domain, person with email, note': [
       FULL,
@@ -126,20 +134,29 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
           name: 'Acme Robotics',
           domain_norm: 'acme.example',
           industry: 'Robotics',
-          custom_fields: { source_url: PAGE, linkedin_url: FULL.company.linkedin_url },
+          custom_fields: {
+            source_url: PAGE,
+            linkedin_url: FULL.company.linkedin_url,
+            origin_bucket: 'linkedin_profile_viewer',
+          },
         }],
         people: [{
           first_name: 'Maya',
           last_name: 'Patel',
           primary_email_norm: 'maya@acme.example',
           title: 'VP Engineering',
-          custom_fields: { source_url: PAGE, source_kind: 'linkedin_person', linkedin_url: PAGE },
+          custom_fields: {
+            source_url: PAGE,
+            source_kind: 'linkedin_person',
+            linkedin_url: PAGE,
+            origin_bucket: 'linkedin_profile_viewer',
+          },
           linked: true,
         }],
         notes: [{
           object_slug: 'person',
           kind: 'note',
-          summary: 'Clipped from linkedin_person',
+          summary: 'Clipped from linkedin_person (linkedin_profile_viewer)',
           body_text: `Met at the summit.\nSource: ${PAGE}`,
           visibility_level: 'workspace',
         }],
@@ -152,14 +169,23 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
           name: 'Acme Robotics',
           domain_norm: null,
           industry: 'Robotics',
-          custom_fields: { source_url: PAGE, linkedin_url: FULL.company.linkedin_url },
+          custom_fields: {
+            source_url: PAGE,
+            linkedin_url: FULL.company.linkedin_url,
+            origin_bucket: 'linkedin_profile_viewer',
+          },
         }],
         people: [{
           first_name: 'Maya',
           last_name: 'Patel',
           primary_email_norm: null,
           title: 'VP Engineering',
-          custom_fields: { source_url: PAGE, source_kind: 'linkedin_person', linkedin_url: PAGE },
+          custom_fields: {
+            source_url: PAGE,
+            source_kind: 'linkedin_person',
+            linkedin_url: PAGE,
+            origin_bucket: 'linkedin_profile_viewer',
+          },
           linked: true,
         }],
         notes: [],
@@ -172,13 +198,17 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
           name: 'Acme',
           domain_norm: 'acme.example',
           industry: null,
-          custom_fields: { source_url: 'https://acme.example/', source_kind: 'webpage' },
+          custom_fields: {
+            source_url: 'https://acme.example/',
+            source_kind: 'webpage',
+            origin_bucket: 'website_intent',
+          },
         }],
         people: [],
         notes: [{
           object_slug: 'company',
           kind: 'note',
-          summary: 'Clipped from webpage',
+          summary: 'Clipped from webpage (website_intent)',
           body_text: 'Pricing page.\nSource: https://acme.example/',
           visibility_level: 'workspace',
         }],
@@ -191,22 +221,40 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
       it(`${caller} stores every clip field: ${shape}`, async () => {
         const org = newOrg();
         await save(org, clip);
-        assert.deepEqual(await stored(org), expected);
+        const actual = await stored(org);
+        assert.deepEqual(
+          {
+            companies: actual.companies.map((c) => ({ ...c, custom_fields: pickClipFields(c.custom_fields) })),
+            people: actual.people.map((p) => ({ ...p, custom_fields: pickClipFields(p.custom_fields) })),
+            notes: actual.notes,
+          },
+          expected,
+        );
       });
     }
   }
 
   it('REST keeps its response shape; MCP reports the stored note and that enrichment did not run', async () => {
     const rest = await CALLERS.REST(newOrg(), FULL);
-    assert.deepEqual(Object.keys(rest), ['ok', 'company', 'person', 'enrichment']);
+    assert.deepEqual(Object.keys(rest), ['ok', 'company', 'person', 'enrichment', 'origin_bucket', 'origin_locked', 'router']);
     assert.equal(rest.enrichment, null);
+    assert.equal(rest.origin_bucket, 'linkedin_profile_viewer');
+    assert.equal(rest.origin_locked, false);
+    assert.ok(rest.router && typeof rest.router.motion_lane === 'string');
 
     const org = newOrg();
-    const viaMcp = await CALLERS.MCP(org, { ...FULL, auto_enrich: true });
+    const viaMcp = await CALLERS.MCP(org, { ...FULL, origin_bucket: 'linkedin_dm', auto_enrich: true });
     const [note] = await rows("SELECT id FROM public.crm_activities WHERE org_id = $1 AND kind = 'note'", org);
     assert.equal(viaMcp.note.id, note.id);
+    assert.equal(viaMcp.origin_bucket, 'linkedin_dm');
+    assert.equal(viaMcp.origin_locked, false);
+    assert.ok(viaMcp.router && typeof viaMcp.router.motion_lane === 'string');
     assert.equal(viaMcp.enrichment.ran, false);
     assert.match(viaMcp.enrichment.message, /did not run.*crm_enrich_record/);
+
+    const lockedMcp = await CALLERS.MCP(org, { ...FULL, origin_bucket: 'website_intent', note: undefined });
+    assert.equal(lockedMcp.origin_bucket, 'linkedin_dm');
+    assert.equal(lockedMcp.origin_locked, true);
 
     const without = await CALLERS.MCP(newOrg(), { ...FULL, note: '  ' });
     assert.equal(without.note, null);
@@ -287,15 +335,17 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
         auto_enrich: false,
       });
       const { companies, people } = await stored(org);
-      assert.deepEqual(companies[0].custom_fields, {
+      assert.deepEqual(pickClipFields(companies[0].custom_fields), {
         source_url: 'https://acme.example/team',
         linkedin_url: FULL.company.linkedin_url,
+        origin_bucket: 'linkedin_profile_viewer',
         tier: 'gold',
       });
-      assert.deepEqual(people[0].custom_fields, {
+      assert.deepEqual(pickClipFields(people[0].custom_fields), {
         source_url: 'https://acme.example/team',
         source_kind: 'webpage',
         linkedin_url: PAGE,
+        origin_bucket: 'linkedin_profile_viewer',
         tier: 'gold',
       });
     });

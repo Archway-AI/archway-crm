@@ -763,3 +763,31 @@ textarea {
   font-size: 0.8125rem;
   color: var(--ink-soft);
 }
+
+body[data-embed='true'] {
+  background: transparent;
+}
+
+.portal-shell[data-embed='true'] {
+  min-height: auto;
+}
+
+.portal-shell[data-embed='true'] .portal-main {
+  padding: 0.5rem;
+  max-width: 100%;
+}
+
+.portal-shell[data-embed='true'] .card {
+  box-shadow: none;
+  padding: 1.25rem;
+}
+
+.portal-hp {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}

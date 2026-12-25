@@ -237,6 +237,90 @@ describe('Wave 9 Live Postgres 18 FORCE RLS E2E: Custom RBAC, Playbook Rules, Cu
     );
     assert.equal(widgetRes.status, 201);
 
+    // 3b. Shared widget ordering (PUT /v1/reports/widgets/reorder) + saved view columns_config_json
+    const widget2Res = await app.fetch(
+      new Request('http://local/v1/reports/widgets', {
+        method: 'POST',
+        headers: authHeaders(ORG_A, 'admin_1', 'admin'),
+        body: JSON.stringify({
+          slug: 'arr_by_industry',
+          title: 'ARR by Industry',
+          widget_type: 'bar',
+          object_slug: 'company',
+          metric: 'sum_arr_cents',
+          group_by: 'industry',
+          filter_json: null,
+        }),
+      }),
+    );
+    assert.equal(widget2Res.status, 201);
+
+    const reorderRes = await app.fetch(
+      new Request('http://local/v1/reports/widgets/reorder', {
+        method: 'PUT',
+        headers: authHeaders(ORG_A, 'admin_1', 'admin'),
+        body: JSON.stringify({
+          dashboard_slug: 'overview',
+          slugs: ['deals_by_stage', 'arr_by_industry'],
+        }),
+      }),
+    );
+    assert.equal(reorderRes.status, 200);
+    const listedOrdered = await app
+      .fetch(new Request('http://local/v1/reports/widgets', { headers: authHeaders(ORG_A, 'admin_1', 'admin') }))
+      .then((r) => r.json());
+    assert.deepEqual(
+      listedOrdered.widgets.map((w) => w.slug),
+      ['deals_by_stage', 'arr_by_industry'],
+    );
+    assert.equal(listedOrdered.widgets[0].display_order, 1);
+    assert.equal(listedOrdered.widgets[1].display_order, 2);
+
+    const resetOrderRes = await app.fetch(
+      new Request('http://local/v1/reports/widgets/reorder', {
+        method: 'PUT',
+        headers: authHeaders(ORG_A, 'admin_1', 'admin'),
+        body: JSON.stringify({ dashboard_slug: 'overview', slugs: [] }),
+      }),
+    );
+    assert.equal(resetOrderRes.status, 200);
+    const listedReset = await app
+      .fetch(new Request('http://local/v1/reports/widgets', { headers: authHeaders(ORG_A, 'admin_1', 'admin') }))
+      .then((r) => r.json());
+    assert.deepEqual(
+      listedReset.widgets.map((w) => w.slug),
+      ['arr_by_industry', 'deals_by_stage'],
+    );
+
+    const viewCreateRes = await app.fetch(
+      new Request('http://local/v1/views', {
+        method: 'POST',
+        headers: authHeaders(ORG_A, 'admin_1', 'admin'),
+        body: JSON.stringify({
+          slug: 'enterprise_deals_layout',
+          name: 'Enterprise Deals Layout',
+          object_slug: 'deal',
+          view_type: 'table',
+          columns_config: {
+            columns: [
+              { key: 'title', label: 'Deal', visible: true, width: 280, pinned: true },
+              { key: 'amount_cents', label: 'Amount', visible: true, width: 140, pinned: false },
+              { key: 'owner_id', label: 'Owner', visible: false, pinned: false },
+            ],
+          },
+          visibility: 'workspace',
+        }),
+      }),
+    );
+    assert.equal(viewCreateRes.status, 201);
+    const viewsListed = await app
+      .fetch(new Request('http://local/v1/views?object_slug=deal', { headers: authHeaders(ORG_A, 'admin_1', 'admin') }))
+      .then((r) => r.json());
+    const savedLayoutView = viewsListed.views.find((v) => v.slug === 'enterprise_deals_layout');
+    assert.ok(savedLayoutView, 'expected saved view to be listed');
+    assert.equal(savedLayoutView.columns_config_json?.columns?.[0]?.width, 280);
+    assert.equal(savedLayoutView.columns_config_json?.columns?.[2]?.visible, false);
+
     const adminAnalytics = await app
       .fetch(
         new Request('http://local/v1/analytics/query', {

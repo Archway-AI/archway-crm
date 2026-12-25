@@ -67,6 +67,21 @@ import {
   parseMoneyToCents,
   type CadenceSkipReason,
 } from '@/lib/directory-inline-csv';
+import { computeDealHealthScore } from '@/lib/deal-health';
+import {
+  computeCompanyImpliedMrrCents,
+  computeCompanyRenewalBadge,
+  computeDealWeightedCents,
+  computeDirectorySummary,
+  nextInlineEditableField,
+} from '@/lib/directory-rollups';
+import {
+  countMotionLaneBuckets,
+  filterRecordsByMotionLane,
+  resolveRecordMotionLane,
+  resolveRecordOriginBucket,
+  type DirectoryMotionLaneFilter,
+} from '@/lib/directory-motion-lanes';
 import {
   formatCurrencyCents,
   formatHumanLabel,
@@ -75,17 +90,21 @@ import {
 } from '@/lib/format';
 import {
   applyColumnOrder,
+  buildViewColumnsPayload,
   clampColumnWidth,
+  extractSavedViewColumnLayout,
   hasOpenModalDialog,
   isTypingTarget,
   readColumnLayout,
   reorderKeys,
   writeColumnLayout,
+  type SavedViewColumnsConfig,
 } from '@/lib/power-user';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { AiReasoningCell, deriveAccountGrade, type PastelTone } from './AiReasoningCell';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { CreateRecordDialog } from './CreateRecordDialog';
+import { CsvImportWizardDialog } from './CsvImportWizardDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { CsvImportDialog } from './CsvImportDialog';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
@@ -114,6 +133,7 @@ interface SavedViewRow {
     columns?: string[];
     query?: string;
   } | null;
+  columns_config_json?: SavedViewColumnsConfig | null;
   visibility?: string;
 }
 
@@ -738,6 +758,7 @@ export function DirectoryView({
         })),
   );
   const [activeViewSlug, setActiveViewSlug] = useState<string | null>(null);
+  const [motionLaneFilter, setMotionLaneFilter] = useState<DirectoryMotionLaneFilter>('all');
   const [savingViewOpen, setSavingViewOpen] = useState(false);
   const [newViewName, setNewViewName] = useState('');
   const [savingViewBusy, setSavingViewBusy] = useState(false);
@@ -796,9 +817,11 @@ export function DirectoryView({
       return [
         { key: 'title', label: 'Deal', locked: true },
         { key: 'stage_slug', label: 'Stage' },
+        { key: 'deal_health', label: 'Health' },
         { key: 'ai_score', label: 'Score' },
         { key: 'status', label: 'Status' },
         { key: 'amount_cents', label: 'Amount', align: 'right' },
+        { key: 'weighted_cents', label: 'Weighted', align: 'right' },
         { key: 'close_date', label: 'Close date', align: 'right' },
         { key: 'owner_id', label: 'Owner', align: 'right' },
       ];
@@ -810,6 +833,8 @@ export function DirectoryView({
         { key: 'domain_norm', label: 'Domain' },
         { key: 'industry', label: 'Industry' },
         { key: 'arr_cents', label: 'ARR', align: 'right' },
+        { key: 'implied_mrr_cents', label: 'Implied MRR', align: 'right' },
+        { key: 'renewal_window', label: 'Renewal' },
         { key: 'lifecycle_stage', label: 'Lifecycle' },
         { key: 'owner_id', label: 'Connected to', align: 'right' },
       ];
@@ -920,23 +945,20 @@ export function DirectoryView({
     [activeSlug],
   );
 
-  const persistViewColumns = async () => {
-    if (!activeViewSlug) return;
-    const latest = layoutRef.current;
-    const orderedCols = applyColumnOrder(rawColumns, latest.order);
-    await fetch(`/api/crm/views/${encodeURIComponent(activeViewSlug)}/columns`, {
+  const persistViewColumns = async (targetViewSlug?: string) => {
+    const viewSlug = targetViewSlug ?? activeViewSlug;
+    if (!viewSlug) return;
+    const payload = buildViewColumnsPayload(rawColumns, layoutRef.current, pinnedCols);
+    const res = await fetch(`/api/crm/views/${encodeURIComponent(viewSlug)}/columns`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        columns: orderedCols.map((c) => ({
-          key: c.key,
-          label: c.label,
-          visible: c.locked || !latest.hidden.includes(c.key),
-          width: latest.widths[c.key],
-          pinned: Boolean(c.locked || pinnedCols.includes(c.key)),
-        })),
-      }),
+      body: JSON.stringify(payload),
     }).catch(() => null);
+    if (res && res.ok) {
+      setSavedViews((prev) =>
+        prev.map((v) => (v.slug === viewSlug ? { ...v, columns_config_json: payload } : v)),
+      );
+    }
   };
 
   const resetColumnLayout = () => {
@@ -1086,9 +1108,18 @@ export function DirectoryView({
     }
   };
 
+  const motionLaneCounts = useMemo(
+    () => (activeSlug === 'person' || activeSlug === 'company' ? countMotionLaneBuckets(rows) : null),
+    [activeSlug, rows],
+  );
+
   const sortedRows = useMemo(() => {
-    if (!sortField) return rows;
-    const copy = [...rows];
+    const laneScoped =
+      activeSlug === 'person' || activeSlug === 'company'
+        ? filterRecordsByMotionLane(rows, motionLaneFilter)
+        : rows;
+    if (!sortField) return laneScoped;
+    const copy = [...laneScoped];
     const readSortVal = (row: Record<string, unknown>): string | number => {
       if (sortField === 'ai_score') {
         return deriveAccountGrade(row, activeSlug).score;
@@ -1118,12 +1149,17 @@ export function DirectoryView({
       return sortDir === 'asc' ? cmp : -cmp;
     });
     return copy;
-  }, [activeSlug, rows, sortDir, sortField]);
+  }, [activeSlug, motionLaneFilter, rows, sortDir, sortField]);
 
   const effectiveFocusedIdx =
     focusedRowIdx >= 0 && sortedRows.length > 0 ? Math.min(focusedRowIdx, sortedRows.length - 1) : -1;
   const focusedRow = effectiveFocusedIdx >= 0 ? sortedRows[effectiveFocusedIdx]! : null;
   const focusedRecordId = focusedRow ? String(focusedRow.id) : null;
+
+  const directorySummary = useMemo(
+    () => computeDirectorySummary(activeSlug, sortedRows),
+    [activeSlug, sortedRows],
+  );
 
   const previewIndex = useMemo(
     () => (previewRecordId ? sortedRows.findIndex((r) => String(r.id) === previewRecordId) : -1),
@@ -1668,6 +1704,7 @@ export function DirectoryView({
 
   const clearAllFilters = async () => {
     setActiveViewSlug(null);
+    setMotionLaneFilter('all');
     setRuleSet({ combinator: 'and', rules: [] });
     setQueryText('');
     setShowAst(false);
@@ -1683,14 +1720,17 @@ export function DirectoryView({
 
     const savedColumns = view.sort_json?.columns ?? [];
     const columnKeys = savedColumns.filter((c) => !c.startsWith(GROUP_TOKEN));
-    if (columnKeys.length > 0) {
+    const savedColumnLayout = extractSavedViewColumnLayout(view.columns_config_json, rawColumns);
+    if (savedColumnLayout) {
+      commitColumnLayout(savedColumnLayout);
+    } else if (columnKeys.length > 0) {
       const visibleSet = new Set(columnKeys);
       const lockedSet = new Set(rawColumns.filter((c) => c.locked).map((c) => c.key));
       const nextOrder = columnKeys.filter((k) => !lockedSet.has(k));
       const nextHidden = rawColumns.filter((c) => !c.locked && !visibleSet.has(c.key)).map((c) => c.key);
-      commitColumnLayout({ order: nextOrder, hidden: nextHidden });
+      commitColumnLayout({ order: nextOrder, widths: {}, hidden: nextHidden });
     } else {
-      commitColumnLayout({ hidden: [] });
+      commitColumnLayout({ order: [], widths: {}, hidden: [] });
     }
 
     const savedGroup = savedColumns.find((c) => c.startsWith(GROUP_TOKEN))?.slice(GROUP_TOKEN.length);
@@ -1718,6 +1758,7 @@ export function DirectoryView({
     setSavingViewBusy(true);
     setBulkNotice(null);
     try {
+      const columnsConfigPayload = buildViewColumnsPayload(rawColumns, layoutRef.current, pinnedCols);
       const res = await fetch('/api/crm/views', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -1732,6 +1773,7 @@ export function DirectoryView({
             columns: [...visibleColumns.map((c) => c.key), ...(groupBy ? [`${GROUP_TOKEN}${groupBy}`] : [])],
             ...(queryText.trim() ? { query: queryText.trim() } : {}),
           },
+          columns_config: columnsConfigPayload,
           visibility: 'workspace',
         }),
       });
@@ -1740,11 +1782,15 @@ export function DirectoryView({
         setBulkNotice(json.error?.message ?? `Could not save view (${res.status}).`);
         return;
       }
-      setSavedViews((prev) => [json.view!, ...prev.filter((v) => v.slug !== json.view!.slug)]);
-      setActiveViewSlug(json.view.slug);
+      const savedViewWithCols: SavedViewRow = {
+        ...json.view,
+        columns_config_json: json.view.columns_config_json ?? columnsConfigPayload,
+      };
+      setSavedViews((prev) => [savedViewWithCols, ...prev.filter((v) => v.slug !== savedViewWithCols.slug)]);
+      setActiveViewSlug(savedViewWithCols.slug);
       setNewViewName('');
       setSavingViewOpen(false);
-      setBulkNotice(`Saved view "${json.view.name}".`);
+      setBulkNotice(`Saved view "${savedViewWithCols.name}" with shared column layout.`);
     } finally {
       setSavingViewBusy(false);
     }
@@ -2002,6 +2048,86 @@ export function DirectoryView({
     }
   };
 
+  const runBulkQueueTodayDrafts = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let queued = 0;
+    try {
+      const targetRows = rows.filter((r) => selectedIds.includes(String(r.id))).slice(0, 10);
+      for (const row of targetRows) {
+        const id = String(row.id);
+        const title = recordDisplayTitle(activeSlug, row);
+        const lane = resolveRecordMotionLane(row);
+        const origin = resolveRecordOriginBucket(row);
+        const res = await fetch('/api/crm/agent/proposals', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'reply_response',
+            intent: 'directory_bulk_outreach',
+            risk: 'low',
+            confidence_bps: lane === 'HIGH' ? 9000 : 8200,
+            object_slug: activeSlug,
+            record_id: id,
+            ...(activeSlug === 'person' ? { person_id: id } : {}),
+            headline: `Follow up (${lane} lane): ${title}`,
+            rationale: `Queued from /directory/${activeSlug} bulk action.${origin ? ` Immutable origin bucket: ${origin}.` : ''}`,
+            draft_reply_subject: `Quick follow-up — ${title}`,
+            draft_reply_text: `Hi there,\n\nReaching out directly with a quick note tailored to ${title}. Happy to share a 1:1 buyer brief or jump on a 15-minute walkthrough if helpful.\n\nBest,\nYour Archway Team`,
+            payload: { motion_lane: lane, origin_bucket: origin ?? 'other' },
+          }),
+        }).catch(() => null);
+        if (res?.ok) queued += 1;
+      }
+      setBulkNotice(
+        queued > 0
+          ? `Queued ${queued} human-approval outreach draft${queued === 1 ? '' : 's'} onto /today.`
+          : 'Could not queue Today drafts right now.',
+      );
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkCreateAbmRooms = async () => {
+    if (selectedIds.length === 0 || (activeSlug !== 'company' && activeSlug !== 'deal')) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let created = 0;
+    let firstUrl: string | null = null;
+    try {
+      const ids = selectedIds.slice(0, 5);
+      for (const id of ids) {
+        const row = rows.find((r) => String(r.id) === id);
+        const title = row ? recordDisplayTitle(activeSlug, row) : 'Account';
+        const res = await fetch('/api/crm/abm/rooms', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ...(activeSlug === 'company' ? { company_id: id } : { deal_id: id }),
+            headline: `Executive Buyer Room for ${title}`,
+            welcome_note: `Prepared directly for ${title}. Review pricing, milestones, and next steps below.`,
+          }),
+        }).catch(() => null);
+        const json = res?.ok ? ((await res.json().catch(() => null)) as { room_url?: string } | null) : null;
+        if (res?.ok) {
+          created += 1;
+          if (!firstUrl && json?.room_url) firstUrl = json.room_url;
+        }
+      }
+      setBulkNotice(
+        created > 0
+          ? `Launched ${created} 1:1 ABM Buyer Room${created === 1 ? '' : 's'}${firstUrl ? ` (${firstUrl})` : ''}.`
+          : 'Could not launch ABM Buyer Rooms right now.',
+      );
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const runBulkAddToList = async () => {
     const targetList = bulkListSlug || (eligibleLists[0] ? String(eligibleLists[0].slug) : '');
     if (!targetList || selectedIds.length === 0) return;
@@ -2216,6 +2342,26 @@ export function DirectoryView({
               if (e.key === 'Enter') {
                 e.preventDefault();
                 commitInlineEdit();
+              } else if (e.key === 'Tab' && !opts.isCustomField) {
+                const nextField = nextInlineEditableField(activeSlug, field, e.shiftKey ? -1 : 1);
+                if (nextField) {
+                  e.preventDefault();
+                  commitInlineEdit();
+                  const nextRaw = row[nextField];
+                  const nextInit =
+                    nextField === 'amount_cents' || nextField === 'arr_cents'
+                      ? nextRaw
+                        ? (Number(nextRaw) / 100).toFixed(2)
+                        : ''
+                      : nextField === 'close_date'
+                        ? nextRaw
+                          ? String(nextRaw).slice(0, 10)
+                          : ''
+                        : nextRaw
+                          ? String(nextRaw)
+                          : '';
+                  setEditingCell({ recordId: id, field: nextField, value: nextInit, initial: nextInit });
+                }
               } else if (e.key === 'Escape') {
                 setEditingCell(null);
               }
@@ -2366,6 +2512,35 @@ export function DirectoryView({
                 )}
               </td>
             );
+          case 'weighted_cents': {
+            const weighted = computeDealWeightedCents(row);
+            return (
+              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                {formatCurrencyCents(weighted, String(row.currency ?? 'USD'))}
+              </td>
+            );
+          }
+          case 'deal_health': {
+            const health = computeDealHealthScore({
+              title: typeof row.title === 'string' ? row.title : undefined,
+              status: typeof row.status === 'string' ? row.status : 'open',
+              stageSlug: typeof row.stage_slug === 'string' ? row.stage_slug : '',
+              daysInStage: typeof row.days_in_stage === 'number' ? row.days_in_stage : undefined,
+              isRotting: Boolean(row.is_rotting),
+              committeeCount: typeof row.linked_count === 'number' ? row.linked_count : undefined,
+              amountCents: typeof row.amount_cents === 'number' ? row.amount_cents : undefined,
+              closeDate: typeof row.close_date === 'string' ? row.close_date : null,
+            });
+            const tone: PastelTone =
+              health.band === 'healthy' ? 'emerald' : health.band === 'watch' ? 'amber' : 'rose';
+            return (
+              <td key={col.key}>
+                <span className="crm-pastel-tag" data-tone={tone} title={health.topCue}>
+                  {health.label} ({health.score})
+                </span>
+              </td>
+            );
+          }
           case 'close_date':
             return (
               <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -2432,12 +2607,14 @@ export function DirectoryView({
                 <AiReasoningCell row={row} objectSlug="company" recordHref={href} mode="grade" />
               </td>
             );
-          case 'domain_norm':
+          case 'domain_norm': {
+            const domainVal = String(row.domain_norm ?? '').trim();
             return (
               <td key={col.key} className="crm-mono crm-muted">
-                {String(row.domain_norm ?? '—')}
+                {renderInlineText('domain_norm', domainVal || '—', { initial: domainVal })}
               </td>
             );
+          }
           case 'industry':
             return (
               <td key={col.key}>
@@ -2463,6 +2640,28 @@ export function DirectoryView({
                 )}
               </td>
             );
+          case 'implied_mrr_cents': {
+            const mrr = computeCompanyImpliedMrrCents(row);
+            return (
+              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                {mrr > 0 ? `${formatCurrencyCents(mrr, String(row.currency ?? 'USD'))}/mo` : '—'}
+              </td>
+            );
+          }
+          case 'renewal_window': {
+            const badge = computeCompanyRenewalBadge(row);
+            return (
+              <td key={col.key}>
+                {badge ? (
+                  <span className="crm-pastel-tag" data-tone={badge.tone}>
+                    {badge.label}
+                  </span>
+                ) : (
+                  <span className="crm-dim">—</span>
+                )}
+              </td>
+            );
+          }
           case 'lifecycle_stage':
             return (
               <td key={col.key}>
@@ -3120,7 +3319,7 @@ export function DirectoryView({
                 </div>
               </div>
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(18rem, 1fr))', gap: '1rem' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '1rem' }}>
                 {lists.map((l) => (
                   <div key={String(l.slug)} className="crm-card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -3150,12 +3349,42 @@ export function DirectoryView({
                 <button
                   type="button"
                   className="crm-chip-toggle"
-                  data-active={activeViewSlug === null ? 'true' : undefined}
-                  aria-pressed={activeViewSlug === null}
+                  data-active={activeViewSlug === null && motionLaneFilter === 'all' ? 'true' : undefined}
+                  aria-pressed={activeViewSlug === null && motionLaneFilter === 'all'}
                   onClick={() => void clearAllFilters()}
                 >
                   All {activeSlug === 'company' ? 'Companies' : activeSlug === 'person' ? 'People' : activeSlug === 'deal' ? 'Deals' : formatHumanLabel(activeSlug)}
                 </button>
+                {motionLaneCounts && (
+                  <>
+                    {(
+                      [
+                        { id: 'HIGH', label: `HIGH Manual (${motionLaneCounts.HIGH})` },
+                        { id: 'MID', label: `MID Assisted (${motionLaneCounts.MID})` },
+                        { id: 'LOW', label: `LOW Nurture (${motionLaneCounts.LOW})` },
+                        { id: 'PROMOTED', label: `Promoted (${motionLaneCounts.PROMOTED})` },
+                      ] as const
+                    ).map((laneOpt) => {
+                      const active = motionLaneFilter === laneOpt.id;
+                      return (
+                        <button
+                          key={laneOpt.id}
+                          type="button"
+                          className="crm-chip-toggle"
+                          data-active={active ? 'true' : undefined}
+                          aria-pressed={active}
+                          onClick={() => {
+                            setActiveViewSlug(null);
+                            setSelectedIds([]);
+                            setMotionLaneFilter((prev) => (prev === laneOpt.id ? 'all' : laneOpt.id));
+                          }}
+                        >
+                          {laneOpt.label}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
                 {savedViews.map((v) => {
                   const isActive = activeViewSlug === v.slug;
                   return (
@@ -3495,8 +3724,18 @@ export function DirectoryView({
                 </form>
 
                 {(activeSlug === 'company' || activeSlug === 'person') && (
-                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
-                    <Sparkles size={12} /> Enrich Selected
+                  <>
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
+                      <Sparkles size={12} /> Enrich Selected
+                    </button>
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkQueueTodayDrafts()}>
+                      Queue Today Drafts
+                    </button>
+                  </>
+                )}
+                {(activeSlug === 'company' || activeSlug === 'deal') && (
+                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkCreateAbmRooms()}>
+                    Launch 1:1 Buyer Rooms
                   </button>
                 )}
 
@@ -3780,14 +4019,26 @@ export function DirectoryView({
                 )}
               </table>
               <div className="crm-table-footer">
-                <span className="crm-mono">
-                  {loading
-                    ? 'Loading records...'
-                    : truncated
-                      ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
-                      : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
-                </span>
-                <span style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                  <span className="crm-mono">
+                    {loading
+                      ? 'Loading records...'
+                      : truncated
+                        ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
+                        : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
+                  </span>
+                  {!loading && activeSlug === 'deal' && directorySummary.count > 0 && (
+                    <span className="crm-pill crm-mono">
+                      Sum {formatCurrencyCents(directorySummary.totalAmountCents)} · Avg {formatCurrencyCents(directorySummary.avgAmountCents)} · Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}
+                    </span>
+                  )}
+                  {!loading && activeSlug === 'company' && directorySummary.count > 0 && (
+                    <span className="crm-pill crm-mono">
+                      ARR {formatCurrencyCents(directorySummary.totalArrCents)} · MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo · {directorySummary.customerCount} customers
+                    </span>
+                  )}
+                </div>
+                <span className="crm-kbd-hint-bar" style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                   <span>
                     <kbd className="crm-kbd">J</kbd>/<kbd className="crm-kbd">K</kbd> navigate
                   </span>
@@ -3851,7 +4102,7 @@ export function DirectoryView({
                   aria-modal="false"
                   aria-label={`Quick preview: ${pTitle}`}
                   style={{
-                    width: 'min(26rem, 92vw)',
+                    width: 'min(26rem, 100vw)',
                     height: '100%',
                     backgroundColor: 'var(--ds-card)',
                     borderLeft: '1px solid var(--crm-line-control)',
@@ -4822,12 +5073,24 @@ export function DirectoryView({
             );
           })()}
 
-          <CsvImportDialog
-            objectSlug={activeSlug}
-            open={csvOpen}
-            onClose={() => setCsvOpen(false)}
-            onImported={() => runQuery(filterAst)}
-          />
+          {activeSlug === 'company' || activeSlug === 'person' || activeSlug === 'deal' ? (
+            <CsvImportWizardDialog
+              objectSlug={activeSlug}
+              open={csvOpen}
+              onClose={() => setCsvOpen(false)}
+              onImported={(summary) => {
+                setBulkNotice(summary);
+                void runQuery(filterAst);
+              }}
+            />
+          ) : (
+            <CsvImportDialog
+              objectSlug={activeSlug}
+              open={csvOpen}
+              onClose={() => setCsvOpen(false)}
+              onImported={() => runQuery(filterAst)}
+            />
+          )}
 
           <DuplicateMergeDialog
             open={dupOpen}

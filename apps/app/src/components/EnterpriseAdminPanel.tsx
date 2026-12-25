@@ -999,7 +999,7 @@ export function EnterpriseAdminPanel({
                 </Field>
               </div>
 
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(min(100%, 11rem), 1fr) minmax(min(100%, 10rem), 0.9fr) auto' }}>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))' }}>
                 <Field label="Add Member User ID" htmlFor="ea-member-user">
                   <input
                     id="ea-member-user"

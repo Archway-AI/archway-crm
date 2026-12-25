@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { upsertPlaybookRuleSchema } from './rbac.js';
+import { viewColumnsConfigSchema } from './v24.js';
 
 export const CRM_CONFIG_SCHEMA = 'archway.crm.config.v1' as const;
 export const CRM_EVENT_SCHEMA = 'archway.event.v1' as const;
@@ -210,6 +212,7 @@ export const createSavedViewSchema = z.object({
     })
     .nullable()
     .optional(),
+  columns_config: viewColumnsConfigSchema.nullable().optional(),
   visibility: z.enum(['private', 'team', 'workspace']).default('workspace'),
 }).strict();
 
@@ -398,7 +401,7 @@ export const createPortalTokenRequestSchema = z.object({
   slug: slugSchema.optional(),
   target_object_slug: slugSchema.optional(),
   target_record_id: z.string().uuid().optional(),
-  expires_in_hours: z.number().int().min(1).max(24 * 180).default(24 * 14),
+  expires_in_hours: z.number().int().min(1).max(24 * 365).default(24 * 14),
   config: z.record(z.unknown()).default({}),
 }).strict();
 
@@ -414,11 +417,22 @@ export const publicLeadFormSubmitSchema = z.object({
   email: z.string().email(),
   first_name: z.string().min(1).max(128),
   last_name: z.string().max(128).optional(),
-  company_name: z.string().min(1).max(256),
+  company_name: z.string().max(256).optional(),
+  title: z.string().max(160).optional(),
+  phone: z.string().max(40).optional(),
   domain: z.string().max(255).optional(),
   industry: z.string().max(128).optional(),
   estimated_annual_cents: z.number().int().min(0).optional(),
   notes: z.string().max(2000).optional(),
+  heard_about_us: z.string().trim().max(240).optional(),
+  utm_source: z.string().max(128).optional(),
+  utm_medium: z.string().max(128).optional(),
+  utm_campaign: z.string().max(128).optional(),
+  utm_content: z.string().max(128).optional(),
+  utm_term: z.string().max(128).optional(),
+  referrer_url: z.string().max(1000).optional(),
+  page_url: z.string().max(1000).optional(),
+  website_hp: z.string().max(256).optional(),
 }).strict();
 
 export const publicBookingSubmitSchema = z.object({
@@ -430,6 +444,207 @@ export const publicBookingSubmitSchema = z.object({
   timezone: z.string().min(2).max(64).default('UTC'),
   notes: z.string().max(1000).optional(),
 }).strict();
+
+export const publicTrackerEventSchema = z.object({
+  event: z.string().trim().min(1).max(80).default('page_view'),
+  path: z.string().trim().max(500).optional(),
+  page_url: z.string().trim().max(1000).optional(),
+  title: z.string().trim().max(240).optional(),
+  referrer_url: z.string().trim().max(1000).optional(),
+  visitor_id: z.string().trim().max(128).optional(),
+  email: z.string().trim().email().max(254).optional(),
+  first_name: z.string().trim().max(128).optional(),
+  last_name: z.string().trim().max(128).optional(),
+  company_name: z.string().trim().max(160).optional(),
+  domain: z.string().trim().max(253).optional(),
+  job_title: z.string().trim().max(128).optional(),
+  utm_source: z.string().trim().max(128).optional(),
+  utm_medium: z.string().trim().max(128).optional(),
+  utm_campaign: z.string().trim().max(128).optional(),
+  properties: z.record(z.unknown()).optional(),
+}).strict();
+
+export type PublicTrackerEvent = z.infer<typeof publicTrackerEventSchema>;
+
+export const publicTrackerIngestSchema = z.union([
+  z.object({ events: z.array(publicTrackerEventSchema).min(1).max(20) }).strict(),
+  publicTrackerEventSchema,
+]);
+
+export const publicQuoteDocumentSubmitSchema = z.object({
+  title: z.string().trim().min(1).max(180),
+  doc_kind: z.enum(['w9', 'msa', 'soc2', 'proposal_pdf', 'order_form', 'other']).default('other'),
+  url: z
+    .string()
+    .trim()
+    .url()
+    .max(1000)
+    .refine((v) => v.startsWith('https://'), 'Document or asset link must start with https://'),
+  submitted_by_name: z.string().trim().min(1).max(160),
+  submitted_by_email: z.string().trim().email().max(254).optional(),
+}).strict();
+
+export const portalBrandingSchema = z.object({
+  brand_name: z.string().trim().min(1).max(100).default('Archway CRM'),
+  logo_url: z
+    .string()
+    .trim()
+    .max(600)
+    .refine((v) => v === '' || /^https:\/\//i.test(v), 'Logo URL must start with https://')
+    .optional()
+    .default(''),
+  accent_color: z
+    .string()
+    .trim()
+    .regex(/^#[0-9a-fA-F]{6}$/, 'Accent color must be a 6-digit hex code like #0f766e')
+    .default('#0f766e'),
+  support_email: z
+    .string()
+    .trim()
+    .max(254)
+    .refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), 'Invalid support email')
+    .optional()
+    .default(''),
+  footer_text: z.string().trim().max(180).optional().default(''),
+}).strict();
+
+export type PortalBranding = z.infer<typeof portalBrandingSchema>;
+
+export const gtmScoringPolicySchema = z.object({
+  tier1_min_score: z.number().int().min(50).max(99).default(78),
+  tier2_min_score: z.number().int().min(20).max(95).default(58),
+  work_email_bonus: z.number().int().min(0).max(40).default(14),
+  senior_title_bonus: z.number().int().min(0).max(40).default(16),
+  enterprise_budget_cents: z.number().int().min(0).max(100_000_000_00).default(5_000_000),
+  enterprise_budget_bonus: z.number().int().min(0).max(40).default(18),
+  target_industries: z
+    .array(z.string().trim().min(1).max(64))
+    .max(20)
+    .default(['saas', 'software', 'ecommerce', 'agency', 'fintech']),
+  target_industry_bonus: z.number().int().min(0).max(30).default(10),
+  key_buyer_paths: z
+    .array(z.string().trim().min(1).max(120))
+    .max(12)
+    .default(['/pricing', '/security', '/demo', '/docs', '/case-studies']),
+  speed_to_lead_webhooks: z.boolean().default(true),
+}).strict();
+
+export type GtmScoringPolicy = z.infer<typeof gtmScoringPolicySchema>;
+
+export const DEFAULT_GTM_SCORING_POLICY: GtmScoringPolicy = {
+  tier1_min_score: 78,
+  tier2_min_score: 58,
+  work_email_bonus: 14,
+  senior_title_bonus: 16,
+  enterprise_budget_cents: 5_000_000,
+  enterprise_budget_bonus: 18,
+  target_industries: ['saas', 'software', 'ecommerce', 'agency', 'fintech'],
+  target_industry_bonus: 10,
+  key_buyer_paths: ['/pricing', '/security', '/demo', '/docs', '/case-studies'],
+  speed_to_lead_webhooks: true,
+};
+
+export const pricingEstimatorPackageSchema = z.object({
+  id: z.string().trim().min(1).max(64),
+  name: z.string().trim().min(1).max(120),
+  description: z.string().trim().max(300).default(''),
+  unit_label: z.string().trim().min(1).max(40).default('unit'),
+  unit_price_cents: z.number().int().min(0).max(100_000_000_00),
+  billing_interval: z.enum(['monthly', 'annual', 'one_time']).default('monthly'),
+  min_qty: z.number().int().min(0).max(10000).default(0),
+  max_qty: z.number().int().min(1).max(10000).default(100),
+  default_qty: z.number().int().min(0).max(10000).default(1),
+  included_by_default: z.boolean().default(false),
+}).strict();
+
+export type PricingEstimatorPackage = z.infer<typeof pricingEstimatorPackageSchema>;
+
+export const publicPricingEstimatorSubmitSchema = z.object({
+  first_name: z.string().trim().min(1).max(128),
+  last_name: z.string().trim().max(128).optional(),
+  email: z.string().trim().email().max(254),
+  company_name: z.string().trim().max(256).optional(),
+  title: z.string().trim().max(160).optional(),
+  domain: z.string().trim().max(255).optional(),
+  industry: z.string().trim().max(128).optional(),
+  notes: z.string().trim().max(2000).optional(),
+  heard_about_us: z.string().trim().max(240).optional(),
+  billing_cycle: z.enum(['monthly', 'annual']).default('annual'),
+  selections: z
+    .array(
+      z.object({
+        package_id: z.string().trim().min(1).max(64),
+        quantity: z.number().int().min(1).max(10000),
+      }).strict(),
+    )
+    .min(1)
+    .max(20),
+  utm_source: z.string().max(128).optional(),
+  utm_medium: z.string().max(128).optional(),
+  utm_campaign: z.string().max(128).optional(),
+  referrer_url: z.string().max(1000).optional(),
+  page_url: z.string().max(1000).optional(),
+  website_hp: z.string().max(256).optional(),
+}).strict();
+
+export const createAbmRoomRequestSchema = z.object({
+  company_id: z.string().uuid().optional(),
+  deal_id: z.string().uuid().optional(),
+  headline: z.string().trim().max(180).optional(),
+  welcome_note: z.string().trim().max(1500).optional(),
+  package_preset: z.enum(['saas_growth', 'agency_retainer', 'custom_quote']).default('saas_growth'),
+  booking_url: z
+    .string()
+    .trim()
+    .max(1000)
+    .refine((v) => v === '' || /^https:\/\//i.test(v), 'Booking URL must start with https://')
+    .optional(),
+  expires_in_hours: z.number().int().min(1).max(8760).default(720),
+}).strict();
+
+export const gtmConfigBundleSchema = z.object({
+  schema: z.literal('archway.gtm.bundle.v1').default('archway.gtm.bundle.v1'),
+  exported_at: z.string().optional(),
+  portal_branding: portalBrandingSchema.optional(),
+  gtm_scoring_rules: gtmScoringPolicySchema.optional(),
+  pipelines: z.array(pipelineConfigSchema).max(20).optional(),
+  sequence_templates: z
+    .array(
+      z.object({
+        slug: slugSchema,
+        name: z.string().trim().min(1).max(160),
+        description: z.string().max(500).optional(),
+        status: z.enum(['active', 'paused', 'archived']).default('active'),
+        steps_json: z
+          .array(
+            z.object({
+              delay_days: z.number().int().min(0).max(365),
+              subject: z.string().min(1).max(300),
+              body_template: z.string().min(1).max(16000),
+              ab_variant: z.string().max(16).optional(),
+            }),
+          )
+          .min(1)
+          .max(20),
+      }),
+    )
+    .max(30)
+    .optional(),
+  playbook_rules: z.array(upsertPlaybookRuleSchema).max(40).optional(),
+  knowledge_files: z
+    .array(
+      z.object({
+        path: z.string().trim().min(3).max(240),
+        title: z.string().trim().min(1).max(200),
+        tldr: z.string().max(400).optional(),
+        content_markdown: z.string().min(1).max(50000),
+      }),
+    )
+    .max(50)
+    .optional(),
+}).strict();
+
+export type GtmConfigBundle = z.infer<typeof gtmConfigBundleSchema>;
 
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),

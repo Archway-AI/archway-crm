@@ -292,6 +292,97 @@ export const STARTER_B2B_SEQUENCE_STEPS: ReadonlyArray<SequenceStepDraft & { ste
   },
 ];
 
+export const VERTICAL_SEQUENCE_PRESETS: ReadonlyArray<{
+  id: string;
+  label: string;
+  defaultName: string;
+  description: string;
+  steps: ReadonlyArray<SequenceStepDraft>;
+}> = [
+  {
+    id: 'saas_demo',
+    label: 'SaaS Demo Follow-Up (A/B)',
+    defaultName: 'SaaS Demo Follow-Up',
+    description: '3-step SaaS inbound demo conversion cadence with A/B subject tests. Auto-pauses on reply or booked call.',
+    steps: [
+      {
+        delay_days: 0,
+        subject: 'Tailored walkthrough for {{company_name}}',
+        variant_b_subject: '{{first_name}}, quick setup idea for {{company_name}}',
+        body_template:
+          'Hi {{first_name}},\n\nSaw your team at {{company_name}} exploring workflows on our site. Happy to share a 20-minute live walkthrough tailored to your stack and security requirements.\n\nDoes tomorrow afternoon work, or would a quick loom preview be easier?',
+      },
+      {
+        delay_days: 3,
+        subject: 'Security, SSO & rollout timeline for {{company_name}}',
+        variant_b_subject: 'How similar teams rolled out in week 1',
+        body_template:
+          'Hi {{first_name}},\n\nMost teams we work with ask about migration speed, SOC 2 documentation, and seat rollout first. I can send over our 1-page architecture brief if you want to share it with your team at {{company_name}}.',
+      },
+      {
+        delay_days: 6,
+        subject: 'Timing check for {{company_name}}',
+        body_template:
+          'Hi {{first_name}},\n\nNo rush if priorities shifted this month at {{company_name}}. Should I leave this open for next quarter or close the loop for now?',
+      },
+    ],
+  },
+  {
+    id: 'agency_audit',
+    label: 'Agency Website Audit',
+    defaultName: 'Agency Website Audit Outreach',
+    description: '3-step consultative sequence for web, brand, and growth agencies following up on briefs or prospects.',
+    steps: [
+      {
+        delay_days: 0,
+        subject: '3 quick conversion wins I spotted on {{company_name}}',
+        variant_b_subject: 'Quick teardown for {{company_name}}',
+        body_template:
+          'Hi {{first_name}},\n\nI took a close look at the {{company_name}} site and noted three concrete improvements to capture more qualified demos without a full rebuild.\n\nHappy to walk through them on a 15-minute scoping call or send the bulleted notes over email.',
+      },
+      {
+        delay_days: 4,
+        subject: 'Re: scope & timeline options for {{company_name}}',
+        body_template:
+          'Hi {{first_name}},\n\nIf you have a target launch window or fundraise milestone coming up for {{company_name}}, I can map out a fixed-scope sprint vs. monthly retainer breakdown so you have clear numbers.',
+      },
+      {
+        delay_days: 8,
+        subject: 'Wrapping up notes for {{company_name}}',
+        body_template:
+          'Hi {{first_name}},\n\nI will pause follow-ups here so I do not crowd your inbox. Reply any time if a redesign or growth sprint comes back onto the roadmap for {{company_name}}.',
+      },
+    ],
+  },
+  {
+    id: 'stalled_reengage',
+    label: 'Stalled Deal Re-Engage',
+    defaultName: 'Stalled Deal Re-Engagement',
+    description: 'Gentle 3-step revival cadence for post-demo deals that went quiet.',
+    steps: [
+      {
+        delay_days: 0,
+        subject: 'Checking back in on {{company_name}}',
+        variant_b_subject: 'Still evaluating options at {{company_name}}?',
+        body_template:
+          'Hi {{first_name}},\n\nHope the week is going well. Since we last spoke about {{company_name}}, has anything changed on scope, budget, or stakeholders?',
+      },
+      {
+        delay_days: 5,
+        subject: 'One-page summary for {{company_name}} leadership',
+        body_template:
+          'Hi {{first_name}},\n\nIf an internal summary with ROI, timeline, and pricing tiers would help align leadership at {{company_name}}, I can put one together in 10 minutes.',
+      },
+      {
+        delay_days: 10,
+        subject: 'Closing the file for now?',
+        body_template:
+          'Hi {{first_name}},\n\nI will assume priorities shifted for {{company_name}} this quarter and pause my notes. Reach out whenever it makes sense to pick back up.',
+      },
+    ],
+  },
+];
+
 /** Enrollment only accepts underscores, so the generated slug never contains a hyphen. */
 export function slugifySequenceName(name: string): string {
   const cleaned = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+/, '');
@@ -679,6 +770,17 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
     if (!draft.name.trim()) rename('3-Step B2B Follow-Up');
   };
 
+  const loadVerticalPreset = (preset: (typeof VERTICAL_SEQUENCE_PRESETS)[number]) => {
+    const hasText = draft.steps.some((s) => s.subject.trim() || s.body_template.trim());
+    if (hasText && !window.confirm(`Replace your current steps with "${preset.defaultName}"?`)) return;
+    update({
+      steps: preset.steps.map(keyed),
+      description: preset.description,
+      ...(draft.name.trim() ? {} : { name: preset.defaultName, slug: slugEdited ? draft.slug : slugifySequenceName(preset.defaultName) }),
+    });
+    setActiveStepIdx(0);
+  };
+
   const addStep = () => {
     const nextIdx = draft.steps.length;
     update({ steps: [...draft.steps, keyed({ delay_days: 3, subject: '', body_template: '' })] });
@@ -748,9 +850,22 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
       aria-label="New sequence template"
       style={{ display: 'grid', gap: '0.875rem', minWidth: 0, paddingTop: '0.875rem', borderTop: '1px solid var(--ds-line)' }}
     >
-      <button type="button" className="crm-btn crm-btn-sm" style={{ justifySelf: 'start' }} disabled={saving} onClick={loadPreset}>
-        <Sparkles size={12} /> Load 3-Step B2B Follow-Up Preset
-      </button>
+      <div style={{ ...ROW, gap: '0.375rem' }}>
+        <button type="button" className="crm-btn crm-btn-sm" disabled={saving} onClick={loadPreset}>
+          <Sparkles size={12} /> Load 3-Step B2B Follow-Up Preset
+        </button>
+        {VERTICAL_SEQUENCE_PRESETS.map((preset) => (
+          <button
+            key={preset.id}
+            type="button"
+            className="crm-btn crm-btn-ghost crm-btn-sm"
+            disabled={saving}
+            onClick={() => loadVerticalPreset(preset)}
+          >
+            <Sparkles size={12} /> {preset.label}
+          </button>
+        ))}
+      </div>
 
       <div style={FIELD_GRID}>
         <Labeled label="Name" error={errors.name}>
@@ -798,6 +913,9 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
           />
           Stop on deal close
         </label>
+        <span className="crm-pill crm-pill-ok" style={{ fontSize: '0.75rem' }}>
+          Auto-pauses on booked meeting
+        </span>
       </div>
 
       <div className="crm-seq-split">

@@ -15,6 +15,7 @@ import {
   composeRecordEmailSchema,
   compositeRequestSchema,
   createAccountMemorySchema,
+  createAbmRoomRequestSchema,
   createActivityRequestSchema,
   createAgentPrincipalSchema,
   createAttributionTouchSchema,
@@ -30,6 +31,7 @@ import {
   createTaskRequestSchema,
   createWebhookSubscriptionSchema,
   csvBulkRequestSchema,
+  dealOutcomeReturnStrokeSchema,
   decideAgentProposalRequestSchema,
   enrollCadenceRequestSchema,
   enrichRecordRequestSchema,
@@ -60,10 +62,17 @@ import {
   parseFormulaExpression,
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
+  portalBrandingSchema,
+  gtmCaptureRequestSchema,
+  gtmConfigBundleSchema,
+  gtmScoringPolicySchema,
+  type GtmConfigBundle,
   priceQuotePreviewSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
+  publicPricingEstimatorSubmitSchema,
   publicQuoteCheckoutSchema,
+  publicQuoteDocumentSubmitSchema,
   queueAgentProposalRequestSchema,
   RbacDeniedError,
   releaseAgentLeaseSchema,
@@ -254,6 +263,30 @@ import {
 } from './agent-discovery.js';
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
+import { buildExecutivePipelineDigest } from './executive-digest.js';
+import { diffGtmConfigBundles, hashGtmConfigBundle } from './gtm-config-bundle.js';
+import { buildAccountGtmJourney } from './gtm-journey.js';
+import {
+  computeGtmRouterDecision,
+  computeOriginBucketAnalytics,
+  computeTimeInMotionDays,
+  GTM_ORIGIN_BUCKET_CATALOG,
+  mergeImmutableOriginBucket,
+  normalizeOriginBucket,
+} from './gtm-router.js';
+import {
+  computeEstimatorTotals,
+  extractViewedSkippedCallPrepContext,
+  resolveEstimatorPackages,
+} from './pricing-estimator.js';
+import { buildRenewalCheckinProposal, computeRenewalRadar } from './renewal-radar.js';
+import {
+  buildRevivalCheckinProposal,
+  buildZeroPiiEvidenceDrop,
+  computeClosedLostRevivalRadar,
+} from './revival-and-evidence.js';
+import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
+import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 
 export interface CrmApiConfig {
   repo: CrmRepository;
@@ -409,6 +442,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
+  const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
   const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
   const rawMailboxAdapters: Partial<Record<RepMailboxProvider, RepMailboxAdapter>> = {
     gmail: new GmailWorkspaceAdapter({ fetch: cfg.oauthFetch }),
@@ -2063,9 +2097,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const title =
       input.title?.trim() ||
       `Meeting Prep: ${String(rec.title ?? rec.name ?? (`${String(rec.first_name ?? '')} ${String(rec.last_name ?? '')}`.trim() || input.record_id))}`;
-    const [existingPreps, kbPacket] = await Promise.all([
+    const [existingPreps, kbPacket, recMemories, companyMemories] = await Promise.all([
       v23.listMeetingPreps(ctx, { object_slug: input.object_slug, record_id: input.record_id, limit: 3 }).catch(() => []),
       kbBridge.getContextPacket(ctx, title, { limit: 4 }).catch(() => null),
+      workspace
+        .listAccountMemories(ctx, { objectSlug: input.object_slug, recordId: input.record_id })
+        .catch(() => []),
+      rel.company && typeof rel.company === 'object' && (rel.company as Record<string, unknown>).id
+        ? workspace
+            .listAccountMemories(ctx, {
+              objectSlug: 'company',
+              recordId: String((rel.company as Record<string, unknown>).id),
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    const callPrepBehavior = extractViewedSkippedCallPrepContext([
+      ...(Array.isArray(recMemories) ? (recMemories as Array<Record<string, unknown>>) : []),
+      ...(Array.isArray(companyMemories) ? (companyMemories as Array<Record<string, unknown>>) : []),
     ]);
     const priorCorrections = existingPreps.flatMap((p) =>
       Array.isArray(p.user_corrections_json)
@@ -2136,15 +2185,49 @@ export function createCrmApp(cfg: CrmApiConfig) {
       })),
       priorCorrections,
     });
+    let enrichedBriefMarkdown = generated.brief_markdown;
+    const enrichedTalkingPoints = [...generated.talking_points];
+    const enrichedRiskFlags = [...(generated.risk_flags as unknown as Array<Record<string, unknown>>)];
+    if (callPrepBehavior) {
+      const behaviorLines: string[] = ['', '### Website Behavior & Attribution (Call Prep)'];
+      if (callPrepBehavior.gtmTier || callPrepBehavior.latestScore !== null) {
+        const tierText = callPrepBehavior.gtmTier ? callPrepBehavior.gtmTier.replace('_', ' ').toUpperCase() : 'Scored';
+        behaviorLines.push(
+          `- **Qualification:** ${tierText}${callPrepBehavior.latestScore !== null ? ` (${callPrepBehavior.latestScore}/100)` : ''}`,
+        );
+      }
+      if (callPrepBehavior.selfReportedSource) {
+        behaviorLines.push(`- **Self-Reported Source:** ${callPrepBehavior.selfReportedSource}`);
+      }
+      if (callPrepBehavior.viewedPaths.length > 0) {
+        behaviorLines.push(`- **Viewed Pages:** ${callPrepBehavior.viewedPaths.join(', ')}`);
+      }
+      if (callPrepBehavior.skippedPaths.length > 0) {
+        behaviorLines.push(`- **Skipped Key Pages:** ${callPrepBehavior.skippedPaths.join(', ')}`);
+        enrichedTalkingPoints.unshift(
+          `Proactively cover unvisited buyer pages (${callPrepBehavior.skippedPaths.slice(0, 3).join(', ')}) during the call.`,
+        );
+      }
+      if (callPrepBehavior.stuckSignal) {
+        behaviorLines.push(`- **Friction / Stuck Signal:** ${callPrepBehavior.stuckSignal}`);
+        enrichedRiskFlags.unshift({
+          code: 'web_friction_stuck',
+          label: callPrepBehavior.stuckSignal,
+          severity: 'medium',
+        });
+      }
+      enrichedBriefMarkdown = `${generated.brief_markdown}\n${behaviorLines.join('\n')}`;
+    }
+
     const saved = await v23.upsertMeetingPrep(ctx, {
       booking_id: input.booking_id ?? null,
       object_slug: input.object_slug,
       record_id: input.record_id,
       title: generated.title,
-      brief_markdown: generated.brief_markdown,
+      brief_markdown: enrichedBriefMarkdown,
       attendees: generated.attendees as unknown as Array<Record<string, unknown>>,
-      talking_points: generated.talking_points,
-      risk_flags: generated.risk_flags as unknown as Array<Record<string, unknown>>,
+      talking_points: enrichedTalkingPoints,
+      risk_flags: enrichedRiskFlags,
       kb_sources: generated.kb_sources as unknown as Array<Record<string, unknown>>,
       generated_by: generated.ai_meta.provider,
     });
@@ -3454,6 +3537,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       view_type: parsed.view_type,
       filter_ast_json: parsed.filter_ast ?? null,
       sort_json: parsed.sort ?? null,
+      ...(parsed.columns_config !== undefined ? { columns_config_json: parsed.columns_config } : {}),
       visibility: parsed.visibility,
     });
     return c.json({ ok: true, view }, 201);
@@ -4444,6 +4528,419 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // PHASE 2: SIGNED PUBLIC PORTALS (ASTRO QUOTE ROOM, LEAD FORM, BOOKINGS)
   // =========================================================================
 
+  app.get('/v1/workspace/portal-branding', async (c) => {
+    const actor = c.get('actor');
+    const branding = await phase2.getPortalBranding(actor.orgId);
+    return c.json({ ok: true, branding });
+  });
+
+  app.put('/v1/workspace/portal-branding', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can update portal branding');
+    }
+    const parsed = portalBrandingSchema.parse(await c.req.json());
+    const branding = await phase2.upsertPortalBranding(actor, parsed);
+    return c.json({ ok: true, branding });
+  });
+
+  app.get('/v1/workspace/gtm-scoring', async (c) => {
+    const actor = c.get('actor');
+    const policy = await phase2.getGtmScoringPolicy(actor.orgId);
+    return c.json({ ok: true, policy });
+  });
+
+  app.get('/v1/workspace/sync-readiness', async (c) => {
+    const actor = c.get('actor');
+    const [mailboxes, calendars, enrichPolicy, slackConn, funnel] = await Promise.all([
+      phase2.listMailboxes(actor).catch(() => []),
+      workspace.listCalendarConnections(actor).catch(() => []),
+      v24.getEnrichmentPolicy(actor).catch(() => null),
+      v24.getSlackConnection(actor).catch(() => null),
+      phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
+    ]);
+    const oauthStatus = oauthBroker.getStatus();
+    const activeFormsOrTrackers = Number(funnel?.active_forms ?? 0) + Number(funnel?.active_trackers ?? 0);
+    const checks = {
+      mailbox_connected: mailboxes.length > 0,
+      calendar_connected: calendars.length > 0,
+      auto_enrich_enabled: Boolean(enrichPolicy?.auto_enrich_on_create),
+      slack_connected: Boolean(slackConn?.enabled),
+      web_capture_live: activeFormsOrTrackers > 0,
+    };
+    const completed = Object.values(checks).filter(Boolean).length;
+    const total = Object.keys(checks).length;
+    const nextAction = !checks.mailbox_connected
+      ? 'connect_mailbox'
+      : !checks.calendar_connected
+        ? 'connect_calendar'
+        : !checks.auto_enrich_enabled
+          ? 'enable_enrichment'
+          : !checks.slack_connected
+            ? 'connect_slack'
+            : !checks.web_capture_live
+              ? 'install_web_capture'
+              : 'ready';
+    return c.json({
+      ok: true,
+      readiness: {
+        score_pct: Math.round((completed / total) * 100),
+        completed_count: completed,
+        total_count: total,
+        next_action: nextAction,
+        checks,
+        counts: {
+          mailboxes: mailboxes.length,
+          calendars: calendars.length,
+          active_forms_or_trackers: activeFormsOrTrackers,
+        },
+        mailboxes: mailboxes.slice(0, 5).map((m) => ({
+          id: String(m.id),
+          email_address: String(m.email_address ?? ''),
+          provider: String(m.provider ?? 'imap'),
+          status: String(m.status ?? 'active'),
+        })),
+        oauth_providers: oauthStatus,
+      },
+    });
+  });
+
+  app.put('/v1/workspace/gtm-scoring', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can update GTM ICP scoring rules');
+    }
+    const parsed = gtmScoringPolicySchema.parse(await c.req.json());
+    const policy = await phase2.upsertGtmScoringPolicy(actor, parsed);
+    return c.json({ ok: true, policy });
+  });
+
+  // =========================================================================
+  // WAVE O: GIT-BACKED GTM CONFIG-AS-CODE BUNDLE (EXPORT, DIFF, APPLY)
+  // =========================================================================
+
+  const exportLiveGtmBundle = async (actor: ActorContext): Promise<GtmConfigBundle> => {
+    const [branding, scoring, pipelines, sequences, playbooks, vfsEntries] = await Promise.all([
+      phase2.getPortalBranding(actor.orgId),
+      phase2.getGtmScoringPolicy(actor.orgId),
+      pipelinesRepo.listPipelines(actor, { includeArchived: false }).catch(() => []),
+      v20.listSequenceTemplates(actor).catch(() => []),
+      v17.listPlaybookRules(actor).catch(() => []),
+      v23.listFilesystemEntries(actor, { scope: 'workspace' }).catch(() => []),
+    ]);
+    const knowledgeFiles: NonNullable<GtmConfigBundle['knowledge_files']> = [];
+    for (const entry of vfsEntries.slice(0, 40)) {
+      const full = await v23.readFilesystemFile(actor, entry.path).catch(() => null);
+      if (full?.content_markdown) {
+        knowledgeFiles.push({
+          path: full.path,
+          title: full.title || full.path,
+          ...(full.tldr ? { tldr: full.tldr } : {}),
+          content_markdown: full.content_markdown,
+        });
+      }
+    }
+    return {
+      schema: 'archway.gtm.bundle.v1',
+      exported_at: new Date().toISOString(),
+      portal_branding: branding,
+      gtm_scoring_rules: scoring,
+      pipelines: pipelines.map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        ...(p.description ? { description: p.description } : {}),
+        ...(p.currency ? { currency: p.currency } : {}),
+        display_order: p.display_order,
+        is_default: p.is_default,
+        stages: p.stages.map((s) => ({
+          slug: s.slug,
+          name: s.name,
+          position: s.position,
+          probability_bps: s.probability_bps,
+          stage_category: s.stage_category,
+          ...(s.rotting_days != null ? { rotting_days: s.rotting_days } : {}),
+          stage_gate: s.stage_gate_json,
+        })),
+      })),
+      sequence_templates: sequences.map((seq) => ({
+        slug: seq.slug,
+        name: seq.name,
+        ...(seq.description ? { description: seq.description } : {}),
+        status: seq.status,
+        steps_json: seq.steps_json.map((st) => ({
+          delay_days: Number(st.delay_days ?? 0),
+          subject: String(st.subject ?? ''),
+          body_template: String(st.body_template ?? ''),
+        })),
+      })),
+      playbook_rules: playbooks.map((r) => ({
+        slug: r.slug,
+        name: r.name,
+        trigger_event: r.trigger_event,
+        object_slug: r.object_slug,
+        enabled: r.enabled,
+        filter_json: (r.filter_json as NonNullable<GtmConfigBundle['playbook_rules']>[number]['filter_json']) ?? null,
+        actions_json: r.actions_json as NonNullable<GtmConfigBundle['playbook_rules']>[number]['actions_json'],
+      })),
+      knowledge_files: knowledgeFiles,
+    };
+  };
+
+  app.get('/v1/gtm/config/export', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can export GTM config bundles');
+    }
+    const bundle = await exportLiveGtmBundle(actor);
+    return c.json({
+      ok: true,
+      content_sha256: hashGtmConfigBundle(bundle),
+      bundle,
+    });
+  });
+
+  app.post('/v1/gtm/config/diff', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can diff GTM config bundles');
+    }
+    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const incoming = gtmConfigBundleSchema.parse(raw.bundle ?? raw);
+    const current = await exportLiveGtmBundle(actor);
+    const diff = diffGtmConfigBundles(current, incoming);
+    return c.json({ ok: true, diff });
+  });
+
+  app.post('/v1/gtm/config/apply', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can apply GTM config bundles');
+    }
+    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const incoming = gtmConfigBundleSchema.parse(raw.bundle ?? raw);
+    const before = await exportLiveGtmBundle(actor);
+    const diff = diffGtmConfigBundles(before, incoming);
+
+    const applied = {
+      portal_branding: false,
+      gtm_scoring_rules: false,
+      pipelines_created: 0,
+      sequences_upserted: 0,
+      playbooks_upserted: 0,
+      knowledge_upserted: 0,
+    };
+
+    if (incoming.portal_branding) {
+      await phase2.upsertPortalBranding(actor, incoming.portal_branding);
+      applied.portal_branding = true;
+    }
+    if (incoming.gtm_scoring_rules) {
+      await phase2.upsertGtmScoringPolicy(actor, incoming.gtm_scoring_rules);
+      applied.gtm_scoring_rules = true;
+    }
+    if (incoming.pipelines && incoming.pipelines.length > 0) {
+      const existing = await pipelinesRepo.listPipelines(actor, { includeArchived: false });
+      const existingSlugs = new Set(existing.map((p) => p.slug));
+      for (const p of incoming.pipelines) {
+        if (!existingSlugs.has(p.slug)) {
+          await pipelinesRepo.createPipeline(actor, {
+            slug: p.slug,
+            name: p.name,
+            description: p.description ?? undefined,
+            currency: p.currency ?? 'USD',
+            is_default: p.is_default,
+            stages: p.stages.map((s) => ({
+              slug: s.slug,
+              name: s.name,
+              position: s.position,
+              probability_bps: s.probability_bps,
+              stage_category: s.stage_category,
+              rotting_days: s.rotting_days,
+              stage_gate: s.stage_gate,
+            })),
+          });
+          applied.pipelines_created += 1;
+        }
+      }
+    }
+    if (incoming.sequence_templates && incoming.sequence_templates.length > 0) {
+      for (const seq of incoming.sequence_templates) {
+        await v20.upsertSequenceTemplate(actor, {
+          slug: seq.slug,
+          name: seq.name,
+          description: seq.description ?? null,
+          status: seq.status,
+          steps: seq.steps_json,
+        });
+        applied.sequences_upserted += 1;
+      }
+    }
+    if (incoming.playbook_rules && incoming.playbook_rules.length > 0) {
+      for (const rule of incoming.playbook_rules) {
+        await v17.upsertPlaybookRule(actor, rule);
+        applied.playbooks_upserted += 1;
+      }
+    }
+    if (incoming.knowledge_files && incoming.knowledge_files.length > 0) {
+      for (const doc of incoming.knowledge_files) {
+        await v23.putFilesystemFile(actor, {
+          path: doc.path,
+          title: doc.title,
+          tldr: doc.tldr,
+          content_markdown: doc.content_markdown,
+        });
+        applied.knowledge_upserted += 1;
+      }
+    }
+
+    return c.json({
+      ok: true,
+      content_sha256: diff.content_sha256,
+      applied,
+      diff,
+    });
+  });
+
+  app.get('/v1/workspace/starter-packs', async (c) => {
+    const actor = c.get('actor');
+    const existingPipelines = await pipelinesRepo.listPipelines(actor).catch(() => []);
+    const installedSlugs = new Set(existingPipelines.map((p) => p.slug));
+    const packs = WORKSPACE_STARTER_PACKS.map((pack) => ({
+      id: pack.id,
+      name: pack.name,
+      audience: pack.audience,
+      tagline: pack.tagline,
+      installed: installedSlugs.has(pack.pipeline.slug),
+      pipeline_slug: pack.pipeline.slug,
+      pipeline_name: pack.pipeline.name,
+      stage_names: pack.pipeline.stages.map((s) => s.name),
+      knowledge_paths: pack.knowledge_files.map((k) => k.path),
+      playbook_slug: pack.playbook.slug,
+      form_slug: pack.lead_form.slug,
+      booking_slug: pack.booking_link.slug,
+    }));
+    return c.json({ ok: true, packs });
+  });
+
+  app.post('/v1/workspace/starter-packs/:packId/apply', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can apply workspace starter packs');
+    }
+    const pack = findStarterPack(c.req.param('packId'));
+    if (!pack) {
+      throw new CrmDomainError(404, 'STARTER_PACK_NOT_FOUND', `Starter pack '${c.req.param('packId')}' not found`);
+    }
+
+    // 1. Idempotently create the vertical pipeline if it does not already exist
+    const existingPipelines = await pipelinesRepo.listPipelines(actor);
+    let pipelineCreated = false;
+    if (!existingPipelines.some((p) => p.slug === pack.pipeline.slug)) {
+      await pipelinesRepo.createPipeline(actor, pack.pipeline);
+      pipelineCreated = true;
+    }
+
+    // 2. Upsert Knowledge & Skills markdown playbooks into the org VFS
+    const knowledgePaths: string[] = [];
+    for (const doc of pack.knowledge_files) {
+      await v23.putFilesystemFile(actor, {
+        path: doc.path,
+        title: doc.title,
+        tldr: doc.tldr,
+        content_markdown: doc.content_markdown,
+      });
+      knowledgePaths.push(doc.path);
+    }
+
+    // 3. Upsert the declarative inbound SLA playbook rule (best-effort if non-admin role)
+    let playbookApplied = false;
+    try {
+      await v17.upsertPlaybookRule(actor, pack.playbook);
+      playbookApplied = true;
+    } catch {
+      // Non-admin operator may lack human-admin playbook privileges; keep rest of pack applying cleanly
+    }
+
+    // 4. Mint a linked Booking Scheduler token + Website Lead Form token wired with Form-to-Booking handoff
+    const expiresAt = new Date(Date.now() + 365 * 24 * 3_600_000).toISOString();
+    const bookingMinted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const bookingPortal = await phase2.createPortalToken(actor, {
+      kind: 'booking_link',
+      slug: pack.booking_link.slug,
+      tokenSha256: bookingMinted.tokenSha256,
+      expiresAt,
+      config: {
+        ...pack.booking_link.config,
+        host_owner_id: actor.actorId,
+        starter_pack_id: pack.id,
+      },
+    });
+    const bookingPath = `/book/${bookingMinted.rawToken}`;
+    const bookingUrl = `${portalsBaseUrl}${bookingPath}`;
+
+    const formMinted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const formPortal = await phase2.createPortalToken(actor, {
+      kind: 'lead_form',
+      slug: pack.lead_form.slug,
+      tokenSha256: formMinted.tokenSha256,
+      expiresAt,
+      config: {
+        ...pack.lead_form.config,
+        booking_url: bookingUrl,
+        starter_pack_id: pack.id,
+      },
+    });
+    const formPath = `/apply/${formMinted.rawToken}`;
+    const formUrl = `${portalsBaseUrl}${formPath}`;
+
+    return c.json(
+      {
+        ok: true,
+        pack_id: pack.id,
+        pack_name: pack.name,
+        pipeline_slug: pack.pipeline.slug,
+        pipeline_created: pipelineCreated,
+        knowledge_files_written: knowledgePaths,
+        playbook_slug: pack.playbook.slug,
+        playbook_applied: playbookApplied,
+        lead_form: {
+          id: formPortal.id,
+          slug: pack.lead_form.slug,
+          token: formMinted.rawToken,
+          portal_url: formUrl,
+          embed_iframe_url: `${formUrl}?embed=1`,
+          submit_url: `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(formMinted.rawToken)}/submit`,
+          tracker_script_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(formMinted.rawToken)}/archway.js`,
+          tracker_events_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(formMinted.rawToken)}/events`,
+        },
+        booking_link: {
+          id: bookingPortal.id,
+          slug: pack.booking_link.slug,
+          token: bookingMinted.rawToken,
+          portal_url: bookingUrl,
+          embed_iframe_url: `${bookingUrl}?embed=1`,
+        },
+      },
+      201,
+    );
+  });
+
+  app.get('/v1/portals/tokens', async (c) => {
+    const actor = c.get('actor');
+    const rawKind = c.req.query('kind');
+    const kind =
+      rawKind === 'quote_room' || rawKind === 'lead_form' || rawKind === 'booking_link' ? rawKind : undefined;
+    const tokens = await phase2.listPortalTokens(actor, kind);
+    return c.json({ ok: true, portals: tokens, portals_base_url: portalsBaseUrl, api_base_url: publicBaseUrl });
+  });
+
+  app.delete('/v1/portals/tokens/:id', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot revoke portal links');
+    const revoked = await phase2.revokePortalToken(actor, c.req.param('id'));
+    return c.json({ ok: true, revoked: true, portal: revoked });
+  });
+
   app.post('/v1/portals/tokens', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot mint portal links');
@@ -4460,15 +4957,217 @@ export function createCrmApp(cfg: CrmApiConfig) {
       config: parsed.config,
     });
     const pathPrefix =
-      parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
+      parsed.kind === 'quote_room'
+        ? '/q/'
+        : parsed.kind === 'lead_form'
+          ? parsed.config?.mode === 'pricing_estimator'
+            ? '/estimate/'
+            : '/apply/'
+          : '/book/';
     const portalPath = `${pathPrefix}${minted.rawToken}`;
+    const portalUrl = `${portalsBaseUrl}${portalPath}`;
     return c.json(
       {
         ok: true,
         token: minted.rawToken,
         portal_path: portalPath,
-        portal_url: `${portalsBaseUrl}${portalPath}`,
+        portal_url: portalUrl,
+        ...(parsed.kind === 'lead_form'
+          ? {
+              embed_iframe_url: `${portalUrl}?embed=1`,
+              estimator_url: `${portalsBaseUrl}/estimate/${minted.rawToken}`,
+              estimator_embed_url: `${portalsBaseUrl}/estimate/${minted.rawToken}?embed=1`,
+              submit_url:
+                parsed.config?.mode === 'pricing_estimator'
+                  ? `${publicBaseUrl}/v1/public/estimator/${encodeURIComponent(minted.rawToken)}/submit`
+                  : `${publicBaseUrl}/v1/public/forms/${encodeURIComponent(minted.rawToken)}/submit`,
+              tracker_script_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(minted.rawToken)}/archway.js`,
+              tracker_events_url: `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(minted.rawToken)}/events`,
+            }
+          : parsed.kind === 'booking_link'
+            ? {
+                embed_iframe_url: `${portalUrl}?embed=1`,
+              }
+            : parsed.kind === 'quote_room'
+              ? {
+                  embed_iframe_url: `${portalUrl}?embed=1`,
+                }
+              : {}),
         portal: record,
+      },
+      201,
+    );
+  });
+
+  app.post('/v1/abm/rooms', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot generate 1:1 ABM buyer rooms');
+    }
+    const parsed = createAbmRoomRequestSchema.parse(await c.req.json().catch(() => ({})));
+    if (!parsed.company_id && !parsed.deal_id) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'Provide either company_id or deal_id to generate a 1:1 buyer room');
+    }
+
+    let dealId = parsed.deal_id ?? null;
+    let companyId = parsed.company_id ?? null;
+    let companyName = 'Your Team';
+    let dealTitle = '';
+    let existingAmountCents = 0;
+
+    if (dealId) {
+      const ctx360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+      const d = ctx360.record as Record<string, unknown>;
+      dealTitle = String(d.title ?? 'Proposal');
+      existingAmountCents = Number(d.amount_cents ?? 0);
+      const comp = (ctx360.related?.company as Record<string, unknown> | null) ?? null;
+      if (comp?.id) companyId = String(comp.id);
+      if (comp?.name) companyName = String(comp.name);
+      else companyName = dealTitle;
+    } else if (companyId) {
+      const ctx360 = await cfg.repo.getRecordContext(actor, 'company', companyId);
+      const comp = ctx360.record as Record<string, unknown>;
+      companyName = String(comp.name ?? 'Prospect Account');
+      const existingDeals = (Array.isArray(ctx360.related?.deals) ? ctx360.related.deals : []) as Array<Record<string, unknown>>;
+      const openDeal = existingDeals.find((d) => String(d.status ?? 'open') === 'open') ?? existingDeals[0];
+      if (openDeal?.id) {
+        dealId = String(openDeal.id);
+        dealTitle = String(openDeal.title ?? `${companyName} Proposal`);
+        existingAmountCents = Number(openDeal.amount_cents ?? 0);
+      } else {
+        const defaultPackages = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
+        const initialEstimate = computeEstimatorTotals(
+          defaultPackages,
+          defaultPackages.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
+          'annual',
+        );
+        const createdDeal = await cfg.repo.createRecord(actor, 'deal', {
+          title: `${companyName} · 1:1 Tailored Proposal`,
+          company_id: companyId,
+          amount_cents: initialEstimate.quote_total_cents,
+          currency: 'USD',
+          owner_id: actor.actorId,
+        });
+        dealId = String(createdDeal.id);
+        dealTitle = String(createdDeal.title ?? `${companyName} · 1:1 Tailored Proposal`);
+        existingAmountCents = initialEstimate.quote_total_cents;
+      }
+    }
+
+    if (!dealId) {
+      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Could not resolve or create a deal for this 1:1 buyer room');
+    }
+
+    const deal360 = await cfg.repo.getRecordContext(actor, 'deal', dealId);
+    const existingQuotes = (Array.isArray(deal360.related?.quotes) ? deal360.related.quotes : []) as Array<Record<string, unknown>>;
+    let quoteId = existingQuotes[0]?.id ? String(existingQuotes[0].id) : null;
+
+    if (!quoteId) {
+      const pkgs = resolveEstimatorPackages(null, parsed.package_preset === 'agency_retainer' ? 'agency_retainer' : 'saas_growth');
+      const computed = computeEstimatorTotals(
+        pkgs,
+        pkgs.filter((p) => p.included_by_default).map((p) => ({ package_id: p.id, quantity: Math.max(1, p.default_qty) })),
+        'annual',
+      );
+      const lineItems =
+        parsed.package_preset === 'custom_quote' && existingAmountCents > 0
+          ? [
+              {
+                name: dealTitle || `${companyName} Tailored Scope`,
+                sku: 'ABM-CUSTOM',
+                quantity: 1,
+                unit_price_cents: existingAmountCents,
+                discount_bps: 0,
+                billing_interval: 'annual' as const,
+              },
+            ]
+          : computed.line_items.map(({ line_total_cents: _lt, ...li }) => li);
+
+      const createdQuote = await cfg.repo.createQuote(actor, dealId, {
+        title: parsed.headline?.trim() || `Prepared exclusively for ${companyName}`,
+        currency: 'USD',
+        sync_to_deal: true,
+        line_items: lineItems,
+      });
+      quoteId = String(createdQuote.quote.id);
+    }
+
+    const existingMilestones = await dealRoom.listMilestones(actor.orgId, dealId).catch(() => []);
+    if (existingMilestones.length === 0) {
+      const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+      await dealRoom
+        .upsertMilestone(actor, dealId, {
+          title: `Live walkthrough & scope alignment with ${companyName}`,
+          owner_side: 'joint',
+          due_date: plusDays(5),
+          status: 'in_progress',
+          position: 0,
+        })
+        .catch(() => null);
+      await dealRoom
+        .upsertMilestone(actor, dealId, {
+          title: 'Security, SOC 2 & order form sign-off',
+          owner_side: 'buyer',
+          due_date: plusDays(12),
+          status: 'pending',
+          position: 1,
+        })
+        .catch(() => null);
+      await dealRoom
+        .upsertMilestone(actor, dealId, {
+          title: 'White-glove onboarding & go-live kickoff',
+          owner_side: 'seller',
+          due_date: plusDays(21),
+          status: 'pending',
+          position: 2,
+        })
+        .catch(() => null);
+    }
+
+    const minted = mintSignedPortalToken(actor.orgId, portalSecret);
+    const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
+    const safeBooking = sanitizePublicHttpsUrl(parsed.booking_url);
+    const abmHeadline = parsed.headline?.trim() || `Prepared exclusively for ${companyName}`;
+    const abmWelcomeNote =
+      parsed.welcome_note?.trim() ||
+      `We assembled this interactive proposal, Mutual Action Plan, and technical hub specifically for ${companyName}. Review scope, share security or procurement docs, or lock in a walkthrough below.`;
+
+    const portalRecord = await phase2.createPortalToken(actor, {
+      kind: 'quote_room',
+      slug: `abm_${companyName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'room'}`,
+      target_object_slug: 'quote',
+      target_record_id: quoteId,
+      tokenSha256: minted.tokenSha256,
+      expiresAt,
+      config: {
+        abm_microsite: true,
+        abm_preset: parsed.package_preset,
+        abm_headline: abmHeadline,
+        abm_welcome_note: abmWelcomeNote,
+        ...(safeBooking ? { booking_url: safeBooking } : {}),
+      },
+    });
+
+    const portalUrl = `${portalsBaseUrl}/q/${minted.rawToken}`;
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        kind: 'note',
+        summary: `Generated 1:1 ABM Buyer Room for ${companyName}: ${portalUrl}`,
+      })
+      .catch(() => null);
+
+    return c.json(
+      {
+        ok: true,
+        deal_id: dealId,
+        company_id: companyId,
+        quote_id: quoteId,
+        token: minted.rawToken,
+        portal_url: portalUrl,
+        embed_iframe_url: `${portalUrl}?embed=1`,
+        portal: portalRecord,
       },
       201,
     );
@@ -4477,14 +5176,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/public/quotes/:token', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
-    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    const [room, branding] = await Promise.all([
+      phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
     // Strip internal org_id and email addresses before returning to public buyer portals
     const milestones = (room.milestones ?? []).map(({ org_id: _org, ...rest }) => rest);
     const comments = (room.comments ?? []).map(({ org_id: _org, author_email: _em, ...rest }) => rest);
     const signers = (room.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
+    const portalCfg = ((room.portal?.config ?? room.portal?.config_json) as Record<string, unknown> | undefined) ?? {};
+    const portalBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
+    const abmHeadline = typeof portalCfg.abm_headline === 'string' && portalCfg.abm_headline.trim() ? portalCfg.abm_headline.trim() : null;
+    const abmWelcomeNote =
+      typeof portalCfg.abm_welcome_note === 'string' && portalCfg.abm_welcome_note.trim() ? portalCfg.abm_welcome_note.trim() : null;
     return c.json({
       ok: true,
       portal: room.portal,
+      portal_booking_url: portalBookingUrl,
+      abm_headline: abmHeadline,
+      abm_welcome_note: abmWelcomeNote,
+      branding,
       quote: room.quote,
       line_items: room.line_items,
       deal: room.deal,
@@ -4555,6 +5266,77 @@ export function createCrmApp(cfg: CrmApiConfig) {
     );
     const { org_id: _org, ...safeMilestone } = milestone;
     return c.json({ ok: true, milestone: safeMilestone });
+  });
+
+  app.post('/v1/public/quotes/:token/documents', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    if (!room.deal?.id) {
+      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Deal room not found for quote token');
+    }
+    const parsed = publicQuoteDocumentSubmitSchema.parse(await c.req.json());
+    const safeUrl = sanitizePublicHttpsUrl(parsed.url);
+    if (!safeUrl) {
+      throw new CrmDomainError(422, 'INVALID_DOCUMENT_URL', 'Document or asset link must be a valid public https:// URL');
+    }
+
+    const buyerActor: ActorContext = {
+      orgId: verified.orgId,
+      actorId: parsed.submitted_by_email ? `buyer:${parsed.submitted_by_email}` : `buyer:${parsed.submitted_by_name}`,
+      actorKind: 'person',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    const doc = await workspace.createDealDocument(buyerActor, 'deal', String(room.deal.id), {
+      title: parsed.title,
+      doc_kind: parsed.doc_kind,
+      storage_ref: safeUrl,
+      content_type: 'text/uri-list',
+      byte_size: 0,
+      share_with_buyer_portal: true,
+    });
+
+    await cfg.repo
+      .createActivity(buyerActor, {
+        object_slug: 'deal',
+        record_id: String(room.deal.id),
+        kind: 'note',
+        summary: `Buyer shared document (${parsed.doc_kind}): ${parsed.title} — ${parsed.submitted_by_name}`,
+      })
+      .catch(() => null);
+
+    await events.emit(verified.orgId, 'crm_deal_room_document_shared', {
+      deal_id: String(room.deal.id),
+      document_id: String(doc.id),
+      title: parsed.title,
+      doc_kind: parsed.doc_kind,
+      submitted_by_name: parsed.submitted_by_name,
+      occurred_at: new Date().toISOString(),
+    });
+
+    await notifyAndBroadcast(
+      {
+        orgId: verified.orgId,
+        actorId: parsed.submitted_by_name,
+        actorKind: 'sync',
+        sourceKind: 'sync',
+        role: 'admin',
+      },
+      {
+        recipient_actor_id: room.deal.owner_id ? String(room.deal.owner_id) : 'operator',
+        kind: 'deal_room_question',
+        title: `${parsed.submitted_by_name} shared "${parsed.title}" in the Deal Room`,
+        body: `${String(room.deal.title ?? 'Deal')} · ${parsed.doc_kind.toUpperCase()}`,
+        object_slug: 'deal',
+        record_id: String(room.deal.id),
+        href: `/records/deal/${String(room.deal.id)}`,
+      },
+    );
+
+    const { org_id: _org, ...safeDoc } = doc;
+    return c.json({ ok: true, document: safeDoc }, 201);
   });
 
   app.get('/v1/public/quotes/:token/documents/:docId/download', async (c) => {
@@ -4838,13 +5620,117 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...out });
   });
 
-  app.post('/v1/public/forms/:token/submit', async (c) => {
+  const sanitizePublicHttpsUrl = (raw: unknown): string | null => {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const u = new URL(trimmed);
+      return u.protocol === 'https:' ? u.toString() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const applyPublicFormCors = (c: { req: { header: (name: string) => string | undefined }; header: (name: string, value: string) => void }, allowedOrigins?: string[]) => {
+    const reqOrigin = c.req.header('origin');
+    const normalizedAllowed = (allowedOrigins ?? [])
+      .map((o) => o.trim().replace(/\/+$/, '').toLowerCase())
+      .filter(Boolean);
+    if (normalizedAllowed.length > 0 && reqOrigin) {
+      const cleanReqOrigin = reqOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (normalizedAllowed.includes(cleanReqOrigin)) {
+        c.header('Access-Control-Allow-Origin', reqOrigin);
+        c.header('Vary', 'Origin');
+      }
+    } else {
+      c.header('Access-Control-Allow-Origin', '*');
+    }
+    c.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, X-Turnstile-Token');
+    c.header('Access-Control-Max-Age', '86400');
+  };
+
+  app.options('/v1/public/forms/:token', (c) => {
+    applyPublicFormCors(c);
+    return c.body(null, 204);
+  });
+
+  app.options('/v1/public/forms/:token/submit', (c) => {
+    applyPublicFormCors(c);
+    return c.body(null, 204);
+  });
+
+  app.get('/v1/public/forms/:token', async (c) => {
+    applyPublicFormCors(c);
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const [portal, branding] = await Promise.all([
+      phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
+    const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (cfgJson.mode === 'site_tracker' && cfgJson.form_disabled === true) {
+      return c.json({ ok: false, error: { code: 'FORM_DISABLED', message: 'This token is configured for website tracking only' } }, 404);
+    }
+    const safeRedirect = sanitizePublicHttpsUrl(cfgJson.redirect_url);
+    const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
+    return c.json({
+      ok: true,
+      branding,
+      form: {
+        slug: typeof portal.slug === 'string' ? portal.slug : 'lead-capture',
+        preset: typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_demo',
+        eyebrow: typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Website Inquiry',
+        title: typeof cfgJson.title === 'string' && cfgJson.title.trim() ? cfgJson.title.trim() : 'Talk to Our Team',
+        description:
+          typeof cfgJson.description === 'string' && cfgJson.description.trim()
+            ? cfgJson.description.trim()
+            : 'Share a few details about your team and goals. Your inquiry routes directly to the right owner with instant CRM tracking.',
+        submit_label:
+          typeof cfgJson.submit_label === 'string' && cfgJson.submit_label.trim() ? cfgJson.submit_label.trim() : 'Submit Inquiry',
+        success_message:
+          typeof cfgJson.success_message === 'string' && cfgJson.success_message.trim()
+            ? cfgJson.success_message.trim()
+            : 'Thanks for reaching out. Your inquiry has been routed to the right specialist.',
+        budget_label:
+          typeof cfgJson.budget_label === 'string' && cfgJson.budget_label.trim()
+            ? cfgJson.budget_label.trim()
+            : 'Estimated Annual Budget (USD)',
+        show_budget: cfgJson.show_budget !== false,
+        show_company_website: cfgJson.show_company_website !== false,
+        show_job_title: cfgJson.show_job_title !== false,
+        show_self_reported_attribution: cfgJson.show_self_reported_attribution !== false,
+        self_reported_label:
+          typeof cfgJson.self_reported_label === 'string' && cfgJson.self_reported_label.trim()
+            ? cfgJson.self_reported_label.trim()
+            : 'How did you hear about us?',
+        notes_label:
+          typeof cfgJson.notes_label === 'string' && cfgJson.notes_label.trim()
+            ? cfgJson.notes_label.trim()
+            : 'How can we help?',
+        notes_placeholder:
+          typeof cfgJson.notes_placeholder === 'string' && cfgJson.notes_placeholder.trim()
+            ? cfgJson.notes_placeholder.trim()
+            : 'Timeline, goals, team size, or project scope...',
+        redirect_url: safeRedirect,
+        booking_url: safeBookingUrl,
+        turnstile_required: Boolean(cfg.turnstileSecretKey || cfg.verifyTurnstile),
+      },
+    });
+  });
+
+  app.post('/v1/public/forms/:token/submit', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
     const rawBody = (await c.req.json()) as Record<string, unknown>;
 
     // Optional Cloudflare Turnstile verification when configured
     if (cfg.turnstileSecretKey || cfg.verifyTurnstile) {
+      applyPublicFormCors(c);
       const turnstileToken = String(rawBody.turnstile_token ?? c.req.header('x-turnstile-token') ?? '').trim();
       if (!turnstileToken) {
         return c.json({ ok: false, error: { code: 'TURNSTILE_REQUIRED', message: 'Human verification token required' } }, 403);
@@ -4866,8 +5752,44 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
-    const parsed = publicLeadFormSubmitSchema.parse(rawBody);
     const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (portalCfg.mode === 'site_tracker' && portalCfg.form_disabled === true) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'TRACKER_ONLY_TOKEN', message: 'This token is configured for website tracking only' } }, 403);
+    }
+    const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
+      ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    applyPublicFormCors(c, allowedOrigins);
+    const reqOrigin = c.req.header('origin');
+    if (allowedOrigins.length > 0 && reqOrigin) {
+      const normalized = allowedOrigins.map((o) => o.trim().replace(/\/+$/, '').toLowerCase());
+      const cleanReq = reqOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (!normalized.includes(cleanReq)) {
+        return c.json({ ok: false, error: { code: 'ORIGIN_NOT_ALLOWED', message: 'Website origin is not allowlisted for this form' } }, 403);
+      }
+    }
+
+    const parsed = publicLeadFormSubmitSchema.parse(rawBody);
+    const safeRedirect = sanitizePublicHttpsUrl(portalCfg.redirect_url);
+    const safeBookingBase = sanitizePublicHttpsUrl(portalCfg.booking_url);
+    const successMessage =
+      typeof portalCfg.success_message === 'string' && portalCfg.success_message.trim()
+        ? portalCfg.success_message.trim()
+        : undefined;
+
+    // Silent honeypot trap for automated spam bots
+    if (parsed.website_hp && parsed.website_hp.trim().length > 0) {
+      return c.json({ ok: true, spam_filtered: true, ...(safeRedirect ? { redirect_url: safeRedirect } : {}) }, 201);
+    }
+
+    const formSlug = String(portal.slug ?? 'website_intake');
+    const inferredCompany =
+      parsed.company_name?.trim() ||
+      (parsed.domain?.trim()
+        ? parsed.domain.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0]!.split('.')[0]!.replace(/^./, (ch) => ch.toUpperCase())
+        : `${parsed.first_name.trim()} Inquiry`);
+
     const routeCtx: ActorContext = {
       orgId: verified.orgId,
       actorId: String(portal.created_by ?? 'public-portal'),
@@ -4875,29 +5797,279 @@ export function createCrmApp(cfg: CrmApiConfig) {
       sourceKind: 'ui',
       role: 'admin',
     };
+    const sourceLabel = parsed.utm_source
+      ? `web_form:${formSlug}:${parsed.utm_source.trim().toLowerCase().slice(0, 48)}`
+      : `portal_form:${formSlug}`;
+    const dealTitlePrefix =
+      typeof portalCfg.deal_title_prefix === 'string' && portalCfg.deal_title_prefix.trim()
+        ? `${portalCfg.deal_title_prefix.trim()}: `
+        : '';
+
     const routed = await cfg.repo.routeInboundLead(routeCtx, {
       email: parsed.email,
       first_name: parsed.first_name,
       last_name: parsed.last_name,
-      company_name: parsed.company_name,
+      title: parsed.title,
+      company_name: inferredCompany,
       domain: parsed.domain,
       industry: parsed.industry,
       arr_cents: parsed.estimated_annual_cents,
-      source: `portal_form:${String(portal.slug ?? 'wholesale')}`,
-      create_deal: true,
+      source: sourceLabel,
+      create_deal: portalCfg.create_deal !== false,
+      deal_title: dealTitlePrefix ? `${dealTitlePrefix}${inferredCompany}` : undefined,
       deal_amount_cents: parsed.estimated_annual_cents ?? 0,
-      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' ? portalCfg.pipeline_slug : undefined,
+      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
       round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
     });
 
-    await mailTransport.send({
-      to: [parsed.email],
-      from: cfg.mailFrom,
-      subject: `We received your inquiry for ${parsed.company_name}`,
-      text: `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.`,
-      category: 'form_auto_reply',
-      idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
-    });
+    // Lock immutable first-touch origin_bucket ('website_form') without overwriting prior origins
+    {
+      const personCf = (routed.person.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const mergedPerson = mergeImmutableOriginBucket(personCf, 'website_form', {
+        eventType: 'form_submitted',
+        signalScore: 72,
+        sourceUrl: parsed.page_url ?? undefined,
+        extraFields: { web_form_slug: formSlug },
+      });
+      await cfg.repo
+        .updateRecord(routeCtx, 'person', String(routed.person.id), { custom_fields: mergedPerson.custom_fields })
+        .catch(() => null);
+      if (routed.deal?.id) {
+        const dealCf = (routed.deal.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedDeal = mergeImmutableOriginBucket(dealCf, mergedPerson.origin_bucket, {
+          eventType: 'form_submitted',
+          signalScore: 72,
+          extraFields: { web_form_slug: formSlug },
+        });
+        await cfg.repo
+          .updateRecord(routeCtx, 'deal', String(routed.deal.id), { custom_fields: mergedDeal.custom_fields })
+          .catch(() => null);
+      }
+    }
+
+    // Record multi-touch channel & UTM attribution on the routed deal
+    if (routed.deal?.id) {
+      const channel = (parsed.utm_medium || parsed.utm_source || 'website_form')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '_')
+        .slice(0, 48) || 'website_form';
+      await revenue
+        .recordAttributionTouch(routeCtx, {
+          deal_id: String(routed.deal.id),
+          person_id: String(routed.person.id),
+          channel,
+          campaign_slug: parsed.utm_campaign?.trim() || formSlug,
+          utm_source: parsed.utm_source?.trim() || undefined,
+          utm_medium: parsed.utm_medium?.trim() || undefined,
+          utm_campaign: parsed.utm_campaign?.trim() || undefined,
+          weight_bps: 10000,
+        })
+        .catch(() => null);
+    }
+
+    // Persist buyer notes, phone, page URL, referrer, and UTM metadata onto the CRM timeline
+    const noteParts: string[] = [];
+    if (parsed.notes?.trim()) noteParts.push(`Inquiry notes: ${parsed.notes.trim()}`);
+    if (parsed.heard_about_us?.trim()) noteParts.push(`How they heard about us: ${parsed.heard_about_us.trim()}`);
+    if (parsed.phone?.trim()) noteParts.push(`Phone: ${parsed.phone.trim()}`);
+    const utmBits = [
+      parsed.utm_source ? `utm_source=${parsed.utm_source.trim()}` : null,
+      parsed.utm_medium ? `utm_medium=${parsed.utm_medium.trim()}` : null,
+      parsed.utm_campaign ? `utm_campaign=${parsed.utm_campaign.trim()}` : null,
+      parsed.utm_content ? `utm_content=${parsed.utm_content.trim()}` : null,
+      parsed.utm_term ? `utm_term=${parsed.utm_term.trim()}` : null,
+    ].filter(Boolean);
+    if (utmBits.length > 0) noteParts.push(`Attribution: ${utmBits.join(', ')}`);
+    if (parsed.page_url?.trim()) noteParts.push(`Page: ${parsed.page_url.trim()}`);
+    if (parsed.referrer_url?.trim()) noteParts.push(`Referrer: ${parsed.referrer_url.trim()}`);
+    if (noteParts.length > 0) {
+      await cfg.repo
+        .createActivity(routeCtx, {
+          object_slug: routed.deal?.id ? 'deal' : 'person',
+          record_id: String(routed.deal?.id ?? routed.person.id),
+          kind: 'note',
+          summary: `Website form (${formSlug}): ${noteParts.join(' · ').slice(0, 900)}`,
+        })
+        .catch(() => null);
+    }
+
+    // Build pre-filled Form-to-Booking handoff URL when a booking scheduler is linked
+    let bookingHandoffUrl: string | null = null;
+    if (safeBookingBase) {
+      try {
+        const bUrl = new URL(safeBookingBase);
+        const fullName = [parsed.first_name, parsed.last_name].filter(Boolean).join(' ').trim();
+        if (fullName) bUrl.searchParams.set('name', fullName);
+        if (parsed.email) bUrl.searchParams.set('email', parsed.email);
+        if (inferredCompany) bUrl.searchParams.set('company', inferredCompany);
+        bookingHandoffUrl = bUrl.toString();
+      } catch {
+        bookingHandoffUrl = safeBookingBase;
+      }
+    }
+
+    // Autonomous AI Lead Qualification + /today first-reply draft + optional domain enrichment
+    let qualificationQueued = false;
+    let qualificationGrade: 'A' | 'B' | 'C' | undefined;
+    let qualificationTier: 'tier_1' | 'tier_2' | 'tier_3' | undefined;
+    let qualificationScore: number | undefined;
+    let selfReportedBucket: string | null = null;
+    if (portalCfg.auto_qualify !== false) {
+      const scoringPolicy = await phase2.getGtmScoringPolicy(verified.orgId).catch(() => null);
+      const qual = computeWebLeadQualification({
+        firstName: parsed.first_name,
+        lastName: parsed.last_name,
+        email: parsed.email,
+        companyName: inferredCompany,
+        domain: parsed.domain,
+        title: parsed.title,
+        industry: parsed.industry,
+        estimatedAnnualCents: parsed.estimated_annual_cents,
+        notes: parsed.notes,
+        heardAboutUs: parsed.heard_about_us,
+        utmSource: parsed.utm_source,
+        utmCampaign: parsed.utm_campaign,
+        formTitle: typeof portalCfg.title === 'string' ? portalCfg.title : undefined,
+        assignedOwnerId: routed.assignedOwnerId,
+        bookingUrl: bookingHandoffUrl,
+        scoringPolicy,
+      });
+      qualificationGrade = qual.grade;
+      qualificationTier = qual.gtmTier;
+      qualificationScore = qual.score;
+      selfReportedBucket = qual.selfReportedBucket;
+
+      await workspace
+        .createAccountMemory(routeCtx, {
+          object_slug: routed.deal?.id ? 'deal' : 'company',
+          record_id: String(routed.deal?.id ?? routed.company.id),
+          category: 'enrichment',
+          summary: qual.rationale,
+          details: {
+            grade: qual.grade,
+            gtm_tier: qual.gtmTier,
+            score: qual.score,
+            signals: qual.signals,
+            form_slug: formSlug,
+            self_reported_source: parsed.heard_about_us?.trim() || null,
+            self_reported_bucket: qual.selfReportedBucket,
+            utm_source: parsed.utm_source ?? null,
+            utm_campaign: parsed.utm_campaign ?? null,
+          },
+          confidence_bps: qual.confidenceBps,
+        })
+        .catch(() => null);
+
+      const proposal = await wave6
+        .createAgentProposal(routeCtx, {
+          kind: 'reply_response',
+          intent: 'inbound_lead_qualification',
+          confidenceBps: qual.confidenceBps,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: routed.deal?.id ? 'deal' : 'person',
+          recordId: String(routed.deal?.id ?? routed.person.id),
+          dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
+          personId: String(routed.person.id),
+          headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : qual.gtmTier === 'tier_2' ? 'Tier 2' : 'Tier 3'} · Grade ${qual.grade} (${qual.score}/100) web lead: reply to ${parsed.first_name} at ${inferredCompany}`,
+          rationale: qual.rationale,
+          draftReplySubject: qual.draftSubject,
+          draftReplyText: qual.draftReplyText,
+          payload: {
+            recipient_email: parsed.email,
+            form_slug: formSlug,
+            grade: qual.grade,
+            gtm_tier: qual.gtmTier,
+            score: qual.score,
+            self_reported_source: parsed.heard_about_us?.trim() || null,
+            self_reported_bucket: qual.selfReportedBucket,
+            booking_handoff_url: bookingHandoffUrl,
+          },
+        })
+        .catch(() => null);
+      qualificationQueued = Boolean(proposal);
+
+      if (qual.gtmTier === 'tier_1' && scoringPolicy?.speed_to_lead_webhooks !== false) {
+        await events.emit(verified.orgId, 'crm_speed_to_lead_alert', {
+          source: 'web_form',
+          gtm_tier: qual.gtmTier,
+          grade: qual.grade,
+          score: qual.score,
+          company_id: String(routed.company.id),
+          person_id: String(routed.person.id),
+          deal_id: routed.deal ? String(routed.deal.id) : undefined,
+          self_reported_bucket: qual.selfReportedBucket,
+          message: qual.slackAlertText,
+          occurred_at: new Date().toISOString(),
+        });
+        if (proposal?.id) {
+          void (async () => {
+            try {
+              const slackConn = await v24.getSlackConnection(routeCtx);
+              if (!slackConn?.enabled) return;
+              const blocks = buildApprovalCardSlackBlocks({
+                id: String(proposal.id),
+                headline: String(proposal.headline),
+                rationale: qual.slackAlertText,
+                object_slug: routed.deal?.id ? 'deal' : 'person',
+                record_id: String(routed.deal?.id ?? routed.person.id),
+                appBaseUrl: appPublicUrlForMcp,
+              });
+              await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, routeCtx, {
+                event_kind: 'approval_card',
+                text: qual.slackAlertText,
+                blocks,
+                related_object_slug: routed.deal?.id ? 'deal' : 'person',
+                related_record_id: String(routed.deal?.id ?? routed.person.id),
+                dedupe_key: `t1_form:${String(proposal.id)}`,
+              });
+            } catch {
+              // Best-effort Slack HITL card; never slows or breaks public form submit
+            }
+          })();
+        }
+      }
+    }
+
+    if (portalCfg.auto_enrich !== false && routed.company?.id && process.env.CRM_LIVE_DOMAIN_ENRICH !== '0') {
+      void (async () => {
+        try {
+          const enrichPolicy = await v24.getEnrichmentPolicy(routeCtx).catch(() => null);
+          const commercialProviders = enrichPolicy ? resolveEnrichmentProvidersFromPolicy(enrichPolicy) : [];
+          await enrichRecordWaterfall(
+            { ...workerDeps, enrichmentProviders: commercialProviders },
+            routeCtx,
+            'company',
+            String(routed.company.id),
+            { apply_fields: true },
+          );
+        } catch {
+          // Non-blocking background enrichment; never slows or breaks public form submit
+        }
+      })();
+    }
+
+    if (portalCfg.disable_auto_reply !== true) {
+      const replySubject =
+        typeof portalCfg.auto_reply_subject === 'string' && portalCfg.auto_reply_subject.trim()
+          ? portalCfg.auto_reply_subject.trim()
+          : `We received your inquiry for ${inferredCompany}`;
+      const replyBody =
+        typeof portalCfg.auto_reply_body === 'string' && portalCfg.auto_reply_body.trim()
+          ? portalCfg.auto_reply_body.trim()
+          : `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.${
+              bookingHandoffUrl ? `\n\nWant to lock in a time now? Book directly here: ${bookingHandoffUrl}` : ''
+            }`;
+      await mailTransport.send({
+        to: [parsed.email],
+        from: cfg.mailFrom,
+        subject: replySubject,
+        text: replyBody,
+        category: 'form_auto_reply',
+        idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
+      });
+    }
 
     await events.emit(verified.orgId, 'crm_lead_routed', {
       person_id: String(routed.person.id),
@@ -4905,11 +6077,33 @@ export function createCrmApp(cfg: CrmApiConfig) {
       deal_id: routed.deal ? String(routed.deal.id) : undefined,
       assigned_owner_id: routed.assignedOwnerId,
       routing_reason: routed.routingReason,
-      source: `portal_form:${String(portal.slug ?? 'wholesale')}`,
+      source: sourceLabel,
+      utm_source: parsed.utm_source ?? undefined,
+      utm_medium: parsed.utm_medium ?? undefined,
+      utm_campaign: parsed.utm_campaign ?? undefined,
+      page_url: parsed.page_url ?? undefined,
+      qualification_grade: qualificationGrade,
+      qualification_tier: qualificationTier,
+      qualification_score: qualificationScore,
+      self_reported_bucket: selfReportedBucket ?? undefined,
       occurred_at: new Date().toISOString(),
     });
 
-    return c.json({ ok: true, assigned_owner_id: routed.assignedOwnerId, routing_reason: routed.routingReason, deal_id: routed.deal?.id ?? null }, 201);
+    return c.json(
+      {
+        ok: true,
+        assigned_owner_id: routed.assignedOwnerId,
+        routing_reason: routed.routingReason,
+        deal_id: routed.deal?.id ?? null,
+        person_id: routed.person.id,
+        company_id: routed.company.id,
+        qualification_queued: qualificationQueued,
+        ...(bookingHandoffUrl ? { booking_handoff_url: bookingHandoffUrl } : {}),
+        ...(successMessage ? { success_message: successMessage } : {}),
+        ...(safeRedirect ? { redirect_url: safeRedirect } : {}),
+      },
+      201,
+    );
   });
 
   app.get('/v1/public/bookings/:token/slots', async (c) => {
@@ -4925,15 +6119,46 @@ export function createCrmApp(cfg: CrmApiConfig) {
           : null;
     const days = c.req.query('days') ? Number(c.req.query('days')) : 7;
     const externalBusy = await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, { daysAhead: days });
-    const availability = await workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
-      daysAhead: days,
-      externalBusy: externalBusy.busy,
-    });
+    const [availability, branding] = await Promise.all([
+      workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
+        daysAhead: days,
+        externalBusy: externalBusy.busy,
+      }),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
     return c.json({
       ok: true,
       ...availability,
+      branding,
       external_calendar_synced: externalBusy.synced,
       external_calendar_provider: externalBusy.provider,
+      booking_meta: {
+        slug: typeof portal.slug === 'string' ? portal.slug : 'discovery_call',
+        eyebrow:
+          typeof portalCfg.eyebrow === 'string' && portalCfg.eyebrow.trim()
+            ? portalCfg.eyebrow.trim()
+            : '30-Minute Intro Call',
+        title:
+          typeof portalCfg.title === 'string' && portalCfg.title.trim()
+            ? portalCfg.title.trim()
+            : 'Book a Discovery Call',
+        description:
+          typeof portalCfg.description === 'string' && portalCfg.description.trim()
+            ? portalCfg.description.trim()
+            : 'Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.',
+        duration_minutes:
+          typeof portalCfg.duration_minutes === 'number' && portalCfg.duration_minutes >= 15 && portalCfg.duration_minutes <= 120
+            ? Math.round(portalCfg.duration_minutes)
+            : 30,
+        submit_label:
+          typeof portalCfg.submit_label === 'string' && portalCfg.submit_label.trim()
+            ? portalCfg.submit_label.trim()
+            : 'Confirm Call',
+        notes_placeholder:
+          typeof portalCfg.notes_placeholder === 'string' && portalCfg.notes_placeholder.trim()
+            ? portalCfg.notes_placeholder.trim()
+            : 'Share goals, team size, or agenda topics...',
+      },
     });
   });
 
@@ -4981,11 +6206,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
       idempotencyKey: `booking_${String(out.booking.id)}`,
     });
 
+    const pausedCadences = out.personId
+      ? await phase2.pauseActiveCadencesForPerson(verified.orgId, out.personId, 'meeting_booked').catch(() => [])
+      : [];
+    for (const paused of pausedCadences) {
+      await events.emit(verified.orgId, 'crm_cadence_updated', {
+        cadence_run_id: paused.id,
+        cadence_slug: paused.cadence_slug,
+        action: 'pause',
+        status: 'paused',
+        reason: 'meeting_booked',
+        occurred_at: new Date().toISOString(),
+      });
+    }
+
     await events.emit(verified.orgId, 'crm_booking_created', {
       booking_id: String(out.booking.id),
       guest_name: parsed.guest_name,
       guest_email: parsed.guest_email,
       slot_start_at: parsed.slot_start_at,
+      cadences_paused: pausedCadences.length,
       calendar_event_id: calendarEvent?.externalEventId ?? null,
       occurred_at: new Date().toISOString(),
     });
@@ -5006,7 +6246,686 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
     );
 
-    return c.json({ ok: true, ...out, calendar_event: calendarEvent }, 201);
+    return c.json({ ok: true, ...out, cadences_paused: pausedCadences.length, calendar_event: calendarEvent }, 201);
+  });
+
+  // =========================================================================
+  // WAVE I: PUBLIC WEBSITE & SAAS PRODUCT INTENT TRACKER (archway.js)
+  // =========================================================================
+
+  app.get('/v1/public/tracker/:token/archway.js', async (c) => {
+    const rawToken = c.req.param('token');
+    const verified = verifySignedPortalToken(rawToken, portalSecret);
+    if (!verified.ok) {
+      return c.text('/* invalid archway tracker token */', 401, { 'content-type': 'application/javascript; charset=utf-8' });
+    }
+    const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256);
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (portalCfg.tracker_enabled === false) {
+      return c.text('/* tracker disabled for this token */', 403, { 'content-type': 'application/javascript; charset=utf-8' });
+    }
+    const siteName =
+      (typeof portalCfg.site_name === 'string' && portalCfg.site_name.trim()) ||
+      (typeof portalCfg.title === 'string' && portalCfg.title.trim()) ||
+      String(portal.slug ?? 'Website');
+    const ingestUrl = `${publicBaseUrl}/v1/public/tracker/${encodeURIComponent(rawToken)}/events`;
+    const script = renderArchwayTrackerScript({
+      ingestUrl,
+      siteName,
+      autoPageView: portalCfg.auto_page_view !== false,
+    });
+    c.header('Content-Type', 'application/javascript; charset=utf-8');
+    c.header('Cache-Control', 'public, max-age=300');
+    c.header('Cross-Origin-Resource-Policy', 'cross-origin');
+    c.header('X-Content-Type-Options', 'nosniff');
+    return c.body(script, 200);
+  });
+
+  app.options('/v1/public/tracker/:token/events', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    let allowedOrigins: string[] = [];
+    if (verified.ok) {
+      const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256).catch(() => null);
+      const portalCfg = (portal?.config_json as Record<string, unknown> | undefined) ?? {};
+      if (Array.isArray(portalCfg.allowed_origins)) {
+        allowedOrigins = portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0);
+      }
+    }
+    applyPublicFormCors(c, allowedOrigins);
+    return c.body(null, 204);
+  });
+
+  app.post('/v1/public/tracker/:token/events', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    if (portalCfg.tracker_enabled === false) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'TRACKER_DISABLED', message: 'Website tracking is disabled for this token' } }, 403);
+    }
+    const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
+      ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    applyPublicFormCors(c, allowedOrigins);
+    const reqOrigin = c.req.header('origin');
+    if (allowedOrigins.length > 0 && reqOrigin) {
+      const normalized = allowedOrigins.map((o) => o.trim().replace(/\/+$/, '').toLowerCase());
+      const cleanReq = reqOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (!normalized.includes(cleanReq)) {
+        return c.json({ ok: false, error: { code: 'ORIGIN_NOT_ALLOWED', message: 'Website origin is not allowlisted for this tracker' } }, 403);
+      }
+    }
+
+    const rawBody = await c.req.json();
+    const batch = parseTrackerEvents(rawBody);
+    const primaryEmail = batch.find((ev) => ev.email)?.email;
+    const primaryDomain = batch.find((ev) => ev.domain)?.domain;
+    const firstName = batch.find((ev) => ev.first_name)?.first_name;
+    const lastName = batch.find((ev) => ev.last_name)?.last_name;
+    const companyNameInput = batch.find((ev) => ev.company_name)?.company_name;
+    const jobTitle = batch.find((ev) => ev.job_title)?.job_title;
+    const utmSource = batch.find((ev) => ev.utm_source)?.utm_source;
+    const utmCampaign = batch.find((ev) => ev.utm_campaign)?.utm_campaign;
+
+    const routeCtx: ActorContext = {
+      orgId: verified.orgId,
+      actorId: String(portal.created_by ?? 'public-tracker'),
+      actorKind: 'flow',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    let target = await phase2.findTrackerTarget(verified.orgId, {
+      email: primaryEmail,
+      domain: primaryDomain,
+    });
+
+    // If an identified visitor with an email is not yet in CRM, upsert person + company cleanly (no spam deals)
+    if (!target.person && primaryEmail && portalCfg.auto_create_identified !== false) {
+      const routed = await cfg.repo
+        .routeInboundLead(routeCtx, {
+          email: primaryEmail,
+          first_name: firstName || primaryEmail.split('@')[0] || 'Visitor',
+          last_name: lastName,
+          title: jobTitle,
+          company_name: companyNameInput,
+          domain: primaryDomain,
+          source: `web_tracker:${String(portal.slug ?? 'site')}`,
+          create_deal: false,
+          round_robin_pool: Array.isArray(portalCfg.round_robin_pool)
+            ? (portalCfg.round_robin_pool as string[])
+            : undefined,
+        })
+        .catch(() => null);
+      if (routed) {
+        target = {
+          person: routed.person,
+          company: routed.company,
+          openDeal: target.openDeal,
+        };
+      }
+    }
+
+    const matchedRecordId = target.openDeal?.id
+      ? String(target.openDeal.id)
+      : target.company?.id
+        ? String(target.company.id)
+        : target.person?.id
+          ? String(target.person.id)
+          : null;
+    const matchedObjectSlug = target.openDeal?.id
+      ? 'deal'
+      : target.company?.id
+        ? 'company'
+        : target.person?.id
+          ? 'person'
+          : null;
+
+    const resolvedCompanyName =
+      (target.company?.name ? String(target.company.name) : null) ??
+      companyNameInput ??
+      primaryDomain ??
+      null;
+    const resolvedFirstName =
+      (target.person?.first_name ? String(target.person.first_name) : null) ??
+      firstName ??
+      null;
+    const resolvedOwner =
+      (target.openDeal?.owner_id ? String(target.openDeal.owner_id) : null) ??
+      (target.company?.owner_id ? String(target.company.owner_id) : null) ??
+      (target.person?.owner_id ? String(target.person.owner_id) : null) ??
+      String(portal.created_by ?? 'operator');
+
+    const siteName =
+      (typeof portalCfg.site_name === 'string' && portalCfg.site_name.trim()) ||
+      (typeof portalCfg.title === 'string' && portalCfg.title.trim()) ||
+      String(portal.slug ?? 'Website');
+    const customPaths = Array.isArray(portalCfg.high_intent_paths)
+      ? portalCfg.high_intent_paths.filter((p): p is string => typeof p === 'string')
+      : [];
+    const safeBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
+
+    const scoringPolicy = await phase2.getGtmScoringPolicy(verified.orgId).catch(() => null);
+    const signal = computeWebIntentSignal(batch, {
+      firstName: resolvedFirstName,
+      companyName: resolvedCompanyName,
+      siteName,
+      assignedOwnerId: resolvedOwner,
+      customHighIntentPaths: customPaths,
+      keyBuyerPaths: scoringPolicy?.key_buyer_paths,
+      tier1MinScore: scoringPolicy?.tier1_min_score,
+      tier2MinScore: scoringPolicy?.tier2_min_score,
+      bookingUrl: safeBookingUrl,
+    });
+
+    let highIntentRecorded = false;
+    if (target.person?.id) {
+      const pCf = (target.person.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const merged = mergeImmutableOriginBucket(pCf, 'website_intent', {
+        eventType: 'archway_js_signal',
+        signalScore: signal.score,
+        sourceUrl: batch[0]?.page_url ?? undefined,
+        extraFields: {
+          tracker_slug: portal.slug ?? 'site',
+          gtm_tier: signal.gtmTier,
+          gtm_motion_lane: signal.gtmTier === 'tier_1' ? 'HIGH' : signal.gtmTier === 'tier_2' ? 'MID' : 'LOW',
+          gtm_score: signal.score,
+        },
+      });
+      const promoted =
+        merged.previous_motion_lane !== null &&
+        ((merged.previous_motion_lane === 'LOW' && (signal.gtmTier === 'tier_2' || signal.gtmTier === 'tier_1')) ||
+          (merged.previous_motion_lane === 'MID' && signal.gtmTier === 'tier_1'));
+      await cfg.repo
+        .updateRecord(routeCtx, 'person', String(target.person.id), {
+          custom_fields: {
+            ...merged.custom_fields,
+            ...(promoted ? { gtm_promoted: true } : {}),
+          },
+        })
+        .catch(() => null);
+    }
+    if (matchedRecordId && matchedObjectSlug && (signal.tier === 'hot' || signal.tier === 'warm')) {
+      await cfg.repo
+        .createActivity(routeCtx, {
+          object_slug: matchedObjectSlug,
+          record_id: matchedRecordId,
+          kind: 'note',
+          summary: `${signal.summary.slice(0, 900)}`,
+        })
+        .catch(() => null);
+
+      if (signal.tier === 'hot') {
+        highIntentRecorded = true;
+        await workspace
+          .createAccountMemory(routeCtx, {
+            object_slug: matchedObjectSlug,
+            record_id: matchedRecordId,
+            category: 'enrichment',
+            summary: signal.summary,
+            details: {
+              source: 'web_tracker',
+              site_slug: portal.slug ?? 'site',
+              score: signal.score,
+              tier: signal.tier,
+              gtm_tier: signal.gtmTier,
+              signals: signal.matchedSignals,
+              paths: signal.matchedPaths,
+              skipped_paths: signal.skippedKeyPaths,
+              stuck_signal: signal.stuckSignal,
+              utm_source: utmSource ?? null,
+              utm_campaign: utmCampaign ?? null,
+            },
+            confidence_bps: signal.confidenceBps,
+          })
+          .catch(() => null);
+
+        // Deduplicate pending intent proposals for the same record so repeated clicks do not spam /today
+        const existingPending = await wave6
+          .listAgentProposals(routeCtx, { status: 'pending', limit: 50 })
+          .catch(() => []);
+        const alreadyQueued = existingPending.some(
+          (p) =>
+            String(p.intent) === 'web_intent_signal' &&
+            String(p.record_id) === matchedRecordId,
+        );
+        let queuedIntentProposalId: string | null = null;
+        if (!alreadyQueued) {
+          const createdIntentProp = await wave6
+            .createAgentProposal(routeCtx, {
+              kind: 'reply_response',
+              intent: 'web_intent_signal',
+              confidenceBps: signal.confidenceBps,
+              risk: 'low',
+              status: 'pending',
+              objectSlug: matchedObjectSlug,
+              recordId: matchedRecordId,
+              dealId: target.openDeal?.id ? String(target.openDeal.id) : undefined,
+              personId: target.person?.id ? String(target.person.id) : undefined,
+              headline: `High-intent signal (${signal.score}/100): ${resolvedCompanyName ?? primaryEmail ?? 'Website buyer'}`,
+              rationale: signal.summary,
+              draftReplySubject: signal.draftSubject,
+              draftReplyText: signal.draftReplyText,
+              payload: {
+                recipient_email: primaryEmail ?? (target.person?.primary_email_norm ? String(target.person.primary_email_norm) : null),
+                site_slug: portal.slug ?? 'site',
+                score: signal.score,
+                gtm_tier: signal.gtmTier,
+                signals: signal.matchedSignals,
+                paths: signal.matchedPaths,
+                skipped_paths: signal.skippedKeyPaths,
+                stuck_signal: signal.stuckSignal,
+              },
+            })
+            .catch(() => null);
+          queuedIntentProposalId = createdIntentProp?.id ? String(createdIntentProp.id) : null;
+        }
+
+        await events.emit(verified.orgId, 'crm_intent_signal_detected', {
+          object_slug: matchedObjectSlug,
+          record_id: matchedRecordId,
+          company_id: target.company?.id ? String(target.company.id) : undefined,
+          person_id: target.person?.id ? String(target.person.id) : undefined,
+          deal_id: target.openDeal?.id ? String(target.openDeal.id) : undefined,
+          score: signal.score,
+          tier: signal.tier,
+          gtm_tier: signal.gtmTier,
+          signals: signal.matchedSignals,
+          paths: signal.matchedPaths,
+          skipped_paths: signal.skippedKeyPaths,
+          stuck_signal: signal.stuckSignal,
+          occurred_at: new Date().toISOString(),
+        });
+
+        if (signal.gtmTier === 'tier_1' && scoringPolicy?.speed_to_lead_webhooks !== false) {
+          await events.emit(verified.orgId, 'crm_speed_to_lead_alert', {
+            source: 'web_tracker',
+            gtm_tier: signal.gtmTier,
+            score: signal.score,
+            object_slug: matchedObjectSlug,
+            record_id: matchedRecordId,
+            viewed_paths: signal.matchedPaths,
+            skipped_paths: signal.skippedKeyPaths,
+            stuck_signal: signal.stuckSignal,
+            message: signal.slackAlertText,
+            occurred_at: new Date().toISOString(),
+          });
+          if (queuedIntentProposalId) {
+            void (async () => {
+              try {
+                const slackConn = await v24.getSlackConnection(routeCtx);
+                if (!slackConn?.enabled) return;
+                const blocks = buildApprovalCardSlackBlocks({
+                  id: queuedIntentProposalId,
+                  headline: `Tier 1 Intent (${signal.score}/100): ${resolvedCompanyName ?? primaryEmail ?? 'Website buyer'}`,
+                  rationale: signal.slackAlertText,
+                  object_slug: matchedObjectSlug,
+                  record_id: matchedRecordId,
+                  appBaseUrl: appPublicUrlForMcp,
+                });
+                await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, routeCtx, {
+                  event_kind: 'approval_card',
+                  text: signal.slackAlertText,
+                  blocks,
+                  related_object_slug: matchedObjectSlug,
+                  related_record_id: matchedRecordId,
+                  dedupe_key: `t1_intent:${queuedIntentProposalId}`,
+                });
+              } catch {
+                // Best-effort Slack HITL card
+              }
+            })();
+          }
+        }
+      }
+    }
+
+    return c.json(
+      {
+        ok: true,
+        accepted: batch.length,
+        high_intent_recorded: highIntentRecorded,
+      },
+      202,
+    );
+  });
+
+  // =========================================================================
+  // WAVE N: SELF-SERVE INTERACTIVE PRICING ESTIMATOR -> INSTANT 1:1 QUOTE ROOM
+  // =========================================================================
+
+  app.options('/v1/public/estimator/:token/submit', (c) => {
+    applyPublicFormCors(c);
+    return c.body(null, 204);
+  });
+
+  app.get('/v1/public/estimator/:token', async (c) => {
+    applyPublicFormCors(c);
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
+    const [portal, branding] = await Promise.all([
+      phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
+    const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const preset = typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_pricing';
+    const packages = resolveEstimatorPackages(cfgJson.packages, preset);
+    const annualDiscountPct = Math.max(0, Math.min(40, Math.round(Number(cfgJson.annual_discount_pct ?? 15) || 15)));
+    const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
+    return c.json({
+      ok: true,
+      branding,
+      estimator: {
+        slug: typeof portal.slug === 'string' ? portal.slug : 'pricing-estimator',
+        preset,
+        eyebrow:
+          typeof cfgJson.eyebrow === 'string' && cfgJson.eyebrow.trim() ? cfgJson.eyebrow.trim() : 'Interactive Pricing & Scope',
+        title:
+          typeof cfgJson.title === 'string' && cfgJson.title.trim()
+            ? cfgJson.title.trim()
+            : 'Build Your Custom Estimate & Proposal Room',
+        description:
+          typeof cfgJson.description === 'string' && cfgJson.description.trim()
+            ? cfgJson.description.trim()
+            : 'Select your package and volume below to see instant pricing and generate a dedicated proposal room.',
+        submit_label:
+          typeof cfgJson.submit_label === 'string' && cfgJson.submit_label.trim()
+            ? cfgJson.submit_label.trim()
+            : 'Generate My Proposal Room',
+        annual_discount_pct: annualDiscountPct,
+        packages,
+        booking_url: safeBookingUrl,
+        show_self_reported_attribution: cfgJson.show_self_reported_attribution !== false,
+      },
+    });
+  });
+
+  app.post('/v1/public/estimator/:token/submit', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) {
+      applyPublicFormCors(c);
+      return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    }
+    const portal = await phase2.resolvePortalToken(verified.orgId, verified.tokenSha256, 'lead_form');
+    const portalCfg = (portal.config_json as Record<string, unknown> | undefined) ?? {};
+    const allowedOrigins = Array.isArray(portalCfg.allowed_origins)
+      ? portalCfg.allowed_origins.filter((o): o is string => typeof o === 'string' && o.trim().length > 0)
+      : [];
+    applyPublicFormCors(c, allowedOrigins);
+    const parsed = publicPricingEstimatorSubmitSchema.parse(await c.req.json());
+    if (parsed.website_hp && parsed.website_hp.trim().length > 0) {
+      return c.json({ ok: true, spam_filtered: true }, 201);
+    }
+
+    const preset = typeof portalCfg.preset === 'string' ? portalCfg.preset : 'saas_pricing';
+    const packages = resolveEstimatorPackages(portalCfg.packages, preset);
+    const annualDiscountPct = Math.max(0, Math.min(40, Math.round(Number(portalCfg.annual_discount_pct ?? 15) || 15)));
+    const totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct);
+    if (totals.line_items.length === 0) {
+      throw new CrmDomainError(422, 'INVALID_SELECTIONS', 'Select at least one valid package to generate an estimate');
+    }
+
+    const formSlug = String(portal.slug ?? 'pricing_estimator');
+    const inferredCompany =
+      parsed.company_name?.trim() ||
+      (parsed.domain?.trim()
+        ? parsed.domain.trim().replace(/^https?:\/\//i, '').replace(/^www\./i, '').split('/')[0]!.split('.')[0]!.replace(/^./, (ch) => ch.toUpperCase())
+        : `${parsed.first_name.trim()} Team`);
+
+    const routeCtx: ActorContext = {
+      orgId: verified.orgId,
+      actorId: String(portal.created_by ?? 'public-estimator'),
+      actorKind: 'flow',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    const routed = await cfg.repo.routeInboundLead(routeCtx, {
+      email: parsed.email,
+      first_name: parsed.first_name,
+      last_name: parsed.last_name,
+      title: parsed.title,
+      company_name: inferredCompany,
+      domain: parsed.domain,
+      industry: parsed.industry,
+      arr_cents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      source: `pricing_estimator:${formSlug}`,
+      create_deal: true,
+      deal_title: `Self-Serve Proposal: ${inferredCompany}`,
+      deal_amount_cents: totals.quote_total_cents,
+      pipeline_slug: typeof portalCfg.pipeline_slug === 'string' && portalCfg.pipeline_slug.trim() ? portalCfg.pipeline_slug.trim() : undefined,
+      round_robin_pool: Array.isArray(portalCfg.round_robin_pool) ? (portalCfg.round_robin_pool as string[]) : undefined,
+    });
+
+    // Lock immutable first-touch origin_bucket ('pricing_estimator') without overwriting prior origins
+    {
+      const personCf = (routed.person.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const mergedPerson = mergeImmutableOriginBucket(personCf, 'pricing_estimator', {
+        eventType: 'pricing_estimator_submitted',
+        signalScore: 86,
+        extraFields: {
+          estimator_slug: formSlug,
+          gtm_motion_lane: 'HIGH',
+        },
+      });
+      await cfg.repo
+        .updateRecord(routeCtx, 'person', String(routed.person.id), { custom_fields: mergedPerson.custom_fields })
+        .catch(() => null);
+      if (routed.deal?.id) {
+        const dealCf = (routed.deal.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedDeal = mergeImmutableOriginBucket(dealCf, mergedPerson.origin_bucket, {
+          eventType: 'pricing_estimator_submitted',
+          signalScore: 86,
+          extraFields: { estimator_slug: formSlug },
+        });
+        await cfg.repo
+          .updateRecord(routeCtx, 'deal', String(routed.deal.id), { custom_fields: mergedDeal.custom_fields })
+          .catch(() => null);
+      }
+    }
+
+    const safeBookingBase = sanitizePublicHttpsUrl(portalCfg.booking_url);
+    let bookingHandoffUrl: string | null = null;
+    if (safeBookingBase) {
+      try {
+        const bUrl = new URL(safeBookingBase);
+        const fullName = [parsed.first_name, parsed.last_name].filter(Boolean).join(' ').trim();
+        if (fullName) bUrl.searchParams.set('name', fullName);
+        if (parsed.email) bUrl.searchParams.set('email', parsed.email);
+        if (inferredCompany) bUrl.searchParams.set('company', inferredCompany);
+        bookingHandoffUrl = bUrl.toString();
+      } catch {
+        bookingHandoffUrl = safeBookingBase;
+      }
+    }
+
+    let quoteRoomUrl: string | null = null;
+    let quoteRoomEmbedUrl: string | null = null;
+    let quoteId: string | null = null;
+
+    if (routed.deal?.id) {
+      const dealId = String(routed.deal.id);
+      const quoteOut = await cfg.repo.createQuote(routeCtx, dealId, {
+        title: `${inferredCompany} Custom Estimate (${parsed.billing_cycle === 'annual' ? 'Annual' : 'Monthly'})`,
+        currency: 'USD',
+        recipient_email: parsed.email,
+        sync_to_deal: true,
+        line_items: totals.line_items.map(({ line_total_cents: _lt, ...li }) => li),
+      });
+      quoteId = String(quoteOut.quote.id);
+
+      const plusDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+      await dealRoom
+        .upsertMilestone(routeCtx, dealId, {
+          title: `Review custom estimate with ${routed.assignedOwnerId}`,
+          owner_side: 'joint',
+          due_date: plusDays(3),
+          status: 'in_progress',
+          position: 0,
+        })
+        .catch(() => null);
+      await dealRoom
+        .upsertMilestone(routeCtx, dealId, {
+          title: 'Security review & order form sign-off',
+          owner_side: 'buyer',
+          due_date: plusDays(10),
+          status: 'pending',
+          position: 1,
+        })
+        .catch(() => null);
+
+      const mintedRoom = mintSignedPortalToken(verified.orgId, portalSecret);
+      const expiresAt = new Date(Date.now() + 720 * 3_600_000).toISOString();
+      await phase2.createPortalToken(routeCtx, {
+        kind: 'quote_room',
+        slug: `est_${inferredCompany.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').slice(0, 42) || 'quote'}`,
+        target_object_slug: 'quote',
+        target_record_id: quoteId,
+        tokenSha256: mintedRoom.tokenSha256,
+        expiresAt,
+        config: {
+          abm_microsite: true,
+          abm_headline: `Custom Estimate Prepared for ${inferredCompany}`,
+          abm_welcome_note: `Thanks ${parsed.first_name}! Your self-serve scope and pricing breakdown are live below. Review line items, share procurement documents, or book a live walkthrough with ${routed.assignedOwnerId}.`,
+          ...(bookingHandoffUrl ? { booking_url: bookingHandoffUrl } : {}),
+        },
+      });
+      quoteRoomUrl = `${portalsBaseUrl}/q/${mintedRoom.rawToken}`;
+      quoteRoomEmbedUrl = `${quoteRoomUrl}?embed=1`;
+    }
+
+    const scoringPolicy = await phase2.getGtmScoringPolicy(verified.orgId).catch(() => null);
+    const qual = computeWebLeadQualification({
+      firstName: parsed.first_name,
+      lastName: parsed.last_name,
+      email: parsed.email,
+      companyName: inferredCompany,
+      domain: parsed.domain,
+      title: parsed.title,
+      industry: parsed.industry,
+      estimatedAnnualCents: totals.annual_recurring_cents > 0 ? totals.annual_recurring_cents : totals.quote_total_cents,
+      notes: parsed.notes,
+      heardAboutUs: parsed.heard_about_us,
+      utmSource: parsed.utm_source,
+      utmCampaign: parsed.utm_campaign,
+      formTitle: `Pricing Estimator (${formSlug})`,
+      assignedOwnerId: routed.assignedOwnerId,
+      bookingUrl: bookingHandoffUrl,
+      scoringPolicy,
+    });
+
+    await workspace
+      .createAccountMemory(routeCtx, {
+        object_slug: routed.deal?.id ? 'deal' : 'company',
+        record_id: String(routed.deal?.id ?? routed.company.id),
+        category: 'enrichment',
+        summary: `${qual.rationale} Generated instant $${Math.round(totals.quote_total_cents / 100).toLocaleString()} proposal room.`,
+        details: {
+          grade: qual.grade,
+          gtm_tier: qual.gtmTier,
+          score: qual.score,
+          signals: qual.signals,
+          form_slug: formSlug,
+          estimator_total_cents: totals.quote_total_cents,
+          self_reported_source: parsed.heard_about_us?.trim() || null,
+          self_reported_bucket: qual.selfReportedBucket,
+          utm_source: parsed.utm_source ?? null,
+          utm_campaign: parsed.utm_campaign ?? null,
+        },
+        confidence_bps: qual.confidenceBps,
+      })
+      .catch(() => null);
+
+    const proposal = await wave6
+      .createAgentProposal(routeCtx, {
+        kind: 'reply_response',
+        intent: 'inbound_lead_qualification',
+        confidenceBps: qual.confidenceBps,
+        risk: 'low',
+        status: 'pending',
+        objectSlug: routed.deal?.id ? 'deal' : 'person',
+        recordId: String(routed.deal?.id ?? routed.person.id),
+        dealId: routed.deal?.id ? String(routed.deal.id) : undefined,
+        personId: String(routed.person.id),
+        headline: `${qual.gtmTier === 'tier_1' ? 'Tier 1' : 'Self-Serve'} $${Math.round(totals.quote_total_cents / 100).toLocaleString()} estimate: follow up with ${parsed.first_name} at ${inferredCompany}`,
+        rationale: `${qual.rationale}${quoteRoomUrl ? ` Instant 1:1 Proposal Room: ${quoteRoomUrl}` : ''}`,
+        draftReplySubject: qual.draftSubject,
+        draftReplyText: `${qual.draftReplyText}${quoteRoomUrl ? `\n\nYour interactive proposal room is ready here: ${quoteRoomUrl}` : ''}`,
+        payload: {
+          recipient_email: parsed.email,
+          form_slug: formSlug,
+          grade: qual.grade,
+          gtm_tier: qual.gtmTier,
+          score: qual.score,
+          quote_room_url: quoteRoomUrl,
+          self_reported_source: parsed.heard_about_us?.trim() || null,
+          self_reported_bucket: qual.selfReportedBucket,
+        },
+      })
+      .catch(() => null);
+
+    if (qual.gtmTier === 'tier_1' && scoringPolicy?.speed_to_lead_webhooks !== false) {
+      await events.emit(verified.orgId, 'crm_speed_to_lead_alert', {
+        source: 'pricing_estimator',
+        gtm_tier: qual.gtmTier,
+        score: qual.score,
+        quote_total_cents: totals.quote_total_cents,
+        quote_room_url: quoteRoomUrl,
+        message: `${qual.slackAlertText}${quoteRoomUrl ? `\nProposal Room: ${quoteRoomUrl}` : ''}`,
+        occurred_at: new Date().toISOString(),
+      });
+      if (proposal?.id) {
+        void (async () => {
+          try {
+            const slackConn = await v24.getSlackConnection(routeCtx);
+            if (!slackConn?.enabled) return;
+            const blocks = buildApprovalCardSlackBlocks({
+              id: String(proposal.id),
+              headline: String(proposal.headline),
+              rationale: qual.slackAlertText,
+              object_slug: routed.deal?.id ? 'deal' : 'person',
+              record_id: String(routed.deal?.id ?? routed.person.id),
+              appBaseUrl: appPublicUrlForMcp,
+            });
+            await dispatchSlackMessage({ v24, appBaseUrl: appPublicUrlForMcp }, routeCtx, {
+              event_kind: 'approval_card',
+              text: qual.slackAlertText,
+              blocks,
+              related_object_slug: routed.deal?.id ? 'deal' : 'person',
+              related_record_id: String(routed.deal?.id ?? routed.person.id),
+              dedupe_key: `t1_est:${String(proposal.id)}`,
+            });
+          } catch {
+            // Best-effort Slack HITL card
+          }
+        })();
+      }
+    }
+
+    return c.json(
+      {
+        ok: true,
+        assigned_owner_id: routed.assignedOwnerId,
+        deal_id: routed.deal ? String(routed.deal.id) : null,
+        quote_id: quoteId,
+        quote_room_url: quoteRoomUrl,
+        quote_room_embed_url: quoteRoomEmbedUrl,
+        booking_handoff_url: bookingHandoffUrl,
+        quote_total_cents: totals.quote_total_cents,
+        monthly_recurring_cents: totals.monthly_recurring_cents,
+        annual_recurring_cents: totals.annual_recurring_cents,
+        one_time_cents: totals.one_time_cents,
+        gtm_tier: qual.gtmTier,
+        qualification_score: qual.score,
+      },
+      201,
+    );
   });
 
   // =========================================================================
@@ -5049,6 +6968,737 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const analytics = await phase2.getRevenueAnalytics(actor);
     const filtered = filterAndMaskRevenueReport(analytics as unknown as Record<string, unknown>, policy);
     return c.json({ ok: true, ...filtered });
+  });
+
+  app.get('/v1/analytics/renewals', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide renewal analytics',
+      );
+    }
+    const source = await phase2.getRenewalRadarSourceData(actor);
+    const renewals = computeRenewalRadar(source);
+    return c.json({ ok: true, renewals });
+  });
+
+  // =========================================================================
+  // WAVE Q: MIDDLE-OUT GTM CAPTURE ROUTER, 4-FIELD RETURN STROKE & BUCKET ROI
+  // =========================================================================
+
+  app.post('/v1/gtm/capture', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot capture GTM router leads');
+    }
+    const parsed = gtmCaptureRequestSchema.parse(await c.req.json().catch(() => ({})));
+    if (!parsed.person && !parsed.company) {
+      throw new CrmDomainError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
+    }
+
+    const nowIso = new Date().toISOString();
+    const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
+
+    let companyRecord: Record<string, unknown> | null = null;
+    let personRecord: Record<string, unknown> | null = null;
+
+    if (parsed.company) {
+      const domain = parsed.company.domain
+        ?.trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/^www\./, '')
+        .split('/')[0];
+      if (domain && domain.includes('.')) {
+        const upserted = await cfg.repo.upsertByUniqueField(actor, 'company', 'domain_norm', domain, {
+          name: parsed.company.name,
+          domain,
+          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
+        });
+        companyRecord = upserted.record;
+      } else {
+        companyRecord = await cfg.repo.createRecord(actor, 'company', {
+          name: parsed.company.name,
+          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
+        });
+      }
+      if (companyRecord?.id) {
+        const existingCompCf = (companyRecord.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedComp = mergeImmutableOriginBucket(existingCompCf, parsed.origin_bucket, {
+          eventType: parsed.event_type,
+          sourceUrl: parsed.source_url,
+          nowIso,
+          extraFields: {
+            ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
+            ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
+          },
+        });
+        companyRecord = await cfg.repo.updateRecord(actor, 'company', String(companyRecord.id), {
+          custom_fields: mergedComp.custom_fields,
+        });
+      }
+    }
+
+    if (parsed.person) {
+      const fullName = parsed.person.full_name?.trim() ?? '';
+      const nameParts = fullName ? fullName.split(/\s+/) : [];
+      const firstName = parsed.person.first_name?.trim() || nameParts[0] || 'Contact';
+      const lastName = parsed.person.last_name?.trim() || nameParts.slice(1).join(' ') || '';
+      const email = parsed.person.email?.trim().toLowerCase();
+      const baseFields: Record<string, unknown> = {
+        first_name: firstName,
+        last_name: lastName,
+        ...(parsed.person.title ? { title: parsed.person.title } : {}),
+        ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
+      };
+      if (email) {
+        const upserted = await cfg.repo.upsertByUniqueField(actor, 'person', 'primary_email_norm', email, {
+          ...baseFields,
+          primary_email: email,
+        });
+        personRecord = upserted.record;
+      } else {
+        personRecord = await cfg.repo.createRecord(actor, 'person', baseFields);
+      }
+    }
+
+    const primaryRecord = personRecord ?? companyRecord;
+    const primarySlug = personRecord ? 'person' : 'company';
+    const primaryId = String(primaryRecord!.id);
+    const existingCf = (primaryRecord!.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const priorScore = typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : null;
+
+    const mergedOrigin = mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
+      eventType: parsed.event_type,
+      sourceUrl: parsed.source_url,
+      nowIso,
+      extraFields: {
+        ...(parsed.person?.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
+        ...(parsed.heard_about_us?.trim() ? { heard_about_us: parsed.heard_about_us.trim() } : {}),
+        ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
+      },
+    });
+
+    const decision = computeGtmRouterDecision({
+      originBucket: mergedOrigin.origin_bucket,
+      latestBucket: parsed.origin_bucket,
+      email: parsed.person?.email ?? (personRecord?.primary_email ? String(personRecord.primary_email) : null),
+      title: parsed.person?.title ?? (personRecord?.title ? String(personRecord.title) : null),
+      industry: parsed.company?.industry ?? (companyRecord?.industry ? String(companyRecord.industry) : null),
+      companyName: parsed.company?.name ?? (companyRecord?.name ? String(companyRecord.name) : null),
+      firstName: parsed.person?.first_name ?? (personRecord?.first_name ? String(personRecord.first_name) : null),
+      estimatedBudgetCents: parsed.estimated_budget_cents ?? null,
+      distinctBucketCount: mergedOrigin.distinct_bucket_count,
+      captureEventCount: mergedOrigin.capture_event_count,
+      previousMotionLane: mergedOrigin.previous_motion_lane,
+      priorScore,
+      note: parsed.note ?? null,
+      scoringRules: scoringPolicy,
+    });
+
+    // Stamp latest decision & score onto the record's custom_fields + capture history tail
+    const historyArr = Array.isArray(mergedOrigin.custom_fields.capture_history)
+      ? [...(mergedOrigin.custom_fields.capture_history as Array<Record<string, unknown>>)]
+      : [];
+    if (historyArr.length > 0) {
+      historyArr[historyArr.length - 1] = {
+        ...historyArr[historyArr.length - 1],
+        signal_score: decision.total_score,
+      };
+    }
+
+    const updatedCustomFields: Record<string, unknown> = {
+      ...mergedOrigin.custom_fields,
+      capture_history: historyArr,
+      gtm_score: decision.total_score,
+      gtm_fit_score: decision.fit_score,
+      gtm_intent_score: decision.intent_score,
+      gtm_motion_lane: decision.motion_lane,
+      ...(decision.previous_motion_lane ? { gtm_previous_motion_lane: decision.previous_motion_lane } : {}),
+      gtm_promoted: Boolean(existingCf.gtm_promoted) || decision.promoted,
+      gtm_tier: decision.motion_lane === 'HIGH' ? 'tier_1' : decision.motion_lane === 'MID' ? 'tier_2' : 'tier_3',
+    };
+
+    const updatedPrimary = await cfg.repo.updateRecord(actor, primarySlug, primaryId, {
+      custom_fields: updatedCustomFields,
+    });
+    if (primarySlug === 'person') {
+      personRecord = updatedPrimary;
+    } else {
+      companyRecord = updatedPrimary;
+    }
+
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: primarySlug,
+        record_id: primaryId,
+        kind: 'note',
+        summary: `GTM Router (${decision.motion_lane} lane · ${decision.total_score}/100 · origin=${mergedOrigin.origin_bucket}${decision.promoted ? ' · PROMOTED' : ''})`,
+        body_text: [
+          `Latest capture bucket: ${parsed.origin_bucket} (${parsed.event_type})`,
+          `Immutable origin bucket: ${mergedOrigin.origin_bucket}`,
+          `Signals: ${decision.reasons.join(' · ')}`,
+          ...(parsed.note?.trim() ? [`Note: ${parsed.note.trim()}`] : []),
+          ...(parsed.source_url ? [`Source: ${parsed.source_url}`] : []),
+        ].join('\n'),
+      })
+      .catch(() => null);
+
+    let proposalQueued = false;
+    if (decision.motion_lane === 'HIGH') {
+      const existingPending = await wave6.listAgentProposals(actor, { status: 'pending', limit: 50 }).catch(() => []);
+      const alreadyPending = existingPending.some(
+        (p) => String(p.record_id) === primaryId && String(p.intent) === 'gtm_router_high_lane',
+      );
+      if (!alreadyPending) {
+        const createdProposal = await wave6
+          .createAgentProposal(actor, {
+            kind: 'reply_response',
+            intent: 'gtm_router_high_lane',
+            confidenceBps: Math.min(9600, Math.max(7200, decision.total_score * 96)),
+            risk: 'low',
+            status: 'pending',
+            objectSlug: primarySlug,
+            recordId: primaryId,
+            personId: personRecord?.id ? String(personRecord.id) : undefined,
+            headline: decision.promoted
+              ? `Promoted to HIGH lane (${decision.total_score}/100): ${parsed.company?.name ?? parsed.person?.full_name ?? parsed.person?.email ?? 'Lead'}`
+              : `HIGH lane manual touch (${decision.total_score}/100): ${parsed.company?.name ?? parsed.person?.full_name ?? parsed.person?.email ?? 'Lead'}`,
+            rationale: `${decision.reasons.join(' · ')}. Origin bucket locked as ${mergedOrigin.origin_bucket}.`,
+            draftReplySubject: decision.draft_subject,
+            draftReplyText: decision.draft_reply_text,
+            payload: {
+              origin_bucket: mergedOrigin.origin_bucket,
+              latest_bucket: parsed.origin_bucket,
+              motion_lane: decision.motion_lane,
+              promoted: decision.promoted,
+              score: decision.total_score,
+            },
+          })
+          .catch(() => null);
+        proposalQueued = Boolean(createdProposal);
+      }
+
+      if (scoringPolicy?.speed_to_lead_webhooks !== false) {
+        await events.emit(actor.orgId, 'crm_lead_routed', {
+          origin_bucket: mergedOrigin.origin_bucket,
+          latest_bucket: parsed.origin_bucket,
+          motion_lane: decision.motion_lane,
+          promoted: decision.promoted,
+          score: decision.total_score,
+          person_id: personRecord?.id ? String(personRecord.id) : null,
+          company_id: companyRecord?.id ? String(companyRecord.id) : null,
+          message: decision.slack_alert_text,
+          occurred_at: nowIso,
+        });
+      }
+    }
+
+    return c.json(
+      {
+        ok: true,
+        person: personRecord,
+        company: companyRecord,
+        origin_bucket: mergedOrigin.origin_bucket,
+        origin_locked: mergedOrigin.origin_locked,
+        origin_captured_at: mergedOrigin.origin_captured_at,
+        capture_event_count: mergedOrigin.capture_event_count,
+        distinct_bucket_count: mergedOrigin.distinct_bucket_count,
+        router: decision,
+        proposal_queued: proposalQueued,
+      },
+      201,
+    );
+  });
+
+  app.post('/v1/deals/:id/outcome', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot record deal outcomes');
+    }
+    const dealId = c.req.param('id');
+    const parsed = dealOutcomeReturnStrokeSchema.parse(await c.req.json().catch(() => ({})));
+    const { record: existingDeal } = await cfg.repo.getRecord(actor, 'deal', dealId);
+
+    const linkedPerson = existingDeal.primary_person_id
+      ? await cfg.repo.getRecord(actor, 'person', String(existingDeal.primary_person_id)).catch(() => null)
+      : null;
+    const linkedCompany = existingDeal.company_id
+      ? await cfg.repo.getRecord(actor, 'company', String(existingDeal.company_id)).catch(() => null)
+      : null;
+
+    const dealCf = (existingDeal.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const personCf = (linkedPerson?.record?.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const companyCf = (linkedCompany?.record?.custom_fields as Record<string, unknown> | undefined) ?? {};
+
+    const lockedOriginRaw =
+      (typeof dealCf.origin_bucket === 'string' && dealCf.origin_bucket) ||
+      (typeof personCf.origin_bucket === 'string' && personCf.origin_bucket) ||
+      (typeof companyCf.origin_bucket === 'string' && companyCf.origin_bucket) ||
+      null;
+    const resolvedOrigin = lockedOriginRaw
+      ? normalizeOriginBucket(lockedOriginRaw)
+      : normalizeOriginBucket(parsed.origin_bucket, 'other');
+
+    const firstSeenIso =
+      (typeof personCf.first_seen_at === 'string' && personCf.first_seen_at) ||
+      (typeof companyCf.first_seen_at === 'string' && companyCf.first_seen_at) ||
+      (typeof dealCf.first_seen_at === 'string' && dealCf.first_seen_at) ||
+      (linkedPerson?.record?.created_at ? String(linkedPerson.record.created_at) : null) ||
+      (existingDeal.created_at ? String(existingDeal.created_at) : null);
+
+    const closedAtIso = parsed.closed_at?.trim() || new Date().toISOString();
+    const timeInMotionDays =
+      typeof parsed.time_in_motion_days === 'number'
+        ? parsed.time_in_motion_days
+        : computeTimeInMotionDays(firstSeenIso, closedAtIso);
+
+    const reasonForLoss = parsed.reason_for_loss?.trim() || null;
+    const winReason = parsed.win_reason?.trim() || null;
+    const competitor = parsed.competitor?.trim() || null;
+
+    const nextCustomFields: Record<string, unknown> = {
+      ...dealCf,
+      origin_bucket: resolvedOrigin,
+      origin_captured_at:
+        (typeof dealCf.origin_captured_at === 'string' && dealCf.origin_captured_at) ||
+        (typeof personCf.origin_captured_at === 'string' && personCf.origin_captured_at) ||
+        firstSeenIso ||
+        closedAtIso,
+      deal_outcome: parsed.deal_outcome,
+      ...(reasonForLoss ? { reason_for_loss: reasonForLoss } : {}),
+      ...(winReason ? { win_reason: winReason } : {}),
+      ...(competitor ? { competitor } : {}),
+      time_in_motion_days: timeInMotionDays,
+      outcome_recorded_at: closedAtIso,
+      outcome_recorded_by: actor.actorId,
+    };
+
+    const updatedDeal = await cfg.repo.updateRecord(actor, 'deal', dealId, {
+      custom_fields: nextCustomFields,
+    });
+
+    // Lock origin onto primary person if not yet locked so attribution stays consistent
+    if (linkedPerson?.record?.id && !personCf.origin_bucket && resolvedOrigin !== 'other') {
+      const mergedPerson = mergeImmutableOriginBucket(personCf, resolvedOrigin, {
+        eventType: `deal_${parsed.deal_outcome}`,
+        nowIso: closedAtIso,
+      });
+      await cfg.repo
+        .updateRecord(actor, 'person', String(linkedPerson.record.id), {
+          custom_fields: mergedPerson.custom_fields,
+        })
+        .catch(() => null);
+    }
+
+    const summaryText =
+      parsed.deal_outcome === 'lost'
+        ? `Closed-Lost Return Stroke (${resolvedOrigin}, ${timeInMotionDays}d in motion): ${reasonForLoss ?? 'No buyer reason entered'}${competitor ? ` (vs. ${competitor})` : ''}`
+        : `Closed-Won Return Stroke (${resolvedOrigin}, ${timeInMotionDays}d in motion): ${winReason ?? 'Deal won'}${competitor ? ` (beat ${competitor})` : ''}`;
+
+    await workspace
+      .createAccountMemory(actor, {
+        object_slug: 'deal',
+        record_id: dealId,
+        category: parsed.deal_outcome === 'lost' ? 'objection' : 'commitment',
+        summary: summaryText.slice(0, 500),
+        details: {
+          source: 'gtm_return_stroke',
+          deal_outcome: parsed.deal_outcome,
+          reason_for_loss: reasonForLoss,
+          win_reason: winReason,
+          origin_bucket: resolvedOrigin,
+          competitor,
+          time_in_motion_days: timeInMotionDays,
+          recorded_at: closedAtIso,
+        },
+        confidence_bps: 9800,
+      })
+      .catch(() => null);
+
+    return c.json({
+      ok: true,
+      deal_id: dealId,
+      return_stroke: {
+        deal_outcome: parsed.deal_outcome,
+        reason_for_loss: reasonForLoss,
+        win_reason: winReason,
+        origin_bucket: resolvedOrigin,
+        origin_locked: Boolean(lockedOriginRaw),
+        competitor,
+        time_in_motion_days: timeInMotionDays,
+        recorded_at: closedAtIso,
+      },
+      deal: updatedDeal,
+    });
+  });
+
+  app.get('/v1/analytics/origin-buckets', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide GTM origin-bucket analytics',
+      );
+    }
+    const source = await phase2.getGtmOriginBucketSourceData(actor);
+    const report = computeOriginBucketAnalytics(source);
+    return c.json({
+      ok: true,
+      origin_buckets: report,
+      catalog: GTM_ORIGIN_BUCKET_CATALOG,
+    });
+  });
+
+  app.get('/v1/analytics/revival-radar', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide closed-lost revival radar',
+      );
+    }
+    const source = await phase2.getGtmOriginBucketSourceData(actor);
+    const revivalRadar = computeClosedLostRevivalRadar(source);
+    return c.json({ ok: true, revival_radar: revivalRadar });
+  });
+
+  app.post('/v1/revivals/queue-proposals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue revival check-in proposals');
+    }
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts queuing org-wide revival proposals',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      max_count?: number;
+      max_days?: number;
+      deal_ids?: string[];
+    };
+    const maxCount = Math.max(1, Math.min(10, Number(body.max_count ?? 5) || 5));
+    const maxDays = Math.max(0, Math.min(365, Number(body.max_days ?? 60) || 60));
+    const explicitDealIds = Array.isArray(body.deal_ids)
+      ? new Set(body.deal_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+      : null;
+
+    const [source, existingPending] = await Promise.all([
+      phase2.getGtmOriginBucketSourceData(actor),
+      wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
+    ]);
+    const radar = computeClosedLostRevivalRadar(source);
+    const queuedKeys = new Set(
+      existingPending
+        .filter((p) => String(p.intent) === 'closed_lost_revival_checkin')
+        .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+    );
+
+    const eligible = radar.items
+      .filter((item) =>
+        explicitDealIds ? explicitDealIds.has(item.deal_id) : item.days_until_revival <= maxDays,
+      )
+      .slice(0, maxCount);
+
+    let queued = 0;
+    let skipped = 0;
+    for (const item of eligible) {
+      const key = `deal:${item.deal_id}`;
+      if (queuedKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const draft = buildRevivalCheckinProposal(item);
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'closed_lost_revival_checkin',
+          confidenceBps: item.timing_confidence === 'high' ? 9200 : 8400,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: 'deal',
+          recordId: item.deal_id,
+          dealId: item.deal_id,
+          personId: item.primary_person_id ?? undefined,
+          headline: draft.headline,
+          rationale: draft.rationale,
+          draftReplySubject: draft.draftSubject,
+          draftReplyText: draft.draftReplyText,
+          payload: {
+            company_id: item.company_id,
+            company_name: item.company_name,
+            origin_bucket: item.origin_bucket,
+            timing_cue: item.timing_cue,
+            revival_date: item.revival_date,
+            target_event_date: item.target_event_date,
+            competitor: item.competitor,
+          },
+        })
+        .catch(() => null);
+      if (created) {
+        queuedKeys.add(key);
+        queued += 1;
+      }
+    }
+
+    return c.json({ ok: true, queued, skipped, eligible_count: eligible.length });
+  });
+
+  app.post('/v1/reports/evidence-drop', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts generating org-wide evidence drops',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { quarter?: string };
+    const quarter =
+      typeof body.quarter === 'string' && /^\d{4}-Q[1-4]$/.test(body.quarter.trim())
+        ? body.quarter.trim()
+        : '2026-Q4';
+    const [originSource, revRaw] = await Promise.all([
+      phase2.getGtmOriginBucketSourceData(actor),
+      phase2.getRevenueAnalytics(actor).catch(() => null),
+    ]);
+    const originBuckets = computeOriginBucketAnalytics(originSource);
+    const revivalRadar = computeClosedLostRevivalRadar(originSource);
+    const revFiltered = revRaw
+      ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy)
+      : null;
+    const evidenceDrop = buildZeroPiiEvidenceDrop({
+      quarter,
+      originBuckets,
+      revivalRadar,
+      measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
+    });
+    return c.json({ ok: true, evidence_drop: evidenceDrop });
+  });
+
+  // =========================================================================
+  // WAVE S: LIVING ACCOUNT GTM JOURNEY BRIEF & MANUAL MOTION-LANE PROMOTION
+  // =========================================================================
+
+  app.get('/v1/records/:slug/:id/gtm-journey', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    if (slug !== 'person' && slug !== 'company' && slug !== 'deal') {
+      throw new CrmDomainError(422, 'INVALID_OBJECT', 'GTM journey is supported for person, company, and deal records');
+    }
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'read');
+    const [{ record }, memories] = await Promise.all([
+      cfg.repo.getRecord(actor, slug, id),
+      workspace.listAccountMemories(actor, { objectSlug: slug, recordId: id }).catch(() => []),
+    ]);
+    const relatedCompany =
+      slug !== 'company' && record.company_id
+        ? await cfg.repo.getRecord(actor, 'company', String(record.company_id)).then((r) => r.record).catch(() => null)
+        : null;
+    const relatedPerson =
+      slug === 'deal' && record.primary_person_id
+        ? await cfg.repo.getRecord(actor, 'person', String(record.primary_person_id)).then((r) => r.record).catch(() => null)
+        : null;
+    const extraMemories = relatedCompany?.id
+      ? await workspace.listAccountMemories(actor, { objectSlug: 'company', recordId: String(relatedCompany.id) }).catch(() => [])
+      : [];
+
+    const journey = buildAccountGtmJourney({
+      objectSlug: slug,
+      record,
+      relatedCompany,
+      relatedPerson,
+      memories: [...memories, ...extraMemories],
+    });
+    return c.json({ ok: true, journey });
+  });
+
+  app.post('/v1/records/:slug/:id/promote-lane', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot promote motion lanes');
+    }
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    if (slug !== 'person' && slug !== 'company' && slug !== 'deal') {
+      throw new CrmDomainError(422, 'INVALID_OBJECT', 'Motion-lane promotion is supported for person, company, and deal records');
+    }
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'update');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      target_lane?: string;
+      reason?: string;
+      queue_today_draft?: boolean;
+    };
+    const targetRaw = String(body.target_lane ?? 'HIGH').trim().toUpperCase();
+    const targetLane: 'HIGH' | 'MID' | 'LOW' =
+      targetRaw === 'MID' ? 'MID' : targetRaw === 'LOW' ? 'LOW' : 'HIGH';
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 500) : null;
+    const nowIso = new Date().toISOString();
+
+    const { record: existing } = await cfg.repo.getRecord(actor, slug, id);
+    const cf =
+      existing.custom_fields && typeof existing.custom_fields === 'object' && !Array.isArray(existing.custom_fields)
+        ? { ...(existing.custom_fields as Record<string, unknown>) }
+        : {};
+    const prevRaw = typeof cf.gtm_motion_lane === 'string' ? cf.gtm_motion_lane.toUpperCase() : 'LOW';
+    const prevLane: 'HIGH' | 'MID' | 'LOW' = prevRaw === 'HIGH' ? 'HIGH' : prevRaw === 'MID' ? 'MID' : 'LOW';
+    const rank = { LOW: 1, MID: 2, HIGH: 3 } as const;
+    const promoted = rank[targetLane] > rank[prevLane];
+
+    const lockedOrigin = normalizeOriginBucket(cf.origin_bucket, 'other');
+    const merged = mergeImmutableOriginBucket(cf, lockedOrigin, {
+      eventType: `manual_lane_${targetLane.toLowerCase()}`,
+      signalScore: targetLane === 'HIGH' ? 90 : targetLane === 'MID' ? 65 : 30,
+      nowIso,
+      extraFields: {
+        gtm_motion_lane: targetLane,
+        gtm_previous_motion_lane: prevLane,
+        gtm_promoted: Boolean(cf.gtm_promoted) || promoted,
+        gtm_tier: targetLane === 'HIGH' ? 'tier_1' : targetLane === 'MID' ? 'tier_2' : 'tier_3',
+        gtm_score: Math.max(Number(cf.gtm_score ?? 0) || 0, targetLane === 'HIGH' ? 90 : targetLane === 'MID' ? 65 : 30),
+      },
+    });
+
+    const updated = await cfg.repo.updateRecord(actor, slug, id, {
+      custom_fields: merged.custom_fields,
+    });
+
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: slug,
+        record_id: id,
+        kind: 'note',
+        summary: `GTM motion lane set to ${targetLane} (from ${prevLane})${reason ? `: ${reason}` : ''}`,
+      })
+      .catch(() => null);
+
+    let proposalQueued = false;
+    if (targetLane === 'HIGH' && body.queue_today_draft !== false) {
+      const label =
+        String(
+          existing.name ??
+            existing.title ??
+            ([existing.first_name, existing.last_name].filter(Boolean).join(' ') || existing.primary_email || id),
+        );
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'manual_high_lane_promotion',
+          confidenceBps: 9200,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: slug,
+          recordId: id,
+          ...(slug === 'deal' ? { dealId: id } : {}),
+          ...(slug === 'person' ? { personId: id } : {}),
+          headline: `HIGH lane manual touch: ${label}`,
+          rationale: reason ?? `Manually promoted from ${prevLane} to HIGH lane on Record 360.`,
+          draftReplySubject: `Quick follow-up — ${label}`,
+          draftReplyText: `Hi there,\n\nWanted to reach out directly with a quick note tailored to ${label}. Happy to share concrete next steps or jump on a 15-minute live walkthrough whenever timing works.\n\nBest,\nYour Archway Team`,
+          payload: { previous_lane: prevLane, motion_lane: targetLane, origin_bucket: merged.origin_bucket },
+        })
+        .catch(() => null);
+      proposalQueued = Boolean(created);
+    }
+
+    return c.json({
+      ok: true,
+      object_slug: slug,
+      record_id: id,
+      previous_lane: prevLane,
+      motion_lane: targetLane,
+      promoted,
+      origin_bucket: merged.origin_bucket,
+      proposal_queued: proposalQueued,
+      record: updated,
+    });
+  });
+
+  app.post('/v1/renewals/queue-proposals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue renewal check-in proposals');
+    }
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts queuing org-wide renewal proposals',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { max_count?: number; max_days?: number };
+    const maxCount = Math.max(1, Math.min(10, Number(body.max_count ?? 5) || 5));
+    const maxDays = Math.max(7, Math.min(90, Number(body.max_days ?? 60) || 60));
+
+    const [source, existingPending] = await Promise.all([
+      phase2.getRenewalRadarSourceData(actor),
+      wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
+    ]);
+    const radar = computeRenewalRadar(source);
+    const queuedKeys = new Set(
+      existingPending
+        .filter((p) => String(p.intent) === 'renewal_expansion_checkin')
+        .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+    );
+
+    const eligible = radar.upcoming_renewals
+      .filter((item) => item.days_until_renewal <= maxDays)
+      .slice(0, maxCount);
+
+    let queued = 0;
+    let skipped = 0;
+    for (const item of eligible) {
+      const objectSlug = item.deal_id ? 'deal' : 'company';
+      const recordId = item.deal_id ?? item.company_id;
+      if (!recordId) continue;
+      const key = `${objectSlug}:${recordId}`;
+      if (queuedKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const draft = buildRenewalCheckinProposal(item);
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'renewal_expansion_checkin',
+          confidenceBps: item.risk_level === 'high' ? 9100 : 8400,
+          risk: 'low',
+          status: 'pending',
+          objectSlug,
+          recordId,
+          dealId: item.deal_id ?? undefined,
+          personId: item.primary_person_id ?? undefined,
+          headline: draft.headline,
+          rationale: draft.rationale,
+          draftReplySubject: draft.draftSubject,
+          draftReplyText: draft.draftReplyText,
+          payload: {
+            company_id: item.company_id,
+            company_name: item.company_name,
+            renewal_date: item.renewal_date,
+            days_until_renewal: item.days_until_renewal,
+            arr_cents: item.arr_cents,
+            risk_level: item.risk_level,
+          },
+        })
+        .catch(() => null);
+      if (created) {
+        queuedKeys.add(key);
+        queued += 1;
+      }
+    }
+
+    return c.json({ ok: true, queued, skipped, eligible_count: eligible.length });
   });
 
   // =========================================================================
@@ -5656,6 +8306,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
       limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
     });
     return c.json({ ok: true, deliveries });
+  });
+
+  app.post('/v1/webhooks/:id/test', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can test outbound webhook subscriptions');
+    }
+    const delivery = await enterprise.testWebhookSubscription(actor, c.req.param('id'), webhookMasterSecret, {
+      fetchImpl: shadow?.enabled ? (cfg.shadowFetch ?? cfg.webhookFetch) : cfg.webhookFetch,
+      allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+      shadow,
+    });
+    return c.json({ ok: true, delivery });
   });
 
   app.post('/v1/webhooks/deliveries/:id/replay', async (c) => {
@@ -6507,6 +9170,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, widget }, 201);
   });
 
+  app.put('/v1/reports/widgets/reorder', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot reorder widgets');
+    const out = await v17.reorderReportWidgets(actor, await c.req.json());
+    return c.json({ ok: true, ...out });
+  });
+
   app.delete('/v1/reports/widgets/:slug', async (c) => {
     const actor = c.get('actor');
     const out = await v17.deleteReportWidget(actor, c.req.param('slug'));
@@ -7173,20 +9843,103 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...catalog });
   });
 
+  app.get('/v1/analytics/web-funnel', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
+    const funnel = canViewOrgAnalytics ? await phase2.getWebsiteFunnelAnalytics(actor) : null;
+    return c.json({ ok: true, funnel });
+  });
+
+  app.post('/v1/reports/executive-digest', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide executive pipeline digests');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      quarter?: string;
+      currency?: string;
+      dispatch_webhooks?: boolean;
+    };
+    const quarter =
+      typeof body.quarter === 'string' && /^\d{4}-Q[1-4]$/.test(body.quarter.trim())
+        ? body.quarter.trim()
+        : '2026-Q4';
+    const currency =
+      typeof body.currency === 'string' && /^[A-Z]{3}$/.test(body.currency.trim().toUpperCase())
+        ? body.currency.trim().toUpperCase()
+        : 'USD';
+
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource] = await Promise.all([
+      phase2.getRevenueAnalytics(actor).catch(() => null),
+      cfg.repo.getPipelineBoard(actor).catch(() => null),
+      revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
+      revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
+      phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
+      phase2.getRenewalRadarSourceData(actor).catch(() => null),
+    ]);
+
+    const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
+    const boardFiltered = boardRaw
+      ? filterAndMaskPipelineBoard(boardRaw as unknown as Record<string, unknown>, policy, actor.actorId, actor.teamIds ?? [])
+      : null;
+    const forecastFiltered = forecastRaw
+      ? (filterAndMaskRevenueReport({ forecast: forecastRaw }, policy) as { forecast: Record<string, unknown> }).forecast
+      : null;
+    const attrFiltered = attrRaw
+      ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: Record<string, unknown> }).attribution
+      : null;
+    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
+
+    const digest = buildExecutivePipelineDigest({
+      quarter,
+      currency,
+      measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
+      board: (boardFiltered as Record<string, unknown> | null) ?? null,
+      forecast: forecastFiltered,
+      attribution: attrFiltered,
+      funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
+      renewals,
+    });
+
+    let webhooksDispatched = false;
+    if (body.dispatch_webhooks === true && actor.role !== 'read_only') {
+      await events.emit(actor.orgId, 'crm_executive_digest_published', {
+        quarter: digest.quarter,
+        headline: digest.headline,
+        at_risk_count: digest.at_risk_deals.length,
+        hot_intent_signals: digest.kpis.hot_intent_signals,
+        grade_a_leads: digest.kpis.grade_a_leads,
+        message: digest.slack_summary,
+        occurred_at: digest.generated_at,
+      });
+      webhooksDispatched = true;
+    }
+
+    return c.json({ ok: true, digest, webhooks_dispatched: webhooksDispatched });
+  });
+
   app.get('/v1/reports/bootstrap', async (c) => {
     const actor = c.get('actor');
     const quarter = c.req.query('quarter') || undefined;
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getRenewalRadarSourceData(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getGtmOriginBucketSourceData(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
+    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
+    const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
+    const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
     if (widgets.length > 0) {
       await Promise.all(
@@ -7231,6 +9984,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       board: boardFiltered,
       forecast: forecastFiltered,
       attribution: attrFiltered,
+      funnel: funnelRaw,
+      renewals,
+      origin_buckets: originBuckets,
+      revival_radar: revivalRadar,
       widgets,
       widget_results: widgetResults,
       objects: Array.from(objectMap.values()),
