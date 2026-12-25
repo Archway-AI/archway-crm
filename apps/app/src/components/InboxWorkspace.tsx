@@ -351,6 +351,12 @@ export function InboxWorkspace({
       : [];
 
   const [tab, setTab] = useState<InboxTab>('threads');
+  useEffect(() => {
+    const qTab = new URLSearchParams(window.location.search).get('tab');
+    if (qTab === 'sequences' || qTab === 'templates' || qTab === 'threads') {
+      setTab(qTab);
+    }
+  }, []);
   const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
   const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);

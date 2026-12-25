@@ -1074,6 +1074,75 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(simRes.json.proposal_queued, true);
     assert.equal(simRes.json.steps.length, 3);
 
+    // 5j. Wave U: Multi-Inbox Sequence Rotation, Morning GTM Command Sweep & Unified Executive Digest under FORCE RLS
+    const mb2 = await api('POST', '/v1/mailboxes', {
+      email_address: 'marcus.rotate@archwayai.com',
+      provider: 'm365',
+      privacy_tier: 'full_content',
+      daily_send_cap: 40,
+    });
+    assert.equal(mb2.status, 201, `Expected 201 creating second mailbox for rotation: ${JSON.stringify(mb2.json)}`);
+
+    const seqTpl = await api('POST', '/v1/sequences/templates', {
+      slug: 'wave_u_rotation_test',
+      name: 'Wave U Multi-Inbox Rotation Test',
+      stop_on_reply: true,
+      stop_on_deal_close: true,
+      steps: [
+        { delay_days: 0, subject: 'Hello {{first_name}}', body_template: 'Quick intro for {{company_name}}.' },
+        { delay_days: 3, subject: 'Follow-up {{first_name}}', body_template: 'Checking back in.' },
+      ],
+    });
+    assert.equal(seqTpl.status, 201, `Expected 201 creating sequence template: ${JSON.stringify(seqTpl.json)}`);
+
+    const rotP1 = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Rot',
+      last_name: 'One',
+      primary_email: 'rot.one@waveu.io',
+    });
+    const rotP2 = await api('POST', '/v1/objects/person/records', {
+      first_name: 'Rot',
+      last_name: 'Two',
+      primary_email: 'rot.two@waveu.io',
+    });
+    assert.equal(rotP1.status, 201);
+    assert.equal(rotP2.status, 201);
+
+    const batchEnroll = await api('POST', '/v1/cadences/enroll-batch', {
+      sequence_slug: 'wave_u_rotation_test',
+      person_ids: [rotP1.json.record.id, rotP2.json.record.id],
+    });
+    assert.equal(batchEnroll.status, 201, `Expected 201 on multi-inbox batch enroll: ${JSON.stringify(batchEnroll.json)}`);
+    assert.equal(batchEnroll.json.enrolled_count, 2);
+    assert.equal(
+      new Set(batchEnroll.json.enrolled.map((e) => e.mailbox_id)).size,
+      2,
+      'Expected round-robin rotation across both active mailboxes',
+    );
+
+    const batchReplay = await api('POST', '/v1/cadences/enroll-batch', {
+      sequence_slug: 'wave_u_rotation_test',
+      person_ids: [rotP1.json.record.id],
+    });
+    assert.equal(batchReplay.status, 201);
+    assert.equal(batchReplay.json.enrolled_count, 0);
+    assert.equal(batchReplay.json.skipped[0]?.reason, 'ALREADY_ENROLLED');
+
+    const cadList = await api('GET', '/v1/cadences');
+    assert.equal(cadList.status, 200);
+    assert.ok(cadList.json.health.active >= 2);
+
+    const sweepRes = await api('POST', '/v1/gtm/command-sweep', { dry_run: false });
+    assert.equal(sweepRes.status, 200, `Expected 200 running GTM command sweep: ${JSON.stringify(sweepRes.json)}`);
+    assert.ok(sweepRes.json.sweep.counts.single_threaded_deals >= 1);
+    assert.ok(sweepRes.json.sweep.cadence_health.active >= 2);
+    assert.ok(Array.isArray(sweepRes.json.sweep.top_actions) && sweepRes.json.sweep.top_actions.length >= 1);
+
+    const execDigest = await api('POST', '/v1/reports/executive-digest', { quarter: '2026-Q4' });
+    assert.equal(execDigest.status, 200, `Expected 200 generating unified executive digest: ${JSON.stringify(execDigest.json)}`);
+    assert.ok(execDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
+    assert.match(execDigest.json.digest.markdown, /GTM Command Center/);
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);
@@ -1090,6 +1159,10 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(bRevivals.json.revival_radar.total_revivable_deals, 0);
     const bThreading = await api('GET', '/v1/analytics/threading-gaps', undefined, { orgId: 'org_p2_b' });
     assert.equal(bThreading.json.threading_gaps.gaps.length, 0);
+    const bSweep = await api('POST', '/v1/gtm/command-sweep', { dry_run: true }, { orgId: 'org_p2_b' });
+    assert.equal(bSweep.status, 200);
+    assert.equal(bSweep.json.sweep.counts.single_threaded_deals, 0);
+    assert.equal(bSweep.json.sweep.cadence_health.total, 0);
     const bScoring = await api('GET', '/v1/workspace/gtm-scoring', undefined, { orgId: 'org_p2_b' });
     assert.equal(bScoring.json.policy.tier1_min_score, 78);
   } finally {

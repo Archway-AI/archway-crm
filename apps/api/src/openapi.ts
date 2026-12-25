@@ -2000,6 +2000,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Simulation result'),
         },
       },
+      '/v1/gtm/command-sweep': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Run daily GTM command sweep',
+          responses: okResponse('Command sweep'),
+        },
+      },
+      '/v1/cadences/enroll-batch': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Batch enroll contacts with multi-inbox rotation',
+          responses: okResponse('Batch enrollment'),
+        },
+      },
       '/v1/agent/ask/apply-pipeline': {
         post: {
           tags: ['Agents'],

@@ -100,6 +100,10 @@ describe('@archwayai/crm-cli', () => {
           res.end(JSON.stringify({ ok: true, origin_bucket: 'linkedin_post_engager', motion_lane: 'HIGH', promoted: true }));
           return;
         }
+        if (req.url === '/v1/gtm/command-sweep' && req.method === 'POST') {
+          res.end(JSON.stringify({ ok: true, sweep: { dry_run: true, counts: { revivals_ready_now: 1, single_threaded_deals: 2 }, queued: { total_queued: 0 } } }));
+          return;
+        }
         res.statusCode = 404;
         res.end(JSON.stringify({ ok: false }));
       });
@@ -159,6 +163,9 @@ describe('@archwayai/crm-cli', () => {
 
       const simCode = await runCli(['gtm', 'simulate', '--api-url', apiUrl, '--token', 'test_tok']);
       assert.equal(simCode, 0, 'Expected exit code 0 for gtm simulate');
+
+      const sweepCode = await runCli(['gtm', 'sweep', '--dry-run', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(sweepCode, 0, 'Expected exit code 0 for gtm sweep');
     } finally {
       server.closeAllConnections?.();
       server.close();

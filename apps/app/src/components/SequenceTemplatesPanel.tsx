@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronUp, ListOrdered, Plus, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, ListOrdered, Mail, Pause, Play, Plus, RefreshCw, Sparkles, Square, StepForward, Trash2 } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 
 export interface SequenceStepDraft {
@@ -459,6 +459,299 @@ const FIELD_GRID = {
 } as const;
 const FULL_WIDTH = { width: '100%', minWidth: 0, boxSizing: 'border-box' } as const;
 
+interface CadenceRunItem {
+  id: string;
+  cadence_slug: string;
+  mailbox_id: string;
+  person_id: string;
+  person_email?: string | null;
+  first_name?: string | null;
+  last_name?: string | null;
+  status: string;
+  current_step?: number;
+  current_step_idx?: number;
+  steps_json?: Array<{ subject?: string }>;
+  stopped_reason?: string | null;
+  stop_reason?: string | null;
+}
+
+interface CadenceHealthView {
+  total: number;
+  active: number;
+  paused: number;
+  stopped_reply: number;
+  stopped_deal_closed: number;
+  stopped_consent: number;
+  completed: number;
+  reply_pause_rate_pct: number;
+}
+
+interface RotationMailboxView {
+  id: string;
+  email_address: string;
+  provider?: string;
+  status?: string;
+  daily_send_cap?: number;
+  sent_today?: number;
+}
+
+function ActiveCadenceRotationPanel({ onChanged }: { onChanged?: () => void }) {
+  const [runs, setRuns] = useState<CadenceRunItem[]>([]);
+  const [health, setHealth] = useState<CadenceHealthView | null>(null);
+  const [mailboxes, setMailboxes] = useState<RotationMailboxView[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState(true);
+  const [busyRunId, setBusyRunId] = useState<string | null>(null);
+  const [runNotice, setRunNotice] = useState<string | null>(null);
+
+  const loadRunsAndMailboxes = useCallback(async () => {
+    setLoadingRuns(true);
+    try {
+      const [cadRes, mbRes] = await Promise.all([
+        fetch('/api/crm/cadences').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/mailboxes').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      const nextRuns = Array.isArray(cadRes?.runs) ? (cadRes.runs as CadenceRunItem[]) : [];
+      setRuns(nextRuns);
+      if (cadRes?.health) {
+        setHealth(cadRes.health as CadenceHealthView);
+      } else {
+        const active = nextRuns.filter((r) => r.status === 'active').length;
+        const stoppedReply = nextRuns.filter((r) => r.status === 'stopped_reply').length;
+        setHealth({
+          total: nextRuns.length,
+          active,
+          paused: nextRuns.filter((r) => r.status === 'paused').length,
+          stopped_reply: stoppedReply,
+          stopped_deal_closed: nextRuns.filter((r) => r.status === 'stopped_deal_closed').length,
+          stopped_consent: nextRuns.filter((r) => r.status === 'stopped_consent').length,
+          completed: nextRuns.filter((r) => r.status === 'completed').length,
+          reply_pause_rate_pct: nextRuns.length > 0 ? Math.round((stoppedReply / nextRuns.length) * 1000) / 10 : 0,
+        });
+      }
+      setMailboxes(Array.isArray(mbRes?.mailboxes) ? (mbRes.mailboxes as RotationMailboxView[]) : []);
+    } finally {
+      setLoadingRuns(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRunsAndMailboxes();
+  }, [loadRunsAndMailboxes]);
+
+  const actOnRun = async (runId: string, action: 'pause' | 'resume' | 'advance' | 'cancel') => {
+    setBusyRunId(`${runId}:${action}`);
+    setRunNotice(null);
+    try {
+      const res = await fetch(`/api/crm/cadences/${encodeURIComponent(runId)}/${action}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        setRunNotice(
+          action === 'pause'
+            ? 'Paused sequence run.'
+            : action === 'resume'
+              ? 'Resumed sequence run.'
+              : action === 'advance'
+                ? 'Evaluated and advanced sequence step.'
+                : 'Cancelled sequence run.',
+        );
+        await loadRunsAndMailboxes();
+        onChanged?.();
+      }
+    } finally {
+      setBusyRunId(null);
+    }
+  };
+
+  const activeMailboxes = mailboxes.filter((m) => (m.status ?? 'active') === 'active');
+  const remainingDailyCap = activeMailboxes.reduce(
+    (sum, m) => sum + Math.max(0, Number(m.daily_send_cap ?? 100) - Number(m.sent_today ?? 0)),
+    0,
+  );
+  const mailboxById = new Map(mailboxes.map((m) => [m.id, m.email_address]));
+
+  return (
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
+        gap: '0.625rem',
+        padding: '0.875rem',
+        borderRadius: 'var(--ds-radius-sm)',
+        border: '1px solid var(--ds-line)',
+        backgroundColor: 'var(--ds-subtle)',
+      }}
+    >
+      <div style={{ ...ROW, justifyContent: 'space-between' }}>
+        <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+          <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+            <Mail size={14} style={{ color: 'var(--ds-brand)' }} />
+            <span>Active Sequence Runs &amp; Multi-Inbox Rotation</span>
+          </strong>
+          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+            Round-robins outbound steps across connected work mailboxes with automatic stop on reply, consent withdrawal, and deal close.
+          </span>
+        </div>
+        <button
+          type="button"
+          className="crm-btn crm-btn-sm"
+          disabled={loadingRuns}
+          onClick={() => void loadRunsAndMailboxes()}
+        >
+          <RefreshCw size={12} /> {loadingRuns ? 'Refreshing...' : 'Refresh Runs'}
+        </button>
+      </div>
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))', gap: '0.5rem' }}>
+        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
+          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Active Runs</span>
+          <strong className="crm-num" style={{ fontSize: '1rem' }}>{health?.active ?? 0}</strong>
+        </div>
+        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
+          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Auto-Paused on Reply</span>
+          <strong className="crm-num" style={{ fontSize: '1rem', color: 'var(--ds-success)' }}>{health?.stopped_reply ?? 0}</strong>
+        </div>
+        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
+          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Reply Pause Rate</span>
+          <strong className="crm-num" style={{ fontSize: '1rem' }}>{health?.reply_pause_rate_pct ?? 0}%</strong>
+        </div>
+        <div style={{ padding: '0.625rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-card)', display: 'grid', gap: '0.125rem' }}>
+          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Sender Pool Headroom</span>
+          <strong className="crm-num" style={{ fontSize: '1rem', color: 'var(--ds-brand)' }}>
+            {remainingDailyCap}{' '}
+            <span style={{ fontSize: '0.75rem', fontWeight: 500 }}>
+              ({activeMailboxes.length} {activeMailboxes.length === 1 ? 'inbox' : 'inboxes'})
+            </span>
+          </strong>
+        </div>
+      </div>
+
+      {activeMailboxes.length > 0 && (
+        <div style={ROW}>
+          {activeMailboxes.slice(0, 6).map((mb) => (
+            <span key={mb.id} className="crm-pill crm-mono" style={{ fontSize: '0.75rem' }}>
+              {mb.email_address} · {Number(mb.sent_today ?? 0)}/{Number(mb.daily_send_cap ?? 100)}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {runNotice && (
+        <div className="crm-subtle-banner" role="status" style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}>
+          <span>{runNotice}</span>
+        </div>
+      )}
+
+      {runs.length === 0 ? (
+        <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
+          No contacts enrolled in sequences yet. Select contacts on People Directory or enroll below to start rotating sends.
+        </p>
+      ) : (
+        <div style={{ display: 'grid', gap: '0.375rem' }}>
+          {runs.slice(0, 8).map((run) => {
+            const stepCount = Array.isArray(run.steps_json) ? run.steps_json.length : 0;
+            const curStep = Number(run.current_step ?? run.current_step_idx ?? 0) + 1;
+            const contactLabel =
+              [run.first_name, run.last_name].filter(Boolean).join(' ').trim() || run.person_email || run.person_id;
+            const senderEmail = mailboxById.get(run.mailbox_id);
+            const reason = run.stopped_reason ?? run.stop_reason;
+            const pillClass =
+              run.status === 'stopped_reply'
+                ? 'crm-pill crm-pill-ok'
+                : run.status === 'active'
+                  ? 'crm-pill crm-pill-agent'
+                  : run.status === 'paused'
+                    ? 'crm-pill crm-pill-warn'
+                    : 'crm-pill';
+            const statusText =
+              run.status === 'stopped_reply'
+                ? 'Auto-Paused on Reply'
+                : run.status === 'stopped_deal_closed'
+                  ? 'Stopped · Deal Closed'
+                  : run.status === 'stopped_consent'
+                    ? 'Stopped · Opt-Out'
+                    : formatHumanLabel(run.status);
+
+            return (
+              <div
+                key={run.id}
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  padding: '0.5625rem 0.75rem',
+                  borderRadius: '8px',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-card)',
+                }}
+              >
+                <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 16rem' }}>
+                  <div style={ROW}>
+                    <strong style={{ fontSize: '0.8125rem' }}>{contactLabel}</strong>
+                    <span className={pillClass}>{statusText}</span>
+                    <span className="crm-pill crm-mono">{run.cadence_slug}</span>
+                  </div>
+                  <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                    Step {Math.min(curStep, Math.max(1, stepCount))} of {Math.max(1, stepCount)}
+                    {senderEmail ? ` · via ${senderEmail}` : ''}
+                    {reason ? ` · ${reason}` : ''}
+                  </span>
+                </div>
+                <div style={ROW}>
+                  {run.status === 'active' && (
+                    <>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={busyRunId !== null}
+                        onClick={() => void actOnRun(run.id, 'advance')}
+                      >
+                        <StepForward size={12} /> Advance
+                      </button>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={busyRunId !== null}
+                        onClick={() => void actOnRun(run.id, 'pause')}
+                      >
+                        <Pause size={12} /> Pause
+                      </button>
+                    </>
+                  )}
+                  {run.status === 'paused' && (
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={busyRunId !== null}
+                      onClick={() => void actOnRun(run.id, 'resume')}
+                    >
+                      <Play size={12} /> Resume
+                    </button>
+                  )}
+                  {(run.status === 'active' || run.status === 'paused') && (
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-ghost crm-btn-sm"
+                      disabled={busyRunId !== null}
+                      onClick={() => void actOnRun(run.id, 'cancel')}
+                    >
+                      <Square size={11} /> Stop
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** `onEnrolled` runs after a sequence is saved, so the host can refresh what reps can enroll into. */
 export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void }) {
   const [state, setState] = useState<LoadState>({ status: 'loading' });
@@ -604,6 +897,8 @@ export function SequenceTemplatesPanel({ onEnrolled }: { onEnrolled?: () => void
           }}
         />
       </div>
+
+      <ActiveCadenceRotationPanel onChanged={onEnrolled} />
 
       {state.status === 'loading' && (
         <p className="crm-muted" style={{ margin: 0 }}>

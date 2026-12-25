@@ -289,6 +289,15 @@ interface ExecutiveDigestPayload {
     days_in_stage: number;
     reason: string;
   }>;
+  gtm_command_center?: {
+    high_lane_share_pct: number;
+    top_origin_bucket: string | null;
+    revivable_pipeline_cents: number;
+    ready_revivals: number;
+    single_threaded_deals: number;
+    threading_at_risk_cents: number;
+    dreaming_has_drift: boolean;
+  };
   recommended_actions: string[];
   markdown: string;
   slack_summary: string;
@@ -545,6 +554,15 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         generated_at: new Date().toISOString(),
         headline,
         at_risk_deals: [],
+        gtm_command_center: {
+          high_lane_share_pct: originBuckets?.motion_lanes.high_share_pct ?? 0,
+          top_origin_bucket: originBuckets?.buckets[0]?.label ?? null,
+          revivable_pipeline_cents: revivalRadar?.total_revivable_pipeline_cents ?? 0,
+          ready_revivals: revivalRadar?.counts.ready_now ?? 0,
+          single_threaded_deals: threadingGaps?.single_threaded_count ?? 0,
+          threading_at_risk_cents: threadingGaps?.at_risk_pipeline_cents ?? 0,
+          dreaming_has_drift: true,
+        },
         recommended_actions: fallbackActions,
         markdown: `# Executive GTM Pipeline Digest (${quarter})\n\n**${headline}**\n\n## Priority Actions This Week\n${fallbackActions.map((a) => `- ${a}`).join('\n')}`,
         slack_summary: headline,
@@ -757,6 +775,25 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               </button>
             </div>
           </div>
+
+          {digest.gtm_command_center && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              <span className="crm-pill crm-pill-agent">GTM Command Center</span>
+              {digest.gtm_command_center.top_origin_bucket && (
+                <span className="crm-pill">Top Origin: {digest.gtm_command_center.top_origin_bucket}</span>
+              )}
+              <span className="crm-pill">HIGH Lane: {digest.gtm_command_center.high_lane_share_pct}%</span>
+              <span className="crm-pill crm-pill-ok">
+                Revivals Ready: {digest.gtm_command_center.ready_revivals} ({formatCurrencyCents(digest.gtm_command_center.revivable_pipeline_cents, digest.currency)})
+              </span>
+              <span className={`crm-pill ${digest.gtm_command_center.single_threaded_deals > 0 ? 'crm-pill-warn' : ''}`}>
+                Single-Threaded: {digest.gtm_command_center.single_threaded_deals} ({formatCurrencyCents(digest.gtm_command_center.threading_at_risk_cents, digest.currency)})
+              </span>
+              <span className="crm-pill">
+                Dreaming: {digest.gtm_command_center.dreaming_has_drift ? 'Update ready' : 'Synced'}
+              </span>
+            </div>
+          )}
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.75rem' }}>
             <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.4375rem', alignContent: 'start' }}>

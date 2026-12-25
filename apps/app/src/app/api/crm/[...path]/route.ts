@@ -921,26 +921,88 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'cadences' && req.method === 'GET') {
+    const runs = [
+      {
+        id: 'cad-run-1',
+        cadence_slug: 'post_sample_followup',
+        mailbox_id: '01944444-9000-7000-8000-000000000001',
+        person_id: '01944444-2000-7000-8000-000000000003',
+        person_email: 'elena@northstarroasters.com',
+        first_name: 'Elena',
+        last_name: 'Vance',
+        deal_id: '01944444-3000-7000-8000-000000000003',
+        status: 'active',
+        current_step: 1,
+        current_step_idx: 1,
+        steps_json: [
+          { delay_hours: 0, subject: 'Checking in on your tasting kit', body_text: 'Hi Elena...' },
+          { delay_hours: 72, subject: 'Re: Wholesale tiers', body_text: 'Following up...' },
+        ],
+        stopped_reason: null,
+        stop_reason: null,
+      },
+      {
+        id: 'cad-run-2',
+        cadence_slug: 'saas_outbound_3step',
+        mailbox_id: '01944444-9000-7000-8000-000000000002',
+        person_id: '01944444-2000-7000-8000-000000000002',
+        person_email: 'david@pacificcraft.com',
+        first_name: 'David',
+        last_name: 'Lin',
+        deal_id: null,
+        status: 'stopped_reply',
+        current_step: 0,
+        current_step_idx: 0,
+        steps_json: [
+          { delay_hours: 0, subject: 'Quick 15-min setup', body_text: 'Hi David...' },
+          { delay_hours: 72, subject: 'Re: Quick 15-min setup', body_text: 'Bumping this...' },
+        ],
+        stopped_reason: 'Inbound reply detected on mailbox timeline',
+        stop_reason: 'Inbound reply detected on mailbox timeline',
+      },
+    ];
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      runs: [
-        {
-          id: 'cad-run-1',
-          cadence_slug: 'post_sample_followup',
-          mailbox_id: '01944444-9000-7000-8000-000000000001',
-          person_id: '01944444-2000-7000-8000-000000000003',
-          deal_id: '01944444-3000-7000-8000-000000000003',
-          status: 'active',
-          current_step_idx: 0,
-          steps_json: [
-            { delay_hours: 0, subject: 'Checking in on your tasting kit', body_text: 'Hi Elena...' },
-            { delay_hours: 72, subject: 'Re: Wholesale tiers', body_text: 'Following up...' },
-          ],
-          stop_reason: null,
-        },
-      ],
+      runs,
+      health: {
+        total: 2,
+        active: 1,
+        paused: 0,
+        stopped_reply: 1,
+        stopped_deal_closed: 0,
+        stopped_consent: 0,
+        completed: 0,
+        reply_pause_rate_pct: 50,
+      },
     });
+  }
+
+  if (joined === 'cadences/enroll-batch' && req.method === 'POST') {
+    const personIds = Array.isArray(parsedBody.person_ids) ? parsedBody.person_ids.map(String) : [];
+    const slug = String(parsedBody.sequence_slug ?? 'post_sample_followup');
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        cadence_slug: slug,
+        enrolled_count: personIds.length,
+        skipped_count: 0,
+        enrolled: personIds.map((pid, idx) => ({
+          run_id: `cad-batch-${idx + 1}`,
+          person_id: pid,
+          email: `contact${idx + 1}@example.com`,
+          mailbox_id: idx % 2 === 0 ? '01944444-9000-7000-8000-000000000001' : '01944444-9000-7000-8000-000000000002',
+          mailbox_email: idx % 2 === 0 ? 'alice@archwayai.com' : 'marcus@archwayai.com',
+        })),
+        skipped: [],
+        mailbox_summary: [
+          { mailbox_id: '01944444-9000-7000-8000-000000000001', email_address: 'alice@archwayai.com', provider: 'gmail', daily_send_cap: 100, sent_today: 12, assigned_now: Math.ceil(personIds.length / 2), remaining_after: 80 },
+          { mailbox_id: '01944444-9000-7000-8000-000000000002', email_address: 'marcus@archwayai.com', provider: 'm365', daily_send_cap: 80, sent_today: 4, assigned_now: Math.floor(personIds.length / 2), remaining_after: 74 },
+        ],
+      },
+      { status: 201 },
+    );
   }
 
   if (joined === 'cadences/enroll' && req.method === 'POST') {
@@ -2621,6 +2683,68 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       queued,
       skipped: 0,
       eligible_count: queued,
+    });
+  }
+
+  if (joined === 'gtm/command-sweep' && req.method === 'POST') {
+    const dryRun = parsedBody.dry_run === true;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      sweep: {
+        generated_at: new Date().toISOString(),
+        dry_run: dryRun,
+        counts: {
+          revivals_ready_now: 1,
+          revivals_total: 2,
+          single_threaded_deals: 2,
+          threading_at_risk_cents: 17_300_000,
+          renewals_upcoming_90d: 1,
+          dreaming_has_drift: true,
+          dreaming_lines_added: 12,
+        },
+        cadence_health: {
+          total: 2,
+          active: 1,
+          paused: 0,
+          stopped_reply: 1,
+          stopped_deal_closed: 0,
+          stopped_consent: 0,
+          completed: 0,
+          reply_pause_rate_pct: 50,
+        },
+        queued: {
+          revival_drafts: dryRun ? 0 : 1,
+          threading_drafts: dryRun ? 0 : 2,
+          total_queued: dryRun ? 0 : 3,
+        },
+        top_actions: [
+          {
+            code: 'MULTI_THREAD_DEALS',
+            label: 'Multi-thread 2 high-value deals',
+            detail: 'Pacific Craft Grocers (125,000 USD) needs champion and economic_buyer.',
+            href: '/reports',
+          },
+          {
+            code: 'REVIVE_CLOSED_LOST',
+            label: '1 closed-lost account is ready to revive',
+            detail: 'Redwood Supply Co (Buyer cited February 2027).',
+            href: '/reports',
+          },
+          {
+            code: 'APPROVE_GTM_DREAMING',
+            label: 'Review +12 GTM Knowledge Dreaming lines',
+            detail: 'Approve synthesized origin-bucket efficiency and loss objection rules in Knowledge Studio.',
+            href: '/catalog?tab=knowledge',
+          },
+          {
+            code: 'REVIEW_SEQUENCES',
+            label: '1 active sequence · 1 auto-paused on reply',
+            detail: 'Inspect multi-inbox cadence health and reply handoffs in Inbox Sequences.',
+            href: '/inbox?tab=sequences',
+          },
+        ],
+      },
     });
   }
 

@@ -1,4 +1,7 @@
+import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
+import type { OriginBucketAnalyticsReport } from './gtm-router.js';
 import type { RenewalRadarSummary } from './renewal-radar.js';
+import type { RevivalRadarSummary } from './revival-and-evidence.js';
 
 export interface ExecutiveDigestDealRisk {
   id: string;
@@ -49,6 +52,15 @@ export interface ExecutiveDigestOutput {
     score: number | null;
     grade: string | null;
   }>;
+  gtm_command_center: {
+    high_lane_share_pct: number;
+    top_origin_bucket: string | null;
+    revivable_pipeline_cents: number;
+    ready_revivals: number;
+    single_threaded_deals: number;
+    threading_at_risk_cents: number;
+    dreaming_has_drift: boolean;
+  };
   recommended_actions: string[];
   markdown: string;
   slack_summary: string;
@@ -71,6 +83,10 @@ export function buildExecutivePipelineDigest(input: {
   attribution?: Record<string, unknown> | null;
   funnel?: Record<string, unknown> | null;
   renewals?: RenewalRadarSummary | null;
+  originBuckets?: OriginBucketAnalyticsReport | null;
+  revivalRadar?: RevivalRadarSummary | null;
+  threadingGaps?: ThreadingGapsReport | null;
+  dreamingProposal?: GtmDreamingProposal | null;
   nowIso?: string;
 }): ExecutiveDigestOutput {
   const currency = input.currency && /^[A-Z]{3}$/.test(input.currency) ? input.currency : 'USD';
@@ -168,11 +184,37 @@ export function buildExecutivePipelineDigest(input: {
     grade: typeof s.grade === 'string' ? s.grade : null,
   }));
 
+  const highLaneSharePct = input.originBuckets?.motion_lanes.high_share_pct ?? 0;
+  const topOriginRow =
+    input.originBuckets?.buckets.find((b) => b.won_deals_count > 0) ??
+    input.originBuckets?.buckets.find((b) => b.leads_count > 0) ??
+    null;
+  const revivablePipelineCents = input.revivalRadar?.total_revivable_pipeline_cents ?? 0;
+  const readyRevivals = input.revivalRadar?.counts.ready_now ?? 0;
+  const singleThreadedDeals = input.threadingGaps?.single_threaded_count ?? 0;
+  const threadingAtRiskCents = input.threadingGaps?.at_risk_pipeline_cents ?? 0;
+  const dreamingHasDrift = Boolean(input.dreamingProposal?.changed);
+
   const recommendedActions: string[] = [];
   if (topRisks.length > 0) {
     const leadRisk = topRisks[0]!;
     recommendedActions.push(
       `Unblock "${leadRisk.title}" (${fmtUsd(leadRisk.amount_cents, currency)}, ${leadRisk.reason}) with a direct Mutual Action Plan check-in.`,
+    );
+  }
+  if (singleThreadedDeals > 0) {
+    recommendedActions.push(
+      `Multi-thread ${singleThreadedDeals} high-value single-threaded ${singleThreadedDeals === 1 ? 'deal' : 'deals'} (${fmtUsd(threadingAtRiskCents, currency)} at risk) by queuing executive intros on /today.`,
+    );
+  }
+  if (readyRevivals > 0) {
+    recommendedActions.push(
+      `Re-engage ${readyRevivals} closed-lost ${readyRevivals === 1 ? 'account' : 'accounts'} whose revival window opened (${fmtUsd(revivablePipelineCents, currency)} revivable pipeline).`,
+    );
+  }
+  if (dreamingHasDrift) {
+    recommendedActions.push(
+      `Review and approve +${input.dreamingProposal?.lines_added ?? 0} synthesized GTM Knowledge Dreaming lines for knowledge/workspace/gtm-learnings.md.`,
     );
   }
   if (hotIntentSignals > 0 || gradeALeads > 0) {
@@ -214,6 +256,12 @@ export function buildExecutivePipelineDigest(input: {
         ]
       : []),
     '',
+    '## GTM Command Center (Origin Buckets, Revivals & Multi-Threading)',
+    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${fmtUsd(topOriginRow.revenue_per_lead_cents, currency)}/lead · ${Math.round(topOriginRow.win_rate_bps / 100)}% win rate)` : 'Awaiting routed leads'} · HIGH lane share ${highLaneSharePct}%`,
+    `- **Closed-Lost Revival Radar:** ${readyRevivals} ready now · ${fmtUsd(revivablePipelineCents, currency)} total revivable pipeline`,
+    `- **Buying Committee Multi-Threading:** ${singleThreadedDeals} single-threaded high-value deals (${fmtUsd(threadingAtRiskCents, currency)} at risk)`,
+    `- **Knowledge Dreaming Status:** ${dreamingHasDrift ? `Unsynced learnings ready (+${input.dreamingProposal?.lines_added ?? 0} lines for gtm-learnings.md)` : 'Knowledge file aligned with live telemetry'}`,
+    '',
     '## Deals Requiring Executive Coaching',
   ];
   if (topRisks.length === 0) {
@@ -228,7 +276,7 @@ export function buildExecutivePipelineDigest(input: {
     lines.push(`- ${act}`);
   }
 
-  const slackSummary = `${headline} | ${topRisks.length} at-risk deals | ${gradeALeads} Grade A leads & ${hotIntentSignals} hot intent signals. Top priority: ${recommendedActions[0]}`;
+  const slackSummary = `${headline} | ${singleThreadedDeals} single-threaded · ${readyRevivals} revivals ready · ${gradeALeads} Grade A leads. Top priority: ${recommendedActions[0]}`;
 
   return {
     quarter: input.quarter,
@@ -255,6 +303,15 @@ export function buildExecutivePipelineDigest(input: {
     at_risk_deals: topRisks,
     top_channels: topChannels,
     recent_intent_highlights: recentIntentHighlights,
+    gtm_command_center: {
+      high_lane_share_pct: highLaneSharePct,
+      top_origin_bucket: topOriginRow?.label ?? null,
+      revivable_pipeline_cents: revivablePipelineCents,
+      ready_revivals: readyRevivals,
+      single_threaded_deals: singleThreadedDeals,
+      threading_at_risk_cents: threadingAtRiskCents,
+      dreaming_has_drift: dreamingHasDrift,
+    },
     recommended_actions: recommendedActions,
     markdown: lines.join('\n'),
     slack_summary: slackSummary,

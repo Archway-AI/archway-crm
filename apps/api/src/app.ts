@@ -263,6 +263,11 @@ import {
 } from './agent-discovery.js';
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
+import {
+  buildGtmCommandSweepSummary,
+  planMultiInboxBatchEnrollment,
+  summarizeCadenceRunHealth,
+} from './cadence-rotation.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
 import { diffGtmConfigBundles, hashGtmConfigBundle } from './gtm-config-bundle.js';
 import {
@@ -8115,7 +8120,124 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/cadences', async (c) => {
     const actor = c.get('actor');
     const runs = await listCadenceRuns(workerDeps, actor.orgId);
-    return c.json({ ok: true, runs });
+    return c.json({ ok: true, runs, health: summarizeCadenceRunHealth(runs) });
+  });
+
+  app.post('/v1/cadences/enroll-batch', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enroll batch cadences');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      sequence_slug?: string;
+      person_ids?: string[];
+      mailbox_ids?: string[];
+      max_batch_size?: number;
+    };
+    const sequenceSlug = typeof body.sequence_slug === 'string' ? body.sequence_slug.trim() : '';
+    const personIds = Array.isArray(body.person_ids)
+      ? Array.from(new Set(body.person_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)))
+      : [];
+    if (!sequenceSlug) {
+      throw new CrmDomainError(422, 'MISSING_SEQUENCE_SLUG', 'sequence_slug is required');
+    }
+    if (personIds.length === 0) {
+      throw new CrmDomainError(422, 'MISSING_PEOPLE', 'At least one person_id is required');
+    }
+
+    const tpl = await v20.getSequenceTemplateBySlug(actor, sequenceSlug);
+    if (!tpl) {
+      throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${sequenceSlug}' not found`);
+    }
+
+    const [mailboxes, existingRuns, personRecords] = await Promise.all([
+      phase2.listMailboxes(actor),
+      listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
+      Promise.all(
+        personIds.slice(0, 100).map((pid) =>
+          cfg.repo
+            .getRecord(actor, 'person', pid)
+            .then((r) => r.record)
+            .catch(() => null),
+        ),
+      ),
+    ]);
+
+    const people = personRecords
+      .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
+      .map((r) => ({
+        id: String(r.id),
+        primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
+        primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
+        consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
+      }));
+
+    const plan = planMultiInboxBatchEnrollment({
+      cadenceSlug: tpl.slug,
+      mailboxes: mailboxes.map((m) => ({
+        id: String(m.id),
+        email_address: String(m.email_address ?? ''),
+        provider: typeof m.provider === 'string' ? m.provider : 'gmail',
+        status: typeof m.status === 'string' ? m.status : 'active',
+        daily_send_cap: Number(m.daily_send_cap ?? 100),
+        sent_today: Number(m.sent_today ?? 0),
+      })),
+      people,
+      existingRuns: existingRuns.map((r) => ({
+        person_id: String(r.person_id ?? ''),
+        cadence_slug: String(r.cadence_slug ?? ''),
+        status: String(r.status ?? ''),
+      })),
+      mailboxIds: Array.isArray(body.mailbox_ids) ? body.mailbox_ids : null,
+      maxBatchSize: body.max_batch_size,
+    });
+
+    const steps = tpl.steps_json.map((step) => ({
+      delay_hours: step.delay_days * 24,
+      subject: step.subject,
+      body_text: step.body_template,
+      requires_approval: false,
+    }));
+
+    const enrolled: Array<{ run_id: string; person_id: string; email: string; mailbox_id: string; mailbox_email: string }> = [];
+    for (const assignment of plan.assignments) {
+      const run = await enrollRepCadence(workerDeps, actor, {
+        cadence_slug: tpl.slug,
+        mailbox_id: assignment.mailbox_id,
+        person_id: assignment.person_id,
+        steps,
+      });
+      enrolled.push({
+        run_id: String(run.id),
+        person_id: assignment.person_id,
+        email: assignment.email,
+        mailbox_id: assignment.mailbox_id,
+        mailbox_email: assignment.mailbox_email,
+      });
+    }
+
+    if (enrolled.length > 0) {
+      await events.emit(actor.orgId, 'crm_cadence_updated', {
+        cadence_slug: tpl.slug,
+        action: 'batch_enrolled',
+        enrolled_count: enrolled.length,
+        mailbox_count: new Set(enrolled.map((e) => e.mailbox_id)).size,
+        occurred_at: new Date().toISOString(),
+      });
+    }
+
+    return c.json(
+      {
+        ok: true,
+        cadence_slug: tpl.slug,
+        enrolled_count: enrolled.length,
+        skipped_count: plan.skipped.length,
+        enrolled,
+        skipped: plan.skipped,
+        mailbox_summary: plan.mailbox_summary,
+      },
+      201,
+    );
   });
 
   app.post('/v1/cadences/enroll', async (c) => {
@@ -10238,6 +10360,134 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, funnel });
   });
 
+  app.post('/v1/gtm/command-sweep', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts running org-wide GTM Command Sweeps',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      dry_run?: boolean;
+      max_per_category?: number;
+    };
+    const dryRun = body.dry_run === true;
+    if (!dryRun && actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role can only run dry-run GTM Command Sweeps');
+    }
+    const maxPerCat = Math.max(1, Math.min(8, Number(body.max_per_category ?? 3) || 3));
+
+    const [originSource, threadingRows, renewalSource, existingDreamFile, cadenceRuns, existingPending] =
+      await Promise.all([
+        phase2.getGtmOriginBucketSourceData(actor).catch(() => ({ people: [], companies: [], deals: [] })),
+        phase2.getDealThreadingSourceData(actor).catch(() => []),
+        phase2.getRenewalRadarSourceData(actor).catch(() => null),
+        v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
+        listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
+        dryRun
+          ? Promise.resolve([])
+          : wave6.listAgentProposals(actor, { status: 'pending', limit: 120 }).catch(() => []),
+      ]);
+
+    const originBuckets = computeOriginBucketAnalytics(originSource);
+    const revivalRadar = computeClosedLostRevivalRadar(originSource);
+    const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows);
+    const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
+    const dreamingProposal = synthesizeGtmDreamingProposal({
+      originBuckets,
+      revivalRadar,
+      threadingGaps,
+      existingMarkdown: existingDreamFile?.content_markdown ?? null,
+    });
+    const cadenceHealth = summarizeCadenceRunHealth(cadenceRuns);
+
+    let queuedRevivals = 0;
+    let queuedThreading = 0;
+
+    if (!dryRun) {
+      const existingRevivalKeys = new Set(
+        existingPending
+          .filter((p) => String(p.intent) === 'closed_lost_revival_checkin')
+          .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+      );
+      for (const item of revivalRadar.items.filter((i) => i.days_until_revival <= 30).slice(0, maxPerCat)) {
+        const key = `deal:${item.deal_id}`;
+        if (existingRevivalKeys.has(key)) continue;
+        const draft = buildRevivalCheckinProposal(item);
+        const created = await wave6
+          .createAgentProposal(actor, {
+            kind: 'reply_response',
+            intent: 'closed_lost_revival_checkin',
+            confidenceBps: item.timing_confidence === 'high' ? 9200 : 8400,
+            risk: 'low',
+            status: 'pending',
+            objectSlug: 'deal',
+            recordId: item.deal_id,
+            dealId: item.deal_id,
+            personId: item.primary_person_id ?? undefined,
+            headline: draft.headline,
+            rationale: draft.rationale,
+            draftReplySubject: draft.draftSubject,
+            draftReplyText: draft.draftReplyText,
+            payload: { source: 'gtm_command_sweep', timing_cue: item.timing_cue },
+          })
+          .catch(() => null);
+        if (created) {
+          existingRevivalKeys.add(key);
+          queuedRevivals += 1;
+        }
+      }
+
+      const existingThreadKeys = new Set(
+        existingPending
+          .filter((p) => String(p.intent) === 'buying_committee_multithread')
+          .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+      );
+      for (const gap of threadingGaps.gaps.filter((g) => g.severity === 'high').slice(0, maxPerCat)) {
+        const key = `deal:${gap.deal_id}`;
+        if (existingThreadKeys.has(key)) continue;
+        const draft = buildMultiThreadProposal(gap);
+        const created = await wave6
+          .createAgentProposal(actor, {
+            kind: 'reply_response',
+            intent: 'buying_committee_multithread',
+            confidenceBps: 9300,
+            risk: 'low',
+            status: 'pending',
+            objectSlug: 'deal',
+            recordId: gap.deal_id,
+            dealId: gap.deal_id,
+            personId: gap.primary_person_id ?? undefined,
+            headline: draft.headline,
+            rationale: draft.rationale,
+            draftReplySubject: draft.draftSubject,
+            draftReplyText: draft.draftReplyText,
+            payload: { source: 'gtm_command_sweep', missing_roles: gap.missing_roles },
+          })
+          .catch(() => null);
+        if (created) {
+          existingThreadKeys.add(key);
+          queuedThreading += 1;
+        }
+      }
+    }
+
+    const sweep = buildGtmCommandSweepSummary({
+      dryRun,
+      revivalRadar,
+      threadingGaps,
+      renewals,
+      dreamingProposal,
+      cadenceHealth,
+      queuedRevivals,
+      queuedThreading,
+    });
+
+    return c.json({ ok: true, sweep });
+  });
+
   app.post('/v1/reports/executive-digest', async (c) => {
     const actor = c.get('actor');
     const policy = await resolveActorPolicy(actor);
@@ -10258,13 +10508,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ? body.currency.trim().toUpperCase()
         : 'USD';
 
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, existingDreamFile] = await Promise.all([
       phase2.getRevenueAnalytics(actor).catch(() => null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null),
       revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null),
       phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
       phase2.getRenewalRadarSourceData(actor).catch(() => null),
+      phase2.getGtmOriginBucketSourceData(actor).catch(() => null),
+      phase2.getDealThreadingSourceData(actor).catch(() => null),
+      v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
     ]);
 
     const revFiltered = revRaw ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy) : null;
@@ -10278,6 +10531,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ? (filterAndMaskRevenueReport({ attribution: attrRaw }, policy) as { attribution: Record<string, unknown> }).attribution
       : null;
     const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
+    const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
+    const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
+    const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
+    const dreamingProposal = originBuckets
+      ? synthesizeGtmDreamingProposal({
+          originBuckets,
+          revivalRadar,
+          threadingGaps,
+          existingMarkdown: existingDreamFile?.content_markdown ?? null,
+        })
+      : null;
 
     const digest = buildExecutivePipelineDigest({
       quarter,
@@ -10288,6 +10552,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       attribution: attrFiltered,
       funnel: (funnelRaw as Record<string, unknown> | null) ?? null,
       renewals,
+      originBuckets,
+      revivalRadar,
+      threadingGaps,
+      dreamingProposal,
     });
 
     let webhooksDispatched = false;

@@ -2091,6 +2091,47 @@ export function DirectoryView({
     }
   };
 
+  const runBulkEnrollMultiInbox = async () => {
+    if (selectedIds.length === 0 || activeSlug !== 'person') return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    try {
+      const tplRes = await fetch('/api/crm/sequence-templates')
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const activeTemplates = Array.isArray(tplRes?.templates)
+        ? (tplRes.templates as Array<{ slug?: string; status?: string }>).filter((t) => (t.status ?? 'active') === 'active' && t.slug)
+        : [];
+      const sequenceSlug = activeTemplates[0]?.slug ?? 'post_sample_followup';
+      const res = await fetch('/api/crm/cadences/enroll-batch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          sequence_slug: sequenceSlug,
+          person_ids: selectedIds.slice(0, 50),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        enrolled_count?: number;
+        skipped_count?: number;
+        mailbox_summary?: Array<{ assigned_now?: number }>;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok) {
+        setBulkNotice(json?.error?.message ?? 'Could not enroll selected contacts in sequence.');
+        return;
+      }
+      const usedInboxes = (json.mailbox_summary ?? []).filter((m) => Number(m.assigned_now ?? 0) > 0).length;
+      setBulkNotice(
+        `Enrolled ${json.enrolled_count ?? 0} contacts in ${sequenceSlug} across ${Math.max(1, usedInboxes)} sender ${usedInboxes === 1 ? 'mailbox' : 'mailboxes'}${json.skipped_count ? ` (${json.skipped_count} skipped)` : ''}.`,
+      );
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
   const runBulkCreateAbmRooms = async () => {
     if (selectedIds.length === 0 || (activeSlug !== 'company' && activeSlug !== 'deal')) return;
     setBulkBusy(true);
@@ -3736,6 +3777,11 @@ export function DirectoryView({
                 {(activeSlug === 'company' || activeSlug === 'deal') && (
                   <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkCreateAbmRooms()}>
                     Launch 1:1 Buyer Rooms
+                  </button>
+                )}
+                {activeSlug === 'person' && (
+                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkEnrollMultiInbox()}>
+                    Multi-Inbox Sequence
                   </button>
                 )}
 

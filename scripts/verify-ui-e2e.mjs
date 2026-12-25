@@ -254,9 +254,9 @@ try {
   await new Promise((r) => setTimeout(r, 450));
   const hasDigestCard = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Executive GTM Review') && document.body.textContent?.includes('Priority Actions This Week'))`,
+    `Boolean(document.body.textContent?.includes('Executive GTM Review') && document.body.textContent?.includes('Priority Actions This Week') && document.body.textContent?.includes('GTM Command Center'))`,
   );
-  assert.equal(hasDigestCard, 'true', 'Expected Executive GTM Review & Weekly Digest card after clicking Executive Brief');
+  assert.equal(hasDigestCard, 'true', 'Expected Executive GTM Review & Weekly Digest with GTM Command Center signals after clicking Executive Brief');
   await snap('04-reports-funnel-desktop.png');
   await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
   await new Promise((r) => setTimeout(r, 150));
@@ -342,6 +342,37 @@ try {
   );
   assert.equal(hasDreamDiff, 'true', 'Expected GTM Knowledge Dreaming diff preview and Approve & Write button on /catalog?tab=knowledge');
   await snap('12-knowledge-dreaming-desktop.png');
+
+  // Wave U: Morning GTM Command Sweep on /today & Active Multi-Inbox Sequence Console on /inbox?tab=sequences
+  await runB('goto', `${baseUrl}/today`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 450));
+  const hasCommandStrip = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Morning GTM Command') && document.body.textContent?.includes('Run Morning GTM Sweep'))`,
+  );
+  assert.equal(hasCommandStrip, 'true', 'Expected Morning GTM Command strip on /today');
+  await runB('js', `
+    const sweepBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Run Morning GTM Sweep'));
+    if (sweepBtn) sweepBtn.click();
+  `);
+  await new Promise((r) => setTimeout(r, 500));
+  const hasSweepMetrics = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Revivals Ready') && document.body.textContent?.includes('Multi-thread 2 high-value deals'))`,
+  );
+  assert.equal(hasSweepMetrics, 'true', 'Expected Morning GTM Command Sweep results and action links on /today');
+  await snap('13-today-command-sweep-desktop.png');
+
+  await runB('goto', `${baseUrl}/inbox?tab=sequences`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 450));
+  const hasRotationConsole = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Active Sequence Runs & Multi-Inbox Rotation') && document.body.textContent?.includes('Auto-Paused on Reply'))`,
+  );
+  assert.equal(hasRotationConsole, 'true', 'Expected Active Sequence Runs & Multi-Inbox Rotation console on /inbox?tab=sequences');
+  await snap('14-inbox-sequences-rotation-desktop.png');
 
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [

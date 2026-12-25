@@ -56,6 +56,37 @@ interface TodayData {
   meetingPreps?: Array<Record<string, unknown>>;
 }
 
+interface GtmSweepView {
+  generated_at: string;
+  dry_run: boolean;
+  counts: {
+    revivals_ready_now: number;
+    revivals_total: number;
+    single_threaded_deals: number;
+    threading_at_risk_cents: number;
+    renewals_upcoming_90d: number;
+    dreaming_has_drift: boolean;
+    dreaming_lines_added: number;
+  };
+  cadence_health: {
+    total: number;
+    active: number;
+    stopped_reply: number;
+    reply_pause_rate_pct: number;
+  };
+  queued: {
+    revival_drafts: number;
+    threading_drafts: number;
+    total_queued: number;
+  };
+  top_actions: Array<{
+    code: string;
+    label: string;
+    detail: string;
+    href: string;
+  }>;
+}
+
 interface StatusBanner {
   tone: 'success' | 'warn';
   text: string;
@@ -86,6 +117,37 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [runningSweep, setRunningSweep] = useState(false);
+  const [sweepResult, setSweepResult] = useState<GtmSweepView | null>(null);
+
+  const handleRunCommandSweep = async () => {
+    setRunningSweep(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetch('/api/crm/gtm/command-sweep', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ dry_run: false, max_per_category: 3 }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; sweep?: GtmSweepView; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok || !json.sweep) {
+        setErrorBanner(json?.error?.message ?? 'Could not run Morning GTM Command Sweep.');
+        return;
+      }
+      setSweepResult(json.sweep);
+      if (json.sweep.queued.total_queued > 0) {
+        setStatusBanner({
+          tone: 'success',
+          text: `Morning GTM Sweep queued ${json.sweep.queued.total_queued} human-approval draft${json.sweep.queued.total_queued === 1 ? '' : 's'} onto /today.`,
+        });
+        router.refresh();
+      }
+    } catch {
+      setErrorBanner('Network error running Morning GTM Command Sweep.');
+    } finally {
+      setRunningSweep(false);
+    }
+  };
   const [onboardingCounts, setOnboardingCounts] = useState<{
     mailboxCount: number;
     agentCount: number;
@@ -620,6 +682,97 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           </button>
         </div>
       )}
+
+      {/* Wave U: Morning GTM Command Sweep Strip */}
+      <section className="crm-card" aria-label="Morning GTM Command" style={{ gap: '0.625rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 18rem' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+              <Sparkles size={14} style={{ color: 'var(--ds-brand)' }} />
+              <strong style={{ fontSize: '0.875rem' }}>Morning GTM Command</strong>
+              <span className="crm-pill crm-pill-agent">Human-Approved</span>
+            </div>
+            <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+              Sweeps Revival Radar, Buying Committee Threading Gaps, Knowledge Dreaming drift, and Multi-Inbox Sequences in one pass.
+            </span>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-primary crm-btn-sm"
+              disabled={runningSweep}
+              onClick={() => void handleRunCommandSweep()}
+            >
+              <Sparkles size={12} /> {runningSweep ? 'Sweeping GTM Stack...' : 'Run Morning GTM Sweep'}
+            </button>
+            <Link href="/reports" className="crm-btn crm-btn-sm">Reports</Link>
+            <Link href="/catalog?tab=knowledge" className="crm-btn crm-btn-sm">Knowledge</Link>
+            <Link href="/inbox?tab=sequences" className="crm-btn crm-btn-sm">Sequences</Link>
+          </div>
+        </div>
+
+        {sweepResult && (
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.5rem' }}>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Revivals Ready</span>
+                <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.revivals_ready_now > 0 ? 'var(--ds-brand)' : undefined }}>
+                  {sweepResult.counts.revivals_ready_now}
+                </strong>
+              </div>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Single-Threaded</span>
+                <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.single_threaded_deals > 0 ? 'var(--ds-warning)' : 'var(--ds-success)' }}>
+                  {sweepResult.counts.single_threaded_deals}
+                </strong>
+              </div>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Knowledge Drift</span>
+                <strong className="crm-num" style={{ fontSize: '1rem' }}>
+                  {sweepResult.counts.dreaming_has_drift ? `+${sweepResult.counts.dreaming_lines_added} lines` : 'Synced'}
+                </strong>
+              </div>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Sequences</span>
+                <strong className="crm-num" style={{ fontSize: '1rem' }}>
+                  {sweepResult.cadence_health.active} active · {sweepResult.cadence_health.stopped_reply} replied
+                </strong>
+              </div>
+            </div>
+
+            {sweepResult.top_actions.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.3125rem' }}>
+                {sweepResult.top_actions.map((act) => (
+                  <Link
+                    key={act.code}
+                    href={act.href}
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.375rem',
+                      padding: '0.5rem 0.6875rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-card)',
+                      textDecoration: 'none',
+                      color: 'inherit',
+                      fontSize: '0.8125rem',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <strong>{act.label}</strong>{' '}
+                      <span className="crm-muted">{act.detail}</span>
+                    </div>
+                    <span className="crm-pill">Open</span>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
 
       {totalReview > 0 && (
         <div className="crm-subtle-banner" role="region" aria-label="For review">
