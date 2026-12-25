@@ -55,9 +55,13 @@ a {
   color: inherit;
 }
 
-.mono,
-.num {
+.mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.num {
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -144,8 +148,6 @@ a {
 .eyebrow {
   font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
   color: var(--muted);
 }
 
@@ -334,7 +336,7 @@ p {
 }
 
 .quote-total-figure {
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   font-size: 1.75rem;
   line-height: 1.15;
@@ -404,7 +406,7 @@ tfoot td {
 
 .num-col {
   text-align: right;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
@@ -576,14 +578,14 @@ textarea {
   position: absolute;
   left: 0.8125rem;
   color: var(--muted);
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-size: 0.875rem;
   pointer-events: none;
 }
 
 .input-prefix-wrap input {
   padding-left: 1.75rem;
-  font-family: var(--font-mono);
+  font-family: var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 
@@ -641,8 +643,6 @@ textarea {
 .slot-day {
   font-size: 0.75rem;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
   color: var(--muted);
 }
 

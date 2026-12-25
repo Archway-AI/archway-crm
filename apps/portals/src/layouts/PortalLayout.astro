@@ -13,7 +13,7 @@ const brandName = branding?.brand_name?.trim() || 'Archway CRM';
 const safeLogoUrl = branding?.logo_url && /^https:\/\//i.test(branding.logo_url.trim()) ? branding.logo_url.trim() : '';
 const safeAccent = branding?.accent_color && /^#[0-9a-fA-F]{6}$/.test(branding.accent_color.trim()) ? branding.accent_color.trim() : '';
 const safeSupportEmail = branding?.support_email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(branding.support_email.trim()) ? branding.support_email.trim() : '';
-const footerCopy = branding?.footer_text?.trim() || `${brandName} · Verified Customer Portal`;
+const footerCopy = branding?.footer_text?.trim() || `${brandName} customer portal`;
 const accentStyle = safeAccent ? `--accent:${safeAccent};--accent-hover:${safeAccent};` : undefined;
 ---
 <!doctype html>
@@ -21,7 +21,7 @@ const accentStyle = safeAccent ? `--accent:${safeAccent};--accent-hover:${safeAc
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{title} · {brandName}</title>
+    <title>{`${title}, ${brandName}`}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -68,7 +68,7 @@ const accentStyle = safeAccent ? `--accent:${safeAccent};--accent-hover:${safeAc
               Need help? {safeSupportEmail}
             </a>
           ) : (
-            <span>Encrypted session · Instant account sync</span>
+            <span>Encrypted session</span>
           )}
         </footer>
       )}

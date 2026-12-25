@@ -12,7 +12,7 @@ interface BookingMeta {
 }
 
 const DEFAULT_BOOKING_META: BookingMeta = {
-  eyebrow: '30-Minute Intro · Wholesale & Partnerships',
+  eyebrow: '30-minute intro for wholesale and partnerships',
   title: 'Book a B2B Discovery Call',
   description:
     'Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.',
@@ -31,9 +31,9 @@ let booked: { slot: string; guestEmail: string; meetingLink?: string | null } | 
 let errorMsg: string | null = null;
 
 const fallbackSlots = [
-  { iso: '2026-12-23T15:00:00.000Z', day: 'Wed · Dec 23', time: '10:00 AM EST', duration: '30 min · Video call' },
-  { iso: '2026-12-23T18:30:00.000Z', day: 'Wed · Dec 23', time: '1:30 PM EST', duration: '30 min · Video call' },
-  { iso: '2026-12-24T16:00:00.000Z', day: 'Thu · Dec 24', time: '11:00 AM EST', duration: '30 min · Video call' },
+  { iso: '2026-12-23T15:00:00.000Z', day: 'Wed, Dec 23', time: '10:00 AM EST', duration: '30 min video call' },
+  { iso: '2026-12-23T18:30:00.000Z', day: 'Wed, Dec 23', time: '1:30 PM EST', duration: '30 min video call' },
+  { iso: '2026-12-24T16:00:00.000Z', day: 'Thu, Dec 24', time: '11:00 AM EST', duration: '30 min video call' },
 ];
 
 let slots = fallbackSlots;
@@ -65,7 +65,7 @@ if (apiUrl && token && token !== 'demo') {
           iso: s.start_at,
           day: s.day_label,
           time: s.time_label,
-          duration: `${s.duration_minutes} min · Video call`,
+          duration: `${s.duration_minutes} min video call`,
         }));
         liveSlotSource = true;
         externalCalendarSynced = Boolean(slotJson.external_calendar_synced);
@@ -121,7 +121,7 @@ if (Astro.request.method === 'POST') {
     <section class="banner-ok">
       <strong>Meeting Confirmed</strong>
       <p>
-        Reserved <span class="mono">{booked.slot}</span>. A calendar invite and confirmation email have been sent to{' '}
+        Reserved <span class="num">{booked.slot}</span>. A calendar invite and confirmation email have been sent to{' '}
         <strong>{booked.guestEmail}</strong>.
         {booked.meetingLink && (
           <>
@@ -144,13 +144,12 @@ if (Astro.request.method === 'POST') {
   <section class="card">
     <div>
       <div class="eyebrow">
-        {bookingMeta.eyebrow}{' '}
-        {externalCalendarSynced
+        {bookingMeta.eyebrow}{externalCalendarSynced
           ? externalCalendarProvider === 'm365_calendar'
-            ? '· Microsoft 365 Live Sync'
-            : '· Google Calendar Live Sync'
+            ? ', Microsoft 365 live sync'
+            : ', Google Calendar live sync'
           : liveSlotSource
-            ? '· Live Availability'
+            ? ', live availability'
             : ''}
       </div>
       <h1 style="margin-top: 0.375rem;">{bookingMeta.title}</h1>
@@ -206,7 +205,7 @@ if (Astro.request.method === 'POST') {
       </label>
 
       <div class="form-actions">
-        <span class="trust-note">Instant calendar invite · Reschedule anytime.</span>
+        <span class="trust-note">Instant calendar invite. Reschedule anytime.</span>
         <button type="submit" class="btn">{bookingMeta.submit_label}</button>
       </div>
     </form>
