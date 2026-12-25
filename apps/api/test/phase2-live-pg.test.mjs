@@ -965,6 +965,24 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       ),
     );
 
+    // 5g. Wave R: Closed-Lost Revival Radar, Revival Proposal Queue & Zero-PII Evidence Drop under FORCE RLS
+    const revivalRes = await api('GET', '/v1/analytics/revival-radar');
+    assert.equal(revivalRes.status, 200, `Expected 200 loading revival radar: ${JSON.stringify(revivalRes.json)}`);
+    assert.ok(revivalRes.json.revival_radar.total_revivable_deals >= 1);
+    assert.ok(
+      revivalRes.json.revival_radar.items.some((item) => item.deal_id === dealId && item.timing_confidence === 'high'),
+    );
+
+    const queueRevivals = await api('POST', '/v1/revivals/queue-proposals', { deal_ids: [dealId], max_count: 3 });
+    assert.equal(queueRevivals.status, 200, `Expected 200 queueing revival proposals: ${JSON.stringify(queueRevivals.json)}`);
+    assert.equal(queueRevivals.json.queued, 1);
+
+    const evidenceRes = await api('POST', '/v1/reports/evidence-drop', { quarter: '2026-Q4' });
+    assert.equal(evidenceRes.status, 200, `Expected 200 generating zero-PII evidence drop: ${JSON.stringify(evidenceRes.json)}`);
+    assert.equal(evidenceRes.json.evidence_drop.zero_pii_verified, true);
+    assert.ok(evidenceRes.json.evidence_drop.loss_themes.length >= 1);
+    assert.doesNotMatch(evidenceRes.json.evidence_drop.markdown, /karen\.vance@gmail\.com/i);
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);
@@ -977,6 +995,8 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(bRenewals.json.renewals.active_arr_cents, 0);
     const bOriginBuckets = await api('GET', '/v1/analytics/origin-buckets', undefined, { orgId: 'org_p2_b' });
     assert.equal(bOriginBuckets.json.origin_buckets.motion_lanes.total_routed, 0);
+    const bRevivals = await api('GET', '/v1/analytics/revival-radar', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bRevivals.json.revival_radar.total_revivable_deals, 0);
     const bScoring = await api('GET', '/v1/workspace/gtm-scoring', undefined, { orgId: 'org_p2_b' });
     assert.equal(bScoring.json.policy.tier1_min_score, 78);
   } finally {

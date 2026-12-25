@@ -1848,14 +1848,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Add a new stage to a pipeline at an explicit or appended position',
+          summary: 'Add a stage to a pipeline',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Updated pipeline'),
         },
         put: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Atomically reorder, upsert, or safely remove stages with deal migration and Stage-Gate weakening governance',
+          summary: 'Reorder, upsert, or remove pipeline stages atomically',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Updated pipeline or dry-run preview'),
         },
@@ -1864,29 +1864,29 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         patch: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Update a pipeline stage name, position, probability, category, rotting SLA, or Stage-Gate Blueprint',
+          summary: 'Update a pipeline stage and Stage-Gate Blueprint',
           parameters: [
             { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
           ],
-          responses: okResponse('Updated stage and weakening report'),
+          responses: okResponse('Updated stage'),
         },
         delete: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Dry-run or delete a stage with mandatory deal migration to another stage',
+          summary: 'Dry-run or delete a stage with deal migration',
           parameters: [
             { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
           ],
-          responses: okResponse('Stage deletion result or dry-run preview'),
+          responses: okResponse('Stage deletion result'),
         },
       },
       '/v1/deals/{id}/transfer-pipeline': {
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Transfer a deal across pipelines into a target stage with Stage-Gate Blueprint and Action Ledger governance',
+          summary: 'Transfer a deal across pipelines with governance checks',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
           responses: okResponse('Transferred deal'),
         },
@@ -1912,8 +1912,32 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Analytics'],
           security: bearerSecurity,
-          summary: 'Origin-bucket ROI and motion lane calibration',
+          summary: 'Origin-bucket ROI and motion lanes',
           responses: okResponse('Origin-bucket ROI'),
+        },
+      },
+      '/v1/analytics/revival-radar': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Closed-lost revival timing radar',
+          responses: okResponse('Revival radar'),
+        },
+      },
+      '/v1/revivals/queue-proposals': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Queue closed-lost revival drafts to Today',
+          responses: okResponse('Queued revivals'),
+        },
+      },
+      '/v1/reports/evidence-drop': {
+        post: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Generate zero-PII GTM evidence drop brief',
+          responses: okResponse('Evidence drop'),
         },
       },
       '/v1/agent/ask/apply-pipeline': {

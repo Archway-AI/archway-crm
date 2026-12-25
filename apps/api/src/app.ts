@@ -278,6 +278,11 @@ import {
   resolveEstimatorPackages,
 } from './pricing-estimator.js';
 import { buildRenewalCheckinProposal, computeRenewalRadar } from './renewal-radar.js';
+import {
+  buildRevivalCheckinProposal,
+  buildZeroPiiEvidenceDrop,
+  computeClosedLostRevivalRadar,
+} from './revival-and-evidence.js';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from './starter-packs.js';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from './web-tracker.js';
 
@@ -7365,6 +7370,136 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
   });
 
+  app.get('/v1/analytics/revival-radar', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide closed-lost revival radar',
+      );
+    }
+    const source = await phase2.getGtmOriginBucketSourceData(actor);
+    const revivalRadar = computeClosedLostRevivalRadar(source);
+    return c.json({ ok: true, revival_radar: revivalRadar });
+  });
+
+  app.post('/v1/revivals/queue-proposals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue revival check-in proposals');
+    }
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts queuing org-wide revival proposals',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      max_count?: number;
+      max_days?: number;
+      deal_ids?: string[];
+    };
+    const maxCount = Math.max(1, Math.min(10, Number(body.max_count ?? 5) || 5));
+    const maxDays = Math.max(0, Math.min(365, Number(body.max_days ?? 60) || 60));
+    const explicitDealIds = Array.isArray(body.deal_ids)
+      ? new Set(body.deal_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+      : null;
+
+    const [source, existingPending] = await Promise.all([
+      phase2.getGtmOriginBucketSourceData(actor),
+      wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
+    ]);
+    const radar = computeClosedLostRevivalRadar(source);
+    const queuedKeys = new Set(
+      existingPending
+        .filter((p) => String(p.intent) === 'closed_lost_revival_checkin')
+        .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+    );
+
+    const eligible = radar.items
+      .filter((item) =>
+        explicitDealIds ? explicitDealIds.has(item.deal_id) : item.days_until_revival <= maxDays,
+      )
+      .slice(0, maxCount);
+
+    let queued = 0;
+    let skipped = 0;
+    for (const item of eligible) {
+      const key = `deal:${item.deal_id}`;
+      if (queuedKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const draft = buildRevivalCheckinProposal(item);
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'closed_lost_revival_checkin',
+          confidenceBps: item.timing_confidence === 'high' ? 9200 : 8400,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: 'deal',
+          recordId: item.deal_id,
+          dealId: item.deal_id,
+          personId: item.primary_person_id ?? undefined,
+          headline: draft.headline,
+          rationale: draft.rationale,
+          draftReplySubject: draft.draftSubject,
+          draftReplyText: draft.draftReplyText,
+          payload: {
+            company_id: item.company_id,
+            company_name: item.company_name,
+            origin_bucket: item.origin_bucket,
+            timing_cue: item.timing_cue,
+            revival_date: item.revival_date,
+            target_event_date: item.target_event_date,
+            competitor: item.competitor,
+          },
+        })
+        .catch(() => null);
+      if (created) {
+        queuedKeys.add(key);
+        queued += 1;
+      }
+    }
+
+    return c.json({ ok: true, queued, skipped, eligible_count: eligible.length });
+  });
+
+  app.post('/v1/reports/evidence-drop', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts generating org-wide evidence drops',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { quarter?: string };
+    const quarter =
+      typeof body.quarter === 'string' && /^\d{4}-Q[1-4]$/.test(body.quarter.trim())
+        ? body.quarter.trim()
+        : '2026-Q4';
+    const [originSource, revRaw] = await Promise.all([
+      phase2.getGtmOriginBucketSourceData(actor),
+      phase2.getRevenueAnalytics(actor).catch(() => null),
+    ]);
+    const originBuckets = computeOriginBucketAnalytics(originSource);
+    const revivalRadar = computeClosedLostRevivalRadar(originSource);
+    const revFiltered = revRaw
+      ? filterAndMaskRevenueReport(revRaw as unknown as Record<string, unknown>, policy)
+      : null;
+    const evidenceDrop = buildZeroPiiEvidenceDrop({
+      quarter,
+      originBuckets,
+      revivalRadar,
+      measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
+    });
+    return c.json({ ok: true, evidence_drop: evidenceDrop });
+  });
+
   app.post('/v1/renewals/queue-proposals', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') {
@@ -9680,6 +9815,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     ]);
     const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
+    const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
     if (widgets.length > 0) {
       await Promise.all(
@@ -9727,6 +9863,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       funnel: funnelRaw,
       renewals,
       origin_buckets: originBuckets,
+      revival_radar: revivalRadar,
       widgets,
       widget_results: widgetResults,
       objects: Array.from(objectMap.values()),

@@ -77,6 +77,14 @@ describe('@archwayai/crm-cli', () => {
           );
           return;
         }
+        if (req.url === '/v1/analytics/revival-radar' && req.method === 'GET') {
+          res.end(JSON.stringify({ ok: true, revival_radar: { total_revivable_deals: 2, items: [] } }));
+          return;
+        }
+        if (req.url === '/v1/reports/evidence-drop' && req.method === 'POST') {
+          res.end(JSON.stringify({ ok: true, evidence_drop: { zero_pii_verified: true, headline: 'Benchmark', markdown: '# Benchmark' } }));
+          return;
+        }
         res.statusCode = 404;
         res.end(JSON.stringify({ ok: false }));
       });
@@ -121,6 +129,12 @@ describe('@archwayai/crm-cli', () => {
 
       const bucketsCode = await runCli(['gtm', 'buckets', '--api-url', apiUrl, '--token', 'test_tok']);
       assert.equal(bucketsCode, 0, 'Expected exit code 0 for gtm buckets');
+
+      const revivalsCode = await runCli(['gtm', 'revivals', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(revivalsCode, 0, 'Expected exit code 0 for gtm revivals');
+
+      const evidenceCode = await runCli(['gtm', 'evidence', '--quarter', '2026-Q4', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(evidenceCode, 0, 'Expected exit code 0 for gtm evidence');
     } finally {
       server.closeAllConnections?.();
       server.close();

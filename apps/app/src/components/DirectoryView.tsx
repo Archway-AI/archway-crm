@@ -76,6 +76,13 @@ import {
   nextInlineEditableField,
 } from '@/lib/directory-rollups';
 import {
+  countMotionLaneBuckets,
+  filterRecordsByMotionLane,
+  resolveRecordMotionLane,
+  resolveRecordOriginBucket,
+  type DirectoryMotionLaneFilter,
+} from '@/lib/directory-motion-lanes';
+import {
   formatCurrencyCents,
   formatHumanLabel,
   formatShortDate,
@@ -751,6 +758,7 @@ export function DirectoryView({
         })),
   );
   const [activeViewSlug, setActiveViewSlug] = useState<string | null>(null);
+  const [motionLaneFilter, setMotionLaneFilter] = useState<DirectoryMotionLaneFilter>('all');
   const [savingViewOpen, setSavingViewOpen] = useState(false);
   const [newViewName, setNewViewName] = useState('');
   const [savingViewBusy, setSavingViewBusy] = useState(false);
@@ -1100,9 +1108,18 @@ export function DirectoryView({
     }
   };
 
+  const motionLaneCounts = useMemo(
+    () => (activeSlug === 'person' || activeSlug === 'company' ? countMotionLaneBuckets(rows) : null),
+    [activeSlug, rows],
+  );
+
   const sortedRows = useMemo(() => {
-    if (!sortField) return rows;
-    const copy = [...rows];
+    const laneScoped =
+      activeSlug === 'person' || activeSlug === 'company'
+        ? filterRecordsByMotionLane(rows, motionLaneFilter)
+        : rows;
+    if (!sortField) return laneScoped;
+    const copy = [...laneScoped];
     const readSortVal = (row: Record<string, unknown>): string | number => {
       if (sortField === 'ai_score') {
         return deriveAccountGrade(row, activeSlug).score;
@@ -1132,7 +1149,7 @@ export function DirectoryView({
       return sortDir === 'asc' ? cmp : -cmp;
     });
     return copy;
-  }, [activeSlug, rows, sortDir, sortField]);
+  }, [activeSlug, motionLaneFilter, rows, sortDir, sortField]);
 
   const effectiveFocusedIdx =
     focusedRowIdx >= 0 && sortedRows.length > 0 ? Math.min(focusedRowIdx, sortedRows.length - 1) : -1;
@@ -1687,6 +1704,7 @@ export function DirectoryView({
 
   const clearAllFilters = async () => {
     setActiveViewSlug(null);
+    setMotionLaneFilter('all');
     setRuleSet({ combinator: 'and', rules: [] });
     setQueryText('');
     setShowAst(false);
@@ -2024,6 +2042,86 @@ export function DirectoryView({
         );
       }
       setBulkNotice(`Enriched ${enriched} ${activeSlug} record${enriched === 1 ? '' : 's'}.`);
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkQueueTodayDrafts = async () => {
+    if (selectedIds.length === 0) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let queued = 0;
+    try {
+      const targetRows = rows.filter((r) => selectedIds.includes(String(r.id))).slice(0, 10);
+      for (const row of targetRows) {
+        const id = String(row.id);
+        const title = recordDisplayTitle(activeSlug, row);
+        const lane = resolveRecordMotionLane(row);
+        const origin = resolveRecordOriginBucket(row);
+        const res = await fetch('/api/crm/agent/proposals', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            kind: 'reply_response',
+            intent: 'directory_bulk_outreach',
+            risk: 'low',
+            confidence_bps: lane === 'HIGH' ? 9000 : 8200,
+            object_slug: activeSlug,
+            record_id: id,
+            ...(activeSlug === 'person' ? { person_id: id } : {}),
+            headline: `Follow up (${lane} lane): ${title}`,
+            rationale: `Queued from /directory/${activeSlug} bulk action.${origin ? ` Immutable origin bucket: ${origin}.` : ''}`,
+            draft_reply_subject: `Quick follow-up — ${title}`,
+            draft_reply_text: `Hi there,\n\nReaching out directly with a quick note tailored to ${title}. Happy to share a 1:1 buyer brief or jump on a 15-minute walkthrough if helpful.\n\nBest,\nYour Archway Team`,
+            payload: { motion_lane: lane, origin_bucket: origin ?? 'other' },
+          }),
+        }).catch(() => null);
+        if (res?.ok) queued += 1;
+      }
+      setBulkNotice(
+        queued > 0
+          ? `Queued ${queued} human-approval outreach draft${queued === 1 ? '' : 's'} onto /today.`
+          : 'Could not queue Today drafts right now.',
+      );
+      setSelectedIds([]);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const runBulkCreateAbmRooms = async () => {
+    if (selectedIds.length === 0 || (activeSlug !== 'company' && activeSlug !== 'deal')) return;
+    setBulkBusy(true);
+    setBulkNotice(null);
+    let created = 0;
+    let firstUrl: string | null = null;
+    try {
+      const ids = selectedIds.slice(0, 5);
+      for (const id of ids) {
+        const row = rows.find((r) => String(r.id) === id);
+        const title = row ? recordDisplayTitle(activeSlug, row) : 'Account';
+        const res = await fetch('/api/crm/abm/rooms', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ...(activeSlug === 'company' ? { company_id: id } : { deal_id: id }),
+            headline: `Executive Buyer Room for ${title}`,
+            welcome_note: `Prepared directly for ${title}. Review pricing, milestones, and next steps below.`,
+          }),
+        }).catch(() => null);
+        const json = res?.ok ? ((await res.json().catch(() => null)) as { room_url?: string } | null) : null;
+        if (res?.ok) {
+          created += 1;
+          if (!firstUrl && json?.room_url) firstUrl = json.room_url;
+        }
+      }
+      setBulkNotice(
+        created > 0
+          ? `Launched ${created} 1:1 ABM Buyer Room${created === 1 ? '' : 's'}${firstUrl ? ` (${firstUrl})` : ''}.`
+          : 'Could not launch ABM Buyer Rooms right now.',
+      );
       setSelectedIds([]);
     } finally {
       setBulkBusy(false);
@@ -3251,12 +3349,42 @@ export function DirectoryView({
                 <button
                   type="button"
                   className="crm-chip-toggle"
-                  data-active={activeViewSlug === null ? 'true' : undefined}
-                  aria-pressed={activeViewSlug === null}
+                  data-active={activeViewSlug === null && motionLaneFilter === 'all' ? 'true' : undefined}
+                  aria-pressed={activeViewSlug === null && motionLaneFilter === 'all'}
                   onClick={() => void clearAllFilters()}
                 >
                   All {activeSlug === 'company' ? 'Companies' : activeSlug === 'person' ? 'People' : activeSlug === 'deal' ? 'Deals' : formatHumanLabel(activeSlug)}
                 </button>
+                {motionLaneCounts && (
+                  <>
+                    {(
+                      [
+                        { id: 'HIGH', label: `HIGH Manual (${motionLaneCounts.HIGH})` },
+                        { id: 'MID', label: `MID Assisted (${motionLaneCounts.MID})` },
+                        { id: 'LOW', label: `LOW Nurture (${motionLaneCounts.LOW})` },
+                        { id: 'PROMOTED', label: `Promoted (${motionLaneCounts.PROMOTED})` },
+                      ] as const
+                    ).map((laneOpt) => {
+                      const active = motionLaneFilter === laneOpt.id;
+                      return (
+                        <button
+                          key={laneOpt.id}
+                          type="button"
+                          className="crm-chip-toggle"
+                          data-active={active ? 'true' : undefined}
+                          aria-pressed={active}
+                          onClick={() => {
+                            setActiveViewSlug(null);
+                            setSelectedIds([]);
+                            setMotionLaneFilter((prev) => (prev === laneOpt.id ? 'all' : laneOpt.id));
+                          }}
+                        >
+                          {laneOpt.label}
+                        </button>
+                      );
+                    })}
+                  </>
+                )}
                 {savedViews.map((v) => {
                   const isActive = activeViewSlug === v.slug;
                   return (
@@ -3596,8 +3724,18 @@ export function DirectoryView({
                 </form>
 
                 {(activeSlug === 'company' || activeSlug === 'person') && (
-                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
-                    <Sparkles size={12} /> Enrich Selected
+                  <>
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
+                      <Sparkles size={12} /> Enrich Selected
+                    </button>
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkQueueTodayDrafts()}>
+                      Queue Today Drafts
+                    </button>
+                  </>
+                )}
+                {(activeSlug === 'company' || activeSlug === 'deal') && (
+                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkCreateAbmRooms()}>
+                    Launch 1:1 Buyer Rooms
                   </button>
                 )}
 

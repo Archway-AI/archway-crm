@@ -548,6 +548,11 @@ export function createCrmClient(cfg: CrmClientConfig) {
       },
     ) => request('POST', `/v1/deals/${encodeURIComponent(dealId)}/outcome`, { body: input }),
     getOriginBucketAnalytics: () => request('GET', '/v1/analytics/origin-buckets'),
+    getRevivalRadar: () => request('GET', '/v1/analytics/revival-radar'),
+    queueRevivalProposals: (opts: { max_days?: number; max_count?: number; deal_ids?: string[] } = {}) =>
+      request('POST', '/v1/revivals/queue-proposals', { body: opts }),
+    generateEvidenceDrop: (opts: { quarter?: string } = {}) =>
+      request('POST', '/v1/reports/evidence-drop', { body: opts }),
     getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
     queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
       request('POST', '/v1/renewals/queue-proposals', { body: opts }),

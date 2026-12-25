@@ -224,9 +224,19 @@ try {
   await new Promise((r) => setTimeout(r, 400));
   const hasFunnelCard = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar') && document.body.textContent?.includes('GTM Router, Motion Lanes & Origin-Bucket ROI') && document.body.textContent?.includes('Closed-Lost Return Stroke'))`,
+    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar') && document.body.textContent?.includes('GTM Router, Motion Lanes & Origin-Bucket ROI') && document.body.textContent?.includes('Closed-Lost Return Stroke') && document.body.textContent?.includes('Closed-Lost Revival Radar'))`,
   );
-  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, Renewal Radar, and GTM Origin-Bucket ROI cards on /reports');
+  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, Renewal Radar, GTM Origin-Bucket ROI, and Closed-Lost Revival Radar cards on /reports');
+  await runB('js', `
+    const evBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Evidence Drop'));
+    if (evBtn) evBtn.click();
+  `);
+  await new Promise((r) => setTimeout(r, 450));
+  const hasEvidenceDrop = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Zero-PII Verified') && document.body.textContent?.includes('LinkedIn / X Post'))`,
+  );
+  assert.equal(hasEvidenceDrop, 'true', 'Expected Zero-PII Evidence Drop card after clicking Evidence Drop');
   await runB('js', `
     const btn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Executive Brief'));
     if (btn) btn.click();
@@ -259,7 +269,17 @@ try {
   await new Promise((r) => setTimeout(r, 400));
   await snap('07-pipeline-health-desktop.png');
 
-  // Wave O: Directory computed rollups + live summary bar
+  // Wave O + Wave R: Directory computed rollups + dynamic motion-lane views
+  await runB('goto', `${baseUrl}/directory/company`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 350));
+  const hasMotionViews = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('HIGH Manual (') && document.body.textContent?.includes('Promoted ('))`,
+  );
+  assert.equal(hasMotionViews, 'true', 'Expected Dynamic Motion-Lane view chips on /directory/company');
+  await snap('10-directory-lanes-desktop.png');
+
   await runB('goto', `${baseUrl}/directory/deal`);
   await runB('wait', '--load');
   await new Promise((r) => setTimeout(r, 400));

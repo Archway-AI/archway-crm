@@ -740,6 +740,25 @@ export async function runCli(argv: string[]): Promise<number> {
       return res.ok ? 0 : 1;
     }
 
+    if (sub === 'revivals') {
+      const res = await fetch(`${apiUrl}/v1/analytics/revival-radar`, { headers });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
+    if (sub === 'evidence') {
+      const quarter = typeof flags.quarter === 'string' && flags.quarter.trim() ? flags.quarter.trim() : '2026-Q4';
+      const res = await fetch(`${apiUrl}/v1/reports/evidence-drop`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ quarter }),
+      });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
     if (sub === 'capture') {
       const bucket = typeof flags.bucket === 'string' && flags.bucket.trim() ? flags.bucket.trim() : args[1];
       if (!bucket) {
@@ -778,7 +797,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return res.ok ? 0 : 1;
     }
 
-    console.error('Usage: archway-crm gtm <export|diff|apply|capture|buckets> [args] [--out file] [--exit-code]');
+    console.error('Usage: archway-crm gtm <export|diff|apply|capture|buckets|revivals|evidence> [args] [--out file] [--exit-code]');
     return 2;
   }
 
@@ -798,7 +817,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'ask "<question>" [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty] [--transform <path>]',
         'fs <ls|get|put|rm> [path] [localFile] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
         'pipelines <list|get|create|transfer> [args] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
-        'gtm <export|diff|apply|capture|buckets> [args] [--out file] [--exit-code] [--api-url <url>] [--token <token>]',
+        'gtm <export|diff|apply|capture|buckets|revivals|evidence> [args] [--out file] [--exit-code] [--api-url <url>] [--token <token>]',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
         'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
       ],

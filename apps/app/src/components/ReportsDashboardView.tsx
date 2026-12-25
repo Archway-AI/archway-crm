@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Check, Copy, Download, ExternalLink, GitBranch, Radar, RefreshCw, Repeat, Send, Sparkles, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Camera, Check, Clock, Copy, Download, ExternalLink, FileSpreadsheet, GitBranch, Radar, RefreshCw, Repeat, Send, ShieldCheck, Sparkles, Target, TrendingUp } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
@@ -192,6 +192,62 @@ interface OriginBucketsData {
   }>;
 }
 
+interface RevivalRadarData {
+  generated_at: string;
+  total_revivable_deals: number;
+  total_revivable_pipeline_cents: number;
+  counts: {
+    ready_now: number;
+    next_30d: number;
+    next_60d: number;
+    next_90d: number;
+    later: number;
+  };
+  items: Array<{
+    deal_id: string;
+    deal_title: string;
+    company_id: string | null;
+    company_name: string;
+    primary_person_id: string | null;
+    amount_cents: number;
+    origin_bucket: string;
+    origin_label: string;
+    reason_for_loss: string;
+    competitor: string | null;
+    recorded_at: string;
+    timing_cue: string;
+    timing_confidence: 'high' | 'medium' | 'low';
+    target_event_date: string;
+    revival_date: string;
+    days_until_revival: number;
+    window: 'ready_now' | 'next_30d' | 'next_60d' | 'next_90d' | 'later';
+    priority: 'high' | 'medium' | 'low';
+  }>;
+}
+
+interface EvidenceDropData {
+  generated_at: string;
+  quarter: string;
+  zero_pii_verified: boolean;
+  headline: string;
+  stats: {
+    sample_leads: number;
+    active_buckets: number;
+    decided_deals: number;
+    overall_win_rate_pct: number;
+    quote_acceptance_pct: number;
+    high_lane_share_pct: number;
+    dynamic_promotions: number;
+    revival_opportunities: number;
+    top_bucket_label: string | null;
+    top_bucket_win_rate_pct: number | null;
+    top_bucket_avg_motion_days: number | null;
+  };
+  loss_themes: Array<{ theme: string; count: number; share_pct: number }>;
+  linkedin_post: string;
+  markdown: string;
+}
+
 interface ExecutiveDigestPayload {
   quarter: string;
   currency: string;
@@ -270,6 +326,14 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [originBuckets, setOriginBuckets] = useState<OriginBucketsData | null>(
     hasInitial && initialData?.origin_buckets ? (initialData.origin_buckets as OriginBucketsData) : null,
   );
+  const [revivalRadar, setRevivalRadar] = useState<RevivalRadarData | null>(
+    hasInitial && initialData?.revival_radar ? (initialData.revival_radar as RevivalRadarData) : null,
+  );
+  const [queueingRevivals, setQueueingRevivals] = useState(false);
+  const [generatingEvidence, setGeneratingEvidence] = useState(false);
+  const [evidenceDrop, setEvidenceDrop] = useState<EvidenceDropData | null>(null);
+  const [evidenceTab, setEvidenceTab] = useState<'linkedin' | 'markdown'>('linkedin');
+  const [copiedEvidence, setCopiedEvidence] = useState(false);
   const [queueingRenewals, setQueueingRenewals] = useState(false);
   const [loading, setLoading] = useState(!hasInitial);
   const [capturing, setCapturing] = useState(false);
@@ -325,6 +389,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         if (bootRes.origin_buckets) {
           setOriginBuckets(bootRes.origin_buckets as OriginBucketsData);
         }
+        if (bootRes.revival_radar) {
+          setRevivalRadar(bootRes.revival_radar as RevivalRadarData);
+        }
         setWidgetBoot({
           loaded: true,
           widgets: Array.isArray(bootRes.widgets) ? bootRes.widgets : null,
@@ -335,7 +402,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       setWidgetBoot({ loaded: true });
 
-      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes, originRes] = await Promise.all([
+      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes, originRes, revivalRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`/api/crm/forecast?quarter=${encodeURIComponent(quarter)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -343,6 +410,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         fetch('/api/crm/analytics/web-funnel').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/renewals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/origin-buckets').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/analytics/revival-radar').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
@@ -360,6 +428,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       if (originRes?.origin_buckets) {
         setOriginBuckets(originRes.origin_buckets as OriginBucketsData);
+      }
+      if (revivalRes?.revival_radar) {
+        setRevivalRadar(revivalRes.revival_radar as RevivalRadarData);
       }
     } finally {
       setLoading(false);
@@ -449,6 +520,60 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
     }
   };
 
+  const handleGenerateEvidenceDrop = async () => {
+    setGeneratingEvidence(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/crm/reports/evidence-drop', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ quarter }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        evidence_drop?: EvidenceDropData;
+        error?: { message?: string };
+      } | null;
+      if (res.ok && json?.ok && json.evidence_drop) {
+        setEvidenceDrop(json.evidence_drop);
+        return;
+      }
+      setNotice(json?.error?.message ?? 'Could not generate Evidence Drop right now.');
+    } catch {
+      setNotice('Network error generating Zero-PII Evidence Drop.');
+    } finally {
+      setGeneratingEvidence(false);
+    }
+  };
+
+  const handleQueueRevivals = async (dealIds?: string[]) => {
+    setQueueingRevivals(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/crm/revivals/queue-proposals', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(dealIds ? { deal_ids: dealIds, max_count: dealIds.length } : { max_days: 60, max_count: 5 }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        queued?: number;
+        error?: { message?: string };
+      } | null;
+      if (res.ok && json?.ok) {
+        setNotice(
+          json.queued
+            ? `Queued ${json.queued} closed-lost revival check-in draft${json.queued === 1 ? '' : 's'} onto /today for human approval.`
+            : 'All eligible revival accounts are already queued on /today.',
+        );
+      } else {
+        setNotice(json?.error?.message ?? 'Could not queue revival drafts right now.');
+      }
+    } finally {
+      setQueueingRevivals(false);
+    }
+  };
+
   const maxStageRaw = Math.max(1, ...stages.map((s) => s.raw_cents));
   const maxAttrCredit = Math.max(
     1,
@@ -487,6 +612,14 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             onClick={() => void handleGenerateDigest(false)}
           >
             <Sparkles size={13} /> {generatingDigest ? 'Generating...' : 'Executive Brief'}
+          </button>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            disabled={generatingEvidence}
+            onClick={() => void handleGenerateEvidenceDrop()}
+          >
+            <FileSpreadsheet size={13} /> {generatingEvidence ? 'Compiling...' : 'Evidence Drop'}
           </button>
           <button
             type="button"
@@ -1145,6 +1278,204 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 </p>
               </Link>
             ))}
+          </div>
+        )}
+      </div>
+
+      {/* Zero-PII GTM Evidence Drop Generator (Wave R) */}
+      {evidenceDrop && (
+        <div className="crm-card" style={{ gap: '0.75rem', borderColor: 'var(--ds-brand-border)' }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+              <ShieldCheck size={15} style={{ color: 'var(--ds-success)' }} />
+              <strong style={{ fontSize: '0.9375rem' }}>{evidenceDrop.headline}</strong>
+              <span className="crm-pill crm-pill-ok">Zero-PII Verified</span>
+            </div>
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                onClick={() => {
+                  const text = evidenceTab === 'linkedin' ? evidenceDrop.linkedin_post : evidenceDrop.markdown;
+                  void navigator.clipboard?.writeText(text);
+                  setCopiedEvidence(true);
+                  window.setTimeout(() => setCopiedEvidence(false), 1800);
+                }}
+              >
+                {copiedEvidence ? <Check size={12} /> : <Copy size={12} />}
+                {copiedEvidence ? 'Copied' : evidenceTab === 'linkedin' ? 'Copy Social Post' : 'Copy Markdown'}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Evidence Drop formats">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={evidenceTab === 'linkedin'}
+                className="crm-chip-toggle"
+                data-active={evidenceTab === 'linkedin' ? 'true' : undefined}
+                onClick={() => setEvidenceTab('linkedin')}
+              >
+                LinkedIn / X Post
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={evidenceTab === 'markdown'}
+                className="crm-chip-toggle"
+                data-active={evidenceTab === 'markdown' ? 'true' : undefined}
+                onClick={() => setEvidenceTab('markdown')}
+              >
+                Markdown Research Brief
+              </button>
+            </div>
+            {evidenceDrop.loss_themes.length > 0 && (
+              <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                {evidenceDrop.loss_themes.slice(0, 3).map((t) => (
+                  <span key={t.theme} className="crm-pill">
+                    {t.theme}: {t.share_pct}%
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <pre
+            className="crm-mono"
+            style={{
+              margin: 0,
+              padding: '0.75rem',
+              borderRadius: '8px',
+              border: '1px solid var(--ds-line)',
+              backgroundColor: 'var(--ds-subtle)',
+              fontSize: '0.75rem',
+              lineHeight: 1.5,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              maxWidth: '100%',
+            }}
+          >
+            {evidenceTab === 'linkedin' ? evidenceDrop.linkedin_post : evidenceDrop.markdown}
+          </pre>
+        </div>
+      )}
+
+      {/* Closed-Lost Revival Radar (Wave R) */}
+      <div className="crm-card" style={{ gap: '0.875rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Clock size={15} />
+              <span>Closed-Lost Revival Radar</span>
+            </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              Parses buyer-verbatim loss reasons for contract renewals, budget freezes, and quarter windows to trigger timely human-approved check-ins.
+            </p>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={queueingRevivals}
+              onClick={() => void handleQueueRevivals()}
+            >
+              <Sparkles size={12} /> {queueingRevivals ? 'Queueing...' : 'Queue Revival Drafts to Today'}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))', gap: '0.625rem' }}>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Ready Now</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: (revivalRadar?.counts.ready_now ?? 0) > 0 ? 'var(--ds-brand)' : undefined }}>
+              {revivalRadar?.counts.ready_now ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>Window open today</span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Next 30 Days</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {revivalRadar?.counts.next_30d ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>45d ahead of renewal</span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Next 60–90 Days</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {(revivalRadar?.counts.next_60d ?? 0) + (revivalRadar?.counts.next_90d ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>Upcoming quarters</span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Revivable Pipeline</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-success)' }}>
+              {formatCurrencyCents(revivalRadar?.total_revivable_pipeline_cents ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {revivalRadar?.total_revivable_deals ?? 0} closed-lost accounts
+            </span>
+          </div>
+        </div>
+
+        {!revivalRadar || revivalRadar.items.length === 0 ? (
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            No timed closed-lost revivals queued yet. Capture buyer-verbatim reasons in the Close Outcome dialog on Pipeline or Deal 360 to schedule automatic revival reminders.
+          </p>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.4375rem' }}>
+            {revivalRadar.items.slice(0, 6).map((item) => {
+              const badgeText =
+                item.days_until_revival <= 0
+                  ? 'Ready now'
+                  : `In ${item.days_until_revival}d (${item.revival_date})`;
+              return (
+                <div
+                  key={item.deal_id}
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                    padding: '0.625rem 0.75rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--ds-line)',
+                    backgroundColor: 'var(--ds-card)',
+                  }}
+                >
+                  <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0, flex: '1 1 18rem' }}>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                      <Link href={`/records/deal/${encodeURIComponent(item.deal_id)}`} style={{ fontWeight: 600, fontSize: '0.8125rem', color: 'inherit', textDecoration: 'none' }}>
+                        {item.company_name}
+                      </Link>
+                      <span className={`crm-pill ${item.window === 'ready_now' ? 'crm-pill-ok' : 'crm-pill-agent'}`}>
+                        {badgeText}
+                      </span>
+                      <span className="crm-pill">{item.origin_label}</span>
+                      {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
+                    </div>
+                    <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                      {item.timing_cue} · &ldquo;{item.reason_for_loss}&rdquo;
+                    </span>
+                  </div>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
+                    <strong className="crm-num" style={{ fontSize: '0.875rem' }}>
+                      {formatCurrencyCents(item.amount_cents)}
+                    </strong>
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={queueingRevivals}
+                      onClick={() => void handleQueueRevivals([item.deal_id])}
+                    >
+                      Queue Draft
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

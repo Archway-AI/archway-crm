@@ -2388,6 +2388,83 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, origin_buckets: boot.origin_buckets });
   }
 
+  if (joined === 'analytics/revival-radar' && req.method === 'GET') {
+    const boot = getPreviewReportsBootstrap('2026-Q4');
+    return NextResponse.json({ ok: true, previewMode: true, revival_radar: boot.revival_radar });
+  }
+
+  if (joined === 'revivals/queue-proposals' && req.method === 'POST') {
+    const explicit = Array.isArray(parsedBody.deal_ids) ? parsedBody.deal_ids.length : 0;
+    const queued = explicit > 0 ? explicit : 2;
+    return NextResponse.json({ ok: true, previewMode: true, queued, skipped: 0, eligible_count: queued });
+  }
+
+  if (joined === 'reports/evidence-drop' && req.method === 'POST') {
+    const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : '2026-Q4';
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      evidence_drop: {
+        generated_at: new Date().toISOString(),
+        quarter: q,
+        zero_pii_verified: true,
+        headline: `GTM Evidence Drop (${q}): LinkedIn Post Engager converts at 100% across 50 routed leads`,
+        stats: {
+          sample_leads: 50,
+          active_buckets: 4,
+          decided_deals: 7,
+          overall_win_rate_pct: 71,
+          quote_acceptance_pct: 67,
+          high_lane_share_pct: 6,
+          dynamic_promotions: 4,
+          revival_opportunities: 2,
+          top_bucket_label: 'LinkedIn Post Engager',
+          top_bucket_win_rate_pct: 100,
+          top_bucket_avg_motion_days: 19,
+        },
+        bucket_benchmarks: [
+          { bucket_label: 'LinkedIn Post Engager', category: 'linkedin_profile', leads_count: 14, win_rate_pct: 100, avg_won_days_in_motion: 19, high_lane_share_pct: 14 },
+          { bucket_label: 'Interactive Pricing Estimator', category: 'website', leads_count: 6, win_rate_pct: 50, avg_won_days_in_motion: 14, high_lane_share_pct: 17 },
+          { bucket_label: 'Website Lead Form', category: 'website', leads_count: 12, win_rate_pct: 100, avg_won_days_in_motion: 31, high_lane_share_pct: 0 },
+          { bucket_label: 'Outbound Sequence', category: 'product_other', leads_count: 18, win_rate_pct: 0, avg_won_days_in_motion: null, high_lane_share_pct: 0 },
+        ],
+        loss_themes: [
+          { theme: 'Incumbent Contract Lock-in', count: 1, share_pct: 50 },
+          { theme: 'Budget Freeze or Pricing Fit', count: 1, share_pct: 50 },
+        ],
+        linkedin_post: `We pulled 50 routed leads and 7 decided deals from our ${q} GTM telemetry (zero customer PII).\n\nThree numbers stood out:\n1. Top origin bucket: LinkedIn Post Engager at 100% win rate (19d avg cycle).\n2. Manual focus discipline: 6% of leads reached the HIGH manual lane, including 4 leads promoted automatically after a second intent touch.\n3. Top loss driver: Incumbent Contract Lock-in accounted for 50% of recorded closed-lost reasons. 2 closed-lost accounts now sit on timed revival alerts.\n\nLocking immutable first-touch origin buckets on Day 1 changes where you spend GTM hours.`,
+        markdown: `# GTM Evidence Drop (${q}): LinkedIn Post Engager converts at 100% across 50 routed leads\n\nAggregated from anonymized CRM pipeline telemetry with zero customer PII.\n\n## Key findings\n- Routed lead sample: 50 deduplicated contacts across 4 active origin buckets.\n- Overall win rate: 71% across 7 decided opportunities (quote acceptance 67%).\n- Manual HIGH lane share: 6% of routed leads against a 5% focus target (4 dynamic promotions).`,
+      },
+    });
+  }
+
+  if (joined === 'agent/proposals' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        proposal: {
+          id: `prop-prev-${Date.now()}`,
+          status: 'pending',
+          headline: String(parsedBody.headline ?? 'Follow-up draft queued'),
+        },
+      },
+      { status: 201 },
+    );
+  }
+
+  if (joined === 'abm/rooms' && req.method === 'POST') {
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        room_url: 'https://portals.crm.archwayai.com/q/demo',
+        room_embed_url: 'https://portals.crm.archwayai.com/q/demo?embed=1',
+      },
+      { status: 201 },
+    );
+  }
+
   if (joined === 'gtm/capture' && req.method === 'POST') {
     const bucket = String(parsedBody.origin_bucket ?? 'linkedin_post_engager');
     return NextResponse.json(
