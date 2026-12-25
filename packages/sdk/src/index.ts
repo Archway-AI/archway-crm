@@ -500,6 +500,33 @@ export function createCrmClient(cfg: CrmClientConfig) {
     dismissPlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/dismiss`, { body: {} }),
     retryPlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/retry`, { body: {} }),
 
+    getWorkspaceSyncReadiness: () => request('GET', '/v1/workspace/sync-readiness'),
+    getPortalBranding: () => request('GET', '/v1/workspace/portal-branding'),
+    updatePortalBranding: (branding: Record<string, unknown>) =>
+      request('PUT', '/v1/workspace/portal-branding', { body: branding }),
+    getGtmScoringPolicy: () => request('GET', '/v1/workspace/gtm-scoring'),
+    updateGtmScoringPolicy: (policy: Record<string, unknown>) =>
+      request('PUT', '/v1/workspace/gtm-scoring', { body: policy }),
+    exportGtmConfig: () => request('GET', '/v1/gtm/config/export'),
+    diffGtmConfig: (bundle: Record<string, unknown>) =>
+      request('POST', '/v1/gtm/config/diff', { body: { bundle } }),
+    applyGtmConfig: (bundle: Record<string, unknown>) =>
+      request('POST', '/v1/gtm/config/apply', { body: { bundle } }),
+    getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
+    queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
+      request('POST', '/v1/renewals/queue-proposals', { body: opts }),
+    generateExecutiveDigest: (opts: { quarter?: string; currency?: string; dispatch_webhooks?: boolean } = {}) =>
+      request('POST', '/v1/reports/executive-digest', { body: opts }),
+    createAbmRoom: (input: {
+      company_id?: string;
+      deal_id?: string;
+      headline?: string;
+      welcome_note?: string;
+      package_preset?: 'saas_growth' | 'agency_retainer' | 'custom_quote';
+      booking_url?: string;
+      expires_in_hours?: number;
+    }) => request('POST', '/v1/abm/rooms', { body: input }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

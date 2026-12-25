@@ -115,6 +115,7 @@ const child = spawn(path.join(APP_DIR, 'node_modules/.bin/next'), ['start', '-H'
 
 try {
   await waitForHttp(`${baseUrl}/api/health`);
+  await runB('goto', 'about:blank');
   await runB('console', '--clear');
 
   // 1. Desktop (1440x900) Wave E + Wave G E2E Flows
@@ -269,6 +270,17 @@ try {
   assert.equal(hasDealRollups, 'true', 'Expected Weighted and Health computed rollup columns on /directory/deal');
   await snap('08-directory-rollups-desktop.png');
 
+  // Wave P: Live Sync & GTM Setup card on /inbox
+  await runB('goto', `${baseUrl}/inbox`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 400));
+  const hasSyncCard = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Live Sync & GTM Setup'))`,
+  );
+  assert.equal(hasSyncCard, 'true', 'Expected Live Sync & GTM Setup onboarding card on /inbox');
+  await snap('09-inbox-sync-desktop.png');
+
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [
     { label: 'mobile', size: '390x844' },
@@ -343,5 +355,6 @@ try {
   );
   console.log(`CRM UI E2E OK: Wave E chords + Wave G Web Forms Studio + ${checkedCount}/${checkedCount} responsive checks (0px overflow, 0 console errors).`);
 } finally {
+  await runB('goto', 'about:blank').catch(() => {});
   child.kill('SIGTERM');
 }

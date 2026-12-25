@@ -1127,6 +1127,29 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, snapshot_date: new Date().toISOString().slice(0, 10), deal_count: 3 }, { status: 201 });
   }
 
+  if (joined === 'workspace/sync-readiness' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      readiness: {
+        score_pct: 40,
+        completed_count: 2,
+        total_count: 5,
+        next_action: 'connect_mailbox',
+        checks: {
+          mailbox_connected: false,
+          calendar_connected: false,
+          auto_enrich_enabled: true,
+          slack_connected: false,
+          web_capture_live: true,
+        },
+        counts: { mailboxes: 0, calendars: 0, active_forms_or_trackers: 2 },
+        mailboxes: [],
+        oauth_providers: { google: { configured: false }, microsoft: { configured: false } },
+      },
+    });
+  }
+
   if (joined === 'portals/tokens' && req.method === 'POST') {
     const kind = String(parsedBody.kind ?? 'quote_room');
     const cfgObj = (parsedBody.config && typeof parsedBody.config === 'object' ? parsedBody.config : {}) as Record<string, unknown>;

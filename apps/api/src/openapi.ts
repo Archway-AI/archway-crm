@@ -482,6 +482,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Saved GTM scoring policy'),
         },
       },
+      '/v1/workspace/sync-readiness': {
+        get: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'First-15-minutes workspace live sync readiness (mailboxes, calendars, auto-enrichment, Slack HITL, and website capture)',
+          responses: okResponse('Workspace sync readiness'),
+        },
+      },
       '/v1/abm/rooms': {
         post: {
           tags: ['Portals & Capture'],

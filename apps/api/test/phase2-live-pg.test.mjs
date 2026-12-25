@@ -888,6 +888,14 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(gtmReDiff.status, 200);
     assert.equal(gtmReDiff.json.diff.has_changes, false, `Expected zero drift after apply: ${JSON.stringify(gtmReDiff.json.diff)}`);
 
+    // 5e. Wave P: First-15-Minutes Live Sync Readiness endpoint under FORCE RLS
+    const readinessRes = await api('GET', '/v1/workspace/sync-readiness');
+    assert.equal(readinessRes.status, 200, `Expected 200 loading sync readiness: ${JSON.stringify(readinessRes.json)}`);
+    assert.equal(readinessRes.json.readiness.total_count, 5);
+    assert.equal(readinessRes.json.readiness.checks.mailbox_connected, true);
+    assert.equal(readinessRes.json.readiness.checks.web_capture_live, true);
+    assert.ok(readinessRes.json.readiness.score_pct >= 40);
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);

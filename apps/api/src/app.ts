@@ -4552,6 +4552,61 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, policy });
   });
 
+  app.get('/v1/workspace/sync-readiness', async (c) => {
+    const actor = c.get('actor');
+    const [mailboxes, calendars, enrichPolicy, slackConn, funnel] = await Promise.all([
+      phase2.listMailboxes(actor).catch(() => []),
+      workspace.listCalendarConnections(actor).catch(() => []),
+      v24.getEnrichmentPolicy(actor).catch(() => null),
+      v24.getSlackConnection(actor).catch(() => null),
+      phase2.getWebsiteFunnelAnalytics(actor).catch(() => null),
+    ]);
+    const oauthStatus = oauthBroker.getStatus();
+    const activeFormsOrTrackers = Number(funnel?.active_forms ?? 0) + Number(funnel?.active_trackers ?? 0);
+    const checks = {
+      mailbox_connected: mailboxes.length > 0,
+      calendar_connected: calendars.length > 0,
+      auto_enrich_enabled: Boolean(enrichPolicy?.auto_enrich_on_create),
+      slack_connected: Boolean(slackConn?.enabled),
+      web_capture_live: activeFormsOrTrackers > 0,
+    };
+    const completed = Object.values(checks).filter(Boolean).length;
+    const total = Object.keys(checks).length;
+    const nextAction = !checks.mailbox_connected
+      ? 'connect_mailbox'
+      : !checks.calendar_connected
+        ? 'connect_calendar'
+        : !checks.auto_enrich_enabled
+          ? 'enable_enrichment'
+          : !checks.slack_connected
+            ? 'connect_slack'
+            : !checks.web_capture_live
+              ? 'install_web_capture'
+              : 'ready';
+    return c.json({
+      ok: true,
+      readiness: {
+        score_pct: Math.round((completed / total) * 100),
+        completed_count: completed,
+        total_count: total,
+        next_action: nextAction,
+        checks,
+        counts: {
+          mailboxes: mailboxes.length,
+          calendars: calendars.length,
+          active_forms_or_trackers: activeFormsOrTrackers,
+        },
+        mailboxes: mailboxes.slice(0, 5).map((m) => ({
+          id: String(m.id),
+          email_address: String(m.email_address ?? ''),
+          provider: String(m.provider ?? 'imap'),
+          status: String(m.status ?? 'active'),
+        })),
+        oauth_providers: oauthStatus,
+      },
+    });
+  });
+
   app.put('/v1/workspace/gtm-scoring', async (c) => {
     const actor = c.get('actor');
     if (actor.role !== 'admin') {

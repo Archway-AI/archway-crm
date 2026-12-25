@@ -54,6 +54,33 @@ export function GtmGitOpsPanel({
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedDogfood, setCopiedDogfood] = useState(false);
+  const [blueprintTab, setBlueprintTab] = useState<'site' | 'ci'>('site');
+
+  const githubActionsCiYaml = `name: GTM Config CI/CD
+on:
+  pull_request:
+    paths: ['gtm-config.json']
+  push:
+    branches: [main]
+    paths: ['gtm-config.json']
+
+jobs:
+  gtm-sync:
+    runs-on: ubuntu-latest
+    env:
+      CRM_API_URL: ${apiBaseUrl}
+      ARCHWAY_CRM_TOKEN: \${{ secrets.ARCHWAY_CRM_ADMIN_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Dry-run GTM Config Diff (PR Gate)
+        if: github.event_name == 'pull_request'
+        run: npx @archwayai/crm-cli gtm diff gtm-config.json
+      - name: Apply GTM Config Bundle on Main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: npx @archwayai/crm-cli gtm apply gtm-config.json`;
 
   const dogfoodSnippet = `<!-- 1. Drop archway.js into your marketing site <head> (GTM-05 Speed-to-Lead + Viewed/Skipped) -->
 <script src="${apiBaseUrl}/v1/public/tracker/<YOUR_TRACKER_TOKEN>/archway.js" defer></script>
@@ -307,7 +334,7 @@ export function GtmGitOpsPanel({
         )}
       </div>
 
-      {/* Turnkey Website Dogfood Kit (GTM-05) */}
+      {/* Turnkey Website Dogfood Kit (GTM-05) & GitHub Actions GTM CI/CD */}
       <div
         style={{
           border: '1px solid var(--ds-line)',
@@ -319,20 +346,42 @@ export function GtmGitOpsPanel({
           gap: '0.5rem',
         }}
       >
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <strong style={{ fontSize: '0.8125rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-            <Rocket size={14} /> Turnkey Site Dogfood Blueprint (archway.js + Pricing Estimator + Lead Form)
-          </strong>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', maxWidth: '100%' }} role="tablist" aria-label="GTM automation kits">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={blueprintTab === 'site'}
+              className="crm-chip-toggle"
+              data-active={blueprintTab === 'site' ? 'true' : undefined}
+              style={{ maxWidth: '100%' }}
+              onClick={() => setBlueprintTab('site')}
+            >
+              <Rocket size={12} /> Site Dogfood Kit
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={blueprintTab === 'ci'}
+              className="crm-chip-toggle"
+              data-active={blueprintTab === 'ci' ? 'true' : undefined}
+              style={{ maxWidth: '100%' }}
+              onClick={() => setBlueprintTab('ci')}
+            >
+              <GitCompare size={12} /> GitHub Actions CI (gtm-ci.yml)
+            </button>
+          </div>
           <button
             type="button"
             className="crm-btn crm-btn-sm"
             onClick={() => {
-              void navigator.clipboard?.writeText(dogfoodSnippet);
+              const activeText = blueprintTab === 'ci' ? githubActionsCiYaml : dogfoodSnippet;
+              void navigator.clipboard?.writeText(activeText);
               setCopiedDogfood(true);
               window.setTimeout(() => setCopiedDogfood(false), 2000);
             }}
           >
-            {copiedDogfood ? <Check size={12} /> : <Copy size={12} />} {copiedDogfood ? 'Copied' : 'Copy Full Site Kit'}
+            {copiedDogfood ? <Check size={12} /> : <Copy size={12} />} {copiedDogfood ? 'Copied' : blueprintTab === 'ci' ? 'Copy Workflow YAML' : 'Copy Full Site Kit'}
           </button>
         </div>
         <pre
@@ -349,7 +398,7 @@ export function GtmGitOpsPanel({
             maxWidth: '100%',
           }}
         >
-          <code>{dogfoodSnippet}</code>
+          <code>{blueprintTab === 'ci' ? githubActionsCiYaml : dogfoodSnippet}</code>
         </pre>
       </div>
     </section>

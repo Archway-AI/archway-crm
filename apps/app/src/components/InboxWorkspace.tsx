@@ -38,6 +38,7 @@ import {
   type AgentCitation,
 } from '@/components/RevenueAgentDrawer';
 import { SequenceTemplatesPanel } from '@/components/SequenceTemplatesPanel';
+import { FirstRunSyncCard } from '@/components/FirstRunSyncCard';
 import { isDealRoomActivity, isDealRoomThread } from '@/lib/deal-room-helpers';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
@@ -934,6 +935,8 @@ export function InboxWorkspace({
         </div>
       )}
       {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
+
+      <FirstRunSyncCard />
 
       {tab === 'threads' && (
         <div className="crm-inbox-grid">

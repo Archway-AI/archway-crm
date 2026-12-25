@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
+import { runCli } from '../dist/index.js';
 
 const CLI = fileURLToPath(new URL('../dist/index.js', import.meta.url));
 const PACK = fileURLToPath(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url));
@@ -16,5 +21,70 @@ describe('@archwayai/crm-cli', () => {
     assert.equal(pOut.ok, true);
     assert.equal(pOut.plan.dry_run, true);
     assert.ok(pOut.plan.changes.some((c) => c.resourceType === 'objects' && c.slug === 'wholesale_contract'));
+  });
+
+  it('runs gtm export, gtm diff --exit-code, and gtm apply against HTTP API (Wave P)', async () => {
+    let applied = false;
+    const server = createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk;
+      });
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json');
+        if (req.url === '/v1/gtm/config/export' && req.method === 'GET') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              content_sha256: 'abc123',
+              bundle: { schema: 'archway.gtm.bundle.v1', portal_branding: { brand_name: 'Archway', accent_color: '#0f766e' } },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/v1/gtm/config/diff' && req.method === 'POST') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              diff: { has_changes: !applied, summary: { added: 0, updated: applied ? 0 : 1, unchanged: 1 }, changes: [] },
+            }),
+          );
+          return;
+        }
+        if (req.url === '/v1/gtm/config/apply' && req.method === 'POST') {
+          applied = Boolean(JSON.parse(body || '{}').bundle);
+          res.end(JSON.stringify({ ok: true, applied: { portal_branding: true } }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false }));
+      });
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const apiUrl = `http://127.0.0.1:${addr.port}`;
+    const dir = mkdtempSync(join(tmpdir(), 'crm-cli-gtm-'));
+    const outFile = join(dir, 'gtm-config.json');
+
+    try {
+      const expCode = await runCli(['gtm', 'export', '--out', outFile, '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(expCode, 0);
+      const written = JSON.parse(readFileSync(outFile, 'utf8'));
+      assert.equal(written.schema, 'archway.gtm.bundle.v1');
+
+      const driftCode = await runCli(['gtm', 'diff', outFile, '--exit-code', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(driftCode, 1, 'Expected exit code 1 when --exit-code sees drift');
+
+      const appCode = await runCli(['gtm', 'apply', outFile, '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(appCode, 0);
+
+      const cleanCode = await runCli(['gtm', 'diff', outFile, '--exit-code', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(cleanCode, 0, 'Expected exit code 0 once zero drift');
+    } finally {
+      server.closeAllConnections?.();
+      server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
