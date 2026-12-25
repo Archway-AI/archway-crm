@@ -52,7 +52,7 @@ echo "Starting Postgres 18 and waiting for healthy status..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --wait postgres
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" build crm-api
 
-echo "Applying migrations 0001..0006 and bootstrapping least-privilege crm_app role..."
+echo "Applying migrations 0001..0021 and bootstrapping least-privilege crm_app role..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
   -e ADMIN_DATABASE_URL="postgres://crm_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/archway_crm" \
   -e CRM_APP_PASSWORD="${CRM_APP_PASSWORD}" \
