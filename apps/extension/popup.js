@@ -2,7 +2,7 @@
  * Quick Clipper popup controller for Archway CRM Manifest V3 extension.
  */
 
-import { buildClipperPayload, detectPageContext, splitPersonName } from './src/extractors.js';
+import { buildClipperPayload, detectPageContext, pageHost, splitPersonName } from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -22,6 +22,7 @@ const state = {
   },
   sourceUrl: '',
   sourceKind: 'webpage',
+  pageHost: undefined,
   activeWindowId: undefined,
   lookupTimer: null,
   lookupSeq: 0,
@@ -100,6 +101,12 @@ async function saveSettings() {
   scheduleDuplicateLookup(0);
 }
 
+function offerHost(host) {
+  state.pageHost = host;
+  $('company-host-offer').classList.toggle('hidden', !host);
+  $('use-host-btn').textContent = host ? `Use ${host}` : '';
+}
+
 function populateForm(context) {
   state.sourceUrl = context?.source_url || '';
   state.sourceKind = context?.source_kind || 'webpage';
@@ -161,6 +168,7 @@ async function detectActiveTab() {
       detected = detectPageContext(virtualDoc, tab.url);
     }
   }
+  offerHost(pageHost(detected));
 
   if (!detected) {
     detected = buildClipperPayload({
@@ -197,6 +205,8 @@ async function runDuplicateLookup() {
   const email = $('person-email').value.trim();
   const domain = $('company-domain').value.trim();
   const query = $('person-full-name').value.trim() || $('company-name').value.trim();
+  // The page host is only searched for. It is not stored unless the person takes it.
+  const host = email || domain ? undefined : state.pageHost;
 
   if (!email && !domain && !query) {
     setBanner(banner, '', 'Duplicate check', 'Enter a person name, email, or company domain to check for matches.');
@@ -204,11 +214,11 @@ async function runDuplicateLookup() {
   }
 
   const seq = ++state.lookupSeq;
-  setBanner(banner, '', 'Checking duplicates…', `Looking up ${email || domain || query}`);
+  setBanner(banner, '', 'Checking duplicates…', `Looking up ${email || domain || host || query}`);
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const result = await client.lookupDuplicate({ email, domain, query });
+    const result = await client.lookupDuplicate({ email, domain: domain || host, query });
     if (seq !== state.lookupSeq) return;
 
     if (result.found) {
@@ -225,7 +235,9 @@ async function runDuplicateLookup() {
       setBanner(
         banner,
         'is-warn',
-        'Possible existing record. A matching email or domain is updated.',
+        host
+          ? `Possible match for ${host}. It may be another company.`
+          : 'Possible existing record. A matching email or domain is updated.',
         labels.join(' • '),
       );
     } else {
@@ -292,6 +304,11 @@ function bindEvents() {
 
   $('save-settings-btn').addEventListener('click', () => {
     saveSettings();
+  });
+
+  $('use-host-btn').addEventListener('click', () => {
+    $('company-domain').value = state.pageHost;
+    scheduleDuplicateLookup(0);
   });
 
   $('refresh-detect-btn').addEventListener('click', () => {

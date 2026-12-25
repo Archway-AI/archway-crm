@@ -1,0 +1,190 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+import * as extractors from '../src/extractors.js';
+import * as apiClient from '../src/api-client.js';
+
+const source = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+
+function element(tag = '') {
+  const listeners = {};
+  const classes = new Set(tag.match(/\sclass="([^"]*)"/)?.[1].split(/\s+/));
+  let text = '';
+  return {
+    value: '',
+    checked: false,
+    disabled: false,
+    children: [],
+    classList: {
+      add: (...names) => names.forEach((name) => classes.add(name)),
+      remove: (...names) => names.forEach((name) => classes.delete(name)),
+      contains: (name) => classes.has(name),
+      toggle(name, on = !classes.has(name)) {
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+    },
+    get textContent() {
+      return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join(' ');
+    },
+    set textContent(value) {
+      text = String(value);
+      this.children.length = 0;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    setAttribute() {},
+    getAttribute: () => null,
+    focus() {},
+    addEventListener: (type, fn) => (listeners[type] ??= []).push(fn),
+    dispatch: (type) => Promise.all((listeners[type] ?? []).map((fn) => fn({ preventDefault() {} }))),
+  };
+}
+
+/** Lets the page finish the requests and zero-delay timers it started. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+function reply(value, status = 200) {
+  return {
+    ok: status < 300,
+    status,
+    headers: { get: () => 'application/json' },
+    json: async () => value,
+  };
+}
+
+/** A CRM that stores what it is sent. `hits` answers a search by its query. */
+function crm(hits, calls) {
+  return async (url, init) => {
+    const rpc = init.body ? JSON.parse(init.body) : null;
+    if (!rpc) {
+      const id = url.match(/records\/([^/]+)\/360/)?.[1];
+      return id ? reply({ record: { name: `Record ${id}` }, activities: [], tasks: [] }) : reply({}, 404);
+    }
+    const { name, arguments: args } = rpc.params;
+    calls.push({ name, args });
+    const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
+    const value = name === 'crm_hybrid_search'
+      ? { hits: hits(args.query) }
+      : {
+          company: args.company && {
+            id: 'saved-company',
+            name: args.company.name,
+            domain_norm: args.company.domain ?? null,
+            industry: args.company.industry,
+            custom_fields,
+          },
+          person: args.person && { id: 'saved-person', ...args.person, custom_fields },
+          note: args.note ? { id: 'saved-note' } : null,
+        };
+    return reply({ jsonrpc: '2.0', id: 1, result: { structuredContent: value } });
+  };
+}
+
+/** Runs one extension page script against its own markup and a stubbed `chrome`. */
+async function open(page, { url, title = '', hits = () => [] }) {
+  const elements = new Map(
+    [...source(`${page}.html`).matchAll(/<[a-z]+\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
+  );
+  const $ = (id) => elements.get(id) ?? null;
+  const calls = [];
+  const browser = { tab: url ? { url, title, windowId: 1 } : undefined, onMessage: () => {} };
+  const fetch = crm(hits, calls);
+  class Client extends apiClient.ArchwayCrmExtensionClient {
+    constructor(options) {
+      super({ ...options, fetch });
+    }
+  }
+  const config = { baseUrl: 'https://crm.example.com', bearerToken: 'fake_test_key' };
+  vm.runInNewContext(source(`${page}.js`).replace(/^import [^;]+;$/gm, ''), {
+    ...extractors,
+    ...apiClient,
+    ArchwayCrmExtensionClient: Client,
+    URL,
+    setTimeout,
+    clearTimeout,
+    document: { getElementById: $, querySelectorAll: () => [], createElement: () => element() },
+    chrome: {
+      storage: { local: { get: async () => ({ archwayCrmConfig: config }), set: async () => {} } },
+      tabs: { query: async () => (browser.tab ? [browser.tab] : []) },
+      runtime: {
+        onMessage: { addListener: (fn) => (browser.onMessage = fn) },
+        sendMessage: async () => {},
+      },
+    },
+  });
+  await settle();
+  const saves = () => calls.filter((call) => call.name === 'crm_clip_upsert').map((call) => call.args);
+  const click = async (id, type = 'click') => {
+    await $(id).dispatch(type);
+    await settle();
+  };
+  const goTo = async (next, nextTitle = '') => {
+    browser.tab = { url: next, title: nextTitle, windowId: 1 };
+    browser.onMessage({ type: 'ARCHWAY_TAB_CHANGED' });
+    await settle();
+  };
+  return { $, calls, saves, click, goTo, browser, shown: (id) => !$(id).classList.contains('hidden') };
+}
+
+const ALPHA = { url: 'https://directory.example/organization/alpha', title: 'Alpha Foods - Directory' };
+
+describe('popup company domain on a plain web page', () => {
+  const save = (popup) => popup.click('clipper-form', 'submit');
+
+  it('offers the page host and stores no domain unless the person takes it', async () => {
+    const popup = await open('popup', ALPHA);
+
+    assert.equal(popup.$('company-domain').value, '');
+    assert.equal(popup.shown('company-host-offer'), true);
+    assert.equal(popup.$('use-host-btn').textContent, 'Use directory.example');
+    await save(popup);
+    assert.equal(popup.saves()[0].company.domain, undefined);
+    assert.match(popup.$('submit-status').textContent, /No domain was stored\./);
+  });
+
+  it('sends the host as the domain once the person takes it', async () => {
+    const popup = await open('popup', { url: 'https://www.acme.com/about', title: 'Acme' });
+
+    await popup.click('use-host-btn');
+    assert.equal(popup.$('company-domain').value, 'acme.com');
+    await save(popup);
+    assert.equal(popup.saves()[0].company.domain, 'acme.com');
+    assert.doesNotMatch(popup.$('submit-status').textContent, /No domain was stored/);
+  });
+
+  it('offers the host of the page in front after a re-scan', async () => {
+    const popup = await open('popup', ALPHA);
+
+    popup.browser.tab = { url: 'https://acme.com/', title: 'Acme', windowId: 1 };
+    await popup.click('refresh-detect-btn');
+    await popup.click('use-host-btn');
+    assert.equal(popup.$('company-domain').value, 'acme.com');
+  });
+
+  for (const [name, tab] of [
+    ['a LinkedIn page', { url: 'https://uk.linkedin.com/company/acme', title: 'Acme | LinkedIn' }],
+    ['a shared host', { url: 'https://github.com/acme', title: 'Acme' }],
+    ['no web page', {}],
+  ]) {
+    it(`offers no host on ${name}`, async () => {
+      const popup = await open('popup', tab);
+      assert.equal(popup.shown('company-host-offer'), false);
+    });
+  }
+
+  it('calls a match on the host only possible until the person takes the host', async () => {
+    const hits = () => [{ object_slug: 'company', record_id: 'other', title: 'Beta Banking' }];
+    const popup = await open('popup', { ...ALPHA, hits });
+
+    assert.equal(popup.calls[0].args.query, 'directory.example');
+    assert.match(popup.$('duplicate-banner').textContent, /Possible match for directory\.example\. It may be another company\./);
+    await popup.click('use-host-btn');
+    assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
+});

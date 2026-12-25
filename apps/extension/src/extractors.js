@@ -390,6 +390,14 @@ export function buildClipperPayload(input) {
   return payload;
 }
 
+/**
+ * The host a person may choose as the company domain of a plain web page. A page
+ * address does not prove that the site belongs to the company.
+ */
+export function pageHost(context) {
+  return context?.source_kind === 'webpage' ? normalizeDomain(context.source_url) : undefined;
+}
+
 export function extractLinkedInPerson(doc, url) {
   const effectiveUrl = normalizeUrl(url ?? doc?.location?.href ?? doc?.URL, 1000) ?? 'https://www.linkedin.com/';
   const canonicalHref =
@@ -671,7 +679,7 @@ export function extractGmailThread(doc, url) {
 
 export function extractWebpageMetadata(doc, url) {
   const effectiveUrl = normalizeUrl(url ?? doc?.location?.href ?? doc?.URL, 1000) ?? 'https://example.com/';
-  const domain = normalizeDomain(effectiveUrl);
+  const host = normalizeDomain(effectiveUrl);
 
   const jsonLdNodes = parseJsonLdNodes(doc);
   const orgNode = jsonLdNodes.find((n) => hasJsonLdType(n, ['Organization', 'Corporation', 'LocalBusiness', 'Company']));
@@ -696,7 +704,7 @@ export function extractWebpageMetadata(doc, url) {
   const companyName =
     cleanText(typeof orgNode?.name === 'string' ? orgNode.name : undefined, 200) ??
     ogSiteName ??
-    (domain ? domainToCompanyName(domain) : undefined) ??
+    (host ? domainToCompanyName(host) : undefined) ??
     titleBrand;
 
   const companyIndustry =
@@ -727,7 +735,6 @@ export function extractWebpageMetadata(doc, url) {
 
   const company = sanitizeCompany({
     name: companyName,
-    domain: domain ?? (pageEmail ? normalizeDomain(pageEmail) : undefined),
     industry: companyIndustry,
     linkedin_url: companyLinkedinUrl,
   });

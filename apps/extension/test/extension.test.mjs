@@ -332,7 +332,6 @@ describe('Browser Clipper DOM extractors', () => {
     assert.equal(result.source_kind, 'webpage');
     assert.deepEqual(result.company, {
       name: 'Kestrel Data',
-      domain: 'kestrel-data.io',
       industry: 'Data Infrastructure',
       linkedin_url: 'https://www.linkedin.com/company/kestrel-data',
     });
@@ -345,6 +344,19 @@ describe('Browser Clipper DOM extractors', () => {
       linkedin_url: 'https://www.linkedin.com/in/priya-nair',
     });
     assert.match(result.note, /Zero-copy analytical pipelines/);
+  });
+
+  it('a plain web page never sets the company domain, from its address or from an email on it', () => {
+    const url = 'https://directory.example/organization/alpha';
+    const doc = makeFakeDoc({
+      title: 'Alpha Foods - Directory',
+      url,
+      multiSelectors: { 'a[href^="mailto:"]': [makeFakeElement({ attrs: { href: 'mailto:sam@beta-banking.example' } })] },
+    });
+
+    const result = detectPageContext(doc, url);
+    assert.equal(result.company.domain, undefined);
+    assert.equal(result.person.email, 'sam@beta-banking.example');
   });
 
   it('detectPageContext routes each URL family to the right extractor and sanitizes edited payloads', () => {
