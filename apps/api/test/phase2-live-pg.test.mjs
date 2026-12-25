@@ -359,21 +359,23 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(packsList.json.packs.find((p) => p.id === 'saas_gtm')?.installed, false);
 
     const applyPack = await api('POST', '/v1/workspace/starter-packs/saas_gtm/apply');
-    assert.equal(applyPack.status, 201);
+    assert.equal(applyPack.status, 201, `Expected 201 applying saas_gtm starter pack, got ${applyPack.status}: ${JSON.stringify(applyPack.json)}`);
     assert.equal(applyPack.json.pipeline_slug, 'saas_new_business');
     assert.equal(applyPack.json.pipeline_created, true);
+    assert.equal(applyPack.json.playbook_applied, true);
+    assert.ok(applyPack.json.knowledge_files_written.includes('knowledge/workspace/icp-saas-gtm.md'));
     assert.ok(applyPack.json.lead_form.token);
     assert.ok(applyPack.json.booking_link.token);
     assert.ok(String(applyPack.json.booking_link.embed_iframe_url).endsWith('?embed=1'));
 
     // Re-applying the same pack is idempotent (does not duplicate the pipeline)
     const reapplyPack = await api('POST', '/v1/workspace/starter-packs/saas_gtm/apply');
-    assert.equal(reapplyPack.status, 201);
+    assert.equal(reapplyPack.status, 201, `Expected 201 re-applying saas_gtm starter pack, got ${reapplyPack.status}: ${JSON.stringify(reapplyPack.json)}`);
     assert.equal(reapplyPack.json.pipeline_created, false);
 
     // Booking slots return custom booking_meta from the starter pack
     const saasSlots = await api('GET', `/v1/public/bookings/${applyPack.json.booking_link.token}/slots`, undefined, { unauth: true });
-    assert.equal(saasSlots.status, 200);
+    assert.equal(saasSlots.status, 200, `Expected 200 for starter pack booking slots: ${JSON.stringify(saasSlots.json)}`);
     assert.equal(saasSlots.json.booking_meta.title, 'Book Your Product Demo');
 
     // Submitting the SaaS demo form returns pre-filled booking_handoff_url AND queues a Grade A /today reply proposal
@@ -394,7 +396,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       },
       { unauth: true },
     );
-    assert.equal(saasLeadSubmit.status, 201);
+    assert.equal(saasLeadSubmit.status, 201, `Expected 201 for SaaS demo lead submit: ${JSON.stringify(saasLeadSubmit.json)}`);
     assert.equal(saasLeadSubmit.json.qualification_queued, true);
     assert.equal('qualification_grade' in saasLeadSubmit.json, false);
     assert.ok(String(saasLeadSubmit.json.booking_handoff_url).includes('email=elena%40velocitycloud.io'));

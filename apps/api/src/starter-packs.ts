@@ -63,7 +63,7 @@ export const WORKSPACE_STARTER_PACKS: readonly StarterPackDefinition[] = [
     },
     knowledge_files: [
       {
-        path: '/knowledge/icp-saas-gtm.md',
+        path: 'knowledge/workspace/icp-saas-gtm.md',
         title: 'B2B SaaS ICP & Qualification Rubric',
         tldr: 'Target ACV tiers, buying committee roles, and MEDDPICC qualification signals for SaaS demos.',
         content_markdown: `# B2B SaaS ICP & Qualification Rubric
@@ -84,7 +84,7 @@ export const WORKSPACE_STARTER_PACKS: readonly StarterPackDefinition[] = [
 `,
       },
       {
-        path: '/skills/saas-inbound-qualification.md',
+        path: 'skills/workspace/saas-inbound-qualification.md',
         title: 'SaaS Inbound Demo Qualification Skill',
         tldr: 'Standard workflow for enriching, grading, and drafting first replies for inbound SaaS demo requests.',
         content_markdown: `# SaaS Inbound Demo Qualification Skill
@@ -103,7 +103,7 @@ When a new website demo lead arrives:
       trigger_event: 'crm_lead_routed',
       object_slug: 'deal',
       enabled: true,
-      filter_json: {},
+      filter_json: null,
       actions_json: [
         {
           type: 'create_task',
@@ -181,7 +181,7 @@ When a new website demo lead arrives:
     },
     knowledge_files: [
       {
-        path: '/knowledge/agency-scoping-guide.md',
+        path: 'knowledge/workspace/agency-scoping-guide.md',
         title: 'Agency Scoping, Pricing & Retainer Tiers',
         tldr: 'Standard budget bands for website builds, brand systems, and monthly GTM retainers.',
         content_markdown: `# Agency Scoping, Pricing & Retainer Tiers
@@ -198,7 +198,7 @@ When a new website demo lead arrives:
 `,
       },
       {
-        path: '/skills/agency-brief-triage.md',
+        path: 'skills/workspace/agency-brief-triage.md',
         title: 'Client Brief Triage & Scoping Skill',
         tldr: 'Summarize incoming agency client briefs, estimate tier fit, and prepare scoping questions.',
         content_markdown: `# Client Brief Triage & Scoping Skill
@@ -216,7 +216,7 @@ For every incoming client brief:
       trigger_event: 'crm_lead_routed',
       object_slug: 'deal',
       enabled: true,
-      filter_json: {},
+      filter_json: null,
       actions_json: [
         {
           type: 'create_task',
@@ -307,7 +307,7 @@ For every incoming client brief:
     },
     knowledge_files: [
       {
-        path: '/knowledge/wholesale-terms-icp.md',
+        path: 'knowledge/workspace/wholesale-terms-icp.md',
         title: 'Wholesale Volume Tiers & Net-30 Terms',
         tldr: 'MOQ pallets, regional freight guidelines, and Net-30 credit approval thresholds.',
         content_markdown: `# Wholesale Volume Tiers & Net-30 Terms
@@ -328,7 +328,7 @@ For every incoming client brief:
       trigger_event: 'crm_lead_routed',
       object_slug: 'deal',
       enabled: true,
-      filter_json: {},
+      filter_json: null,
       actions_json: [
         {
           type: 'create_task',

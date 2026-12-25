@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { createPipelineRequestSchema, upsertPlaybookRuleSchema } from '@archwayai/crm-contracts';
+import { normalizeVirtualPath } from '@archwayai/crm-db';
 import { computeWebLeadQualification, findStarterPack, WORKSPACE_STARTER_PACKS } from '../dist/starter-packs.js';
 
 describe('Wave H workspace starter packs and web lead qualification', () => {
-  it('defines three complete vertical starter packs with unique pipeline, form, and booking slugs', () => {
+  it('defines three complete vertical starter packs passing all pipeline, VFS path, and playbook schemas', () => {
     assert.equal(WORKSPACE_STARTER_PACKS.length, 3);
     const ids = new Set(WORKSPACE_STARTER_PACKS.map((p) => p.id));
     assert.equal(ids.size, 3);
@@ -12,8 +14,19 @@ describe('Wave H workspace starter packs and web lead qualification', () => {
     assert.ok(findStarterPack('b2b_wholesale'));
     assert.equal(findStarterPack('unknown_pack'), null);
     for (const pack of WORKSPACE_STARTER_PACKS) {
-      assert.ok(pack.pipeline.stages.length >= 5);
+      const parsedPipeline = createPipelineRequestSchema.parse(pack.pipeline);
+      assert.ok(parsedPipeline.stages.length >= 5);
+
       assert.ok(pack.knowledge_files.length >= 1);
+      for (const doc of pack.knowledge_files) {
+        const vpath = normalizeVirtualPath(doc.path);
+        assert.equal(vpath.scope, 'workspace', `Starter pack doc ${doc.path} must use workspace scope`);
+        assert.equal(vpath.normalizedPath, doc.path);
+      }
+
+      const parsedPlaybook = upsertPlaybookRuleSchema.parse(pack.playbook);
+      assert.ok(parsedPlaybook.actions_json.length >= 1);
+
       assert.ok(pack.lead_form.slug.length > 0);
       assert.ok(pack.booking_link.slug.length > 0);
     }

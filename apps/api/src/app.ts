@@ -4488,8 +4488,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.post('/v1/workspace/starter-packs/:packId/apply', async (c) => {
     const actor = c.get('actor');
-    if (actor.role === 'read_only') {
-      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot apply workspace starter packs');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can apply workspace starter packs');
     }
     const pack = findStarterPack(c.req.param('packId'));
     if (!pack) {
