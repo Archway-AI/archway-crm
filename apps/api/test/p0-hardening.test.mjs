@@ -265,6 +265,17 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
       const agJson = await agRes.json();
       assert.equal(agJson.error.code, 'AGENT_ADMIN_FORBIDDEN');
     }
+
+    // A '*' entry is not a licence to write through REST.
+    const restWrite = await app.fetch(
+      new Request('http://local/v1/tasks', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_agent', 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'no' }),
+      }),
+    );
+    assert.equal(restWrite.status, 403);
+    assert.equal((await restWrite.json()).error.code, 'AGENT_SCOPED_TO_MCP');
   });
 
   it('serves /llms.txt at root and advertises MCP protocol version 2025-06-18 in Agent Card', async () => {

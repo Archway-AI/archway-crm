@@ -1477,12 +1477,7 @@ function assertAgentToolPolicy(ctx: ActorContext, toolName: string): void {
   const principal = ctx.agentPrincipal;
   if (!principal) return;
 
-  const allowed = principal.allowedTools;
-  const isAllowed =
-    allowed.includes('*') ||
-    allowed.includes(toolName) ||
-    allowed.some((pat) => pat.endsWith('*') && toolName.startsWith(pat.slice(0, -1)));
-  if (!isAllowed) {
+  if (!principal.allowedTools.includes(toolName)) {
     throw new CrmDomainError(
       403,
       'TOOL_NOT_ALLOWED',
@@ -1532,12 +1527,7 @@ export async function handleCrmMcpRequest(
 
   if (rpc.method === 'tools/list') {
     const allowed = ctx.agentPrincipal?.allowedTools;
-    const tools = allowed && !allowed.includes('*')
-      ? CRM_MCP_TOOLS.filter((t) =>
-          allowed.includes(t.name) ||
-          allowed.some((pat) => pat.endsWith('*') && t.name.startsWith(pat.slice(0, -1))),
-        )
-      : CRM_MCP_TOOLS;
+    const tools = allowed ? CRM_MCP_TOOLS.filter((t) => allowed.includes(t.name)) : CRM_MCP_TOOLS;
     return {
       jsonrpc: '2.0',
       id,
@@ -1569,8 +1559,8 @@ export async function handleCrmMcpRequest(
           ? await runtime.getForecast(ctx)
           : { note: 'Forecast repository not attached' };
       } else if (uri === 'crm://agents/status') {
-        if (ctx.agentPrincipal && !ctx.agentPrincipal.allowedTools.includes('*')) {
-          throw new CrmDomainError(403, 'TOOL_NOT_ALLOWED', 'Scoped agent principal cannot inspect org agent status');
+        if (ctx.agentPrincipal) {
+          throw new CrmDomainError(403, 'TOOL_NOT_ALLOWED', 'Agent principals cannot inspect org agent status');
         }
         data = runtime.listAgentPrincipals
           ? await runtime.listAgentPrincipals(ctx)

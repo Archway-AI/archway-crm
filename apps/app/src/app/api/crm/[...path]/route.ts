@@ -1546,7 +1546,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           agent_profile: 'sales_copilot',
           key_prefix: apiKey.slice(0, 14),
           autonomy_rung: String(parsedBody.autonomy_rung ?? 'shadow_mode'),
-          allowed_tools_json: Array.isArray(parsedBody.allowed_tools) ? parsedBody.allowed_tools : ['crm_query_records'],
+          allowed_tools_json: Array.isArray(parsedBody.allowed_tools) ? parsedBody.allowed_tools : [],
           max_mutations_per_hour: 60,
           accepted_decisions_count: 0,
           declined_decisions_count: 0,

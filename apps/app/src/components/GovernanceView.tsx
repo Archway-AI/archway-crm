@@ -207,6 +207,7 @@ export function GovernanceView({
   const [agentName, setAgentName] = useState('');
   const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('human_approved');
   const [mintedKey, setMintedKey] = useState<string | null>(null);
+  const [agentTools, setAgentTools] = useState('');
   const [connectClient, setConnectClient] = useState<'mcp' | 'grok' | 'eve' | 'stdio' | 'estate'>('mcp');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
@@ -427,6 +428,7 @@ export function GovernanceView({
     setBusy(true);
     setMintedKey(null);
     setBanner(null);
+    const allowedTools = agentTools.split(/[\s,]+/).filter(Boolean);
     try {
       const res = await fetch('/api/crm/agents/principals', {
         method: 'POST',
@@ -436,6 +438,7 @@ export function GovernanceView({
           display_name: agentName.trim(),
           autonomy_rung: agentRung,
           role: 'rep',
+          allowed_tools: allowedTools,
         }),
       });
       const json = (await res.json()) as {
@@ -452,7 +455,12 @@ export function GovernanceView({
       if (json.api_key) setMintedKey(json.api_key);
       setAgentSlug('');
       setAgentName('');
-      setBanner({ tone: 'ok', text: 'Scoped agent principal minted. Copy the key below — it is never shown again.' });
+      setAgentTools('');
+      setBanner(
+        allowedTools.length > 0
+          ? { tone: 'ok', text: 'Scoped agent principal minted. Copy the key below — it is never shown again.' }
+          : { tone: 'warn', text: 'Agent principal minted with no tools, so its key cannot call any MCP tool. REST reads, proposals and leases stay open. Copy the key below — it is never shown again.' },
+      );
     } finally {
       setBusy(false);
     }
@@ -594,12 +602,11 @@ export function GovernanceView({
             `  -H "Content-Type: application/json" \\`,
             `  -d '{"compact":true,"limit":25}'`,
             ``,
-            `# 3. Retry-safe create with Idempotency-Key`,
-            `curl -X POST ${apiBaseUrl}/v1/objects/person/records \\`,
+            `# 3. Writes go through MCP, and only for tools named in allowed_tools`,
+            `curl -X POST ${apiBaseUrl}/v1/mcp \\`,
             `  -H "Authorization: Bearer ${tokenPlaceholder}" \\`,
-            `  -H "Idempotency-Key: contact-maya-2026-12" \\`,
             `  -H "Content-Type: application/json" \\`,
-            `  -d '{"first_name":"Maya","last_name":"Chen","primary_email_norm":"maya@northstarroasters.com"}'`,
+            `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm_create_record","arguments":{"object":"person","data":{"first_name":"Maya","last_name":"Chen","primary_email_norm":"maya@northstarroasters.com"}}}}'`,
           ].join('\n')
         : connectClient === 'eve'
           ? JSON.stringify(
@@ -798,6 +805,17 @@ export function GovernanceView({
                 placeholder="e.g. SDR Inbound Agent"
                 value={agentName}
                 onChange={(e) => setAgentName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="gov-agent-tools" className="crm-form-label">Allowed MCP tools</label>
+              <input
+                id="gov-agent-tools"
+                className="crm-input crm-mono"
+                aria-label="Allowed MCP tools"
+                placeholder="Tools (empty = none)"
+                value={agentTools}
+                onChange={(e) => setAgentTools(e.target.value)}
               />
             </div>
             <div className="crm-form-field">

@@ -5,8 +5,8 @@
   "config_schema": "archway.crm.config.v1",
   "files": {
     "AGENTS.md": {
-      "sha256": "sha256:ab1fc6c948edccfbe927b92b64c10c16b6c16e1f7cae315c2fe5a1a7eb9c53e6",
-      "bytes": 1101
+      "sha256": "sha256:b58505961b76d1eb2f7cfe66b8af06689a7952fb233402ff38ebd70489c2f8c6",
+      "bytes": 1439
     },
     "config.json": {
       "sha256": "sha256:3ed828186b59eb868328daea4c856abc9ffe823d84b9f5b8dacfc473cc944fa3",

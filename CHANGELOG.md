@@ -4,6 +4,93 @@ All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 
 ## [Unreleased]
 
+### Security: agent principals are default-deny (breaking)
+
+- `allowed_tools` is a list of up to 128 exact tool names. Omitted means none. Entries with `*`, `?`, spaces, or no characters are rejected, and a stored value that fails the same rule grants nothing. MCP matches names exactly.
+- Agent keys can no longer write through REST, whatever their tools, except proposals, simulations, lease claim and release, and handoff runs. `archway-crm ask` and `archway-crm fs put|rm` now use `--token` or `ARCHWAY_CRM_TOKEN`, never `ARCHWAY_CRM_AGENT_KEY`, and stop before sending anything when neither holds a person's token. This also affects the write methods of the TypeScript and Python SDKs built with an agent key, older versions of the Chrome clippers that wrote over REST (current versions save through `/v1/mcp`), the v2.4.0 REST writes (including Ask, backfill, batch enrichment, semantic reindex and Slack), the v2.5.0 pipeline and stage writes, cross-pipeline deal transfer and Ask pipeline apply (including `archway-crm pipelines create|transfer` given an agent key as `--token`; over MCP use `crm_manage_pipeline`, `crm_manage_pipeline_stages` and `crm_transfer_deal_pipeline`) and the read-only `POST /v1/search/semantic`, and any script that writes over REST with one. Use `/v1/mcp`, or a person's token.
+- The REST exemption for query routes now covers only `POST /v1/analytics/query` and `POST /v1/objects/{slug}/query`, not every path ending in `/query`.
+- `crm://agents/status` is closed to every agent principal.
+- The `default_deny_agent_principals` migration rewrites each stored `*` or prefix wildcard to the tools it matched, drops names of no tool from the rows it rewrites, empties malformed values, and records the previous value in the audit log. Rewritten agents do not receive tools added later.
+- Deploy order: run the migration first, then roll out the new API. In between, the old API answers 500 when asked to create a principal without an explicit tool list. New code against unmigrated rows denies those agents every tool. Running processes can keep a cached tool list for up to 15 seconds after the migration.
+- Before this migration, a `*` agent could write over REST through the old API. After it, even the old API refuses, and going back to the old image does not restore those writes. Use the rollback below.
+
+#### Roll back the default-deny migration
+
+1. Put the old image back first. The new API gives no tools to an agent whose list holds a wildcard.
+2. Save the block below as `rollback-default-deny.sql`. Run it as the owner of the tables or as a superuser: `psql "$ADMIN_DATABASE_URL" -v ON_ERROR_STOP=1 -f rollback-default-deny.sql`. It is one statement, so an error changes nothing.
+3. Wait 15 seconds for cached tool lists to expire.
+
+Each rewritten agent gets its previous list back. This grants wildcard access again, including where the old API read a malformed value as every tool. An agent whose list changed after the migration keeps the new list, and the run prints its org and slug. Agents created after the migration keep their lists. The next deploy of the new code runs the migration again.
+
+```sql
+DO $rollback$
+DECLARE
+  changed record;
+BEGIN
+  -- FORCE RLS binds the table owner too. Lift it for this transaction only.
+  ALTER TABLE public.crm_agent_principals NO FORCE ROW LEVEL SECURITY;
+  ALTER TABLE public.crm_audit_events NO FORCE ROW LEVEL SECURITY;
+
+  ALTER TABLE public.crm_agent_principals DROP CONSTRAINT IF EXISTS crm_agent_principals_allowed_tools_check;
+  ALTER TABLE public.crm_agent_principals ALTER COLUMN allowed_tools_json SET DEFAULT '["*"]'::jsonb;
+
+  -- With nothing on record there is no list to restore, so stop instead of reporting success.
+  IF NOT EXISTS (
+    SELECT 1 FROM public.crm_audit_events
+    WHERE object_slug = 'agent_principal' AND source_kind = 'cli' AND actor_kind = 'sync'
+      AND actor_id = 'migration:default_deny_agent_principals'
+  ) THEN
+    RAISE EXCEPTION 'no audit rows from the default-deny migration in this database; nothing was changed';
+  END IF;
+
+  -- The newest rewrite of each agent that no rollback has undone yet.
+  CREATE TEMPORARY TABLE rollback_default_deny ON COMMIT DROP AS
+  SELECT record_id, org_id, previous, rewritten
+  FROM (
+    SELECT DISTINCT ON (record_id) record_id, org_id, actor_id,
+           field_changes_json->'allowed_tools'->'from' AS previous,
+           field_changes_json->'allowed_tools'->'to' AS rewritten
+    FROM public.crm_audit_events
+    WHERE object_slug = 'agent_principal' AND source_kind = 'cli' AND actor_kind = 'sync'
+      AND actor_id IN ('migration:default_deny_agent_principals', 'rollback:default_deny_agent_principals')
+    ORDER BY record_id, occurred_at DESC, id DESC
+  ) AS latest
+  WHERE actor_id = 'migration:default_deny_agent_principals';
+
+  FOR changed IN
+    SELECT p.org_id, p.slug
+    FROM public.crm_agent_principals AS p
+    JOIN rollback_default_deny AS r ON r.record_id = p.id AND r.org_id = p.org_id
+    WHERE p.allowed_tools_json <> r.rewritten
+  LOOP
+    RAISE NOTICE 'kept the current list of agent % in org %, changed after the migration', changed.slug, changed.org_id;
+  END LOOP;
+
+  WITH restored AS (
+    UPDATE public.crm_agent_principals AS p
+    SET allowed_tools_json = r.previous, updated_at = now()
+    FROM rollback_default_deny AS r
+    WHERE p.id = r.record_id AND p.org_id = r.org_id AND p.allowed_tools_json = r.rewritten
+    RETURNING p.id, p.org_id, r.previous, r.rewritten
+  )
+  INSERT INTO public.crm_audit_events
+    (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, field_changes_json)
+  SELECT org_id, 'agent_principal', id, 'update', 'cli', 'sync', 'rollback:default_deny_agent_principals',
+         jsonb_build_object('allowed_tools', jsonb_build_object('from', rewritten, 'to', previous))
+  FROM restored;
+
+  ALTER TABLE public.crm_agent_principals FORCE ROW LEVEL SECURITY;
+  ALTER TABLE public.crm_audit_events FORCE ROW LEVEL SECURITY;
+END $rollback$;
+```
+
+The block stops with `no audit rows from the default-deny migration` when this database holds no record of a rewrite. That is expected when no agent held a wildcard or a malformed list. Check that you are on the right database. The constraint is then still in place, and the old API cannot create an agent without an explicit tool list. To remove it and restore the old default, run:
+
+```sql
+ALTER TABLE public.crm_agent_principals DROP CONSTRAINT IF EXISTS crm_agent_principals_allowed_tools_check;
+ALTER TABLE public.crm_agent_principals ALTER COLUMN allowed_tools_json SET DEFAULT '["*"]'::jsonb;
+```
+
 ### Browser clippers save with an agent key that names its tools
 
 - **Update the server before you use the new extensions.** Both Chrome clippers now save through `POST /v1/mcp` with `crm_clip_upsert`. An older server drops the industry, LinkedIn URLs, page address, source type and note of a clip, and replaces stored names with the clipped ones.
