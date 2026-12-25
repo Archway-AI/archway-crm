@@ -920,7 +920,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 {formatCurrencyCents(liveWeightedCents, initialBoard.totals.currency)}
               </strong>
             </span>
-            <span className="crm-pipeline-metric crm-mono" style={{ fontSize: '0.75rem' }}>
+            <span className="crm-pipeline-metric crm-num" style={{ fontSize: '0.75rem' }}>
               {allDeals.length} {allDeals.length === 1 ? 'deal' : 'deals'}
             </span>
             {initialBoard.source === 'live' &&
@@ -1595,14 +1595,14 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
                             {Boolean(deal.is_rotting) ? (
                               <span
-                                className="crm-pill crm-pill-danger crm-mono"
+                                className="crm-pill crm-pill-danger crm-num"
                                 style={{ fontSize: '0.6875rem', padding: '0 0.375rem', gap: '0.25rem' }}
                               >
                                 <Clock size={10} />
                                 {daysInStage}d rotting
                               </span>
                             ) : (
-                              <span className="crm-mono" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                              <span className="crm-num" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                                 <Clock size={11} />
                                 {daysInStage}d
                               </span>
@@ -1610,7 +1610,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
 
                             {linkedCount > 0 && (
                               <span
-                                className="crm-mono"
+                                className="crm-num"
                                 style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                                 title={`${linkedCount} buying committee ${linkedCount === 1 ? 'contact' : 'contacts'}`}
                               >
@@ -1620,7 +1620,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                             )}
 
                             <span
-                              className={`crm-pill crm-mono ${
+                              className={`crm-pill crm-num ${
                                 health.band === 'healthy'
                                   ? 'crm-pill-ok'
                                   : health.band === 'watch'
@@ -1901,7 +1901,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     </span>
                     {isRotting ? (
                       <span
-                        className="crm-pastel-tag crm-mono"
+                        className="crm-pastel-tag crm-num"
                         data-tone="rose"
                         style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
                       >
@@ -1990,11 +1990,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
                   <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0, flex: '1 1 16rem' }}>
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                      <span className="crm-kpi-label" style={{ textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                      <span className="crm-kpi-label">
                         Overview
                       </span>
                       {isRotting ? (
-                        <span className="crm-pastel-tag crm-mono" data-tone="rose">
+                        <span className="crm-pastel-tag crm-num" data-tone="rose">
                           Rotting · {daysInStage}d{rottingSla ? ` / ${rottingSla}d SLA` : ''}
                         </span>
                       ) : (
@@ -2073,7 +2073,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     <span className="crm-num" style={{ fontSize: '1.125rem', fontWeight: 600 }}>
                       {closeDate ? formatShortDate(closeDate) : 'Unset'}
                     </span>
-                    <span className="crm-dim crm-mono">
+                    <span className="crm-dim crm-num">
                       {daysInStage}d in stage{rottingSla ? ` · ${rottingSla}d SLA` : ''}
                     </span>
                   </div>

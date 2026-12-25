@@ -834,7 +834,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       }}
                     >
                       <span style={{ fontWeight: 600 }}>{d.title}</span>
-                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
                         {formatCurrencyCents(d.amount_cents, digest.currency)} · {d.reason}
                       </span>
                     </Link>
@@ -894,7 +894,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
               <BarChart3 size={15} /> Stage Conversion Funnel
             </h2>
-            <span className="crm-dim crm-mono">{stages.length} stages</span>
+            <span className="crm-dim crm-num">{stages.length} stages</span>
           </div>
 
           <div style={{ display: 'grid', gap: '0.625rem' }}>
@@ -905,7 +905,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', fontSize: '0.8125rem' }}>
                     <span style={{ fontWeight: 500 }}>
                       {st.name}{' '}
-                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
                         ({st.deal_count} · {Math.round(st.probability_bps / 100)}%)
                       </span>
                     </span>
@@ -1091,7 +1091,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                         </span>
                       )}
                       {typeof sig.score === 'number' && (
-                        <span className="crm-pill crm-mono">{sig.score}/100</span>
+                        <span className="crm-pill crm-num">{sig.score}/100</span>
                       )}
                       {sig.self_reported_source && (
                         <span className="crm-pill">Heard: {sig.self_reported_source.slice(0, 32)}</span>
@@ -1834,7 +1834,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       <span className={`crm-pill ${item.risk_level === 'high' ? 'crm-pill-warn' : item.risk_level === 'medium' ? 'crm-pill-agent' : 'crm-pill-ok'}`}>
                         {windowLabel}
                       </span>
-                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
                         {item.renewal_date}
                       </span>
                     </div>
@@ -1878,7 +1878,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                   <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.8125rem' }}>
                     <span style={{ fontWeight: 600 }}>
                       {formatHumanLabel(row.channel)}{' '}
-                      <span className="crm-dim crm-mono" style={{ fontWeight: 400, fontSize: '0.75rem' }}>
+                      <span className="crm-dim crm-num" style={{ fontWeight: 400, fontSize: '0.75rem' }}>
                         {row.deal_count} deals · {row.touch_count} touches
                       </span>
                     </span>

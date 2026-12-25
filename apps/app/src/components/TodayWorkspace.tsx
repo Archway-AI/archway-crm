@@ -1149,7 +1149,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                             >
                               {String(deal.title)}
                             </Link>
-                            <span className="crm-pill crm-pill-danger crm-mono">
+                            <span className="crm-pill crm-pill-danger crm-num">
                               {String(deal.days_in_stage)}d / {String(deal.rotting_days)}d SLA
                             </span>
                           </div>
@@ -1203,7 +1203,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             <div className="crm-card">
               <div className="crm-section-head">
                 <h2 style={{ fontSize: '0.875rem' }}>Open tasks</h2>
-                <span className="crm-pill crm-mono">{tasks.length}</span>
+                <span className="crm-pill crm-num">{tasks.length}</span>
               </div>
 
               <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem', minWidth: 0 }}>
@@ -1262,7 +1262,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                               {formatHumanLabel(priority)}
                             </span>
                             {Boolean(t.due_at) && (
-                              <span className="crm-dim crm-mono">Due {formatShortDate(String(t.due_at))}</span>
+                              <span className="crm-dim crm-num">Due {formatShortDate(String(t.due_at))}</span>
                             )}
                             {Boolean(t.object_slug && t.record_id) && (
                               <Link
@@ -1314,7 +1314,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
                           <div style={{ width: '3.25rem', flexShrink: 0, display: 'grid' }}>
-                            <span className="crm-mono" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
+                            <span className="crm-num" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
                               {slot.time}
                             </span>
                             <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
@@ -1407,7 +1407,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             >
               <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
                 <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>For review</h2>
-                <span className="crm-pastel-tag crm-mono" data-tone={totalReview > 0 ? 'amber' : 'emerald'}>
+                <span className="crm-pastel-tag crm-num" data-tone={totalReview > 0 ? 'amber' : 'emerald'}>
                   {totalReview} waiting
                 </span>
               </div>
@@ -1580,7 +1580,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                               <span className="crm-pastel-tag" data-tone="blue">
                                 Reply Agent · {intentLabel}
                               </span>
-                              <span className="crm-dim crm-mono">{confidencePct}%</span>
+                              <span className="crm-dim crm-num">{confidencePct}%</span>
                             </div>
                             {isHighRisk && (
                               <span className="crm-pastel-tag" data-tone="amber">
@@ -1675,7 +1675,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                       <span className="crm-pastel-tag" data-tone="purple">
                         Auto-Capture Queue
                       </span>
-                      <span className="crm-dim crm-mono">{pendingCaptureCount} pending</span>
+                      <span className="crm-dim crm-num">{pendingCaptureCount} pending</span>
                     </div>
                     <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
                       New contacts and companies extracted from email &amp; calendar are ready to accept in the Auto-Capture card on Today.
@@ -1691,7 +1691,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                           {[cap.job_title, cap.company_name].filter(Boolean).map(String).join(' · ')}
                         </div>
                       </div>
-                      <span className="crm-pill crm-mono">
+                      <span className="crm-pill crm-num">
                         {Math.round(Number(cap.confidence ?? 0.9) * 100)}%
                       </span>
                     </div>

@@ -423,7 +423,7 @@ export function RelationshipHealthCard({
           return (
             <div style={{ display: 'grid', gap: '0.5rem' }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
-                <span className="crm-mono" style={{ fontSize: '1.0625rem', fontWeight: 700, color: 'var(--ds-foreground)' }}>
+                <span className="crm-num" style={{ fontSize: '1.0625rem', fontWeight: 700, color: 'var(--ds-foreground)' }}>
                   {clampedFallback}/100
                 </span>
                 <span className={`crm-pill ${fallbackMeta.pillClass}`}>
@@ -478,9 +478,9 @@ export function RelationshipHealthCard({
               </div>
               <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
                 Last touch{' '}
-                <span className="crm-mono">{formatRelativeTime(score.last_interaction_at)}</span>
+                <span className="crm-num">{formatRelativeTime(score.last_interaction_at)}</span>
                 {' · '}Updated{' '}
-                <span className="crm-mono">{formatRelativeTime(score.computed_at)}</span>
+                <span className="crm-num">{formatRelativeTime(score.computed_at)}</span>
               </div>
             </div>
           </div>
@@ -637,7 +637,7 @@ export function RelationshipHealthCard({
                           {conn.interactions.toLocaleString('en-US')}{' '}
                           {conn.interactions === 1 ? 'interaction' : 'interactions'}
                         </span>
-                        <span className="crm-mono">
+                        <span className="crm-num">
                           Last touch {formatRelativeTime(conn.last_interaction_at)}
                         </span>
                       </div>

@@ -1533,7 +1533,7 @@ export function WebFormsStudioPanel() {
                 type="number"
                 min={0}
                 max={40}
-                className="crm-input crm-mono"
+                className="crm-input crm-num"
                 value={estAnnualDiscount}
                 onChange={(e) => setEstAnnualDiscount(e.target.value)}
               />
@@ -2049,7 +2049,7 @@ export function WebFormsStudioPanel() {
                 type="number"
                 min={50}
                 max={99}
-                className="crm-input crm-mono"
+                className="crm-input crm-num"
                 value={tier1MinScore}
                 onChange={(e) => setTier1MinScore(e.target.value)}
               />
@@ -2061,7 +2061,7 @@ export function WebFormsStudioPanel() {
                 type="number"
                 min={20}
                 max={95}
-                className="crm-input crm-mono"
+                className="crm-input crm-num"
                 value={tier2MinScore}
                 onChange={(e) => setTier2MinScore(e.target.value)}
               />
@@ -2073,7 +2073,7 @@ export function WebFormsStudioPanel() {
                 type="number"
                 min={0}
                 max={40}
-                className="crm-input crm-mono"
+                className="crm-input crm-num"
                 value={workEmailBonus}
                 onChange={(e) => setWorkEmailBonus(e.target.value)}
               />
@@ -2085,7 +2085,7 @@ export function WebFormsStudioPanel() {
                 type="number"
                 min={0}
                 max={40}
-                className="crm-input crm-mono"
+                className="crm-input crm-num"
                 value={seniorTitleBonus}
                 onChange={(e) => setSeniorTitleBonus(e.target.value)}
               />
@@ -2097,7 +2097,7 @@ export function WebFormsStudioPanel() {
                 type="number"
                 min={0}
                 step={5000}
-                className="crm-input crm-mono"
+                className="crm-input crm-num"
                 value={enterpriseBudgetUsd}
                 onChange={(e) => setEnterpriseBudgetUsd(e.target.value)}
               />

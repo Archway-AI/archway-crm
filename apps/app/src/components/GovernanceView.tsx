@@ -1106,8 +1106,8 @@ export function GovernanceView({
                         {formatHumanLabel(d.status)}
                       </span>
                     </td>
-                    <td className="crm-mono">{d.http_status ?? '—'}</td>
-                    <td className="crm-dim crm-mono">{formatRelativeTime(d.created_at)}</td>
+                    <td className="crm-num">{d.http_status ?? '—'}</td>
+                    <td className="crm-dim crm-num">{formatRelativeTime(d.created_at)}</td>
                     <td style={{ textAlign: 'right' }}>
                       <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleReplayDelivery(d.id)}>
                         <Play size={11} /> Replay
@@ -1127,7 +1127,7 @@ export function GovernanceView({
             <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
               <Lock size={16} /> Active Record Leases
             </h2>
-            <span className="crm-dim crm-mono">{leases.length} active</span>
+            <span className="crm-dim crm-num">{leases.length} active</span>
           </div>
           {leases.length === 0 ? (
             <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
@@ -1209,7 +1209,7 @@ export function GovernanceView({
                     <span className={`crm-pill ${run.status === 'handoff' ? 'crm-pill-agent' : run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
                       {run.status}
                     </span>
-                    <span className="crm-dim crm-mono" style={{ fontSize: '0.6875rem' }}>
+                    <span className="crm-dim crm-num" style={{ fontSize: '0.6875rem' }}>
                       {formatRelativeTime(run.created_at)}
                     </span>
                   </div>

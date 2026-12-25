@@ -671,7 +671,7 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                 <div key={group.scope} style={{ display: 'grid', gap: '0.3125rem', minWidth: 0 }}>
                   <div style={SPREAD_ROW}>
                     <span className="crm-kpi-label">{group.label}</span>
-                    <span className="crm-dim crm-mono">{groupFiles.length}</span>
+                    <span className="crm-dim crm-num">{groupFiles.length}</span>
                   </div>
                   {groupFiles.length === 0 ? (
                     <span className="crm-dim" style={{ fontSize: '0.75rem', paddingLeft: '0.25rem' }}>

@@ -231,7 +231,7 @@ function EstateSignalsBody({ data, expanded, onToggle }: { data: EstateSignals; 
                 <strong style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
                   {formatSignalCopy(signal.headline)}
                 </strong>
-                <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
                   {formatRelativeTime(signal.occurred_at)}
                 </span>
               </div>

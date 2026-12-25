@@ -249,7 +249,7 @@ export function DirectoryCalendarView({
       </div>
 
       <div className="crm-table-footer">
-        <span className="crm-mono">
+        <span className="crm-num">
           {loading
             ? 'Running crm-kernel keyset scan...'
             : `${inMonth} in ${monthLabel} · ${dated - inMonth} in other months`}

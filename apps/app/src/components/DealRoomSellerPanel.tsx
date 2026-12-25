@@ -455,7 +455,7 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
             <span>
               {progress.done} of {progress.total} done
             </span>
-            <span className="crm-mono">{progress.pct}%</span>
+            <span className="crm-num">{progress.pct}%</span>
           </div>
           <div
             role="progressbar"
@@ -587,7 +587,7 @@ function MilestoneRow({
             {OWNER_LABELS[milestone.owner_side]}
           </span>
           {milestone.owner_name && <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{milestone.owner_name}</span>}
-          {milestone.due_date && <span className="crm-mono">Due {formatShortDate(milestone.due_date)}</span>}
+          {milestone.due_date && <span className="crm-num">Due {formatShortDate(milestone.due_date)}</span>}
         </span>
       </div>
       <CrmSelect
@@ -797,7 +797,7 @@ function LockedSignerChain({ quote, signers, signingStarted }: { quote: QuoteOpt
         <ol style={listStyle}>
           {signers.map((signer, index) => (
             <li key={signer.id} style={itemStyle}>
-              <span className="crm-dim crm-mono">{index + 1}</span>
+              <span className="crm-dim crm-num">{index + 1}</span>
               <div style={{ flex: '1 1 10rem', minWidth: 0, display: 'grid', gap: '0.125rem' }}>
                 <strong style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{signer.signer_name}</strong>
                 <span className="crm-dim" style={{ overflowWrap: 'anywhere' }}>
@@ -905,7 +905,7 @@ function SignerChainEditor({
             return (
               <li key={row.key} className="crm-form-panel" style={{ gap: '0.625rem', padding: '0.75rem 0.875rem' }}>
                 <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-                  <span className="crm-pill crm-mono">Step {step}</span>
+                  <span className="crm-pill crm-num">Step {step}</span>
                   <span style={{ display: 'inline-flex', gap: '0.25rem' }}>
                     <button
                       type="button"

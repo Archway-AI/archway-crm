@@ -2493,7 +2493,7 @@ export function DirectoryView({
                       {dealTitle}
                     </Link>
                     {Boolean(row.is_rotting) && (
-                      <span className="crm-pastel-tag crm-mono" data-tone="rose" style={{ fontSize: '0.6875rem' }}>
+                      <span className="crm-pastel-tag crm-num" data-tone="rose" style={{ fontSize: '0.6875rem' }}>
                         {String(row.days_in_stage)}d
                       </span>
                     )}
@@ -3247,7 +3247,7 @@ export function DirectoryView({
                       onClick={() => setSelectedListSlug(lSlug)}
                     >
                       <span>{String(l.name)}</span>
-                      <span className="crm-mono" style={isActive ? undefined : { opacity: 0.78 }}>
+                      <span className="crm-num" style={isActive ? undefined : { opacity: 0.78 }}>
                         {String(l.entry_count ?? 0)}
                       </span>
                     </button>
@@ -3348,7 +3348,7 @@ export function DirectoryView({
                   </tbody>
                 </table>
                 <div className="crm-table-footer">
-                  <span className="crm-mono">
+                  <span className="crm-num">
                     {activeListEntries.length} records in {String(activeList.name)}
                   </span>
                   <Link
@@ -3365,7 +3365,7 @@ export function DirectoryView({
                   <div key={String(l.slug)} className="crm-card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <strong>{String(l.name)}</strong>
-                      <span className="crm-pill crm-mono">{String(l.entry_count ?? 0)}</span>
+                      <span className="crm-pill crm-num">{String(l.entry_count ?? 0)}</span>
                     </div>
                     <div className="crm-dim">
                       Slug: <span className="crm-mono">{String(l.slug)}</span> · Target:{' '}
@@ -3730,7 +3730,7 @@ export function DirectoryView({
           {selectedIds.length > 0 && (
             <div className="crm-bulk-bar" role="region" aria-label="Bulk record actions">
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                <strong className="crm-mono">{selectedIds.length} selected</strong>
+                <strong className="crm-num">{selectedIds.length} selected</strong>
                 <button
                   type="button"
                   className="crm-btn crm-btn-ghost crm-btn-sm"
@@ -4066,7 +4066,7 @@ export function DirectoryView({
               </table>
               <div className="crm-table-footer">
                 <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                  <span className="crm-mono">
+                  <span className="crm-num">
                     {loading
                       ? 'Loading records...'
                       : truncated
@@ -4074,12 +4074,12 @@ export function DirectoryView({
                         : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
                   </span>
                   {!loading && activeSlug === 'deal' && directorySummary.count > 0 && (
-                    <span className="crm-pill crm-mono">
+                    <span className="crm-pill crm-num">
                       Sum {formatCurrencyCents(directorySummary.totalAmountCents)} · Avg {formatCurrencyCents(directorySummary.avgAmountCents)} · Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}
                     </span>
                   )}
                   {!loading && activeSlug === 'company' && directorySummary.count > 0 && (
-                    <span className="crm-pill crm-mono">
+                    <span className="crm-pill crm-num">
                       ARR {formatCurrencyCents(directorySummary.totalArrCents)} · MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo · {directorySummary.customerCount} customers
                     </span>
                   )}
@@ -5103,7 +5103,7 @@ export function DirectoryView({
                       color: 'var(--ds-dim)',
                     }}
                   >
-                    <span className="crm-mono">
+                    <span className="crm-num">
                       {previewIndex + 1} / {sortedRows.length} · {pId.slice(0, 8)}
                     </span>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>

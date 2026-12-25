@@ -348,12 +348,12 @@ export function CsvImportWizardDialog({
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <strong style={{ fontSize: '0.8125rem' }}>Column Mapping &amp; Dry-Run Validation</strong>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                <span className="crm-pill crm-pill-ok crm-mono">{normalized.validRowCount} ready</span>
+                <span className="crm-pill crm-pill-ok crm-num">{normalized.validRowCount} ready</span>
                 {normalized.duplicateKeyCount > 0 && (
-                  <span className="crm-pill crm-pill-warn crm-mono">{normalized.duplicateKeyCount} duplicate keys (will upsert)</span>
+                  <span className="crm-pill crm-pill-warn crm-num">{normalized.duplicateKeyCount} duplicate keys (will upsert)</span>
                 )}
                 {normalized.missingDedupCount > 0 && (
-                  <span className="crm-pill crm-pill-danger crm-mono">{normalized.missingDedupCount} missing {dedupKey}</span>
+                  <span className="crm-pill crm-pill-danger crm-num">{normalized.missingDedupCount} missing {dedupKey}</span>
                 )}
               </div>
             </div>

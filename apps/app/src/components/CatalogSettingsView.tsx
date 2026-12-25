@@ -777,7 +777,7 @@ export function CatalogSettingsView({
                             <span className="crm-dim">None</span>
                           ) : (
                             (p.volume_tiers_json ?? []).map((t, i) => (
-                              <span key={i} className="crm-pill crm-mono">
+                              <span key={i} className="crm-pill crm-num">
                                 {t.min_qty}+ units (-{(t.discount_bps / 100).toFixed(1)}%)
                               </span>
                             ))
@@ -989,10 +989,10 @@ export function CatalogSettingsView({
                       <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
                         {(fx.rate_micros / 1_000_000).toFixed(4)}
                       </td>
-                      <td className="crm-mono crm-num" style={{ textAlign: 'right' }}>
+                      <td className="crm-num crm-num" style={{ textAlign: 'right' }}>
                         {fx.rate_micros.toLocaleString()}
                       </td>
-                      <td className="crm-mono crm-muted">{fx.as_of_date ?? 'Today'}</td>
+                      <td className="crm-num crm-muted">{fx.as_of_date ?? 'Today'}</td>
                     </tr>
                   ))
                 )}

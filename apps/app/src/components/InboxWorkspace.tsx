@@ -918,7 +918,8 @@ export function InboxWorkspace({
                   key={value}
                   type="button"
                   aria-pressed={threadFilter === value}
-                  className={`crm-btn crm-btn-sm ${threadFilter === value ? 'crm-btn-primary' : ''}`}
+                  className="crm-chip-toggle"
+                  data-active={threadFilter === value}
                   style={{ borderRadius: '999px' }}
                   onClick={() => setPickedFilter(value)}
                 >
@@ -994,7 +995,7 @@ export function InboxWorkspace({
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                     <div style={{ minWidth: 0 }}>
                       <strong style={{ fontSize: '0.9375rem' }}>{activeThread.record_title}</strong>
-                      <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                      <div className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
                         {activeThread.contact_email ?? 'No primary email'} · {activeThread.message_count} message{activeThread.message_count === 1 ? '' : 's'}
                       </div>
                     </div>
@@ -1060,7 +1061,8 @@ export function InboxWorkspace({
                     <button
                       type="button"
                       aria-pressed={replyInDealRoom}
-                      className={`crm-btn crm-btn-sm ${replyInDealRoom ? 'crm-btn-primary' : ''}`}
+                      className="crm-chip-toggle"
+                      data-active={replyInDealRoom}
                       onClick={() => setEmailThreadKey(null)}
                     >
                       <MessagesSquare size={13} /> Reply in Deal Room
@@ -1068,7 +1070,8 @@ export function InboxWorkspace({
                     <button
                       type="button"
                       aria-pressed={!replyInDealRoom}
-                      className={`crm-btn crm-btn-sm ${replyInDealRoom ? '' : 'crm-btn-primary'}`}
+                      className="crm-chip-toggle"
+                      data-active={!replyInDealRoom}
                       onClick={() => setEmailThreadKey(activeThread.thread_key)}
                     >
                       <Mail size={13} /> Reply by email
@@ -1449,7 +1452,7 @@ export function InboxWorkspace({
                     }}
                   >
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <span className="crm-pill crm-mono">Step {idx + 1}</span>
+                      <span className="crm-pill crm-num">Step {idx + 1}</span>
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.625rem' }}>
                         <label htmlFor={`seq-step-delay-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                           <span className="crm-form-label">Delay (hrs)</span>

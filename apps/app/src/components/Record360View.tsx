@@ -1598,7 +1598,7 @@ export function Record360View({
                       <Brain size={15} /> AI Deal Health &amp; Coaching Brief
                     </strong>
                     <span
-                      className={`crm-pill crm-mono ${
+                      className={`crm-pill crm-num ${
                         dealHealth.band === 'healthy'
                           ? 'crm-pill-ok'
                           : dealHealth.band === 'watch'
@@ -1901,7 +1901,7 @@ export function Record360View({
                             </span>
                           )}
                           <strong style={{ fontSize: '0.8125rem' }}>{String(a.summary)}</strong>
-                          <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                          <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
                             {formatHumanLabel(String(a.actor_kind ?? 'system'))} · {formatRelativeTime(String(a.occurred_at))}
                           </span>
                         </div>
@@ -1967,7 +1967,7 @@ export function Record360View({
                   <div key={String(q.id)} className="crm-card">
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                        <span className="crm-pill crm-mono" style={{ borderRadius: '6px' }}>
+                        <span className="crm-pill crm-num" style={{ borderRadius: '6px' }}>
                           v{String(q.version_num)}
                         </span>
                         <strong style={{ fontSize: '0.875rem' }}>{String(q.title)}</strong>
@@ -2301,7 +2301,7 @@ export function Record360View({
                             </span>
                           )}
                           {Boolean(t.due_at) && (
-                            <span className="crm-dim crm-mono">{formatShortDate(String(t.due_at))}</span>
+                            <span className="crm-dim crm-num">{formatShortDate(String(t.due_at))}</span>
                           )}
                         </div>
                       </div>
@@ -2353,7 +2353,7 @@ export function Record360View({
                           <span className="crm-dim">
                             via {String(h.source_kind)} · {formatHumanLabel(String(h.actor_kind ?? 'system'))}:{String(h.actor_id)}
                           </span>
-                          <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                          <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
                             {formatRelativeTime(String(h.occurred_at))}
                           </span>
                         </div>
@@ -2515,7 +2515,7 @@ export function Record360View({
                     {slug === 'deal' ? 'Buying Committee' : 'People'}
                   </h2>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                    <span className="crm-dim crm-mono">{related.people.length}</span>
+                    <span className="crm-dim crm-num">{related.people.length}</span>
                     <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                       + Link
                     </button>
@@ -2587,7 +2587,7 @@ export function Record360View({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-mono">{related.deals.length}</span>
+                  <span className="crm-dim crm-num">{related.deals.length}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                     + Link
                   </button>
@@ -2626,7 +2626,7 @@ export function Record360View({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Linked Records</h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-mono">{links.length}</span>
+                  <span className="crm-dim crm-num">{links.length}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                     + Link
                   </button>

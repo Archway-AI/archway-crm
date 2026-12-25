@@ -608,7 +608,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
               <GitBranch size={15} /> Pipeline Stages &amp; Stage-Gate Blueprints ({activePipeline.name})
             </h2>
-            <span className="crm-dim crm-mono">{activePipeline.stages.length} stages</span>
+            <span className="crm-dim crm-num">{activePipeline.stages.length} stages</span>
           </div>
 
           <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>

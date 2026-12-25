@@ -596,7 +596,7 @@ export function CpqQuoteBuilder({
                     {formatCurrencyCents(resolved?.line_total_cents ?? 0, currency)}
                   </div>
                   {Boolean(resolved?.volume_discount_bps) && (
-                    <div className="crm-mono" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)', whiteSpace: 'nowrap' }}>
+                    <div className="crm-num" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)', whiteSpace: 'nowrap' }}>
                       -{(resolved!.volume_discount_bps! / 100).toFixed(1)}% tier
                     </div>
                   )}

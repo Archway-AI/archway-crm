@@ -2107,7 +2107,7 @@ export function PipelineBuilderDrawer({
 
             {/* Starter Template Selector */}
             <div style={{ display: 'grid', gap: '0.375rem' }}>
-              <span className="crm-dim" style={{ fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              <span className="crm-dim" style={{ fontWeight: 600 }}>
                 Starter template
               </span>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>

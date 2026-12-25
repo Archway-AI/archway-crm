@@ -37,7 +37,6 @@ const SECTION_HEADING_STYLE: CSSProperties = {
   fontSize: '0.6875rem',
   fontWeight: 600,
   letterSpacing: '0.03em',
-  textTransform: 'uppercase',
   color: 'var(--ds-dim)',
 };
 

@@ -2091,7 +2091,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                           prop.record_title
                                         )}
                                       </td>
-                                      <td className="crm-mono" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                                      <td className="crm-num" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
                                         {formatProposedValue(prop.proposed_value)}
                                       </td>
                                       <td style={{ whiteSpace: 'nowrap' }}>

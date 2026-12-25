@@ -710,8 +710,6 @@ export function RecordLayoutEditorDrawer({
                   style={{
                     fontSize: '0.6875rem',
                     fontWeight: 600,
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.04em',
                   }}
                 >
                   {col.label}

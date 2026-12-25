@@ -291,7 +291,7 @@ export function AccountSignalBriefCard({
                   <Check size={10} /> {journey.return_stroke.deal_outcome === 'won' ? 'Closed Won' : 'Closed Lost'} Return Stroke
                 </span>
                 {journey.return_stroke.time_in_motion_days !== null && (
-                  <span className="crm-dim crm-mono">{journey.return_stroke.time_in_motion_days}d in motion</span>
+                  <span className="crm-dim crm-num">{journey.return_stroke.time_in_motion_days}d in motion</span>
                 )}
                 {journey.return_stroke.competitor && (
                   <span className="crm-pill">vs. {journey.return_stroke.competitor}</span>

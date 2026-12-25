@@ -427,7 +427,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="11"
                   fontWeight={600}
                   fill="var(--ds-foreground)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatChartValue(item.value, artifact.unit)} ({pct}%)
                 </text>
@@ -512,7 +512,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="11"
                   fontWeight={isActive ? 600 : 500}
                   fill="var(--ds-foreground)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatChartValue(item.value, artifact.unit)}
                 </text>
@@ -597,7 +597,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   textAnchor="end"
                   fontSize="10"
                   fill="var(--ds-dim)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatAxisTick(maxVal * t, artifact.unit)}
                 </text>
@@ -672,7 +672,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                     fontSize="10.5"
                     fontWeight={600}
                     fill="var(--ds-foreground)"
-                    style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                    className="crm-num"
                   >
                     {formatChartValue(item.value, artifact.unit)}
                   </text>
@@ -726,7 +726,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                 textAnchor="end"
                 fontSize="10"
                 fill="var(--ds-dim)"
-                style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                className="crm-num"
               >
                 {formatAxisTick(maxVal * t, artifact.unit)}
               </text>
@@ -786,7 +786,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="10.5"
                   fontWeight={600}
                   fill="var(--ds-foreground)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatChartValue(isStacked ? primaryVal + secondaryVal : primaryVal, artifact.unit)}
                 </text>

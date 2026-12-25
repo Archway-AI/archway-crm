@@ -131,7 +131,7 @@ function SequenceTimelineStepper({
               onClick={() => onSelect(idx)}
             >
               <span
-                className="crm-pastel-tag crm-mono"
+                className="crm-pastel-tag crm-num"
                 data-tone={hasError ? 'rose' : isActive ? 'blue' : 'slate'}
                 style={{ flexShrink: 0, fontWeight: 600 }}
               >
@@ -646,7 +646,7 @@ function ActiveCadenceRotationPanel({
       {activeMailboxes.length > 0 && (
         <div style={ROW}>
           {activeMailboxes.slice(0, 6).map((mb) => (
-            <span key={mb.id} className="crm-pill crm-mono" style={{ fontSize: '0.75rem' }}>
+            <span key={mb.id} className="crm-pill crm-num" style={{ fontSize: '0.75rem' }}>
               {mb.email_address} · {Number(mb.sent_today ?? 0)}/{Number(mb.daily_send_cap ?? 100)}
             </span>
           ))}
