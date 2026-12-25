@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { formatWebhookBodyForTarget } from '@archwayai/crm-db';
 import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
+import { diffGtmConfigBundles, hashGtmConfigBundle } from '../dist/gtm-config-bundle.js';
 import {
   AGENCY_RETAINER_PACKAGES,
   computeEstimatorTotals,
@@ -306,5 +307,52 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     assert.ok(ctx.selfReportedSource?.includes('YouTube'));
     assert.equal(ctx.gtmTier, 'tier_1');
     assert.equal(ctx.latestScore, 88);
+  });
+
+  it('hashes and diffs versioned archway.gtm.bundle.v1 GitOps configs deterministically (Wave O)', () => {
+    const base = {
+      schema: 'archway.gtm.bundle.v1',
+      portal_branding: {
+        brand_name: 'Archway CRM',
+        logo_url: '',
+        accent_color: '#0f766e',
+        support_email: '',
+        footer_text: '',
+      },
+      gtm_scoring_rules: {
+        tier1_min_score: 78,
+        tier2_min_score: 58,
+        work_email_bonus: 14,
+        senior_title_bonus: 16,
+        enterprise_budget_cents: 5_000_000,
+        enterprise_budget_bonus: 18,
+        target_industries: ['saas'],
+        target_industry_bonus: 10,
+        key_buyer_paths: ['/pricing', '/security'],
+        speed_to_lead_webhooks: true,
+      },
+      knowledge_files: [],
+    };
+    const next = {
+      ...base,
+      portal_branding: { ...base.portal_branding, brand_name: 'Archway AI', accent_color: '#2563eb' },
+      knowledge_files: [
+        {
+          path: 'knowledge/workspace/icp.md',
+          title: 'ICP Guide',
+          content_markdown: '# ICP\nFocus on B2B SaaS and agencies.',
+        },
+      ],
+    };
+    assert.equal(hashGtmConfigBundle({ ...base, exported_at: '2026-01-01' }), hashGtmConfigBundle({ ...base, exported_at: '2026-12-25' }));
+    const diff = diffGtmConfigBundles(base, next);
+    assert.equal(diff.has_changes, true);
+    assert.equal(diff.summary.added, 1);
+    assert.equal(diff.summary.updated, 1);
+    assert.equal(diff.summary.unchanged, 1);
+
+    const noDrift = diffGtmConfigBundles(next, next);
+    assert.equal(noDrift.has_changes, false);
+    assert.equal(noDrift.changes.length, 0);
   });
 });

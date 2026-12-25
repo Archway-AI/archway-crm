@@ -491,6 +491,32 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Generated 1:1 ABM Buyer Room'),
         },
       },
+      '/v1/gtm/config/export': {
+        get: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Export the full workspace GTM engine (branding, ICP scoring, pipelines, sequences, playbooks, knowledge) as a versioned GitOps JSON bundle with SHA-256 hash',
+          responses: okResponse('Exported GTM config bundle'),
+        },
+      },
+      '/v1/gtm/config/diff': {
+        post: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Dry-run diff a proposed archway.gtm.bundle.v1 JSON payload against the live workspace before applying',
+          requestBody: jsonBody('Proposed GTM bundle', { type: 'object' }),
+          responses: okResponse('GTM config diff'),
+        },
+      },
+      '/v1/gtm/config/apply': {
+        post: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Idempotently apply a versioned archway.gtm.bundle.v1 JSON bundle (branding, scoring, pipelines, sequences, playbooks, knowledge)',
+          requestBody: jsonBody('GTM bundle to apply', { type: 'object' }),
+          responses: okResponse('Applied GTM config bundle'),
+        },
+      },
       '/v1/public/estimator/{token}': {
         get: {
           tags: ['Portals & Capture'],

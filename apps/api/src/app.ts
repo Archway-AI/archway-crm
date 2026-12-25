@@ -62,7 +62,9 @@ import {
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
   portalBrandingSchema,
+  gtmConfigBundleSchema,
   gtmScoringPolicySchema,
+  type GtmConfigBundle,
   priceQuotePreviewSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
@@ -259,6 +261,7 @@ import {
 import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
+import { diffGtmConfigBundles, hashGtmConfigBundle } from './gtm-config-bundle.js';
 import {
   computeEstimatorTotals,
   extractViewedSkippedCallPrepContext,
@@ -4557,6 +4560,192 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = gtmScoringPolicySchema.parse(await c.req.json());
     const policy = await phase2.upsertGtmScoringPolicy(actor, parsed);
     return c.json({ ok: true, policy });
+  });
+
+  // =========================================================================
+  // WAVE O: GIT-BACKED GTM CONFIG-AS-CODE BUNDLE (EXPORT, DIFF, APPLY)
+  // =========================================================================
+
+  const exportLiveGtmBundle = async (actor: ActorContext): Promise<GtmConfigBundle> => {
+    const [branding, scoring, pipelines, sequences, playbooks, vfsEntries] = await Promise.all([
+      phase2.getPortalBranding(actor.orgId),
+      phase2.getGtmScoringPolicy(actor.orgId),
+      pipelinesRepo.listPipelines(actor, { includeArchived: false }).catch(() => []),
+      v20.listSequenceTemplates(actor).catch(() => []),
+      v17.listPlaybookRules(actor).catch(() => []),
+      v23.listFilesystemEntries(actor, { scope: 'workspace' }).catch(() => []),
+    ]);
+    const knowledgeFiles: NonNullable<GtmConfigBundle['knowledge_files']> = [];
+    for (const entry of vfsEntries.slice(0, 40)) {
+      const full = await v23.readFilesystemFile(actor, entry.path).catch(() => null);
+      if (full?.content_markdown) {
+        knowledgeFiles.push({
+          path: full.path,
+          title: full.title || full.path,
+          ...(full.tldr ? { tldr: full.tldr } : {}),
+          content_markdown: full.content_markdown,
+        });
+      }
+    }
+    return {
+      schema: 'archway.gtm.bundle.v1',
+      exported_at: new Date().toISOString(),
+      portal_branding: branding,
+      gtm_scoring_rules: scoring,
+      pipelines: pipelines.map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        ...(p.description ? { description: p.description } : {}),
+        ...(p.currency ? { currency: p.currency } : {}),
+        display_order: p.display_order,
+        is_default: p.is_default,
+        stages: p.stages.map((s) => ({
+          slug: s.slug,
+          name: s.name,
+          position: s.position,
+          probability_bps: s.probability_bps,
+          stage_category: s.stage_category,
+          ...(s.rotting_days != null ? { rotting_days: s.rotting_days } : {}),
+          stage_gate: s.stage_gate_json,
+        })),
+      })),
+      sequence_templates: sequences.map((seq) => ({
+        slug: seq.slug,
+        name: seq.name,
+        ...(seq.description ? { description: seq.description } : {}),
+        status: seq.status,
+        steps_json: seq.steps_json.map((st) => ({
+          delay_days: Number(st.delay_days ?? 0),
+          subject: String(st.subject ?? ''),
+          body_template: String(st.body_template ?? ''),
+        })),
+      })),
+      playbook_rules: playbooks.map((r) => ({
+        slug: r.slug,
+        name: r.name,
+        trigger_event: r.trigger_event,
+        object_slug: r.object_slug,
+        enabled: r.enabled,
+        filter_json: (r.filter_json as NonNullable<GtmConfigBundle['playbook_rules']>[number]['filter_json']) ?? null,
+        actions_json: r.actions_json as NonNullable<GtmConfigBundle['playbook_rules']>[number]['actions_json'],
+      })),
+      knowledge_files: knowledgeFiles,
+    };
+  };
+
+  app.get('/v1/gtm/config/export', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can export GTM config bundles');
+    }
+    const bundle = await exportLiveGtmBundle(actor);
+    return c.json({
+      ok: true,
+      content_sha256: hashGtmConfigBundle(bundle),
+      bundle,
+    });
+  });
+
+  app.post('/v1/gtm/config/diff', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can diff GTM config bundles');
+    }
+    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const incoming = gtmConfigBundleSchema.parse(raw.bundle ?? raw);
+    const current = await exportLiveGtmBundle(actor);
+    const diff = diffGtmConfigBundles(current, incoming);
+    return c.json({ ok: true, diff });
+  });
+
+  app.post('/v1/gtm/config/apply', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can apply GTM config bundles');
+    }
+    const raw = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const incoming = gtmConfigBundleSchema.parse(raw.bundle ?? raw);
+    const before = await exportLiveGtmBundle(actor);
+    const diff = diffGtmConfigBundles(before, incoming);
+
+    const applied = {
+      portal_branding: false,
+      gtm_scoring_rules: false,
+      pipelines_created: 0,
+      sequences_upserted: 0,
+      playbooks_upserted: 0,
+      knowledge_upserted: 0,
+    };
+
+    if (incoming.portal_branding) {
+      await phase2.upsertPortalBranding(actor, incoming.portal_branding);
+      applied.portal_branding = true;
+    }
+    if (incoming.gtm_scoring_rules) {
+      await phase2.upsertGtmScoringPolicy(actor, incoming.gtm_scoring_rules);
+      applied.gtm_scoring_rules = true;
+    }
+    if (incoming.pipelines && incoming.pipelines.length > 0) {
+      const existing = await pipelinesRepo.listPipelines(actor, { includeArchived: false });
+      const existingSlugs = new Set(existing.map((p) => p.slug));
+      for (const p of incoming.pipelines) {
+        if (!existingSlugs.has(p.slug)) {
+          await pipelinesRepo.createPipeline(actor, {
+            slug: p.slug,
+            name: p.name,
+            description: p.description ?? undefined,
+            currency: p.currency ?? 'USD',
+            is_default: p.is_default,
+            stages: p.stages.map((s) => ({
+              slug: s.slug,
+              name: s.name,
+              position: s.position,
+              probability_bps: s.probability_bps,
+              stage_category: s.stage_category,
+              rotting_days: s.rotting_days,
+              stage_gate: s.stage_gate,
+            })),
+          });
+          applied.pipelines_created += 1;
+        }
+      }
+    }
+    if (incoming.sequence_templates && incoming.sequence_templates.length > 0) {
+      for (const seq of incoming.sequence_templates) {
+        await v20.upsertSequenceTemplate(actor, {
+          slug: seq.slug,
+          name: seq.name,
+          description: seq.description ?? null,
+          status: seq.status,
+          steps: seq.steps_json,
+        });
+        applied.sequences_upserted += 1;
+      }
+    }
+    if (incoming.playbook_rules && incoming.playbook_rules.length > 0) {
+      for (const rule of incoming.playbook_rules) {
+        await v17.upsertPlaybookRule(actor, rule);
+        applied.playbooks_upserted += 1;
+      }
+    }
+    if (incoming.knowledge_files && incoming.knowledge_files.length > 0) {
+      for (const doc of incoming.knowledge_files) {
+        await v23.putFilesystemFile(actor, {
+          path: doc.path,
+          title: doc.title,
+          tldr: doc.tldr,
+          content_markdown: doc.content_markdown,
+        });
+        applied.knowledge_upserted += 1;
+      }
+    }
+
+    return c.json({
+      ok: true,
+      content_sha256: diff.content_sha256,
+      applied,
+      diff,
+    });
   });
 
   app.get('/v1/workspace/starter-packs', async (c) => {

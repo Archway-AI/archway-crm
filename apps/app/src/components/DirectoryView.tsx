@@ -67,6 +67,14 @@ import {
   parseMoneyToCents,
   type CadenceSkipReason,
 } from '@/lib/directory-inline-csv';
+import { computeDealHealthScore } from '@/lib/deal-health';
+import {
+  computeCompanyImpliedMrrCents,
+  computeCompanyRenewalBadge,
+  computeDealWeightedCents,
+  computeDirectorySummary,
+  nextInlineEditableField,
+} from '@/lib/directory-rollups';
 import {
   formatCurrencyCents,
   formatHumanLabel,
@@ -801,9 +809,11 @@ export function DirectoryView({
       return [
         { key: 'title', label: 'Deal', locked: true },
         { key: 'stage_slug', label: 'Stage' },
+        { key: 'deal_health', label: 'Health' },
         { key: 'ai_score', label: 'Score' },
         { key: 'status', label: 'Status' },
         { key: 'amount_cents', label: 'Amount', align: 'right' },
+        { key: 'weighted_cents', label: 'Weighted', align: 'right' },
         { key: 'close_date', label: 'Close date', align: 'right' },
         { key: 'owner_id', label: 'Owner', align: 'right' },
       ];
@@ -815,6 +825,8 @@ export function DirectoryView({
         { key: 'domain_norm', label: 'Domain' },
         { key: 'industry', label: 'Industry' },
         { key: 'arr_cents', label: 'ARR', align: 'right' },
+        { key: 'implied_mrr_cents', label: 'Implied MRR', align: 'right' },
+        { key: 'renewal_window', label: 'Renewal' },
         { key: 'lifecycle_stage', label: 'Lifecycle' },
         { key: 'owner_id', label: 'Connected to', align: 'right' },
       ];
@@ -1126,6 +1138,11 @@ export function DirectoryView({
     focusedRowIdx >= 0 && sortedRows.length > 0 ? Math.min(focusedRowIdx, sortedRows.length - 1) : -1;
   const focusedRow = effectiveFocusedIdx >= 0 ? sortedRows[effectiveFocusedIdx]! : null;
   const focusedRecordId = focusedRow ? String(focusedRow.id) : null;
+
+  const directorySummary = useMemo(
+    () => computeDirectorySummary(activeSlug, sortedRows),
+    [activeSlug, sortedRows],
+  );
 
   const previewIndex = useMemo(
     () => (previewRecordId ? sortedRows.findIndex((r) => String(r.id) === previewRecordId) : -1),
@@ -2227,6 +2244,26 @@ export function DirectoryView({
               if (e.key === 'Enter') {
                 e.preventDefault();
                 commitInlineEdit();
+              } else if (e.key === 'Tab' && !opts.isCustomField) {
+                const nextField = nextInlineEditableField(activeSlug, field, e.shiftKey ? -1 : 1);
+                if (nextField) {
+                  e.preventDefault();
+                  commitInlineEdit();
+                  const nextRaw = row[nextField];
+                  const nextInit =
+                    nextField === 'amount_cents' || nextField === 'arr_cents'
+                      ? nextRaw
+                        ? (Number(nextRaw) / 100).toFixed(2)
+                        : ''
+                      : nextField === 'close_date'
+                        ? nextRaw
+                          ? String(nextRaw).slice(0, 10)
+                          : ''
+                        : nextRaw
+                          ? String(nextRaw)
+                          : '';
+                  setEditingCell({ recordId: id, field: nextField, value: nextInit, initial: nextInit });
+                }
               } else if (e.key === 'Escape') {
                 setEditingCell(null);
               }
@@ -2377,6 +2414,35 @@ export function DirectoryView({
                 )}
               </td>
             );
+          case 'weighted_cents': {
+            const weighted = computeDealWeightedCents(row);
+            return (
+              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                {formatCurrencyCents(weighted, String(row.currency ?? 'USD'))}
+              </td>
+            );
+          }
+          case 'deal_health': {
+            const health = computeDealHealthScore({
+              title: typeof row.title === 'string' ? row.title : undefined,
+              status: typeof row.status === 'string' ? row.status : 'open',
+              stageSlug: typeof row.stage_slug === 'string' ? row.stage_slug : '',
+              daysInStage: typeof row.days_in_stage === 'number' ? row.days_in_stage : undefined,
+              isRotting: Boolean(row.is_rotting),
+              committeeCount: typeof row.linked_count === 'number' ? row.linked_count : undefined,
+              amountCents: typeof row.amount_cents === 'number' ? row.amount_cents : undefined,
+              closeDate: typeof row.close_date === 'string' ? row.close_date : null,
+            });
+            const tone: PastelTone =
+              health.band === 'healthy' ? 'emerald' : health.band === 'watch' ? 'amber' : 'rose';
+            return (
+              <td key={col.key}>
+                <span className="crm-pastel-tag" data-tone={tone} title={health.topCue}>
+                  {health.label} ({health.score})
+                </span>
+              </td>
+            );
+          }
           case 'close_date':
             return (
               <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
@@ -2443,12 +2509,14 @@ export function DirectoryView({
                 <AiReasoningCell row={row} objectSlug="company" recordHref={href} mode="grade" />
               </td>
             );
-          case 'domain_norm':
+          case 'domain_norm': {
+            const domainVal = String(row.domain_norm ?? '').trim();
             return (
               <td key={col.key} className="crm-mono crm-muted">
-                {String(row.domain_norm ?? '—')}
+                {renderInlineText('domain_norm', domainVal || '—', { initial: domainVal })}
               </td>
             );
+          }
           case 'industry':
             return (
               <td key={col.key}>
@@ -2474,6 +2542,28 @@ export function DirectoryView({
                 )}
               </td>
             );
+          case 'implied_mrr_cents': {
+            const mrr = computeCompanyImpliedMrrCents(row);
+            return (
+              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                {mrr > 0 ? `${formatCurrencyCents(mrr, String(row.currency ?? 'USD'))}/mo` : '—'}
+              </td>
+            );
+          }
+          case 'renewal_window': {
+            const badge = computeCompanyRenewalBadge(row);
+            return (
+              <td key={col.key}>
+                {badge ? (
+                  <span className="crm-pastel-tag" data-tone={badge.tone}>
+                    {badge.label}
+                  </span>
+                ) : (
+                  <span className="crm-dim">—</span>
+                )}
+              </td>
+            );
+          }
           case 'lifecycle_stage':
             return (
               <td key={col.key}>
@@ -3791,13 +3881,25 @@ export function DirectoryView({
                 )}
               </table>
               <div className="crm-table-footer">
-                <span className="crm-mono">
-                  {loading
-                    ? 'Loading records...'
-                    : truncated
-                      ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
-                      : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
-                </span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                  <span className="crm-mono">
+                    {loading
+                      ? 'Loading records...'
+                      : truncated
+                        ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
+                        : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
+                  </span>
+                  {!loading && activeSlug === 'deal' && directorySummary.count > 0 && (
+                    <span className="crm-pill crm-mono">
+                      Sum {formatCurrencyCents(directorySummary.totalAmountCents)} · Avg {formatCurrencyCents(directorySummary.avgAmountCents)} · Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}
+                    </span>
+                  )}
+                  {!loading && activeSlug === 'company' && directorySummary.count > 0 && (
+                    <span className="crm-pill crm-mono">
+                      ARR {formatCurrencyCents(directorySummary.totalArrCents)} · MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo · {directorySummary.customerCount} customers
+                    </span>
+                  )}
+                </div>
                 <span className="crm-kbd-hint-bar" style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                   <span>
                     <kbd className="crm-kbd">J</kbd>/<kbd className="crm-kbd">K</kbd> navigate

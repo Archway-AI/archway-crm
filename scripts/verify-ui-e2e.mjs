@@ -208,9 +208,9 @@ try {
   assert.equal(hasTrackerSnippet, 'true', 'Expected Intent Tracker (archway.js) and Pricing Estimator (/estimate/) snippets on /catalog?tab=forms');
   const hasLiveBrandPreview = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed') && document.body.textContent?.includes('GTM ICP Scoring, Viewed vs. Skipped Pages'))`,
+    `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed') && document.body.textContent?.includes('GTM ICP Scoring, Viewed vs. Skipped Pages') && document.body.textContent?.includes('Git-Backed GTM Config-as-Code'))`,
   );
-  assert.equal(hasLiveBrandPreview, 'true', 'Expected Live Buyer Portal Preview and GTM ICP Scoring card on /catalog?tab=forms');
+  assert.equal(hasLiveBrandPreview, 'true', 'Expected Live Buyer Portal Preview, GTM ICP Scoring, and GitOps Config card on /catalog?tab=forms');
   await snap('01-web-forms-studio-desktop.png');
   await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
   await new Promise((r) => setTimeout(r, 150));
@@ -257,6 +257,17 @@ try {
   await runB('wait', '--load');
   await new Promise((r) => setTimeout(r, 400));
   await snap('07-pipeline-health-desktop.png');
+
+  // Wave O: Directory computed rollups + live summary bar
+  await runB('goto', `${baseUrl}/directory/deal`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 400));
+  const hasDealRollups = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Weighted') && document.body.textContent?.includes('Health'))`,
+  );
+  assert.equal(hasDealRollups, 'true', 'Expected Weighted and Health computed rollup columns on /directory/deal');
+  await snap('08-directory-rollups-desktop.png');
 
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [

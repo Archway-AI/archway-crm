@@ -843,6 +843,51 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       `Expected Viewed/Skipped/Attribution section in meeting prep: ${String(prepRes.json.prep.brief_markdown).slice(-300)}`,
     );
 
+    // 5d. Wave O: Git-Backed GTM Config-as-Code Export, Dry-Run Diff, and Idempotent Apply
+    const gtmExport = await api('GET', '/v1/gtm/config/export');
+    assert.equal(gtmExport.status, 200, `Expected 200 exporting GTM bundle: ${JSON.stringify(gtmExport.json)}`);
+    assert.equal(gtmExport.json.bundle.schema, 'archway.gtm.bundle.v1');
+    assert.ok(typeof gtmExport.json.content_sha256 === 'string' && gtmExport.json.content_sha256.length === 64);
+
+    const proposedBundle = {
+      schema: 'archway.gtm.bundle.v1',
+      portal_branding: {
+        brand_name: 'Archway GitOps Studio',
+        logo_url: '',
+        accent_color: '#0f766e',
+        support_email: 'sales@archwayai.com',
+        footer_text: 'Archway GitOps Verified Portal',
+      },
+      gtm_scoring_rules: {
+        ...gtmExport.json.bundle.gtm_scoring_rules,
+        tier1_min_score: 74,
+      },
+      knowledge_files: [
+        {
+          path: 'knowledge/workspace/gtm-gitops-play.md',
+          title: 'GTM GitOps Playbook',
+          tldr: 'Version-controlled ICP rules and buyer rooms.',
+          content_markdown: '# GTM GitOps\nAlways preview diffs before applying GTM config changes.',
+        },
+      ],
+    };
+
+    const gtmDiff = await api('POST', '/v1/gtm/config/diff', { bundle: proposedBundle });
+    assert.equal(gtmDiff.status, 200, `Expected 200 diffing GTM bundle: ${JSON.stringify(gtmDiff.json)}`);
+    assert.equal(gtmDiff.json.diff.has_changes, true);
+    assert.ok(gtmDiff.json.diff.summary.added >= 1);
+    assert.ok(gtmDiff.json.diff.summary.updated >= 2);
+
+    const gtmApply = await api('POST', '/v1/gtm/config/apply', { bundle: proposedBundle });
+    assert.equal(gtmApply.status, 200, `Expected 200 applying GTM bundle: ${JSON.stringify(gtmApply.json)}`);
+    assert.equal(gtmApply.json.applied.portal_branding, true);
+    assert.equal(gtmApply.json.applied.gtm_scoring_rules, true);
+    assert.equal(gtmApply.json.applied.knowledge_upserted, 1);
+
+    const gtmReDiff = await api('POST', '/v1/gtm/config/diff', { bundle: proposedBundle });
+    assert.equal(gtmReDiff.status, 200);
+    assert.equal(gtmReDiff.json.diff.has_changes, false, `Expected zero drift after apply: ${JSON.stringify(gtmReDiff.json.diff)}`);
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);

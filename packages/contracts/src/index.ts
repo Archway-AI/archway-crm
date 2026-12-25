@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { upsertPlaybookRuleSchema } from './rbac.js';
 import { viewColumnsConfigSchema } from './v24.js';
 
 export const CRM_CONFIG_SCHEMA = 'archway.crm.config.v1' as const;
@@ -600,6 +601,50 @@ export const createAbmRoomRequestSchema = z.object({
     .optional(),
   expires_in_hours: z.number().int().min(1).max(8760).default(720),
 }).strict();
+
+export const gtmConfigBundleSchema = z.object({
+  schema: z.literal('archway.gtm.bundle.v1').default('archway.gtm.bundle.v1'),
+  exported_at: z.string().optional(),
+  portal_branding: portalBrandingSchema.optional(),
+  gtm_scoring_rules: gtmScoringPolicySchema.optional(),
+  pipelines: z.array(pipelineConfigSchema).max(20).optional(),
+  sequence_templates: z
+    .array(
+      z.object({
+        slug: slugSchema,
+        name: z.string().trim().min(1).max(160),
+        description: z.string().max(500).optional(),
+        status: z.enum(['active', 'paused', 'archived']).default('active'),
+        steps_json: z
+          .array(
+            z.object({
+              delay_days: z.number().int().min(0).max(365),
+              subject: z.string().min(1).max(300),
+              body_template: z.string().min(1).max(16000),
+              ab_variant: z.string().max(16).optional(),
+            }),
+          )
+          .min(1)
+          .max(20),
+      }),
+    )
+    .max(30)
+    .optional(),
+  playbook_rules: z.array(upsertPlaybookRuleSchema).max(40).optional(),
+  knowledge_files: z
+    .array(
+      z.object({
+        path: z.string().trim().min(3).max(240),
+        title: z.string().trim().min(1).max(200),
+        tldr: z.string().max(400).optional(),
+        content_markdown: z.string().min(1).max(50000),
+      }),
+    )
+    .max(50)
+    .optional(),
+}).strict();
+
+export type GtmConfigBundle = z.infer<typeof gtmConfigBundleSchema>;
 
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),

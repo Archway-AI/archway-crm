@@ -39,6 +39,7 @@ import {
   type WebFormPresetId,
 } from '@/lib/web-forms';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import { GtmGitOpsPanel } from './GtmGitOpsPanel';
 
 interface PortalTokenRow {
   id: string;
@@ -2161,7 +2162,10 @@ export function WebFormsStudioPanel() {
         </form>
       </section>
 
-      {/* Section 6: Active Forms & Portal Tokens Ledger */}
+      {/* Section 6: Git-Backed GTM Config-as-Code & Site Dogfood Kit */}
+      <GtmGitOpsPanel apiBaseUrl={apiBaseUrl} portalsBaseUrl={portalsBaseUrl} />
+
+      {/* Section 7: Active Forms & Portal Tokens Ledger */}
       <section className="crm-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div>
