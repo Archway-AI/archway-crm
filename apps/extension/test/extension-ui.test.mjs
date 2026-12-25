@@ -219,6 +219,21 @@ describe('popup company domain on a plain web page', () => {
     });
   }
 
+  it('fills no company field on a shared host', async () => {
+    const popup = await open('popup', { url: 'https://www.youtube.com/@delta', title: 'Delta Dairy - YouTube' });
+
+    assert.deepEqual(filled(popup), ['', '', '', '']);
+  });
+
+  it('empties the company fields when a re-scan finds a plain web page', async () => {
+    const popup = await open('popup', { url: 'https://www.linkedin.com/company/acme', title: 'Acme | LinkedIn' });
+    assert.equal(popup.$('company-name').value, 'Acme');
+
+    popup.browser.tab = { ...ALPHA, windowId: 1 };
+    await popup.click('refresh-detect-btn');
+    assert.deepEqual(filled(popup), ['', '', '', '']);
+  });
+
   it('offers the host of the page in front after a re-scan', async () => {
     const popup = await open('popup', ALPHA);
 
@@ -386,6 +401,23 @@ describe('sidebar save of a plain web page', () => {
     assert.equal(sidebar.shown('sp-record-status'), true);
     assert.equal(sidebar.shown('sp-unmatched-actions'), true);
     assert.match(sidebar.$('sp-note-target').textContent, /\(possible match\)$/);
+  });
+
+  it('does not search by the title of a page on a shared host', async () => {
+    for (const tab of [
+      { url: 'https://www.youtube.com/@delta', title: 'Delta Dairy - YouTube' },
+      { url: 'https://www.linkedin.com/feed/', title: 'Feed | LinkedIn' },
+    ]) {
+      const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+      await sidebar.goTo(tab.url, tab.title);
+
+      assert.deepEqual(sidebar.calls.map((call) => call.args.query), ['directory.example']);
+      assert.equal(sidebar.shown('sp-record-body'), false);
+      assert.equal(sidebar.$('sp-lookup-input').value, '');
+      assert.match(sidebar.$('sp-record-status').textContent, /^No automatic lookup here/);
+      assert.equal(sidebar.shown('sp-unmatched-actions'), true);
+      assert.equal(sidebar.$('sp-note-target').textContent, 'No record selected');
+    }
   });
 
   it('does not label a record found by a name the person looked up', async () => {

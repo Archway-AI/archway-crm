@@ -10,7 +10,7 @@ All notable changes to Archway CRM (`Apache-2.0`) are documented here.
 - REST and MCP store a clip through one server function. A match keeps its stored names, and a missing first or last name is filled only when the other one matches. A company without a domain now keeps its LinkedIn URL.
 - Neither clipper fills in a company domain from the page address of a web page. Each offers the page's host as a choice, and says when no domain was stored. A repeat save without a domain creates another company.
 - On a plain web page the extension popup fills no company field. A company is saved only when one is typed or the offered host is taken. The sidebar save sends a company only, named from the page title, or from the host when the host is taken.
-- The sidebar labels a record found by the page's host as a possible match. The popup names a typed domain or email it cannot use, and saves nothing.
+- The sidebar labels a record found by the page's host as a possible match, and does not search by itself on a site that many companies share. The popup names a typed domain or email it cannot use, and saves nothing.
 - The extensions no longer ask for enrichment. Start it in the CRM.
 
 ## [2.5.0] - 2026-12-24

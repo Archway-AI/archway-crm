@@ -270,15 +270,15 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     return;
   }
 
-  setBanner(
-    $('sp-record-status'),
-    '',
-    'Searching Archway CRM…',
-    email || domain || query || 'Checking active tab',
-  );
+  const term = email || domain || query;
+  if (!term) {
+    clearActiveRecord('No automatic lookup here', 'Look up a name, email, or domain above.');
+    return;
+  }
+
+  setBanner($('sp-record-status'), '', 'Searching Archway CRM…', term);
   $('sp-record-body').classList.add('hidden');
   $('sp-unmatched-actions').classList.add('hidden');
-  const term = email || domain || query;
   const host = term.toLowerCase() === state.pageHost ? state.pageHost : undefined;
 
   try {
@@ -340,12 +340,14 @@ async function syncActiveTab() {
   $('sp-tab-url').textContent = detected?.source_url || '';
 
   // The page host is only searched for. It is not stored unless the person takes it.
+  // The title of a plain web page is not searched for, because any word in it can match.
   const domain = detected?.company?.domain || state.pageHost || '';
+  const companyName = detected?.source_kind === 'webpage' ? '' : detected?.company?.name;
   const seedQuery =
     detected?.person?.email ||
     domain ||
     detected?.person?.full_name ||
-    detected?.company?.name ||
+    companyName ||
     '';
 
   $('sp-lookup-input').value = seedQuery;

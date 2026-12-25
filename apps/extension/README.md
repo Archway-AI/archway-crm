@@ -42,7 +42,7 @@ After a save the extension names any field the server did not store.
 
 On a plain web page the popup fills no company field, because neither the address nor the title says which company the page is about. A directory page is an example. The page title goes into the note. A company is saved only when you type one or select **Use** with the page's host, which fills the domain and, if the name is empty, a name. The sidebar's **Save Current Page** saves a company and no person. It shows the same **Use** choice as a box above the button. The company is named from the host when the box is checked or the page has no title, and from the page title otherwise. Take the host only when the page is on the company's own website. Without a domain, each save creates another company.
 
-A record that the duplicate check or the sidebar finds by the page's host is only a possible match, and is labelled as one.
+A record that the duplicate check or the sidebar finds by the page's host is only a possible match, and is labelled as one. On a site that many companies share, such as YouTube, the sidebar does not search by itself. Look up a name, email, or domain there.
 
 A typed domain or email that the extension cannot use is named, and nothing is saved. Mail and social sites are not accepted as a company domain. A company industry or LinkedIn URL needs a company name or domain.
 
