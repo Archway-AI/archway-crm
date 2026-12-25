@@ -40,10 +40,10 @@ A person is matched by email and a company by domain, so saving the same email o
 
 After a save the extension names any field the server did not store.
 
-On a plain web page the extension does not fill in a company domain, because the site may not be the company's own. A directory page is an example. The popup offers **Use** with the page's host, and the sidebar shows the same choice as a box above its save button. Take it only when the page is on the company's own website. Without a domain, each save of the page creates another company.
+On a plain web page the popup fills no company field, because neither the address nor the title says which company the page is about. A directory page is an example. The page title goes into the note. A company is saved only when you type one or select **Use** with the page's host, which fills the domain and, if the name is empty, a name. The sidebar's **Save Current Page** saves a company and no person. It names the company from the page title, or from the host when there is no title, and shows the same **Use** choice as a box above the button. Take the host only when the page is on the company's own website. Without a domain, each save creates another company.
 
 A record that the duplicate check or the sidebar finds by the page's host is only a possible match, and is labelled as one.
 
-A typed domain or email that the extension cannot use is named, and nothing is saved. Mail and social sites are not accepted as a company domain.
+A typed domain or email that the extension cannot use is named, and nothing is saved. Mail and social sites are not accepted as a company domain. A company industry or LinkedIn URL needs a company name or domain.
 
 The extension does not start enrichment. Start it in the CRM: open a record and select **Enrich**, or select records in a list and select **Enrich Selected**.
