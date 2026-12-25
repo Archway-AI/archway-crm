@@ -84,40 +84,207 @@ const RECOGNIZED_ORIGIN_BUCKETS = new Set([
 
 const RECOGNIZED_ORIGIN_BUCKETS_SQL = `ARRAY[${[...RECOGNIZED_ORIGIN_BUCKETS].map((b) => `'${b}'`).join(', ')}]`;
 
+const MAX_CAPTURE_HISTORY = 12;
+
+interface CaptureHistoryEntry {
+  bucket: string;
+  event?: string;
+  signal_score?: number;
+  captured_at?: string;
+  source_url?: string;
+  [key: string]: unknown;
+}
+
 function asPlainJsonObject(val: unknown): Record<string, unknown> {
   return val && typeof val === 'object' && !Array.isArray(val) ? { ...(val as Record<string, unknown>) } : {};
 }
 
-function preserveImmutableOriginInCustomFields(
-  existingCfRaw: unknown,
+function asCaptureHistoryEntries(raw: unknown): CaptureHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is CaptureHistoryEntry =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      !Array.isArray(item) &&
+      typeof (item as Record<string, unknown>).bucket === 'string',
+  );
+}
+
+function captureEntrySignature(entry: CaptureHistoryEntry): string {
+  const bucket = String(entry.bucket ?? '').trim().toLowerCase();
+  const event = typeof entry.event === 'string' ? entry.event.trim() : '';
+  const capturedAt = typeof entry.captured_at === 'string' ? entry.captured_at.trim() : '';
+  const sourceUrl = typeof entry.source_url === 'string' ? entry.source_url.trim() : '';
+  return JSON.stringify([bucket, event, capturedAt, sourceUrl]);
+}
+
+function parseIsoTimestampMs(raw: unknown): number | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const ms = Date.parse(raw.trim());
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function asNonNegativeInt(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : null;
+}
+
+/**
+ * Monotonically merges `nextCfRaw` onto the locked current row's `lockedCfRaw`:
+ * - Keeps recognized first-touch `origin_bucket`, `origin_captured_at`, and `first_seen_at` immutable.
+ * - Unions `capture_history` entries without losing concurrently committed events or duplicating existing ones.
+ * - Keeps `capture_event_count`, `distinct_bucket_count`, `last_seen_at`, and `latest_capture_bucket`
+ *   monotonically non-regressing against stale writers.
+ */
+export function preserveImmutableOriginInCustomFields(
+  lockedCfRaw: unknown,
   nextCfRaw: unknown,
 ): Record<string, unknown> {
-  const existingCf = asPlainJsonObject(existingCfRaw);
+  const lockedCf = asPlainJsonObject(lockedCfRaw);
   const nextCf = asPlainJsonObject(nextCfRaw);
-  const existingOriginRaw =
-    typeof existingCf.origin_bucket === 'string' ? existingCf.origin_bucket.trim().toLowerCase() : '';
-  if (!existingOriginRaw || !RECOGNIZED_ORIGIN_BUCKETS.has(existingOriginRaw)) {
+
+  const lockedOriginRaw =
+    typeof lockedCf.origin_bucket === 'string' ? lockedCf.origin_bucket.trim().toLowerCase() : '';
+  const hasLockedOrigin = lockedOriginRaw.length > 0 && RECOGNIZED_ORIGIN_BUCKETS.has(lockedOriginRaw);
+
+  const lockedHistory = asCaptureHistoryEntries(lockedCf.capture_history);
+  const incomingHistory = asCaptureHistoryEntries(nextCf.capture_history);
+  const lockedCount = asNonNegativeInt(lockedCf.capture_event_count);
+  const incomingCount = asNonNegativeInt(nextCf.capture_event_count);
+  const lockedDistinct = asNonNegativeInt(lockedCf.distinct_bucket_count);
+  const incomingDistinct = asNonNegativeInt(nextCf.distinct_bucket_count);
+
+  const hasAttributionState =
+    hasLockedOrigin ||
+    lockedHistory.length > 0 ||
+    (lockedCount !== null && lockedCount > 0) ||
+    (lockedDistinct !== null && lockedDistinct > 0);
+
+  if (!hasAttributionState) {
     return nextCf;
   }
-  const preserved: Record<string, unknown> = {
-    ...nextCf,
-    origin_bucket: existingOriginRaw,
-  };
-  if (typeof existingCf.origin_captured_at === 'string' && existingCf.origin_captured_at.trim()) {
-    preserved.origin_captured_at = existingCf.origin_captured_at.trim();
+
+  const preserved: Record<string, unknown> = { ...nextCf };
+  const effectiveOrigin = hasLockedOrigin
+    ? lockedOriginRaw
+    : typeof nextCf.origin_bucket === 'string' &&
+        RECOGNIZED_ORIGIN_BUCKETS.has(nextCf.origin_bucket.trim().toLowerCase())
+      ? nextCf.origin_bucket.trim().toLowerCase()
+      : null;
+
+  if (hasLockedOrigin) {
+    preserved.origin_bucket = lockedOriginRaw;
+    if (typeof lockedCf.origin_captured_at === 'string' && lockedCf.origin_captured_at.trim()) {
+      preserved.origin_captured_at = lockedCf.origin_captured_at.trim();
+    }
   }
-  if (typeof existingCf.first_seen_at === 'string' && existingCf.first_seen_at.trim()) {
-    preserved.first_seen_at = existingCf.first_seen_at.trim();
+  if (typeof lockedCf.first_seen_at === 'string' && lockedCf.first_seen_at.trim()) {
+    preserved.first_seen_at = lockedCf.first_seen_at.trim();
   }
-  if (!('capture_history' in nextCf) && Array.isArray(existingCf.capture_history)) {
-    preserved.capture_history = existingCf.capture_history;
+
+  const lockedSigCounts = new Map<string, number>();
+  const tagged: Array<{ entry: CaptureHistoryEntry; tsMs: number; sourceOrder: number; idx: number }> = [];
+  let minLockedTsMs: number | null = null;
+
+  for (let i = 0; i < lockedHistory.length; i += 1) {
+    const entry = lockedHistory[i]!;
+    const sig = captureEntrySignature(entry);
+    lockedSigCounts.set(sig, (lockedSigCounts.get(sig) ?? 0) + 1);
+    const tsMs = parseIsoTimestampMs(entry.captured_at) ?? i;
+    if (minLockedTsMs === null || tsMs < minLockedTsMs) minLockedTsMs = tsMs;
+    tagged.push({ entry, tsMs, sourceOrder: 0, idx: i });
   }
-  if (!('capture_event_count' in nextCf) && typeof existingCf.capture_event_count === 'number') {
-    preserved.capture_event_count = existingCf.capture_event_count;
+
+  const incomingSigSeen = new Map<string, number>();
+  let genuinelyNewEntries = 0;
+  for (let i = 0; i < incomingHistory.length; i += 1) {
+    const entry = incomingHistory[i]!;
+    const sig = captureEntrySignature(entry);
+    const occ = (incomingSigSeen.get(sig) ?? 0) + 1;
+    incomingSigSeen.set(sig, occ);
+    if (occ <= (lockedSigCounts.get(sig) ?? 0)) {
+      continue;
+    }
+    const tsMs = parseIsoTimestampMs(entry.captured_at);
+    if (
+      lockedHistory.length >= MAX_CAPTURE_HISTORY &&
+      minLockedTsMs !== null &&
+      tsMs !== null &&
+      tsMs < minLockedTsMs
+    ) {
+      continue;
+    }
+    genuinelyNewEntries += 1;
+    tagged.push({
+      entry,
+      tsMs: tsMs ?? Number.MAX_SAFE_INTEGER - (incomingHistory.length - i),
+      sourceOrder: 1,
+      idx: i,
+    });
   }
-  if (!('distinct_bucket_count' in nextCf) && typeof existingCf.distinct_bucket_count === 'number') {
-    preserved.distinct_bucket_count = existingCf.distinct_bucket_count;
+
+  if (tagged.length > 0) {
+    tagged.sort((a, b) => a.tsMs - b.tsMs || a.sourceOrder - b.sourceOrder || a.idx - b.idx);
+    const mergedHistory = tagged.slice(-MAX_CAPTURE_HISTORY).map((t) => t.entry);
+    preserved.capture_history = mergedHistory;
+
+    const baseLockedCount = Math.max(lockedCount ?? 0, lockedHistory.length);
+    preserved.capture_event_count = Math.max(
+      baseLockedCount + genuinelyNewEntries,
+      incomingCount ?? 0,
+      mergedHistory.length,
+    );
+
+    const distinctBuckets = new Set<string>();
+    if (effectiveOrigin) distinctBuckets.add(effectiveOrigin);
+    for (const h of mergedHistory) {
+      const b = h.bucket.trim().toLowerCase();
+      if (b) distinctBuckets.add(b);
+    }
+    preserved.distinct_bucket_count = Math.max(
+      lockedDistinct ?? 0,
+      incomingDistinct ?? 0,
+      distinctBuckets.size,
+    );
+
+    const lockedLastSeenMs = parseIsoTimestampMs(lockedCf.last_seen_at);
+    const incomingLastSeenMs = parseIsoTimestampMs(nextCf.last_seen_at);
+    const lockedIsAhead =
+      (lockedLastSeenMs !== null && (incomingLastSeenMs === null || lockedLastSeenMs > incomingLastSeenMs)) ||
+      (genuinelyNewEntries === 0 &&
+        (lockedHistory.length > incomingHistory.length ||
+          (lockedCount !== null && (incomingCount === null || lockedCount > incomingCount))));
+
+    if (lockedIsAhead) {
+      if (typeof lockedCf.last_seen_at === 'string' && lockedCf.last_seen_at.trim()) {
+        preserved.last_seen_at = lockedCf.last_seen_at.trim();
+      }
+      if (typeof lockedCf.latest_capture_bucket === 'string' && lockedCf.latest_capture_bucket.trim()) {
+        preserved.latest_capture_bucket = lockedCf.latest_capture_bucket.trim();
+      }
+    } else if (!('latest_capture_bucket' in nextCf)) {
+      const latestBucket = mergedHistory[mergedHistory.length - 1]?.bucket;
+      if (latestBucket) preserved.latest_capture_bucket = latestBucket;
+    }
+    if (!('last_seen_at' in preserved) && typeof lockedCf.last_seen_at === 'string' && lockedCf.last_seen_at.trim()) {
+      preserved.last_seen_at = lockedCf.last_seen_at.trim();
+    }
+  } else {
+    if (lockedCount !== null || incomingCount !== null) {
+      preserved.capture_event_count = Math.max(lockedCount ?? 0, incomingCount ?? 0);
+    }
+    if (lockedDistinct !== null || incomingDistinct !== null) {
+      preserved.distinct_bucket_count = Math.max(lockedDistinct ?? 0, incomingDistinct ?? 0);
+    }
+    const lockedLastSeenMs = parseIsoTimestampMs(lockedCf.last_seen_at);
+    const incomingLastSeenMs = parseIsoTimestampMs(nextCf.last_seen_at);
+    if (lockedLastSeenMs !== null && (incomingLastSeenMs === null || lockedLastSeenMs > incomingLastSeenMs)) {
+      preserved.last_seen_at = String(lockedCf.last_seen_at).trim();
+      if (typeof lockedCf.latest_capture_bucket === 'string' && lockedCf.latest_capture_bucket.trim()) {
+        preserved.latest_capture_bucket = lockedCf.latest_capture_bucket.trim();
+      }
+    }
   }
+
   return preserved;
 }
 
@@ -144,20 +311,32 @@ function buildImmutableCustomFieldsUpdateSql(paramRef: string): string {
                ELSE NULL
              END,
              'capture_history', CASE
-               WHEN NOT (${paramRef}::jsonb ? 'capture_history')
-                AND jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_history') = 'array'
+               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_history') = 'array'
+                AND (
+                  NOT (${paramRef}::jsonb ? 'capture_history')
+                  OR jsonb_typeof(${paramRef}::jsonb->'capture_history') <> 'array'
+                  OR jsonb_array_length(${paramRef}::jsonb->'capture_history') < jsonb_array_length(COALESCE(custom_fields, '{}'::jsonb)->'capture_history')
+                )
                THEN COALESCE(custom_fields, '{}'::jsonb)->'capture_history'
                ELSE NULL
              END,
              'capture_event_count', CASE
-               WHEN NOT (${paramRef}::jsonb ? 'capture_event_count')
-                AND jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count') = 'number'
+               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count') = 'number'
+                AND (
+                  NOT (${paramRef}::jsonb ? 'capture_event_count')
+                  OR jsonb_typeof(${paramRef}::jsonb->'capture_event_count') <> 'number'
+                  OR ((${paramRef}::jsonb->>'capture_event_count')::numeric < (COALESCE(custom_fields, '{}'::jsonb)->>'capture_event_count')::numeric)
+                )
                THEN COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count'
                ELSE NULL
              END,
              'distinct_bucket_count', CASE
-               WHEN NOT (${paramRef}::jsonb ? 'distinct_bucket_count')
-                AND jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count') = 'number'
+               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count') = 'number'
+                AND (
+                  NOT (${paramRef}::jsonb ? 'distinct_bucket_count')
+                  OR jsonb_typeof(${paramRef}::jsonb->'distinct_bucket_count') <> 'number'
+                  OR ((${paramRef}::jsonb->>'distinct_bucket_count')::numeric < (COALESCE(custom_fields, '{}'::jsonb)->>'distinct_bucket_count')::numeric)
+                )
                THEN COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count'
                ELSE NULL
              END
@@ -1267,8 +1446,12 @@ export class CrmRepository {
       existing !== undefined &&
       ((patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug));
+    const hasCustomFieldsPatch = patch.custom_fields !== undefined;
+    // Any update modifying custom_fields must acquire a FOR NO KEY UPDATE row lock inside
+    // updateRecordTx so attribution history and counters merge monotonically from the locked row.
     const canFastUpdate =
       existing &&
+      !hasCustomFieldsPatch &&
       cachedMeta &&
       cachedMeta.kind === 'standard' &&
       cachedMeta.validationRules.length === 0 &&
@@ -1277,15 +1460,11 @@ export class CrmRepository {
 
     if (canFastUpdate) {
       const id = String(existing.id);
-      const hasCustomFieldsPatch = patch.custom_fields !== undefined;
       if (objectSlug === 'deal') {
-        const nextCustomFields = hasCustomFieldsPatch
-          ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
-          : existing.custom_fields;
         const merged: Record<string, unknown> = hydrateNumericCols({
           ...existing,
           ...patch,
-          custom_fields: nextCustomFields,
+          custom_fields: existing.custom_fields,
         });
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
@@ -1324,7 +1503,7 @@ export class CrmRepository {
             merged.owner_id ?? null,
             merged.team_id ?? null,
             String(merged.visibility_scope ?? 'org'),
-            hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
+            null,
             ctx.orgId,
             ctx.sourceKind,
             ctx.actorKind,
@@ -1341,14 +1520,11 @@ export class CrmRepository {
           patch.domain_norm !== undefined || patch.domain !== undefined
             ? normalizeDomain(patch.domain_norm ?? patch.domain)
             : existing.domain_norm;
-        const nextCustomFields = hasCustomFieldsPatch
-          ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
-          : existing.custom_fields;
         const merged: Record<string, unknown> = {
           ...existing,
           ...patch,
           domain_norm: domainNorm,
-          custom_fields: nextCustomFields,
+          custom_fields: existing.custom_fields,
         };
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
@@ -1378,7 +1554,7 @@ export class CrmRepository {
             merged.team_id ?? null,
             String(merged.visibility_scope ?? 'org'),
             String(merged.lifecycle_stage ?? 'prospect'),
-            hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
+            null,
             String(merged.currency ?? 'USD'),
             ctx.orgId,
             ctx.sourceKind,
@@ -1396,14 +1572,11 @@ export class CrmRepository {
           patch.primary_email_norm !== undefined || patch.email !== undefined
             ? normalizeEmail(patch.primary_email_norm ?? patch.email)
             : existing.primary_email_norm;
-        const nextCustomFields = hasCustomFieldsPatch
-          ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
-          : existing.custom_fields;
         const merged: Record<string, unknown> = {
           ...existing,
           ...patch,
           primary_email_norm: emailNorm,
-          custom_fields: nextCustomFields,
+          custom_fields: existing.custom_fields,
         };
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
@@ -1434,7 +1607,7 @@ export class CrmRepository {
             merged.team_id ?? null,
             String(merged.visibility_scope ?? 'org'),
             Number(merged.relationship_score ?? 0),
-            hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
+            null,
             String(merged.consent_state ?? 'unknown'),
             ctx.orgId,
             ctx.sourceKind,
@@ -1449,7 +1622,10 @@ export class CrmRepository {
     }
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      return this.updateRecordTx(client, ctx, objectSlug, recordId, patch, opts);
+      // Never trust an unlocked preloadedExisting inside updateRecordTx; let it acquire FOR NO KEY UPDATE.
+      return this.updateRecordTx(client, ctx, objectSlug, recordId, patch, {
+        hasApprovalWarrant: opts.hasApprovalWarrant,
+      });
     });
   }
 
@@ -1473,7 +1649,7 @@ export class CrmRepository {
       const patch = revise(stored);
       return this.updateRecordTx(client, ctx, objectSlug, String(stored.id), patch, {
         ...opts,
-        preloadedExisting: stored,
+        lockedExisting: stored,
       });
     });
   }
@@ -1484,13 +1660,13 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
     patch: Record<string, unknown>,
-    opts: { hasApprovalWarrant?: boolean; preloadedExisting?: Record<string, unknown> } = {},
+    opts: { hasApprovalWarrant?: boolean; lockedExisting?: Record<string, unknown> } = {},
   ): Promise<Record<string, unknown>> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
 
     const existing =
-      opts.preloadedExisting ??
+      opts.lockedExisting ??
       (await this.getRecordTx(client, ctx, objectSlug, recordId, meta, { forNoKeyUpdate: true })).record;
     const id = String(existing.id);
     const hasCustomFieldsPatch = patch.custom_fields !== undefined;
@@ -1827,8 +2003,10 @@ export class CrmRepository {
     revise?: ReviseUpdate,
   ): Promise<Record<string, unknown>> {
     if (!revise) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
-    const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId);
-    return this.updateRecordTx(client, ctx, objectSlug, recordId, revise(stored, patch), { preloadedExisting: stored });
+    const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId, undefined, {
+      forNoKeyUpdate: true,
+    });
+    return this.updateRecordTx(client, ctx, objectSlug, recordId, revise(stored, patch), { lockedExisting: stored });
   }
 
   /**
