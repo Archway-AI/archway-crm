@@ -3,6 +3,18 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Blocks, CheckCircle2, GitBranch, Layers, Plus, ShieldCheck, Zap } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+
+const CUSTOM_FIELD_TYPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'text', label: 'Text' },
+  { value: 'money', label: 'Money (cents)' },
+  { value: 'number', label: 'Number' },
+  { value: 'select', label: 'Select' },
+  { value: 'date', label: 'Date' },
+  { value: 'boolean', label: 'Boolean' },
+  { value: 'email', label: 'Email' },
+  { value: 'url', label: 'URL' },
+];
 
 interface FieldMeta {
   slug: string;
@@ -347,7 +359,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
   if (mode === 'playbooks') {
     return (
       <div style={{ display: 'grid', gap: '1rem' }}>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(18rem, 1fr))', gap: '0.875rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.875rem' }}>
           {playbooks.map((pb) => (
             <div key={pb.slug} className="crm-card">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
@@ -391,8 +403,13 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
               ) : (
                 runs.map((r) => (
                   <tr key={r.id}>
-                    <td className="crm-mono" style={{ fontWeight: 600 }}>{r.playbook_slug}</td>
-                    <td className="crm-mono">{r.trigger_event_name}</td>
+                    <td>
+                      <div style={{ fontWeight: 600 }}>{formatHumanLabel(r.playbook_slug)}</div>
+                      <div className="crm-dim crm-mono" style={{ fontSize: '0.6875rem' }}>{r.playbook_slug}</div>
+                    </td>
+                    <td>
+                      <span className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>{r.trigger_event_name}</span>
+                    </td>
                     <td>
                       <span className={`crm-pill ${r.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
                         {formatHumanLabel(r.status)}
@@ -422,7 +439,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
       )}
       {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
 
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(20rem, 1fr))', gap: '1rem' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '1rem' }}>
         <form className="crm-card" onSubmit={handleCreateCustomObject}>
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Blocks size={15} /> Create Custom Object
@@ -430,29 +447,43 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
           <p className="crm-dim" style={{ margin: 0 }}>
             Compiles directly to an <span className="crm-mono">archway.crm.config.v1</span> revision under FORCE RLS.
           </p>
-          <input
-            className="crm-input"
-            required
-            placeholder="Singular name (e.g. Distributor Agreement)"
-            value={objSingular}
-            onChange={(e) => {
-              setObjSingular(e.target.value);
-              if (!objSlug) setObjSlug(slugify(e.target.value));
-            }}
-          />
-          <input
-            className="crm-input"
-            placeholder="Plural name (e.g. Distributor Agreements)"
-            value={objPlural}
-            onChange={(e) => setObjPlural(e.target.value)}
-          />
-          <input
-            className="crm-input crm-mono"
-            required
-            placeholder="slug (e.g. distributor_agreement)"
-            value={objSlug}
-            onChange={(e) => setObjSlug(e.target.value)}
-          />
+          <div className="crm-form-field">
+            <label htmlFor="studio-obj-singular" className="crm-form-label">Singular name</label>
+            <input
+              id="studio-obj-singular"
+              className="crm-input"
+              required
+              placeholder="e.g. Distributor Agreement"
+              value={objSingular}
+              onChange={(e) => {
+                setObjSingular(e.target.value);
+                if (!objSlug) setObjSlug(slugify(e.target.value));
+              }}
+            />
+          </div>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="studio-obj-plural" className="crm-form-label">Plural name</label>
+              <input
+                id="studio-obj-plural"
+                className="crm-input"
+                placeholder="e.g. Distributor Agreements"
+                value={objPlural}
+                onChange={(e) => setObjPlural(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="studio-obj-slug" className="crm-form-label">Object slug</label>
+              <input
+                id="studio-obj-slug"
+                className="crm-input crm-mono"
+                required
+                placeholder="e.g. distributor_agreement"
+                value={objSlug}
+                onChange={(e) => setObjSlug(e.target.value)}
+              />
+            </div>
+          </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
             <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
               <Plus size={13} /> Add Custom Object
@@ -464,60 +495,62 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Layers size={15} /> Add Custom Field
           </h2>
-          <select
-            aria-label="Target custom object"
-            className="crm-select"
-            value={targetObjSlug}
-            onChange={(e) => setTargetObjSlug(e.target.value)}
-          >
-            {customObjects.length === 0 && <option value="">Create a custom object first</option>}
-            {customObjects.map((o) => (
-              <option key={o.slug} value={o.slug}>
-                {o.plural_name} ({o.slug})
-              </option>
-            ))}
-          </select>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.5rem' }}>
-            <input
-              className="crm-input"
-              required
-              placeholder="Field label (e.g. Renewal Value)"
-              value={fieldLabel}
-              onChange={(e) => {
-                setFieldLabel(e.target.value);
-                if (!fieldSlug) setFieldSlug(slugify(e.target.value));
-              }}
-            />
-            <input
-              className="crm-input crm-mono"
-              required
-              placeholder="slug (e.g. renewal_value)"
-              value={fieldSlug}
-              onChange={(e) => setFieldSlug(e.target.value)}
+          <div className="crm-form-field">
+            <label htmlFor="studio-target-obj" className="crm-form-label">Target custom object</label>
+            <CrmSelect
+              id="studio-target-obj"
+              ariaLabel="Target custom object"
+              value={targetObjSlug}
+              placeholder="Create a custom object first"
+              disabled={customObjects.length === 0}
+              options={customObjects.map((o) => ({ value: o.slug, label: `${o.plural_name} (${o.slug})` }))}
+              onChange={setTargetObjSlug}
             />
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <select
-              aria-label="Field type"
-              className="crm-select"
-              value={fieldType}
-              onChange={(e) => setFieldType(e.target.value)}
-            >
-              <option value="text">Text</option>
-              <option value="money">Money (cents)</option>
-              <option value="number">Number</option>
-              <option value="select">Select</option>
-              <option value="date">Date</option>
-              <option value="boolean">Boolean</option>
-              <option value="email">Email</option>
-              <option value="url">URL</option>
-            </select>
-            <div style={{ display: 'inline-flex', gap: '0.625rem', fontSize: '0.75rem' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="studio-field-label" className="crm-form-label">Field label</label>
+              <input
+                id="studio-field-label"
+                className="crm-input"
+                required
+                placeholder="e.g. Renewal Value"
+                value={fieldLabel}
+                onChange={(e) => {
+                  setFieldLabel(e.target.value);
+                  if (!fieldSlug) setFieldSlug(slugify(e.target.value));
+                }}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="studio-field-slug" className="crm-form-label">Field slug</label>
+              <input
+                id="studio-field-slug"
+                className="crm-input crm-mono"
+                required
+                placeholder="e.g. renewal_value"
+                value={fieldSlug}
+                onChange={(e) => setFieldSlug(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="studio-field-type" className="crm-form-label">Field type</label>
+              <CrmSelect
+                id="studio-field-type"
+                ariaLabel="Field type"
+                value={fieldType}
+                options={CUSTOM_FIELD_TYPE_OPTIONS}
+                onChange={setFieldType}
+              />
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.875rem', paddingBottom: '0.5rem' }}>
+              <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
                 <input type="checkbox" checked={fieldRequired} onChange={(e) => setFieldRequired(e.target.checked)} />
                 Required
               </label>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+              <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
                 <input type="checkbox" checked={fieldIndexed} onChange={(e) => setFieldIndexed(e.target.checked)} />
                 Indexed
               </label>
@@ -634,48 +667,59 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
             </table>
           </div>
 
-          <form
-            onSubmit={handleAddStage}
-            style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9rem, 1fr))', gap: '0.5rem', alignItems: 'center' }}
-          >
-            <input
-              className="crm-input"
-              required
-              placeholder="New stage name (e.g. Security Review)"
-              value={stageName}
-              onChange={(e) => setStageName(e.target.value)}
-            />
-            <input
-              aria-label="Stage win probability percent"
-              className="crm-input crm-num"
-              type="number"
-              min="0"
-              max="100"
-              placeholder="Prob %"
-              value={stageProbPct}
-              onChange={(e) => setStageProbPct(e.target.value)}
-            />
-            <input
-              aria-label="Stage rotting days"
-              className="crm-input crm-num"
-              type="number"
-              min="1"
-              max="365"
-              placeholder="Rotting days"
-              value={stageRottingDays}
-              onChange={(e) => setStageRottingDays(e.target.value)}
-            />
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
-              <input
-                type="checkbox"
-                checked={stageRequiresApproval}
-                onChange={(e) => setStageRequiresApproval(e.target.checked)}
-              />
-              Require warrant
-            </label>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-              <Plus size={13} /> Add Stage
-            </button>
+          <form onSubmit={handleAddStage} className="crm-form-panel">
+            <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr))' }}>
+              <div className="crm-form-field">
+                <label htmlFor="studio-stage-name" className="crm-form-label">New stage name</label>
+                <input
+                  id="studio-stage-name"
+                  className="crm-input"
+                  required
+                  placeholder="e.g. Security Review"
+                  value={stageName}
+                  onChange={(e) => setStageName(e.target.value)}
+                />
+              </div>
+              <div className="crm-form-field">
+                <label htmlFor="studio-stage-prob" className="crm-form-label">Win prob %</label>
+                <input
+                  id="studio-stage-prob"
+                  aria-label="Stage win probability percent"
+                  className="crm-input crm-num"
+                  type="number"
+                  min="0"
+                  max="100"
+                  placeholder="50"
+                  value={stageProbPct}
+                  onChange={(e) => setStageProbPct(e.target.value)}
+                />
+              </div>
+              <div className="crm-form-field">
+                <label htmlFor="studio-stage-sla" className="crm-form-label">Rotting SLA (d)</label>
+                <input
+                  id="studio-stage-sla"
+                  aria-label="Stage rotting days"
+                  className="crm-input crm-num"
+                  type="number"
+                  min="1"
+                  max="365"
+                  placeholder="14"
+                  value={stageRottingDays}
+                  onChange={(e) => setStageRottingDays(e.target.value)}
+                />
+              </div>
+              <label className="crm-checkbox-label" style={{ paddingBottom: '0.5rem' }}>
+                <input
+                  type="checkbox"
+                  checked={stageRequiresApproval}
+                  onChange={(e) => setStageRequiresApproval(e.target.checked)}
+                />
+                Require warrant
+              </label>
+              <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
+                <Plus size={14} /> Add Stage
+              </button>
+            </div>
           </form>
         </div>
       )}

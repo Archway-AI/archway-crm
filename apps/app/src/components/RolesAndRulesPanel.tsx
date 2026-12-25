@@ -3,6 +3,40 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, Lock, Plus, ShieldCheck, Trash2, Zap } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+
+const BASE_ROLE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'rep', label: 'Rep', hint: 'Standard sales seat' },
+  { value: 'read_only', label: 'Read-Only', hint: 'View workspace data only' },
+  { value: 'admin', label: 'Admin', hint: 'Full configuration access' },
+];
+
+const ROLE_OBJECT_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'deal', label: 'Deals' },
+  { value: 'company', label: 'Companies' },
+  { value: 'person', label: 'People' },
+  { value: '*', label: 'All objects (*)' },
+];
+
+const ROW_SCOPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'owned', label: 'Owned only', hint: 'Records assigned to the user' },
+  { value: 'team', label: 'Team and owned', hint: 'User and team territory records' },
+  { value: 'all', label: 'All workspace', hint: 'Unrestricted workspace scope' },
+];
+
+const TRIGGER_EVENT_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'crm_deal_stage_changed', label: 'Deal Stage Changed', hint: 'When a deal moves stages' },
+  { value: 'crm_record_created', label: 'Record Created', hint: 'When a new record is added' },
+  { value: 'crm_quote_issued', label: 'Quote Issued', hint: 'When a CPQ quote is sent' },
+  { value: 'crm_email_received', label: 'Buyer Email Received', hint: 'When an inbound reply arrives' },
+];
+
+const ACTION_TYPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'create_task', label: 'Create Task', hint: 'Assign a high-priority follow-up' },
+  { value: 'queue_proposal', label: 'Queue Today Proposal', hint: 'Send to the human review queue' },
+  { value: 'add_memory', label: 'Add Deal Memory', hint: 'Record a structured commitment' },
+  { value: 'emit_webhook', label: 'Emit Signed Webhook', hint: 'Deliver an HMAC-signed event' },
+];
 
 interface RolePolicyRow {
   slug: string;
@@ -190,65 +224,93 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
         {notice && <div className="crm-pill crm-pill-ok" style={{ width: 'fit-content' }}>{notice}</div>}
         {errorMsg && <div className="crm-pill crm-pill-danger" style={{ width: 'fit-content' }}>{errorMsg}</div>}
 
-        <form
-          onSubmit={handleSaveRole}
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(10.5rem, 1fr))',
-            gap: '0.5rem',
-            padding: '0.75rem',
-            borderRadius: '0.5rem',
-            backgroundColor: 'var(--ds-subtle)',
-          }}
-        >
-          <input
-            className="crm-input"
-            required
-            placeholder="Policy name (e.g. Regional AE)"
-            value={roleName}
-            onChange={(e) => setRoleName(e.target.value)}
-          />
-          <select aria-label="Base role" className="crm-input" value={roleBase} onChange={(e) => setRoleBase(e.target.value as 'rep' | 'read_only' | 'admin')}>
-            <option value="rep">Base: Rep</option>
-            <option value="read_only">Base: Read-Only</option>
-            <option value="admin">Base: Admin</option>
-          </select>
-          <select aria-label="Target object" className="crm-input" value={roleObject} onChange={(e) => setRoleObject(e.target.value)}>
-            <option value="deal">Object: Deals</option>
-            <option value="company">Object: Companies</option>
-            <option value="person">Object: People</option>
-            <option value="*">Object: All (*)</option>
-          </select>
-          <select aria-label="Row scope" className="crm-input" value={roleScope} onChange={(e) => setRoleScope(e.target.value as 'all' | 'team' | 'owned')}>
-            <option value="owned">Row Scope: Owned Only</option>
-            <option value="team">Row Scope: Team + Owned</option>
-            <option value="all">Row Scope: All Workspace</option>
-          </select>
-          <input
-            className="crm-input crm-mono"
-            placeholder="Hidden fields (csv)"
-            value={roleHidden}
-            onChange={(e) => setRoleHidden(e.target.value)}
-          />
-          <input
-            className="crm-input crm-mono"
-            placeholder="Read-only fields (csv)"
-            value={roleReadonly}
-            onChange={(e) => setRoleReadonly(e.target.value)}
-          />
-          <input
-            className="crm-input crm-mono"
-            placeholder="Assigned actor IDs (csv)"
-            value={roleActors}
-            onChange={(e) => setRoleActors(e.target.value)}
-          />
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
-            <input type="checkbox" checked={roleCanDelete} onChange={(e) => setRoleCanDelete(e.target.checked)} />
-            Allow archive
-          </label>
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-            <Plus size={13} /> Save Role Policy
-          </button>
+        <form onSubmit={handleSaveRole} className="crm-form-panel">
+          <div className="crm-form-grid">
+            <div className="crm-form-field">
+              <label htmlFor="rbac-policy-name" className="crm-form-label">Policy name</label>
+              <input
+                id="rbac-policy-name"
+                className="crm-input"
+                required
+                placeholder="e.g. Regional AE"
+                value={roleName}
+                onChange={(e) => setRoleName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="rbac-base-role" className="crm-form-label">Base role</label>
+              <CrmSelect
+                id="rbac-base-role"
+                ariaLabel="Base role"
+                value={roleBase}
+                options={BASE_ROLE_OPTIONS}
+                onChange={(val) => setRoleBase(val as 'rep' | 'read_only' | 'admin')}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="rbac-target-object" className="crm-form-label">Target object</label>
+              <CrmSelect
+                id="rbac-target-object"
+                ariaLabel="Target object"
+                value={roleObject}
+                options={ROLE_OBJECT_OPTIONS}
+                onChange={setRoleObject}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="rbac-row-scope" className="crm-form-label">Row scope</label>
+              <CrmSelect
+                id="rbac-row-scope"
+                ariaLabel="Row scope"
+                value={roleScope}
+                options={ROW_SCOPE_OPTIONS}
+                onChange={(val) => setRoleScope(val as 'all' | 'team' | 'owned')}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid">
+            <div className="crm-form-field">
+              <label htmlFor="rbac-hidden-fields" className="crm-form-label">Hidden fields (csv)</label>
+              <input
+                id="rbac-hidden-fields"
+                className="crm-input crm-mono"
+                placeholder="e.g. margin_bps, cost_cents"
+                value={roleHidden}
+                onChange={(e) => setRoleHidden(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="rbac-readonly-fields" className="crm-form-label">Read-only fields (csv)</label>
+              <input
+                id="rbac-readonly-fields"
+                className="crm-input crm-mono"
+                placeholder="e.g. amount_cents"
+                value={roleReadonly}
+                onChange={(e) => setRoleReadonly(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="rbac-actors" className="crm-form-label">Assigned actor IDs (csv)</label>
+              <input
+                id="rbac-actors"
+                className="crm-input crm-mono"
+                placeholder="e.g. usr_east_ae_1, usr_east_ae_2"
+                value={roleActors}
+                onChange={(e) => setRoleActors(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-footer">
+            <label className="crm-checkbox-label">
+              <input type="checkbox" checked={roleCanDelete} onChange={(e) => setRoleCanDelete(e.target.checked)} />
+              Allow archiving records
+            </label>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
+              <Plus size={14} /> Save Role Policy
+            </button>
+          </div>
         </form>
 
         {policies.length === 0 ? (
@@ -266,9 +328,10 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
                   justifyContent: 'space-between',
                   alignItems: 'center',
                   gap: '0.5rem',
-                  padding: '0.625rem 0.75rem',
-                  border: '1px solid var(--ds-border)',
-                  borderRadius: '0.5rem',
+                  padding: '0.75rem 0.875rem',
+                  border: '1px solid var(--ds-line)',
+                  borderRadius: 'var(--ds-radius-sm)',
+                  backgroundColor: 'var(--ds-card)',
                 }}
               >
                 <div>
@@ -308,14 +371,19 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
   return (
     <div className="crm-card" style={{ gap: '0.875rem' }}>
       <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem' }}>
-        <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-          <Zap size={15} /> Declarative Automation Rules (When -&gt; If -&gt; Do)
-        </h2>
+        <div>
+          <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+            <Zap size={15} style={{ color: 'var(--ds-brand)' }} /> Declarative Automation Rules
+          </h2>
+          <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
+            Trigger lightweight CRM tasks, proposals, deal memories, or signed webhooks when records change.
+          </p>
+        </div>
         <a
           href="https://flows.archwayai.com"
           target="_blank"
           rel="noopener noreferrer"
-          className="crm-btn crm-btn-secondary crm-btn-sm"
+          className="crm-btn crm-btn-sm"
         >
           <ExternalLink size={12} /> Open in Archway Flows
         </a>
@@ -324,68 +392,82 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
       {notice && <div className="crm-pill crm-pill-ok" style={{ width: 'fit-content' }}>{notice}</div>}
       {errorMsg && <div className="crm-pill crm-pill-danger" style={{ width: 'fit-content' }}>{errorMsg}</div>}
 
-      <form
-        onSubmit={handleSaveRule}
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(10.5rem, 1fr))',
-          gap: '0.5rem',
-          padding: '0.75rem',
-          borderRadius: '0.5rem',
-          backgroundColor: 'var(--ds-subtle)',
-        }}
-      >
-        <input
-          className="crm-input"
-          required
-          placeholder="Rule name (e.g. Legal Review Alert)"
-          value={ruleName}
-          onChange={(e) => setRuleName(e.target.value)}
-        />
-        <select aria-label="Trigger event" className="crm-input" value={triggerEvent} onChange={(e) => setTriggerEvent(e.target.value)}>
-          <option value="crm_deal_stage_changed">When: Deal Stage Changed</option>
-          <option value="crm_record_created">When: Record Created</option>
-          <option value="crm_quote_issued">When: Quote Issued</option>
-          <option value="crm_email_received">When: Buyer Email Received</option>
-        </select>
-        <input
-          className="crm-input crm-mono"
-          placeholder="If field (e.g. to_stage)"
-          value={filterField}
-          onChange={(e) => setFilterField(e.target.value)}
-        />
-        <input
-          className="crm-input"
-          placeholder="Equals value (e.g. negotiation)"
-          value={filterValue}
-          onChange={(e) => setFilterValue(e.target.value)}
-        />
-        <select
-          aria-label="Rule action"
-          className="crm-input"
-          value={actionType}
-          onChange={(e) => setActionType(e.target.value as typeof actionType)}
-        >
-          <option value="create_task">Do: Create Task</option>
-          <option value="queue_proposal">Do: Queue /today Proposal</option>
-          <option value="add_memory">Do: Add Deal Memory</option>
-          <option value="emit_webhook">Do: Emit Signed Webhook</option>
-        </select>
-        <input
-          className="crm-input"
-          required
-          placeholder="Task title / proposal headline"
-          value={actionText}
-          onChange={(e) => setActionText(e.target.value)}
-        />
-        <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
-          <Plus size={13} /> Save Rule
-        </button>
+      <form onSubmit={handleSaveRule} className="crm-form-panel">
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))' }}>
+          <div className="crm-form-field">
+            <label htmlFor="rule-name" className="crm-form-label">Rule name</label>
+            <input
+              id="rule-name"
+              className="crm-input"
+              required
+              placeholder="e.g. Legal Review Alert"
+              value={ruleName}
+              onChange={(e) => setRuleName(e.target.value)}
+            />
+          </div>
+          <div className="crm-form-field">
+            <label htmlFor="rule-trigger" className="crm-form-label">When (trigger event)</label>
+            <CrmSelect
+              id="rule-trigger"
+              ariaLabel="Trigger event"
+              value={triggerEvent}
+              options={TRIGGER_EVENT_OPTIONS}
+              onChange={setTriggerEvent}
+            />
+          </div>
+          <div className="crm-form-field">
+            <label htmlFor="rule-action" className="crm-form-label">Do (action)</label>
+            <CrmSelect
+              id="rule-action"
+              ariaLabel="Rule action"
+              value={actionType}
+              options={ACTION_TYPE_OPTIONS}
+              onChange={(val) => setActionType(val as typeof actionType)}
+            />
+          </div>
+        </div>
+
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))' }}>
+          <div className="crm-form-field">
+            <label htmlFor="rule-if-field" className="crm-form-label">If field</label>
+            <input
+              id="rule-if-field"
+              className="crm-input crm-mono"
+              placeholder="e.g. to_stage"
+              value={filterField}
+              onChange={(e) => setFilterField(e.target.value)}
+            />
+          </div>
+          <div className="crm-form-field">
+            <label htmlFor="rule-if-value" className="crm-form-label">Matches value</label>
+            <input
+              id="rule-if-value"
+              className="crm-input"
+              placeholder="e.g. negotiation"
+              value={filterValue}
+              onChange={(e) => setFilterValue(e.target.value)}
+            />
+          </div>
+          <div className="crm-form-field">
+            <label htmlFor="rule-action-text" className="crm-form-label">Action title or summary</label>
+            <input
+              id="rule-action-text"
+              className="crm-input"
+              required
+              placeholder="Task title or proposal headline"
+              value={actionText}
+              onChange={(e) => setActionText(e.target.value)}
+            />
+          </div>
+          <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
+            <Plus size={14} /> Save Rule
+          </button>
+        </div>
       </form>
 
       {rules.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-          No custom rules created yet. Add lightweight When -&gt; If -&gt; Do rules here, or open Archway Flows for multi-branch durable workflows.
+          No custom rules created yet. Add event-driven rules above, or open Archway Flows for multi-branch durable workflows.
         </p>
       ) : (
         <div style={{ display: 'grid', gap: '0.5rem' }}>
@@ -398,9 +480,10 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 gap: '0.5rem',
-                padding: '0.625rem 0.75rem',
-                border: '1px solid var(--ds-border)',
-                borderRadius: '0.5rem',
+                padding: '0.75rem 0.875rem',
+                border: '1px solid var(--ds-line)',
+                borderRadius: 'var(--ds-radius-sm)',
+                backgroundColor: 'var(--ds-card)',
               }}
             >
               <div>
@@ -409,7 +492,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
                   <ShieldCheck size={10} /> {r.enabled ? 'Active' : 'Paused'}
                 </span>
                 <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem', marginTop: '0.2rem' }}>
-                  WHEN {formatHumanLabel(r.trigger_event)} · {r.actions_json.length} action(s)
+                  When {formatHumanLabel(r.trigger_event.replace(/^crm_/, ''))} · {r.actions_json.length} {r.actions_json.length === 1 ? 'action' : 'actions'}
                 </div>
               </div>
               <button

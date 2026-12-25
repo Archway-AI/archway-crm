@@ -85,6 +85,22 @@ try {
   assert.equal(quotePost.status, 200);
   assert.ok((await quotePost.text()).includes('Quote Accepted'));
 
+  const docSharePost = await fetch(`${baseUrl}/q/demo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      intent: 'share_document',
+      doc_title: 'Signed PO #2026-991',
+      doc_kind: 'order_form',
+      doc_url: 'https://drive.google.com/file/d/po-991',
+      submitted_by_name: 'Maya Chen',
+    }),
+  });
+  assert.equal(docSharePost.status, 200);
+  const docShareHtml = await docSharePost.text();
+  assert.ok(docShareHtml.includes('Document Link Shared'));
+  assert.ok(docShareHtml.includes('Signed PO #2026-991'));
+
   const applyPost = await fetch(`${baseUrl}/apply/demo`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -115,7 +131,34 @@ try {
   const pdfHead = new TextDecoder().decode((await pdfRes.arrayBuffer()).slice(0, 8));
   assert.ok(pdfHead.startsWith('%PDF-1.4'), `Unexpected PDF header: ${pdfHead}`);
 
-  console.log(`Astro Portals Smoke OK: 4 GET pages + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
+  // Verify chromeless iframe embed mode relaxes X-Frame-Options ONLY on /apply/:token?embed=1 and /book/:token?embed=1
+  const embedRes = await fetch(`${baseUrl}/apply/demo?embed=1`);
+  assert.equal(embedRes.status, 200);
+  assert.equal(embedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(embedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const embedHtml = await embedRes.text();
+  assert.ok(embedHtml.includes('data-embed="true"'));
+
+  const bookEmbedRes = await fetch(
+    `${baseUrl}/book/demo?embed=1&name=Maya%20Chen&email=maya%40northstar.io&company=Northstar`,
+  );
+  assert.equal(bookEmbedRes.status, 200);
+  assert.equal(bookEmbedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(bookEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const bookEmbedHtml = await bookEmbedRes.text();
+  assert.ok(bookEmbedHtml.includes('data-embed="true"'));
+  assert.ok(bookEmbedHtml.includes('value="Maya Chen"'));
+  assert.ok(bookEmbedHtml.includes('value="maya@northstar.io"'));
+
+  const quoteEmbedRes = await fetch(`${baseUrl}/q/demo?embed=1`);
+  assert.equal(quoteEmbedRes.status, 200);
+  assert.equal(quoteEmbedRes.headers.get('x-frame-options'), null);
+  assert.ok(String(quoteEmbedRes.headers.get('content-security-policy') ?? '').includes('frame-ancestors'));
+  const quoteEmbedHtml = await quoteEmbedRes.text();
+  assert.ok(quoteEmbedHtml.includes('data-embed="true"'));
+  assert.ok(quoteEmbedHtml.includes('Book Q&amp;A / Kickoff'));
+
+  console.log(`Astro Portals Smoke OK: 4 GET pages + form/booking/quote embed modes + 3 POST buyer flows + Quote PDF + /api/health passed on ${baseUrl}.`);
 } catch (err) {
   console.error('Astro Portals smoke failed:', err);
   if (logs) console.error('Astro server output:\n', logs);

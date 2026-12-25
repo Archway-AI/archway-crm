@@ -1,13 +1,17 @@
 'use client';
 
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, FormEvent, ReactNode } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
   Circle,
   CircleDot,
+  Copy,
+  ExternalLink,
+  Link2,
   ListChecks,
   Lock,
   MessagesSquare,
@@ -18,15 +22,17 @@ import {
   Send,
   Trash2,
 } from 'lucide-react';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
-  ENTERPRISE_MAP_TEMPLATE,
+  MAP_TEMPLATE_CATALOG,
   SIGNER_ROLES,
   buildDefaultSignerChain,
-  buildEnterpriseMap,
+  buildMapFromTemplate,
   computeMapProgress,
   normalizeSignerSequence,
 } from '@/lib/deal-room-helpers';
 import type {
+  MapTemplateId,
   MilestoneInput,
   MilestoneOwnerSide,
   MilestoneStatus,
@@ -85,6 +91,24 @@ const STATUS_COLORS: Record<MilestoneStatus, string> = {
 const OWNER_LABELS: Record<MilestoneOwnerSide, string> = { buyer: 'Buyer', seller: 'Deal Team', joint: 'Joint' };
 const SIGNER_PILL = { pending: '', signed: 'crm-pill-ok', declined: 'crm-pill-danger' } as const;
 
+const MILESTONE_STATUS_OPTIONS: readonly CrmSelectOption[] = (
+  Object.entries(STATUS_LABELS) as Array<[MilestoneStatus, string]>
+).map(([value, label]) => ({ value, label }));
+
+const MILESTONE_OWNER_OPTIONS: readonly CrmSelectOption[] = (
+  Object.entries(OWNER_LABELS) as Array<[MilestoneOwnerSide, string]>
+).map(([value, label]) => ({ value, label }));
+
+const SIGNER_ROLE_OPTIONS: readonly CrmSelectOption[] = SIGNER_ROLES.map((role) => ({
+  value: role,
+  label: formatHumanLabel(role),
+}));
+
+const MAP_TEMPLATE_OPTIONS: readonly CrmSelectOption[] = MAP_TEMPLATE_CATALOG.map((tpl) => ({
+  value: tpl.id,
+  label: tpl.label,
+}));
+
 /** The API refuses signer changes on these, so the editor does not offer them. */
 const LOCKED_QUOTE_STATUSES = ['accepted', 'expired', 'superseded'];
 
@@ -94,11 +118,6 @@ const AUTHOR_NAME_KEY = 'archway-crm.deal-room.author-name';
 const rowStyle: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 };
 const listStyle: CSSProperties = { margin: 0, padding: 0, listStyle: 'none', display: 'grid', gap: '0.625rem' };
 const itemStyle: CSSProperties = { ...rowStyle, paddingTop: '0.625rem', borderTop: '1px solid var(--ds-line)' };
-const fieldGridStyle: CSSProperties = {
-  display: 'grid',
-  gridTemplateColumns: 'repeat(auto-fit, minmax(min(9rem, 100%), 1fr))',
-  gap: '0.5rem',
-};
 const controlStyle: CSSProperties = { width: '100%', minWidth: 0 };
 
 // ===========================================================================
@@ -215,15 +234,6 @@ function Muted({ children }: { children: ReactNode }) {
   );
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-      <span className="crm-dim">{label}</span>
-      {children}
-    </label>
-  );
-}
-
 // ===========================================================================
 // PANEL
 // ===========================================================================
@@ -243,10 +253,142 @@ export function DealRoomSellerPanel({
 }) {
   return (
     <div key={dealId} role="group" aria-label={`Deal room for ${dealTitle}`} style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
+      <ShareDealRoomSection dealTitle={dealTitle} quotes={quotes} />
       <ActionPlanSection dealId={dealId} />
       <SignerChainSection quotes={quotes} contactName={primaryContactName} contactEmail={primaryContactEmail} />
       <QuestionsSection dealId={dealId} contactName={primaryContactName} />
     </div>
+  );
+}
+
+// ===========================================================================
+// SHARE BUYER DEAL ROOM LINK
+// ===========================================================================
+
+function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes: Array<Record<string, unknown>> }) {
+  const quoteOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      quotes.map((q, idx) => ({
+        value: String(q.id ?? ''),
+        label: `v${Number(q.version_num ?? idx + 1)} · ${String(q.title ?? dealTitle)}`,
+      })),
+    [dealTitle, quotes],
+  );
+  const [selectedQuoteId, setSelectedQuoteId] = useState(() => String(quotes[0]?.id ?? ''));
+  const [bookingUrl, setBookingUrl] = useState('');
+  const [minting, setMinting] = useState(false);
+  const [mintedLinks, setMintedLinks] = useState<{ portalUrl: string; embedUrl: string } | null>(null);
+  const [copied, setCopied] = useState<'portal' | 'embed' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!selectedQuoteId && quotes[0]?.id) setSelectedQuoteId(String(quotes[0].id));
+  }, [quotes, selectedQuoteId]);
+
+  if (quotes.length === 0) return null;
+
+  const handleMintRoom = async () => {
+    const cleanBooking = bookingUrl.trim();
+    if (cleanBooking && !cleanBooking.startsWith('https://')) {
+      setError('Booking call URL must start with https://');
+      return;
+    }
+    setMinting(true);
+    setError(null);
+    try {
+      const res = await fetch('/api/crm/portals/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          kind: 'quote_room',
+          target_object_slug: 'quote',
+          target_record_id: selectedQuoteId || String(quotes[0]?.id ?? ''),
+          expires_in_hours: 24 * 30,
+          config: cleanBooking ? { booking_url: cleanBooking } : {},
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        ok?: boolean;
+        portal_url?: string;
+        embed_iframe_url?: string;
+        error?: { message?: string };
+      } | null;
+      if (!res.ok || !json?.ok || !json.portal_url) {
+        setError(json?.error?.message ?? `Could not mint deal room link (${res.status}).`);
+        return;
+      }
+      setMintedLinks({
+        portalUrl: json.portal_url,
+        embedUrl: json.embed_iframe_url ?? `${json.portal_url}?embed=1`,
+      });
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setMinting(false);
+    }
+  };
+
+  const copyLink = async (kind: 'portal' | 'embed', text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(kind);
+      window.setTimeout(() => setCopied((prev) => (prev === kind ? null : prev)), 2000);
+    } catch {
+      setError('Clipboard access denied. Copy the URL manually.');
+    }
+  };
+
+  return (
+    <Section title="Share Buyer Deal Room" icon={<Link2 size={16} />} busy={minting}>
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))',
+          gap: '0.5rem',
+          alignItems: 'end',
+        }}
+      >
+        <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+          <span className="crm-form-label">Quote version</span>
+          <CrmSelect
+            ariaLabel="Quote version for deal room"
+            size="sm"
+            value={selectedQuoteId}
+            options={quoteOptions}
+            onChange={setSelectedQuoteId}
+          />
+        </div>
+        <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+          <span className="crm-form-label">Kickoff / Q&amp;A booking link (optional)</span>
+          <input
+            className="crm-input"
+            style={{ ...controlStyle, height: '2rem', fontSize: '0.8125rem' }}
+            placeholder="https://portals.crm.archwayai.com/book/..."
+            value={bookingUrl}
+            onChange={(e) => setBookingUrl(e.target.value)}
+          />
+        </div>
+        <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={minting} onClick={() => void handleMintRoom()}>
+          <Link2 size={12} /> {minting ? 'Minting...' : 'Mint Deal Room Link'}
+        </button>
+      </div>
+      {error && <ErrorBanner>{error}</ErrorBanner>}
+      {mintedLinks && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingTop: '0.25rem' }}>
+          <a className="crm-btn crm-btn-sm" href={mintedLinks.portalUrl} target="_blank" rel="noreferrer">
+            <ExternalLink size={12} /> Open Buyer Room
+          </a>
+          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void copyLink('portal', mintedLinks.portalUrl)}>
+            {copied === 'portal' ? <Check size={12} /> : <Copy size={12} />}
+            {copied === 'portal' ? 'Copied Link' : 'Copy Buyer Link'}
+          </button>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => void copyLink('embed', mintedLinks.embedUrl)}>
+            {copied === 'embed' ? <Check size={12} /> : <Copy size={12} />}
+            {copied === 'embed' ? 'Copied Embed URL' : 'Copy ?embed=1 URL'}
+          </button>
+        </div>
+      )}
+    </Section>
   );
 }
 
@@ -258,12 +400,14 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
   const url = dealUrl(dealId, 'milestones');
   const { state, reload, update } = useApiList<Milestone>('milestones', url);
   const [adding, setAdding] = useState(false);
+  const [templateId, setTemplateId] = useState<MapTemplateId>('enterprise');
   const [loadingTemplate, setLoadingTemplate] = useState(false);
   const [templateError, setTemplateError] = useState<string | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
 
   const milestones = state.status === 'ready' ? state.data : [];
   const progress = computeMapProgress(milestones);
+  const activeTemplate = MAP_TEMPLATE_CATALOG.find((t) => t.id === templateId) ?? MAP_TEMPLATE_CATALOG[0]!;
 
   const append = (milestone: Milestone) =>
     update((rows) => [...rows.filter((row) => row.id !== milestone.id), milestone]);
@@ -279,7 +423,7 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
       const existing = await requestField<Milestone[]>('milestones', url);
       update(() => existing);
       const titles = new Set(existing.map((m) => m.title));
-      for (const input of buildEnterpriseMap(new Date().toISOString())) {
+      for (const input of buildMapFromTemplate(templateId, new Date().toISOString())) {
         if (!titles.has(input.title)) append(await requestField<Milestone>('milestone', url, jsonRequest('POST', input)));
       }
     } catch (err) {
@@ -356,10 +500,23 @@ function ActionPlanSection({ dealId }: { dealId: string }) {
       {state.status === 'ready' && (
         <div style={rowStyle}>
           {(milestones.length === 0 || loadingTemplate) && !templateError && (
-            <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={loadingTemplate} onClick={() => void loadTemplate()}>
-              <ListChecks size={12} />
-              {loadingTemplate ? `Loading ${milestones.length} of ${ENTERPRISE_MAP_TEMPLATE.length}...` : 'Load Enterprise MAP Template'}
-            </button>
+            <>
+              <div style={{ minWidth: '12.5rem' }}>
+                <CrmSelect
+                  ariaLabel="Mutual Action Plan template"
+                  size="sm"
+                  value={templateId}
+                  options={MAP_TEMPLATE_OPTIONS}
+                  onChange={(val) => setTemplateId(val as MapTemplateId)}
+                />
+              </div>
+              <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={loadingTemplate} onClick={() => void loadTemplate()}>
+                <ListChecks size={12} />
+                {loadingTemplate
+                  ? `Loading ${milestones.length} of ${activeTemplate.milestones.length}...`
+                  : `Load ${activeTemplate.label}`}
+              </button>
+            </>
           )}
           <button type="button" className="crm-btn crm-btn-sm" aria-expanded={adding} onClick={() => setAdding((open) => !open)}>
             <Plus size={12} /> Add milestone
@@ -433,20 +590,16 @@ function MilestoneRow({
           {milestone.due_date && <span className="crm-mono">Due {formatShortDate(milestone.due_date)}</span>}
         </span>
       </div>
-      <select
-        aria-label={`Status of ${milestone.title}`}
-        className="crm-select"
-        style={{ minHeight: '1.875rem', fontSize: '0.75rem' }}
+      <CrmSelect
+        ariaLabel={`Status of ${milestone.title}`}
+        size="xs"
+        align="right"
         value={status}
+        options={MILESTONE_STATUS_OPTIONS}
         disabled={saving}
-        onChange={(e) => void setStatus(e.target.value as MilestoneStatus)}
-      >
-        {Object.entries(STATUS_LABELS).map(([value, label]) => (
-          <option key={value} value={value}>
-            {label}
-          </option>
-        ))}
-      </select>
+        style={{ minWidth: '7.75rem' }}
+        onChange={(val) => void setStatus(val as MilestoneStatus)}
+      />
     </li>
   );
 }
@@ -458,6 +611,11 @@ function MilestoneForm({ url, onCreated, onClose }: { url: string; onCreated: (m
   const [dueDate, setDueDate] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const formId = useId();
+  const titleId = `${formId}-title`;
+  const ownerSideId = `${formId}-owner-side`;
+  const ownerNameId = `${formId}-owner-name`;
+  const dueDateId = `${formId}-due-date`;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -483,44 +641,48 @@ function MilestoneForm({ url, onCreated, onClose }: { url: string; onCreated: (m
   };
 
   return (
-    <form onSubmit={handleSubmit} style={{ display: 'grid', gap: '0.625rem', paddingTop: '0.75rem', borderTop: '1px solid var(--ds-line)' }}>
-      <Field label="Milestone">
+    <form onSubmit={handleSubmit} className="crm-form-panel">
+      <div className="crm-form-field">
+        <label htmlFor={titleId} className="crm-form-label">Milestone</label>
         <input
+          id={titleId}
           className="crm-input"
-          style={controlStyle}
           required
           maxLength={240}
           placeholder="e.g. Approve delivery schedule"
           value={title}
           onChange={(e) => setTitle(e.target.value)}
         />
-      </Field>
-      <div style={fieldGridStyle}>
-        <Field label="Owner">
-          <select className="crm-select" style={controlStyle} value={ownerSide} onChange={(e) => setOwnerSide(e.target.value as MilestoneOwnerSide)}>
-            {Object.entries(OWNER_LABELS).map(([value, label]) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Owner name (optional)">
+      </div>
+      <div className="crm-form-grid">
+        <div className="crm-form-field">
+          <label htmlFor={ownerSideId} className="crm-form-label">Owner side</label>
+          <CrmSelect
+            id={ownerSideId}
+            ariaLabel="Milestone owner"
+            value={ownerSide}
+            options={MILESTONE_OWNER_OPTIONS}
+            onChange={(val) => setOwnerSide(val as MilestoneOwnerSide)}
+          />
+        </div>
+        <div className="crm-form-field">
+          <label htmlFor={ownerNameId} className="crm-form-label">Owner name (optional)</label>
           <input
+            id={ownerNameId}
             className="crm-input"
-            style={controlStyle}
             maxLength={160}
             placeholder="e.g. Buyer Legal"
             value={ownerName}
             onChange={(e) => setOwnerName(e.target.value)}
           />
-        </Field>
-        <Field label="Due date (optional)">
-          <input className="crm-input" style={controlStyle} type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
-        </Field>
+        </div>
+        <div className="crm-form-field">
+          <label htmlFor={dueDateId} className="crm-form-label">Due date (optional)</label>
+          <input id={dueDateId} className="crm-input" type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+        </div>
       </div>
       {error && <ErrorBanner>Could not add the milestone. {error}</ErrorBanner>}
-      <div style={rowStyle}>
+      <div className="crm-form-footer" style={{ justifyContent: 'flex-start' }}>
         <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving || !title.trim()}>
           <Plus size={12} /> {saving ? 'Adding...' : 'Add to plan'}
         </button>
@@ -557,7 +719,17 @@ function SignerChainSection({
   contactEmail?: string;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const options = toQuoteOptions(quotes);
+  const quoteSelectId = useId();
+  const options = useMemo(() => toQuoteOptions(quotes), [quotes]);
+  const quoteSelectOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      options.map((q) => ({
+        value: q.id,
+        label: `v${q.version} · ${q.title}`,
+        hint: formatHumanLabel(q.status),
+      })),
+    [options],
+  );
   const quote =
     options.find((q) => q.id === selectedId) ??
     options.find((q) => q.status !== 'expired' && q.status !== 'superseded') ??
@@ -569,15 +741,16 @@ function SignerChainSection({
         <Muted>No quotes on this deal yet. Create a quote, then choose who signs it and in what order.</Muted>
       ) : (
         <>
-          <Field label="Quote">
-            <select className="crm-select" style={{ ...controlStyle, textOverflow: 'ellipsis' }} value={quote.id} onChange={(e) => setSelectedId(e.target.value)}>
-              {options.map((q) => (
-                <option key={q.id} value={q.id}>
-                  v{q.version} · {formatHumanLabel(q.status)} · {q.title}
-                </option>
-              ))}
-            </select>
-          </Field>
+          <div className="crm-form-field">
+            <label htmlFor={quoteSelectId} className="crm-form-label">Quote</label>
+            <CrmSelect
+              id={quoteSelectId}
+              ariaLabel="Quote"
+              value={quote.id}
+              options={quoteSelectOptions}
+              onChange={setSelectedId}
+            />
+          </div>
           <SignerChain key={quote.id} quote={quote} contactName={contactName} contactEmail={contactEmail} />
         </>
       )}
@@ -726,10 +899,13 @@ function SignerChainEditor({
         <ol style={listStyle}>
           {rows.map((row, index) => {
             const step = index + 1;
+            const roleId = `${row.key}-role`;
+            const nameId = `${row.key}-name`;
+            const emailId = `${row.key}-email`;
             return (
-              <li key={row.key} style={{ ...itemStyle, display: 'grid' }}>
+              <li key={row.key} className="crm-form-panel" style={{ gap: '0.625rem', padding: '0.75rem 0.875rem' }}>
                 <div style={{ ...rowStyle, justifyContent: 'space-between' }}>
-                  <span style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Step {step}</span>
+                  <span className="crm-pill crm-mono">Step {step}</span>
                   <span style={{ display: 'inline-flex', gap: '0.25rem' }}>
                     <button
                       type="button"
@@ -751,7 +927,7 @@ function SignerChainEditor({
                     </button>
                     <button
                       type="button"
-                      className="crm-btn crm-btn-ghost crm-btn-sm"
+                      className="crm-btn crm-btn-danger-ghost crm-btn-sm"
                       aria-label={`Remove step ${step}`}
                       disabled={saving}
                       onClick={() => edit(rows.filter((r) => r.key !== row.key))}
@@ -760,41 +936,44 @@ function SignerChainEditor({
                     </button>
                   </span>
                 </div>
-                <div style={fieldGridStyle}>
-                  <select
-                    aria-label={`Step ${step} role`}
-                    className="crm-select"
-                    style={controlStyle}
-                    value={row.signer_role}
-                    disabled={saving}
-                    onChange={(e) => editRow(row.key, { signer_role: e.target.value as SignerRole })}
-                  >
-                    {SIGNER_ROLES.map((role) => (
-                      <option key={role} value={role}>
-                        {formatHumanLabel(role)}
-                      </option>
-                    ))}
-                  </select>
-                  <input
-                    aria-label={`Step ${step} signer name`}
-                    className="crm-input"
-                    style={controlStyle}
-                    maxLength={160}
-                    placeholder="Full name"
-                    value={row.signer_name}
-                    disabled={saving}
-                    onChange={(e) => editRow(row.key, { signer_name: e.target.value })}
-                  />
-                  <input
-                    aria-label={`Step ${step} signer email`}
-                    className="crm-input"
-                    style={controlStyle}
-                    type="email"
-                    placeholder="name@company.com"
-                    value={row.signer_email}
-                    disabled={saving}
-                    onChange={(e) => editRow(row.key, { signer_email: e.target.value })}
-                  />
+                <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(10.5rem, 1fr))' }}>
+                  <div className="crm-form-field">
+                    <label htmlFor={roleId} className="crm-form-label">Role</label>
+                    <CrmSelect
+                      id={roleId}
+                      ariaLabel={`Step ${step} role`}
+                      value={row.signer_role}
+                      options={SIGNER_ROLE_OPTIONS}
+                      disabled={saving}
+                      onChange={(val) => editRow(row.key, { signer_role: val as SignerRole })}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={nameId} className="crm-form-label">Full name</label>
+                    <input
+                      id={nameId}
+                      aria-label={`Step ${step} signer name`}
+                      className="crm-input"
+                      maxLength={160}
+                      placeholder="e.g. Priya Raman"
+                      value={row.signer_name}
+                      disabled={saving}
+                      onChange={(e) => editRow(row.key, { signer_name: e.target.value })}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={emailId} className="crm-form-label">Email</label>
+                    <input
+                      id={emailId}
+                      aria-label={`Step ${step} signer email`}
+                      className="crm-input"
+                      type="email"
+                      placeholder="name@company.com"
+                      value={row.signer_email}
+                      disabled={saving}
+                      onChange={(e) => editRow(row.key, { signer_email: e.target.value })}
+                    />
+                  </div>
                 </div>
               </li>
             );

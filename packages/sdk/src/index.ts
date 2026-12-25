@@ -500,6 +500,84 @@ export function createCrmClient(cfg: CrmClientConfig) {
     dismissPlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/dismiss`, { body: {} }),
     retryPlaybookRun: (runId: string) => request('POST', `/v1/playbooks/runs/${encodeURIComponent(runId)}/retry`, { body: {} }),
 
+    getWorkspaceSyncReadiness: () => request('GET', '/v1/workspace/sync-readiness'),
+    getPortalBranding: () => request('GET', '/v1/workspace/portal-branding'),
+    updatePortalBranding: (branding: Record<string, unknown>) =>
+      request('PUT', '/v1/workspace/portal-branding', { body: branding }),
+    getGtmScoringPolicy: () => request('GET', '/v1/workspace/gtm-scoring'),
+    updateGtmScoringPolicy: (policy: Record<string, unknown>) =>
+      request('PUT', '/v1/workspace/gtm-scoring', { body: policy }),
+    exportGtmConfig: () => request('GET', '/v1/gtm/config/export'),
+    diffGtmConfig: (bundle: Record<string, unknown>) =>
+      request('POST', '/v1/gtm/config/diff', { body: { bundle } }),
+    applyGtmConfig: (bundle: Record<string, unknown>) =>
+      request('POST', '/v1/gtm/config/apply', { body: { bundle } }),
+    captureGtmLead: (input: {
+      origin_bucket: string;
+      event_type?: string;
+      source_url?: string;
+      person?: {
+        first_name?: string;
+        last_name?: string;
+        full_name?: string;
+        email?: string;
+        title?: string;
+        linkedin_url?: string;
+      };
+      company?: {
+        name: string;
+        domain?: string;
+        industry?: string;
+        linkedin_url?: string;
+      };
+      estimated_budget_cents?: number;
+      heard_about_us?: string;
+      note?: string;
+      auto_enrich?: boolean;
+    }) => request('POST', '/v1/gtm/capture', { body: input }),
+    recordDealOutcome: (
+      dealId: string,
+      input: {
+        deal_outcome: 'won' | 'lost';
+        reason_for_loss?: string | null;
+        win_reason?: string | null;
+        origin_bucket?: string | null;
+        competitor?: string | null;
+        time_in_motion_days?: number | null;
+        closed_at?: string;
+      },
+    ) => request('POST', `/v1/deals/${encodeURIComponent(dealId)}/outcome`, { body: input }),
+    getOriginBucketAnalytics: () => request('GET', '/v1/analytics/origin-buckets'),
+    getRevivalRadar: () => request('GET', '/v1/analytics/revival-radar'),
+    queueRevivalProposals: (opts: { max_days?: number; max_count?: number; deal_ids?: string[] } = {}) =>
+      request('POST', '/v1/revivals/queue-proposals', { body: opts }),
+    generateEvidenceDrop: (opts: { quarter?: string } = {}) =>
+      request('POST', '/v1/reports/evidence-drop', { body: opts }),
+    getAccountGtmJourney: (objectSlug: 'person' | 'company' | 'deal', recordId: string) =>
+      request('GET', `/v1/records/${encodeURIComponent(objectSlug)}/${encodeURIComponent(recordId)}/gtm-journey`),
+    promoteRecordMotionLane: (
+      objectSlug: 'person' | 'company' | 'deal',
+      recordId: string,
+      input: { target_lane?: 'HIGH' | 'MID' | 'LOW'; reason?: string; queue_today_draft?: boolean } = {},
+    ) =>
+      request('POST', `/v1/records/${encodeURIComponent(objectSlug)}/${encodeURIComponent(recordId)}/promote-lane`, {
+        body: input,
+      }),
+    getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
+    queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
+      request('POST', '/v1/renewals/queue-proposals', { body: opts }),
+    generateExecutiveDigest: (opts: { quarter?: string; currency?: string; dispatch_webhooks?: boolean } = {}) =>
+      request('POST', '/v1/reports/executive-digest', { body: opts }),
+    createAbmRoom: (input: {
+      company_id?: string;
+      deal_id?: string;
+      headline?: string;
+      welcome_note?: string;
+      package_preset?: 'saas_growth' | 'agency_retainer' | 'custom_quote';
+      booking_url?: string;
+      expires_in_hours?: number;
+    }) => request('POST', '/v1/abm/rooms', { body: input }),
+
     mcp: (method: string, params?: Record<string, unknown>) =>
       request('POST', '/v1/mcp', {
         body: { jsonrpc: '2.0', id: ++rpcSeq, method, ...(params ? { params } : {}) },

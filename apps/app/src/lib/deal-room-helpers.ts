@@ -36,6 +36,43 @@ export const ENTERPRISE_MAP_TEMPLATE: ReadonlyArray<Omit<MilestoneInput, 'due_da
   { title: 'Kickoff & Onboarding', owner_side: 'joint', owner_name: 'Deal Team and Buyer', due_in_days: 35 },
 ];
 
+export const SAAS_PILOT_MAP_TEMPLATE: ReadonlyArray<Omit<MilestoneInput, 'due_date'> & { due_in_days: number }> = [
+  { title: 'Technical Discovery & Sandbox Provisioning', owner_side: 'seller', owner_name: 'Solutions Engineering', due_in_days: 3 },
+  { title: 'SSO, API Keys & Data Integration Check', owner_side: 'joint', owner_name: 'Buyer IT & SE', due_in_days: 7 },
+  { title: 'Security Questionnaire & DPA Sign-Off', owner_side: 'buyer', owner_name: 'Buyer Security', due_in_days: 14 },
+  { title: 'Pilot Success Criteria Review', owner_side: 'joint', owner_name: 'Champion & AE', due_in_days: 21 },
+  { title: 'Annual Order Form & Workspace Go-Live', owner_side: 'buyer', owner_name: 'Economic Buyer', due_in_days: 28 },
+];
+
+export const AGENCY_LAUNCH_MAP_TEMPLATE: ReadonlyArray<Omit<MilestoneInput, 'due_date'> & { due_in_days: number }> = [
+  { title: 'Approve SOW, Scope & 50% Deposit', owner_side: 'buyer', owner_name: 'Client Sponsor', due_in_days: 3 },
+  { title: 'Brand Assets, Access & Analytics Handoff', owner_side: 'buyer', owner_name: 'Client Marketing', due_in_days: 7 },
+  { title: 'Wireframes & Interactive Design Review', owner_side: 'joint', owner_name: 'Design Lead & Client', due_in_days: 14 },
+  { title: 'Staging Site QA, Forms & CRM Capture Check', owner_side: 'seller', owner_name: 'Agency Engineering', due_in_days: 24 },
+  { title: 'DNS Cutover, Launch & Post-Launch Training', owner_side: 'joint', owner_name: 'Agency & Client Team', due_in_days: 30 },
+];
+
+export const COLLISON_INSTALL_MAP_TEMPLATE: ReadonlyArray<Omit<MilestoneInput, 'due_date'> & { due_in_days: number }> = [
+  { title: 'Live 15-Minute Install: Connect API Key & Workspace', owner_side: 'joint', owner_name: 'Founder & Solutions Lead', due_in_days: 0 },
+  { title: 'Drop archway.js Tracker & Verify First Live Event', owner_side: 'joint', owner_name: 'Buyer Dev & Deal Team', due_in_days: 0 },
+  { title: 'Connect Slack Channel & Approve First Test Card', owner_side: 'buyer', owner_name: 'Buyer Ops Lead', due_in_days: 1 },
+  { title: 'Invite Core Team & Sync First Mailbox / Calendar', owner_side: 'buyer', owner_name: 'Buyer Admin', due_in_days: 3 },
+  { title: '7-Day Live Production Value Review', owner_side: 'joint', owner_name: 'Deal Team and Buyer', due_in_days: 7 },
+];
+
+export type MapTemplateId = 'enterprise' | 'saas_pilot' | 'agency_launch' | 'collison_install';
+
+export const MAP_TEMPLATE_CATALOG: ReadonlyArray<{
+  id: MapTemplateId;
+  label: string;
+  milestones: ReadonlyArray<Omit<MilestoneInput, 'due_date'> & { due_in_days: number }>;
+}> = [
+  { id: 'enterprise', label: 'Enterprise Procurement MAP', milestones: ENTERPRISE_MAP_TEMPLATE },
+  { id: 'saas_pilot', label: 'SaaS Pilot & Security Go-Live', milestones: SAAS_PILOT_MAP_TEMPLATE },
+  { id: 'agency_launch', label: 'Agency Website & Sprint Launch', milestones: AGENCY_LAUNCH_MAP_TEMPLATE },
+  { id: 'collison_install', label: '15-Minute Live Install Checklist (Collison)', milestones: COLLISON_INSTALL_MAP_TEMPLATE },
+];
+
 function addDays(baseIso: string, days: number): string {
   const date = new Date(`${baseIso.slice(0, 10)}T00:00:00Z`);
   if (Number.isNaN(date.getTime())) throw new Error(`Expected an ISO date, got '${baseIso}'`);
@@ -43,12 +80,30 @@ function addDays(baseIso: string, days: number): string {
   return date.toISOString().slice(0, 10);
 }
 
-/** Dates the template from `baseIso`, which may be a calendar date or a full ISO timestamp. */
-export function buildEnterpriseMap(baseIso: string): MilestoneInput[] {
-  return ENTERPRISE_MAP_TEMPLATE.map(({ due_in_days, ...milestone }) => ({
+/** Dates the selected MAP template from `baseIso`, which may be a calendar date or a full ISO timestamp. */
+export function buildMapFromTemplate(templateId: MapTemplateId, baseIso: string): MilestoneInput[] {
+  const tpl = MAP_TEMPLATE_CATALOG.find((t) => t.id === templateId) ?? MAP_TEMPLATE_CATALOG[0]!;
+  return tpl.milestones.map(({ due_in_days, ...milestone }) => ({
     ...milestone,
     due_date: addDays(baseIso, due_in_days),
   }));
+}
+
+/** Dates the enterprise procurement template from `baseIso`. */
+export function buildEnterpriseMap(baseIso: string): MilestoneInput[] {
+  return buildMapFromTemplate('enterprise', baseIso);
+}
+
+export function buildSaasPilotMap(baseIso: string): MilestoneInput[] {
+  return buildMapFromTemplate('saas_pilot', baseIso);
+}
+
+export function buildAgencyLaunchMap(baseIso: string): MilestoneInput[] {
+  return buildMapFromTemplate('agency_launch', baseIso);
+}
+
+export function buildCollisonInstallMap(baseIso: string): MilestoneInput[] {
+  return buildMapFromTemplate('collison_install', baseIso);
 }
 
 export const DEFAULT_SIGNER_CHAIN_PRESET: readonly SignerRole[] = ['legal', 'finance', 'business'];

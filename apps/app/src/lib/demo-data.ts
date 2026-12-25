@@ -11,6 +11,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     currency: 'USD',
     owner_id: 'alice',
     lifecycle_stage: 'prospect',
+    custom_fields: { origin_bucket: 'linkedin_post_engager', gtm_motion_lane: 'HIGH', gtm_promoted: true },
     created_at: '2026-11-01T14:00:00Z',
   },
   {
@@ -22,6 +23,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     currency: 'USD',
     owner_id: 'alice',
     lifecycle_stage: 'customer',
+    custom_fields: { origin_bucket: 'pricing_estimator', gtm_motion_lane: 'HIGH' },
     created_at: '2026-10-12T09:30:00Z',
   },
   {
@@ -33,6 +35,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     currency: 'USD',
     owner_id: 'marcus',
     lifecycle_stage: 'prospect',
+    custom_fields: { origin_bucket: 'website_form', gtm_motion_lane: 'MID' },
     created_at: '2026-11-28T16:15:00Z',
   },
 ];
@@ -48,6 +51,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     owner_id: 'alice',
     relationship_score: 86,
     consent_state: 'granted',
+    custom_fields: { origin_bucket: 'linkedin_post_engager', gtm_motion_lane: 'HIGH', gtm_promoted: true },
     last_contacted_at: '2026-12-21T18:10:00Z',
     created_at: '2026-11-01T14:10:00Z',
   },
@@ -61,6 +65,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     owner_id: 'alice',
     relationship_score: 74,
     consent_state: 'granted',
+    custom_fields: { origin_bucket: 'website_form', gtm_motion_lane: 'MID' },
     last_contacted_at: '2026-12-19T15:00:00Z',
     created_at: '2026-10-12T10:00:00Z',
   },
@@ -74,6 +79,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     owner_id: 'marcus',
     relationship_score: 48,
     consent_state: 'granted',
+    custom_fields: { origin_bucket: 'cold_outbound', gtm_motion_lane: 'LOW' },
     last_contacted_at: '2026-12-08T11:30:00Z',
     created_at: '2026-11-28T16:20:00Z',
   },

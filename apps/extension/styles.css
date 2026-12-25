@@ -282,20 +282,6 @@ body.sidepanel-surface {
   min-height: 62px;
 }
 
-.checkbox-row {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  color: var(--archway-text-secondary);
-  cursor: pointer;
-}
-
-.checkbox-row input[type="checkbox"] {
-  accent-color: var(--archway-accent);
-  margin: 0;
-}
-
 .btn {
   display: inline-flex;
   align-items: center;
@@ -434,6 +420,13 @@ body.sidepanel-surface {
 .chip-btn:hover {
   border-color: var(--archway-border-strong);
   color: var(--archway-text);
+}
+
+.chip-btn[aria-pressed="true"] {
+  background: var(--archway-success-bg);
+  color: var(--archway-success-fg);
+  border-color: var(--archway-success-border);
+  font-weight: 600;
 }
 
 .ask-answer {

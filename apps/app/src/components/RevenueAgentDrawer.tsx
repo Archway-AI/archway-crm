@@ -23,7 +23,7 @@ export interface AgentAiMeta {
   latencyMs?: number | null;
 }
 
-interface ProposedAction {
+export interface ProposedAction {
   id: string;
   title: string;
   rationale: string;
@@ -32,7 +32,7 @@ interface ProposedAction {
   receipt: string | null;
 }
 
-interface AskSession {
+export interface AskSession {
   id: string;
   question: string;
   answer: string;

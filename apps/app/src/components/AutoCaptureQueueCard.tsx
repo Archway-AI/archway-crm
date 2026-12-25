@@ -1,9 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { Check, RefreshCw, UserPlus, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, RefreshCw, UserPlus, X } from 'lucide-react';
 import { asObject, asText, crmRequest, errorMessage } from '@/components/RevenueAgentDrawer';
-import { stableInitialJsonKey } from '@/components/KnowledgeSkillsPanel';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 import { formatHumanLabel } from '@/lib/format';
 
 interface CaptureSuggestion {
@@ -96,6 +96,7 @@ export function AutoCaptureQueueCard({
         : 0,
   );
   const [showAll, setShowAll] = useState(!compact);
+  const [expanded, setExpanded] = useState(!compact);
   /** `load`, `scan`, `batch`, or the id of the suggestion being decided. */
   const [busy, setBusy] = useState<string | null>(hasInitial ? null : 'load');
   const [error, setError] = useState<string | null>(null);
@@ -177,6 +178,92 @@ export function AutoCaptureQueueCard({
   // The batch endpoint covers every pending row, including any past this page.
   const hasMore = items !== null && pendingCount > items.length;
   const visible = showAll ? items : items?.slice(0, COMPACT_COUNT);
+  const previewNames = (items ?? []).slice(0, 2).map(suggestionName).join(', ');
+
+  if (compact) {
+    return (
+      <section
+        className="crm-capture-strip"
+        style={{ overflowWrap: 'anywhere' }}
+        aria-label="Zero-Entry Auto-Capture"
+        aria-busy={busy !== null}
+      >
+        <div className="crm-capture-strip-row">
+          <div style={{ ...WRAP_ROW, gap: '0.5rem', flex: '1 1 16rem' }}>
+            <UserPlus size={14} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} aria-hidden="true" />
+            <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Zero-Entry Auto-Capture</strong>
+            {items ? (
+              <span className={`crm-pill crm-num ${pendingCount > 0 ? 'crm-pill-ok' : ''}`}>
+                {pendingCount} pending
+              </span>
+            ) : !error ? (
+              <span className="crm-dim">Loading suggestions...</span>
+            ) : null}
+            {items && items.length > 0 && !expanded && previewNames && (
+              <span className="crm-dim" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {previewNames}
+                {items.length > 2 ? ` +${items.length - 2} more` : ''}
+              </span>
+            )}
+            {items?.length === 0 && (
+              <span className="crm-dim">All contacts synced</span>
+            )}
+          </div>
+          <div style={{ ...WRAP_ROW, gap: '0.375rem' }}>
+            {highConfidence > 0 && (
+              <button
+                type="button"
+                className="crm-btn crm-btn-primary crm-btn-sm"
+                title={`Accepts every pending suggestion with ${formatCaptureConfidence(HIGH_CONFIDENCE)} confidence or higher`}
+                disabled={busy !== null}
+                onClick={() => void acceptBatch()}
+              >
+                <Check size={12} aria-hidden="true" />
+                {busy === 'batch' ? 'Accepting...' : `Accept High-Confidence (${highConfidence}${hasMore ? '+' : ''})`}
+              </button>
+            )}
+            {items && items.length > 0 && (
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                aria-expanded={expanded}
+                onClick={() => setExpanded((prev) => !prev)}
+              >
+                {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
+                {expanded ? 'Hide' : 'Review'}
+              </button>
+            )}
+            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy !== null} onClick={() => void scan()}>
+              <RefreshCw size={12} aria-hidden="true" /> {busy === 'scan' ? 'Scanning...' : 'Scan'}
+            </button>
+          </div>
+        </div>
+
+        {error && (
+          <div className="crm-subtle-banner" role="alert">
+            <span style={{ flex: 1, minWidth: 0 }}>{error}</span>
+            <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null} onClick={() => void reload()}>
+              Reload
+            </button>
+          </div>
+        )}
+        {notice && <div className="crm-dim" role="status">{notice}</div>}
+
+        {expanded && visible && visible.length > 0 && (
+          <ul style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', margin: 0, padding: 0, listStyle: 'none' }}>
+            {visible.map((item) => (
+              <SuggestionRow key={item.id} item={item} busy={busy} onDecide={(decision) => void decide(item, decision)} />
+            ))}
+          </ul>
+        )}
+        {expanded && items && items.length > COMPACT_COUNT && (
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
+            {showAll ? 'Show fewer' : `Show ${items.length - COMPACT_COUNT} more`}
+          </button>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section

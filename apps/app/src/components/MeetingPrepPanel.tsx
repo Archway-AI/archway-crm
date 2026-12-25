@@ -1,13 +1,12 @@
 'use client';
 
-import { useMemo, useState, type FormEvent } from 'react';
+import { useId, useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { CalendarClock, Sparkles } from 'lucide-react';
+import { CalendarClock, FileText, Send, Sparkles } from 'lucide-react';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { AgentAnswer, asObject, asText, crmRequest, sanitizeCitationHref, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
   CARD,
-  FULL_WIDTH,
-  Field,
   LIST,
   PanelHeading,
   PanelStatus,
@@ -107,9 +106,23 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
   );
   const { busy, error, notice, run } = useCrmAction();
   const [openId, setOpenId] = useState<string | null>(null);
+  const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [transcriptText, setTranscriptText] = useState('');
+  const [transcriptTitle, setTranscriptTitle] = useState('');
+  const briefSelectId = useId();
+  const transcriptAreaId = useId();
 
   const upcoming = bookings.map((b) => ({ row: b, id: asId(b.id) })).filter((b) => b.id);
   const current = preps?.find((p) => p.id === openId) ?? preps?.[0];
+  const prepOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      (preps ?? []).map((p) => ({
+        value: p.id,
+        label: p.title,
+        hint: p.generatedAt ? formatRelativeTime(p.generatedAt) : undefined,
+      })),
+    [preps],
+  );
 
   const generate = (key: string, body: JsonObject) =>
     run(key, async () => {
@@ -130,16 +143,115 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
       return 'Correction saved for future preps.';
     });
 
+  const sendToSlack = (prep: MeetingPrep) =>
+    run(`slack:${prep.id}`, async () => {
+      await crmRequest(`integrations/slack/meeting-prep/${encodeURIComponent(prep.id)}/send`, 'POST', {});
+      return 'Sent Meeting Prep brief (with Viewed/Skipped site cues) to Slack.';
+    });
+
+  const submitTranscript = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!record || !transcriptText.trim()) return;
+    const ok = await run('transcript', async () => {
+      await crmRequest('agents/transcript', 'POST', {
+        object_slug: record.object_slug,
+        record_id: record.record_id,
+        call_title: transcriptTitle.trim() || 'Discovery Call Transcript',
+        transcript_text: transcriptText.trim(),
+      });
+      return 'Call transcript analyzed for MEDDPICC signals and follow-up actions.';
+    });
+    if (ok) {
+      setTranscriptText('');
+      setTranscriptTitle('');
+      setTranscriptOpen(false);
+    }
+  };
+
   return (
     <section className="crm-card" style={CARD} aria-label="Meeting prep" aria-busy={busy !== null}>
-      <PanelHeading icon={<CalendarClock size={16} aria-hidden="true" />} title="Meeting Prep">
-        {record && (
-          <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
-            <Sparkles size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
-          </button>
-        )}
-      </PanelHeading>
+      {compact ? (
+        <div style={SPREAD_ROW}>
+          <h2
+            style={{
+              margin: 0,
+              fontSize: '0.875rem',
+              fontWeight: 600,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.375rem',
+            }}
+          >
+            <CalendarClock size={14} aria-hidden="true" /> Meeting Prep
+          </h2>
+          {record && (
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={busy !== null}
+                onClick={() => setTranscriptOpen((prev) => !prev)}
+              >
+                <FileText size={12} aria-hidden="true" /> {transcriptOpen ? 'Hide transcript' : 'Paste transcript'}
+              </button>
+              <button
+                type="button"
+                className="crm-btn crm-btn-sm"
+                disabled={busy !== null || !preps}
+                onClick={() => void generate('record', record)}
+              >
+                <Sparkles size={12} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+        <PanelHeading icon={<CalendarClock size={16} aria-hidden="true" />} title="Meeting Prep">
+          {record && (
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null} onClick={() => setTranscriptOpen((prev) => !prev)}>
+                <FileText size={13} aria-hidden="true" /> {transcriptOpen ? 'Hide transcript' : 'Paste transcript'}
+              </button>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
+                <Sparkles size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+              </button>
+            </div>
+          )}
+        </PanelHeading>
+      )}
       <PanelStatus loading={!preps} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
+
+      {transcriptOpen && record && (
+        <form onSubmit={(e) => void submitTranscript(e)} className="crm-form-panel">
+          <div className="crm-form-field">
+            <label htmlFor={`${transcriptAreaId}-title`} className="crm-form-label">Call title (Zoom, Google Meet, or Teams)</label>
+            <input
+              id={`${transcriptAreaId}-title`}
+              className="crm-input"
+              placeholder="Q1 Technical Discovery & Pricing Walkthrough"
+              value={transcriptTitle}
+              onChange={(e) => setTranscriptTitle(e.target.value)}
+            />
+          </div>
+          <div className="crm-form-field">
+            <label htmlFor={transcriptAreaId} className="crm-form-label">Call transcript or raw notes</label>
+            <textarea
+              id={transcriptAreaId}
+              className="crm-textarea"
+              style={{ minHeight: '5rem' }}
+              placeholder="Paste speaker-diarized Zoom, Meet, or Teams transcript to extract MEDDPICC cues and queue follow-up drafts..."
+              value={transcriptText}
+              onChange={(e) => setTranscriptText(e.target.value)}
+            />
+          </div>
+          <div className="crm-form-footer">
+            <span className="crm-dim">Extracts pain, budget, champion, and next steps into record memory.</span>
+            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !transcriptText.trim()}>
+              <Sparkles size={12} aria-hidden="true" /> {busy === 'transcript' ? 'Analyzing...' : 'Extract MEDDPICC & Log'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {upcoming.length > 0 && preps && (
         <ul style={LIST} aria-label="Upcoming meetings">
@@ -169,27 +281,52 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
       )}
 
       {preps && preps.length > 1 && !compact && (
-        <Field label="Brief">
-          <select className="crm-select" style={FULL_WIDTH} value={current?.id} onChange={(e) => setOpenId(e.target.value)}>
-            {preps.map((p) => (
-              <option key={p.id} value={p.id}>{p.title}{p.generatedAt ? ` (${formatRelativeTime(p.generatedAt)})` : ''}</option>
-            ))}
-          </select>
-        </Field>
+        <div className="crm-form-field">
+          <label htmlFor={briefSelectId} className="crm-form-label">Brief</label>
+          <CrmSelect
+            id={briefSelectId}
+            ariaLabel="Meeting brief"
+            value={current?.id ?? ''}
+            options={prepOptions}
+            style={{ width: '100%' }}
+            onChange={setOpenId}
+          />
+        </div>
       )}
 
       {preps?.length === 0 && (
-        <p className="crm-muted" style={{ margin: 0 }}>
-          {upcoming.length > 0 || record ? 'No brief yet. Prepare one from your CRM records.' : 'No meeting briefs yet.'}
+        <p className="crm-muted" style={{ margin: 0, fontSize: compact ? '0.8125rem' : undefined }}>
+          {upcoming.length > 0 || record
+            ? 'Synthesize stakeholders, open quotes, and account risks before your next call.'
+            : 'No meeting briefs yet.'}
         </p>
       )}
-      {current && <MeetingPrepBrief key={current.id} prep={current} busy={busy} onCorrect={(text) => correct(current, text)} />}
+      {current && (
+        <MeetingPrepBrief
+          key={current.id}
+          prep={current}
+          busy={busy}
+          onCorrect={(text) => correct(current, text)}
+          onSendSlack={() => sendToSlack(current)}
+        />
+      )}
     </section>
   );
 }
 
-export function MeetingPrepBrief({ prep, busy, onCorrect }: { prep: MeetingPrep; busy: string | null; onCorrect: (correction: string) => Promise<boolean> }) {
+export function MeetingPrepBrief({
+  prep,
+  busy,
+  onCorrect,
+  onSendSlack,
+}: {
+  prep: MeetingPrep;
+  busy: string | null;
+  onCorrect: (correction: string) => Promise<boolean>;
+  onSendSlack?: () => Promise<boolean>;
+}) {
   const [correction, setCorrection] = useState('');
+  const correctionId = useId();
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -200,7 +337,19 @@ export function MeetingPrepBrief({ prep, busy, onCorrect }: { prep: MeetingPrep;
     <article style={{ ...ROW, gap: '0.75rem' }} aria-label={prep.title}>
       <div style={SPREAD_ROW}>
         <h3 style={{ margin: 0, minWidth: 0, fontSize: '0.9375rem', fontWeight: 600 }}>{prep.title}</h3>
-        {prep.generatedAt && <span className="crm-dim">Prepared {formatRelativeTime(prep.generatedAt)}</span>}
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
+          {prep.generatedAt && <span className="crm-dim">Prepared {formatRelativeTime(prep.generatedAt)}</span>}
+          {onSendSlack && (
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={busy !== null}
+              onClick={() => void onSendSlack()}
+            >
+              <Send size={12} aria-hidden="true" /> {busy === `slack:${prep.id}` ? 'Sending...' : 'Send to Slack'}
+            </button>
+          )}
+        </div>
       </div>
 
       {prep.attendees.length > 0 && (
@@ -247,19 +396,21 @@ export function MeetingPrepBrief({ prep, busy, onCorrect }: { prep: MeetingPrep;
         </div>
       )}
 
-      <form onSubmit={(e) => void submit(e)} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', paddingTop: '0.75rem', borderTop: '1px solid var(--ds-line)' }}>
-        <Field label="Correct & Teach Future Preps">
+      <form onSubmit={(e) => void submit(e)} className="crm-form-panel">
+        <div className="crm-form-field">
+          <label htmlFor={correctionId} className="crm-form-label">Correct &amp; Teach Future Preps</label>
           <textarea
+            id={correctionId}
             className="crm-textarea"
-            style={{ ...FULL_WIDTH, minHeight: '3.5rem' }}
+            style={{ minHeight: '3.75rem' }}
             placeholder="Priya is the economic buyer, not the champion"
             value={correction}
             onChange={(e) => setCorrection(e.target.value)}
           />
-        </Field>
-        <div style={SPREAD_ROW}>
+        </div>
+        <div className="crm-form-footer">
           <span className="crm-dim">{formatPrepCorrectionCount(prep.corrections)}</span>
-          <button type="submit" className="crm-btn crm-btn-sm" disabled={busy !== null || !correction.trim()}>
+          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !correction.trim()}>
             {busy === `correct:${prep.id}` ? 'Saving...' : 'Save correction'}
           </button>
         </div>

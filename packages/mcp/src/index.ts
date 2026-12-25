@@ -719,19 +719,20 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'crm_mint_portal_link',
-    description: 'Mint an HMAC-signed Public Buyer Portal token for a Quote Room (/q/), Wholesale Application (/apply/), or Meeting Scheduler (/book/).',
+    description: 'Mint, list, or revoke HMAC-signed Public Portal tokens for Website Lead Forms (/apply/ with SaaS demo, agency brief, or contact presets + iframe/CORS embeds), Quote Rooms (/q/), or Meeting Schedulers (/book/).',
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: {
       type: 'object',
       properties: {
+        action: { type: 'string', enum: ['mint', 'list', 'revoke'], description: 'Default: mint' },
+        portal_id: { type: 'string', description: 'Required when action=revoke' },
         kind: { type: 'string', enum: ['quote_room', 'lead_form', 'booking_link'] },
         slug: { type: 'string' },
         target_object_slug: { type: 'string' },
         target_record_id: { type: 'string' },
         expires_in_hours: { type: 'integer', minimum: 1, maximum: 8760 },
-        config: { type: 'object' },
+        config: { type: 'object', description: 'Optional form customization (preset, title, eyebrow, description, submit_label, pipeline_slug, round_robin_pool, redirect_url, allowed_origins)' },
       },
-      required: ['kind'],
     },
   },
 
@@ -2022,7 +2023,24 @@ async function dispatchTool(
     if (!runtime.phase2) {
       throw new CrmDomainError(503, 'PORTALS_UNAVAILABLE', 'Portal repository not attached to MCP runtime');
     }
-    const parsed = createPortalTokenRequestSchema.parse(args);
+    const action = typeof args.action === 'string' ? args.action : 'mint';
+    if (action === 'list') {
+      const rawKind = typeof args.kind === 'string' ? args.kind : undefined;
+      const kind =
+        rawKind === 'quote_room' || rawKind === 'lead_form' || rawKind === 'booking_link' ? rawKind : undefined;
+      const portals = await runtime.phase2.listPortalTokens(ctx, kind);
+      return { portals };
+    }
+    if (action === 'revoke') {
+      const portalId = String(args.portal_id ?? '').trim();
+      if (!portalId) {
+        throw new CrmDomainError(400, 'INVALID_INPUT', 'portal_id is required when action=revoke');
+      }
+      const portal = await runtime.phase2.revokePortalToken(ctx, portalId);
+      return { revoked: true, portal };
+    }
+    const { action: _action, portal_id: _pid, ...mintPayload } = args;
+    const parsed = createPortalTokenRequestSchema.parse(mintPayload);
     const secret = runtime.portalSigningSecret ?? runtime.replySigningSecret;
     const minted = mintSignedPortalToken(ctx.orgId, secret);
     const expiresAt = new Date(Date.now() + parsed.expires_in_hours * 3_600_000).toISOString();
@@ -2038,10 +2056,12 @@ async function dispatchTool(
     const prefix = parsed.kind === 'quote_room' ? '/q/' : parsed.kind === 'lead_form' ? '/apply/' : '/book/';
     const portalPath = `${prefix}${minted.rawToken}`;
     const portalBase = runtime.portalsBaseUrl?.replace(/\/+$/, '');
+    const portalUrl = portalBase ? `${portalBase}${portalPath}` : undefined;
     return {
       token: minted.rawToken,
       portal_path: portalPath,
-      ...(portalBase ? { portal_url: `${portalBase}${portalPath}` } : {}),
+      ...(portalUrl ? { portal_url: portalUrl } : {}),
+      ...(portalUrl && parsed.kind === 'lead_form' ? { embed_iframe_url: `${portalUrl}?embed=1` } : {}),
       portal,
     };
   }

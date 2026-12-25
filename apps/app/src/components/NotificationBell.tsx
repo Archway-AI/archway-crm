@@ -5,6 +5,8 @@ import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { Bell, RefreshCw } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
+import { subscribeCrmStream } from '@/lib/use-crm-stream';
 
 interface NotificationItem {
   id: string;
@@ -63,6 +65,12 @@ export function NotificationBell({
   initialUnreadCount?: number;
 }) {
   const hasInitial = Array.isArray(initialNotifications);
+  const initialKey = hasInitial
+    ? stableInitialJsonKey('notifications', {
+        notifications: initialNotifications,
+        unread: initialUnreadCount ?? null,
+      })
+    : null;
   const [items, setItems] = useState<NotificationItem[] | null>(() => (hasInitial ? initialNotifications : null));
   const [unread, setUnread] = useState(() =>
     typeof initialUnreadCount === 'number'
@@ -77,6 +85,9 @@ export function NotificationBell({
   const buttonRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const requestRef = useRef<AbortController | null>(null);
+  const initialRef = useRef({ notifications: initialNotifications, unreadCount: initialUnreadCount });
+  initialRef.current = { notifications: initialNotifications, unreadCount: initialUnreadCount };
+  const appliedInitialKey = useRef<string | null>(initialKey);
   const titleId = useId();
 
   const load = useCallback(async () => {
@@ -97,37 +108,45 @@ export function NotificationBell({
   }, []);
 
   useEffect(() => {
-    if (hasInitial) {
-      setItems(initialNotifications);
-      setUnread(
-        typeof initialUnreadCount === 'number'
-          ? initialUnreadCount
-          : initialNotifications.filter((n) => !n.read_at).length,
-      );
-    } else {
-      void load();
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && Array.isArray(initialRef.current.notifications)) {
+        appliedInitialKey.current = initialKey;
+        const nextItems = initialRef.current.notifications;
+        setItems(nextItems);
+        setUnread(
+          typeof initialRef.current.unreadCount === 'number'
+            ? initialRef.current.unreadCount
+            : nextItems.filter((n) => !n.read_at).length,
+        );
+      }
+      return;
     }
+    appliedInitialKey.current = null;
+    void load();
+  }, [load, initialKey]);
+
+  useEffect(() => {
     const timer =
       dataSource === 'live' ? setInterval(() => document.visibilityState === 'visible' && void load(), POLL_MS) : undefined;
     return () => {
       clearInterval(timer);
       requestRef.current?.abort();
     };
-  }, [dataSource, load, hasInitial, initialNotifications, initialUnreadCount]);
+  }, [dataSource, load]);
 
-  // EventSource reconnects by itself after a drop, and the poll above covers anything missed.
   useEffect(() => {
-    if (dataSource !== 'live' || typeof EventSource === 'undefined') return;
+    if (dataSource !== 'live') return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const source = new EventSource('/api/crm/events/stream');
-    source.addEventListener('crm', (frame: MessageEvent) => {
-      if (!isNotifyingStreamFrame(frame.data)) return;
-      clearTimeout(timer);
-      timer = setTimeout(() => void load(), STREAM_DEBOUNCE_MS);
+    const unsubscribe = subscribeCrmStream({
+      onRawFrame: (rawData) => {
+        if (!isNotifyingStreamFrame(rawData)) return;
+        clearTimeout(timer);
+        timer = setTimeout(() => void load(), STREAM_DEBOUNCE_MS);
+      },
     });
     return () => {
       clearTimeout(timer);
-      source.close();
+      unsubscribe();
     };
   }, [dataSource, load]);
 
@@ -203,8 +222,7 @@ export function NotificationBell({
       <button
         ref={buttonRef}
         type="button"
-        className="crm-btn crm-btn-ghost crm-btn-sm"
-        style={{ position: 'relative', width: '2.125rem', height: '2.125rem', padding: 0, flexShrink: 0 }}
+        className="crm-btn crm-btn-ghost crm-bell-btn"
         aria-label={unread > 0 ? `Notifications, ${unread} unread` : 'Notifications'}
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -215,23 +233,7 @@ export function NotificationBell({
       >
         <Bell size={16} aria-hidden="true" />
         {badge && (
-          <span
-            className="crm-num"
-            aria-hidden="true"
-            style={{
-              position: 'absolute',
-              top: 0,
-              right: 0,
-              minWidth: '1rem',
-              padding: '0 0.25rem',
-              borderRadius: 'var(--ds-radius-pill)',
-              backgroundColor: 'var(--ds-danger)',
-              color: 'var(--ds-card)',
-              fontSize: '0.625rem',
-              fontWeight: 600,
-              lineHeight: '1rem',
-            }}
-          >
+          <span className="crm-num crm-bell-badge" aria-hidden="true">
             {badge}
           </span>
         )}

@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useState, type CSSProperties, type FormEvent, type ReactNode, type SyntheticEvent } from 'react';
+import { useId, useState, type CSSProperties, type FormEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { BadgePercent, LifeBuoy, ShieldAlert } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
 
@@ -157,8 +157,6 @@ export function StaleDealRescueButton({
   );
 }
 
-const fieldStyle: CSSProperties = { display: 'grid', gap: '0.1875rem', minWidth: 0, fontSize: '0.75rem' };
-
 function CounterOfferResult({
   result,
   currentAmountCents,
@@ -223,6 +221,7 @@ export function PricingCounterOfferDrawer({
   currency?: string;
   onQueued?: (result: Record<string, unknown>) => void;
 }) {
+  const idPrefix = useId();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   // Null until edited, so a buyer email that loads after mount still fills the field.
@@ -282,31 +281,33 @@ export function PricingCounterOfferDrawer({
 
       {open && (
         <form
-          className="crm-card"
+          className="crm-form-panel"
           aria-label={`Draft counter-offer for ${dealTitle}`}
           onSubmit={(e) => void handleSubmit(e)}
         >
-          <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <strong>{dealTitle}</strong>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <strong style={{ fontSize: '0.875rem' }}>{dealTitle}</strong>
             {currentAmountCents !== undefined && (
               <span className="crm-dim crm-num">Current value {formatCurrencyCents(currentAmountCents, currency)}</span>
             )}
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-            <label style={fieldStyle}>
-              <span className="crm-dim">Buyer Email</span>
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor={`${idPrefix}-email`} className="crm-form-label">Buyer Email</label>
               <input
+                id={`${idPrefix}-email`}
                 className="crm-input"
                 type="email"
                 required
                 value={buyerEmail}
                 onChange={(e) => setEditedEmail(e.target.value)}
               />
-            </label>
-            <label style={fieldStyle}>
-              <span className="crm-dim">Requested Discount %</span>
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor={`${idPrefix}-requested`} className="crm-form-label">Requested Discount %</label>
               <input
-                className="crm-input"
+                id={`${idPrefix}-requested`}
+                className="crm-input crm-num"
                 type="number"
                 min="1"
                 max="50"
@@ -315,11 +316,12 @@ export function PricingCounterOfferDrawer({
                 value={requestedPct}
                 onChange={(e) => setRequestedPct(e.target.value)}
               />
-            </label>
-            <label style={fieldStyle}>
-              <span className="crm-dim">Policy Ceiling %</span>
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor={`${idPrefix}-ceiling`} className="crm-form-label">Policy Ceiling %</label>
               <input
-                className="crm-input"
+                id={`${idPrefix}-ceiling`}
+                className="crm-input crm-num"
                 type="number"
                 min="0"
                 max="50"
@@ -328,11 +330,12 @@ export function PricingCounterOfferDrawer({
                 value={ceilingPct}
                 onChange={(e) => setCeilingPct(e.target.value)}
               />
-            </label>
+            </div>
           </div>
-          <label style={fieldStyle}>
-            <span className="crm-dim">Buyer Objection Summary</span>
+          <div className="crm-form-field">
+            <label htmlFor={`${idPrefix}-objection`} className="crm-form-label">Buyer Objection Summary</label>
             <textarea
+              id={`${idPrefix}-objection`}
               className="crm-textarea"
               required
               maxLength={2000}
@@ -340,8 +343,9 @@ export function PricingCounterOfferDrawer({
               value={objection}
               onChange={(e) => setObjection(e.target.value)}
             />
-          </label>
-          <div>
+          </div>
+          <div className="crm-form-footer">
+            <span className="crm-dim">Queued for approval in /today — never auto-sent to the buyer.</span>
             <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy}>
               {busy ? 'Simulating...' : 'Simulate & Queue Counter-Offer'}
             </button>

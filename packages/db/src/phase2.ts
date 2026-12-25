@@ -459,6 +459,71 @@ export class CrmPhase2Repository {
     });
   }
 
+  async listPortalTokens(
+    ctx: ActorContext,
+    kind?: 'quote_room' | 'lead_form' | 'booking_link',
+  ): Promise<Array<Record<string, unknown>>> {
+    const res = kind
+      ? await withOrgReadQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `SELECT id, kind, slug, target_object_slug, target_record_id, config_json,
+                  access_count, last_accessed_at, expires_at, revoked_at, created_by, created_at
+           FROM public.crm_portal_tokens
+           WHERE kind = $1
+           ORDER BY created_at DESC
+           LIMIT 100`,
+          [kind],
+        )
+      : await withOrgReadQuery<Record<string, unknown>>(
+          this.pool,
+          ctx.orgId,
+          `SELECT id, kind, slug, target_object_slug, target_record_id, config_json,
+                  access_count, last_accessed_at, expires_at, revoked_at, created_by, created_at
+           FROM public.crm_portal_tokens
+           ORDER BY created_at DESC
+           LIMIT 100`,
+        );
+    return res.rows;
+  }
+
+  async revokePortalToken(ctx: ActorContext, id: string): Promise<Record<string, unknown>> {
+    const res = await withOrgWriteQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `UPDATE public.crm_portal_tokens
+       SET revoked_at = now()
+       WHERE id = $1 AND revoked_at IS NULL
+       RETURNING id, kind, slug, revoked_at`,
+      [id],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'PORTAL_TOKEN_NOT_FOUND', `Active portal token '${id}' not found`);
+    }
+    return row;
+  }
+
+  async getPublicLeadForm(orgId: string, tokenSha256: string): Promise<Record<string, unknown>> {
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      orgId,
+      `SELECT id, slug, config_json, expires_at
+       FROM public.crm_portal_tokens
+       WHERE token_sha256 = $1
+         AND kind = 'lead_form'
+         AND revoked_at IS NULL
+         AND (expires_at IS NULL OR expires_at > now())
+       LIMIT 1`,
+      [tokenSha256],
+    );
+    const row = res.rows[0];
+    if (!row) {
+      throw new CrmDomainError(404, 'PORTAL_TOKEN_INVALID', 'Lead form link is invalid, expired, or revoked');
+    }
+    return row;
+  }
+
   async getPublicQuoteRoom(orgId: string, tokenSha256: string): Promise<{
     portal: Record<string, unknown>;
     quote: Record<string, unknown>;
@@ -745,6 +810,731 @@ export class CrmPhase2Repository {
         companyId: String(routed.company.id),
       };
     });
+  }
+
+  /** Automatically pauses active outbound cadences for a person when they book a meeting. */
+  async pauseActiveCadencesForPerson(
+    orgId: string,
+    personId: string,
+    reason = 'meeting_booked',
+  ): Promise<Array<{ id: string; cadence_slug: string }>> {
+    const res = await withOrgWriteQuery<{ id: string; cadence_slug: string }>(
+      this.pool,
+      orgId,
+      `UPDATE public.crm_cadence_runs
+       SET status = 'paused',
+           stopped_reason = $2,
+           updated_at = now()
+       WHERE person_id = $1::uuid
+         AND status = 'active'
+       RETURNING id, cadence_slug`,
+      [personId, reason],
+    );
+    return res.rows;
+  }
+
+  /** Resolves an identified website/product visitor to an existing person, company, and latest open deal. */
+  async findTrackerTarget(
+    orgId: string,
+    input: { email?: string; domain?: string },
+  ): Promise<{
+    person: Record<string, unknown> | null;
+    company: Record<string, unknown> | null;
+    openDeal: Record<string, unknown> | null;
+  }> {
+    const emailNorm = normalizeEmail(input.email);
+    const emailDomain = emailNorm ? emailNorm.split('@')[1] ?? null : null;
+    const FREE_DOMAINS = new Set(['gmail.com', 'yahoo.com', 'outlook.com', 'hotmail.com', 'icloud.com', 'proton.me']);
+    const domainNorm =
+      normalizeDomain(input.domain) ?? (emailDomain && !FREE_DOMAINS.has(emailDomain) ? normalizeDomain(emailDomain) : null);
+
+    if (!emailNorm && !domainNorm) {
+      return { person: null, company: null, openDeal: null };
+    }
+
+    const res = await withOrgReadQuery<{
+      person: Record<string, unknown> | null;
+      company: Record<string, unknown> | null;
+      open_deal: Record<string, unknown> | null;
+    }>(
+      this.pool,
+      orgId,
+      `WITH matched_person AS (
+         SELECT * FROM public.crm_people
+         WHERE $1::text IS NOT NULL AND primary_email_norm = $1 AND archived_at IS NULL
+         LIMIT 1
+       ),
+       matched_company AS (
+         SELECT c.* FROM public.crm_companies c
+         WHERE c.archived_at IS NULL AND (
+           c.id = (SELECT company_id FROM matched_person LIMIT 1)
+           OR ($2::text IS NOT NULL AND c.domain_norm = $2)
+         )
+         ORDER BY (c.id = (SELECT company_id FROM matched_person LIMIT 1)) DESC NULLS LAST
+         LIMIT 1
+       ),
+       matched_deal AS (
+         SELECT d.* FROM public.crm_deals d
+         WHERE d.archived_at IS NULL AND d.status = 'open' AND (
+           d.primary_person_id = (SELECT id FROM matched_person LIMIT 1)
+           OR d.company_id = (SELECT id FROM matched_company LIMIT 1)
+         )
+         ORDER BY d.updated_at DESC
+         LIMIT 1
+       )
+       SELECT
+         (SELECT row_to_json(matched_person.*) FROM matched_person) AS person,
+         (SELECT row_to_json(matched_company.*) FROM matched_company) AS company,
+         (SELECT row_to_json(matched_deal.*) FROM matched_deal) AS open_deal`,
+      [emailNorm, domainNorm],
+    );
+
+    const row = res.rows[0];
+    return {
+      person: row?.person ?? null,
+      company: row?.company ?? null,
+      openDeal: row?.open_deal ?? null,
+    };
+  }
+
+  /**
+   * 1-RTT Website Capture, Intent Signal & Booking Funnel summary under FORCE RLS.
+   * Powers the `/reports` Live Intent & Funnel Attribution dashboard.
+   */
+  async getWebsiteFunnelAnalytics(ctx: ActorContext): Promise<{
+    active_forms: number;
+    active_trackers: number;
+    active_booking_links: number;
+    form_and_portal_views: number;
+    bookings_confirmed: number;
+    hot_intent_signals: number;
+    qualified_web_leads: number;
+    grade_a_leads: number;
+    recent_signals: Array<{
+      id: string;
+      object_slug: string;
+      record_id: string;
+      summary: string;
+      source: 'web_tracker' | 'web_form';
+      grade: string | null;
+      gtm_tier: 'tier_1' | 'tier_2' | 'tier_3' | null;
+      score: number | null;
+      signals: string[];
+      viewed_paths: string[];
+      skipped_paths: string[];
+      stuck_signal: string | null;
+      self_reported_source: string | null;
+      utm_source: string | null;
+      created_at: string;
+    }>;
+    self_reported_sources: Array<{
+      bucket: string;
+      count: number;
+      tier_1_count: number;
+    }>;
+    top_forms: Array<{
+      id: string;
+      slug: string;
+      title: string;
+      mode: 'lead_form' | 'site_tracker' | 'booking_link';
+      access_count: number;
+      last_accessed_at: string | null;
+    }>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        active_forms: number;
+        active_trackers: number;
+        active_booking_links: number;
+        form_and_portal_views: number;
+        bookings_confirmed: number;
+        hot_intent_signals: number;
+        qualified_web_leads: number;
+        grade_a_leads: number;
+        recent_signals: Array<{
+          id: string;
+          object_slug: string;
+          record_id: string;
+          summary: string;
+          source: 'web_tracker' | 'web_form';
+          grade: string | null;
+          gtm_tier: 'tier_1' | 'tier_2' | 'tier_3' | null;
+          score: number | null;
+          signals: string[];
+          viewed_paths: string[];
+          skipped_paths: string[];
+          stuck_signal: string | null;
+          self_reported_source: string | null;
+          utm_source: string | null;
+          created_at: string;
+        }>;
+        self_reported_sources: Array<{
+          bucket: string;
+          count: number;
+          tier_1_count: number;
+        }>;
+        top_forms: Array<{
+          id: string;
+          slug: string;
+          title: string;
+          mode: 'lead_form' | 'site_tracker' | 'booking_link';
+          access_count: number;
+          last_accessed_at: string | null;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'active_forms', (
+           SELECT COUNT(*)::int FROM public.crm_portal_tokens
+           WHERE kind = 'lead_form' AND revoked_at IS NULL
+             AND COALESCE(config_json->>'mode', 'lead_form') <> 'site_tracker'
+         ),
+         'active_trackers', (
+           SELECT COUNT(*)::int FROM public.crm_portal_tokens
+           WHERE kind = 'lead_form' AND revoked_at IS NULL
+             AND config_json->>'mode' = 'site_tracker'
+         ),
+         'active_booking_links', (
+           SELECT COUNT(*)::int FROM public.crm_portal_tokens
+           WHERE kind = 'booking_link' AND revoked_at IS NULL
+         ),
+         'form_and_portal_views', COALESCE((
+           SELECT SUM(access_count)::int FROM public.crm_portal_tokens
+           WHERE kind IN ('lead_form', 'booking_link')
+         ), 0),
+         'bookings_confirmed', (
+           SELECT COUNT(*)::int FROM public.crm_bookings
+           WHERE status = 'confirmed'
+         ),
+         'hot_intent_signals', (
+           SELECT COUNT(*)::int FROM public.crm_account_memories
+           WHERE category = 'enrichment' AND details_json->>'source' = 'web_tracker'
+         ),
+         'qualified_web_leads', (
+           SELECT COUNT(*)::int FROM public.crm_account_memories
+           WHERE category = 'enrichment' AND details_json ? 'form_slug'
+         ),
+         'grade_a_leads', (
+           SELECT COUNT(*)::int FROM public.crm_account_memories
+           WHERE category = 'enrichment' AND details_json ? 'form_slug' AND details_json->>'grade' = 'A'
+         ),
+         'recent_signals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', m.id,
+             'object_slug', m.object_slug,
+             'record_id', m.record_id,
+             'summary', m.summary,
+             'source', CASE WHEN m.details_json->>'source' = 'web_tracker' THEN 'web_tracker' ELSE 'web_form' END,
+             'grade', m.details_json->>'grade',
+             'gtm_tier', CASE
+               WHEN m.details_json->>'gtm_tier' IN ('tier_1', 'tier_2', 'tier_3') THEN m.details_json->>'gtm_tier'
+               WHEN m.details_json->>'grade' = 'A' THEN 'tier_1'
+               WHEN m.details_json->>'grade' = 'B' THEN 'tier_2'
+               ELSE NULL
+             END,
+             'score', CASE WHEN (m.details_json->>'score') ~ '^[0-9]+$' THEN (m.details_json->>'score')::int ELSE NULL END,
+             'signals', COALESCE(m.details_json->'signals', '[]'::jsonb),
+             'viewed_paths', COALESCE(m.details_json->'paths', '[]'::jsonb),
+             'skipped_paths', COALESCE(m.details_json->'skipped_paths', '[]'::jsonb),
+             'stuck_signal', m.details_json->>'stuck_signal',
+             'self_reported_source', m.details_json->>'self_reported_source',
+             'utm_source', m.details_json->>'utm_source',
+             'created_at', m.created_at
+           ) ORDER BY m.created_at DESC)
+           FROM (
+             SELECT id, object_slug, record_id, summary, details_json, created_at
+             FROM public.crm_account_memories
+             WHERE category = 'enrichment'
+               AND (details_json->>'source' = 'web_tracker' OR details_json ? 'form_slug')
+             ORDER BY created_at DESC
+             LIMIT 10
+           ) m
+         ), '[]'::jsonb),
+         'self_reported_sources', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'bucket', s.bucket,
+             'count', s.cnt,
+             'tier_1_count', s.t1_cnt
+           ) ORDER BY s.cnt DESC, s.bucket ASC)
+           FROM (
+             SELECT
+               COALESCE(NULLIF(details_json->>'self_reported_bucket', ''), NULLIF(details_json->>'self_reported_source', '')) AS bucket,
+               COUNT(*)::int AS cnt,
+               COUNT(*) FILTER (WHERE details_json->>'gtm_tier' = 'tier_1' OR details_json->>'grade' = 'A')::int AS t1_cnt
+             FROM public.crm_account_memories
+             WHERE category = 'enrichment'
+               AND COALESCE(NULLIF(details_json->>'self_reported_bucket', ''), NULLIF(details_json->>'self_reported_source', '')) IS NOT NULL
+             GROUP BY 1
+             ORDER BY 2 DESC, 1 ASC
+             LIMIT 8
+           ) s
+         ), '[]'::jsonb),
+         'top_forms', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', p.id,
+             'slug', COALESCE(p.slug, p.kind),
+             'title', COALESCE(NULLIF(p.config_json->>'title', ''), NULLIF(p.config_json->>'site_name', ''), p.slug, p.kind),
+             'mode', CASE
+               WHEN p.kind = 'booking_link' THEN 'booking_link'
+               WHEN p.config_json->>'mode' = 'site_tracker' THEN 'site_tracker'
+               ELSE 'lead_form'
+             END,
+             'access_count', p.access_count,
+             'last_accessed_at', p.last_accessed_at
+           ) ORDER BY p.access_count DESC, p.created_at DESC)
+           FROM (
+             SELECT id, kind, slug, config_json, access_count, last_accessed_at, created_at
+             FROM public.crm_portal_tokens
+             WHERE kind IN ('lead_form', 'booking_link') AND revoked_at IS NULL
+             ORDER BY access_count DESC, created_at DESC
+             LIMIT 8
+           ) p
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    return res.rows[0]!.payload;
+  }
+
+  /** Reads workspace white-label portal branding from crm_workspace_policies (`policy_key = 'portal_branding'`). */
+  async getPortalBranding(orgId: string): Promise<{
+    brand_name: string;
+    logo_url: string;
+    accent_color: string;
+    support_email: string;
+    footer_text: string;
+  }> {
+    const defaults = {
+      brand_name: 'Archway CRM',
+      logo_url: '',
+      accent_color: '#0f766e',
+      support_email: '',
+      footer_text: '',
+    };
+    const res = await withOrgReadQuery<{ policy_json: Record<string, unknown> }>(
+      this.pool,
+      orgId,
+      `SELECT policy_json
+       FROM public.crm_workspace_policies
+       WHERE policy_key = 'portal_branding'
+       LIMIT 1`,
+    ).catch(() => ({ rows: [] as Array<{ policy_json: Record<string, unknown> }> }));
+    const raw = res.rows[0]?.policy_json;
+    if (!raw || typeof raw !== 'object') return defaults;
+    return {
+      brand_name: typeof raw.brand_name === 'string' && raw.brand_name.trim() ? raw.brand_name.trim() : defaults.brand_name,
+      logo_url: typeof raw.logo_url === 'string' && /^https:\/\//i.test(raw.logo_url.trim()) ? raw.logo_url.trim() : '',
+      accent_color:
+        typeof raw.accent_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.accent_color.trim())
+          ? raw.accent_color.trim()
+          : defaults.accent_color,
+      support_email: typeof raw.support_email === 'string' ? raw.support_email.trim() : '',
+      footer_text: typeof raw.footer_text === 'string' ? raw.footer_text.trim() : '',
+    };
+  }
+
+  async upsertPortalBranding(
+    ctx: ActorContext,
+    branding: {
+      brand_name: string;
+      logo_url?: string;
+      accent_color: string;
+      support_email?: string;
+      footer_text?: string;
+    },
+  ): Promise<{
+    brand_name: string;
+    logo_url: string;
+    accent_color: string;
+    support_email: string;
+    footer_text: string;
+  }> {
+    const clean = {
+      brand_name: branding.brand_name.trim() || 'Archway CRM',
+      logo_url: branding.logo_url?.trim() ?? '',
+      accent_color: branding.accent_color.trim() || '#0f766e',
+      support_email: branding.support_email?.trim() ?? '',
+      footer_text: branding.footer_text?.trim() ?? '',
+    };
+    await withOrgWriteQuery(
+      this.pool,
+      ctx.orgId,
+      `INSERT INTO public.crm_workspace_policies (org_id, policy_key, policy_json, updated_by)
+       VALUES ($1, 'portal_branding', $2::jsonb, $3)
+       ON CONFLICT (org_id, policy_key) DO UPDATE SET
+         policy_json = EXCLUDED.policy_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = now()`,
+      [ctx.orgId, JSON.stringify(clean), ctx.actorId],
+    );
+    return clean;
+  }
+
+  /** Reads workspace 2026-2027 GTM ICP scoring & Speed-to-Lead policy from crm_workspace_policies. */
+  async getGtmScoringPolicy(orgId: string): Promise<{
+    tier1_min_score: number;
+    tier2_min_score: number;
+    work_email_bonus: number;
+    senior_title_bonus: number;
+    enterprise_budget_cents: number;
+    enterprise_budget_bonus: number;
+    target_industries: string[];
+    target_industry_bonus: number;
+    key_buyer_paths: string[];
+    speed_to_lead_webhooks: boolean;
+  }> {
+    const defaults = {
+      tier1_min_score: 78,
+      tier2_min_score: 58,
+      work_email_bonus: 14,
+      senior_title_bonus: 16,
+      enterprise_budget_cents: 5_000_000,
+      enterprise_budget_bonus: 18,
+      target_industries: ['saas', 'software', 'ecommerce', 'agency', 'fintech'],
+      target_industry_bonus: 10,
+      key_buyer_paths: ['/pricing', '/security', '/demo', '/docs', '/case-studies'],
+      speed_to_lead_webhooks: true,
+    };
+    const res = await withOrgReadQuery<{ policy_json: Record<string, unknown> }>(
+      this.pool,
+      orgId,
+      `SELECT policy_json
+       FROM public.crm_workspace_policies
+       WHERE policy_key = 'gtm_scoring_rules'
+       LIMIT 1`,
+    ).catch(() => ({ rows: [] as Array<{ policy_json: Record<string, unknown> }> }));
+    const raw = res.rows[0]?.policy_json;
+    if (!raw || typeof raw !== 'object') return defaults;
+    const cleanNum = (v: unknown, min: number, max: number, fallback: number): number =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : fallback;
+    const cleanStrList = (v: unknown, maxLen: number, fallback: string[]): string[] =>
+      Array.isArray(v)
+        ? v
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim())
+            .slice(0, maxLen)
+        : fallback;
+    const tier1 = cleanNum(raw.tier1_min_score, 50, 99, defaults.tier1_min_score);
+    const tier2 = Math.min(tier1 - 5, cleanNum(raw.tier2_min_score, 20, 95, defaults.tier2_min_score));
+    return {
+      tier1_min_score: tier1,
+      tier2_min_score: tier2,
+      work_email_bonus: cleanNum(raw.work_email_bonus, 0, 40, defaults.work_email_bonus),
+      senior_title_bonus: cleanNum(raw.senior_title_bonus, 0, 40, defaults.senior_title_bonus),
+      enterprise_budget_cents: cleanNum(raw.enterprise_budget_cents, 0, 100_000_000_00, defaults.enterprise_budget_cents),
+      enterprise_budget_bonus: cleanNum(raw.enterprise_budget_bonus, 0, 40, defaults.enterprise_budget_bonus),
+      target_industries: cleanStrList(raw.target_industries, 20, defaults.target_industries),
+      target_industry_bonus: cleanNum(raw.target_industry_bonus, 0, 30, defaults.target_industry_bonus),
+      key_buyer_paths: cleanStrList(raw.key_buyer_paths, 12, defaults.key_buyer_paths),
+      speed_to_lead_webhooks: raw.speed_to_lead_webhooks !== false,
+    };
+  }
+
+  async upsertGtmScoringPolicy(
+    ctx: ActorContext,
+    policy: {
+      tier1_min_score: number;
+      tier2_min_score: number;
+      work_email_bonus: number;
+      senior_title_bonus: number;
+      enterprise_budget_cents: number;
+      enterprise_budget_bonus: number;
+      target_industries: string[];
+      target_industry_bonus: number;
+      key_buyer_paths: string[];
+      speed_to_lead_webhooks: boolean;
+    },
+  ): Promise<{
+    tier1_min_score: number;
+    tier2_min_score: number;
+    work_email_bonus: number;
+    senior_title_bonus: number;
+    enterprise_budget_cents: number;
+    enterprise_budget_bonus: number;
+    target_industries: string[];
+    target_industry_bonus: number;
+    key_buyer_paths: string[];
+    speed_to_lead_webhooks: boolean;
+  }> {
+    const tier1 = Math.max(50, Math.min(99, Math.round(policy.tier1_min_score)));
+    const tier2 = Math.max(20, Math.min(tier1 - 5, Math.round(policy.tier2_min_score)));
+    const clean = {
+      tier1_min_score: tier1,
+      tier2_min_score: tier2,
+      work_email_bonus: Math.max(0, Math.min(40, Math.round(policy.work_email_bonus))),
+      senior_title_bonus: Math.max(0, Math.min(40, Math.round(policy.senior_title_bonus))),
+      enterprise_budget_cents: Math.max(0, Math.round(policy.enterprise_budget_cents)),
+      enterprise_budget_bonus: Math.max(0, Math.min(40, Math.round(policy.enterprise_budget_bonus))),
+      target_industries: policy.target_industries.map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 20),
+      target_industry_bonus: Math.max(0, Math.min(30, Math.round(policy.target_industry_bonus))),
+      key_buyer_paths: policy.key_buyer_paths
+        .map((p) => {
+          const t = p.trim();
+          return t.startsWith('/') ? t : `/${t}`;
+        })
+        .filter((p) => p.length > 1)
+        .slice(0, 12),
+      speed_to_lead_webhooks: policy.speed_to_lead_webhooks !== false,
+    };
+    await withOrgWriteQuery(
+      this.pool,
+      ctx.orgId,
+      `INSERT INTO public.crm_workspace_policies (org_id, policy_key, policy_json, updated_by)
+       VALUES ($1, 'gtm_scoring_rules', $2::jsonb, $3)
+       ON CONFLICT (org_id, policy_key) DO UPDATE SET
+         policy_json = EXCLUDED.policy_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = now()`,
+      [ctx.orgId, JSON.stringify(clean), ctx.actorId],
+    );
+    return clean;
+  }
+
+  /** Reads companies, deals, and recurring line-item values in 1-RTT under FORCE RLS for SaaS Renewal & Expansion Radar. */
+  async getRenewalRadarSourceData(ctx: ActorContext): Promise<{
+    companies: Array<{
+      id: string;
+      name: string;
+      domain_norm: string | null;
+      arr_cents: number;
+      owner_id: string | null;
+      lifecycle_stage: string;
+      custom_fields: Record<string, unknown>;
+      updated_at: string;
+    }>;
+    deals: Array<{
+      id: string;
+      title: string;
+      stage_slug: string;
+      status: 'open' | 'won' | 'lost';
+      amount_cents: number;
+      recurring_arr_cents: number;
+      close_date: string | null;
+      company_id: string | null;
+      primary_person_id: string | null;
+      owner_id: string | null;
+      subscription_contract_id: string | null;
+      custom_fields: Record<string, unknown>;
+      updated_at: string;
+    }>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        companies: Array<{
+          id: string;
+          name: string;
+          domain_norm: string | null;
+          arr_cents: number;
+          owner_id: string | null;
+          lifecycle_stage: string;
+          custom_fields: Record<string, unknown>;
+          updated_at: string;
+        }>;
+        deals: Array<{
+          id: string;
+          title: string;
+          stage_slug: string;
+          status: 'open' | 'won' | 'lost';
+          amount_cents: number;
+          recurring_arr_cents: number;
+          close_date: string | null;
+          company_id: string | null;
+          primary_person_id: string | null;
+          owner_id: string | null;
+          subscription_contract_id: string | null;
+          custom_fields: Record<string, unknown>;
+          updated_at: string;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'companies', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', c.id,
+             'name', c.name,
+             'domain_norm', c.domain_norm,
+             'arr_cents', COALESCE(c.arr_cents, 0)::bigint,
+             'owner_id', c.owner_id,
+             'lifecycle_stage', c.lifecycle_stage,
+             'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
+             'updated_at', c.updated_at
+           ) ORDER BY COALESCE(c.arr_cents, 0) DESC, c.updated_at DESC)
+           FROM (
+             SELECT id, name, domain_norm, arr_cents, owner_id, lifecycle_stage, custom_fields, updated_at
+             FROM public.crm_companies
+             WHERE archived_at IS NULL
+             ORDER BY COALESCE(arr_cents, 0) DESC, updated_at DESC
+             LIMIT 200
+           ) c
+         ), '[]'::jsonb),
+         'deals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', d.id,
+             'title', d.title,
+             'stage_slug', d.stage_slug,
+             'status', d.status,
+             'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+             'recurring_arr_cents', COALESCE(li.recurring_arr_cents, 0)::bigint,
+             'close_date', d.close_date,
+             'company_id', d.company_id,
+             'primary_person_id', d.primary_person_id,
+             'owner_id', d.owner_id,
+             'subscription_contract_id', d.subscription_contract_id,
+             'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
+             'updated_at', d.updated_at
+           ) ORDER BY d.updated_at DESC)
+           FROM (
+             SELECT id, title, stage_slug, status, amount_cents, close_date, company_id, primary_person_id, owner_id, subscription_contract_id, custom_fields, updated_at
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 300
+           ) d
+           LEFT JOIN (
+             SELECT
+               deal_id,
+               SUM(
+                 ROUND(
+                   quantity * unit_price_cents * ((10000 - discount_bps) / 10000.0) *
+                   CASE billing_interval WHEN 'monthly' THEN 12 WHEN 'annual' THEN 1 ELSE 0 END
+                 )
+               )::bigint AS recurring_arr_cents
+             FROM public.crm_deal_line_items
+             GROUP BY deal_id
+           ) li ON li.deal_id = d.id
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    return res.rows[0]?.payload ?? { companies: [], deals: [] };
+  }
+
+  /** Reads people, companies, and deals in 1-RTT under FORCE RLS for GTM Origin-Bucket ROI and Motion Lane Calibration. */
+  async getGtmOriginBucketSourceData(ctx: ActorContext): Promise<{
+    people: Array<{
+      id: string;
+      primary_email_norm: string | null;
+      first_name: string | null;
+      last_name: string | null;
+      company_id: string | null;
+      custom_fields: Record<string, unknown>;
+      created_at: string;
+    }>;
+    companies: Array<{
+      id: string;
+      name: string;
+      domain_norm: string | null;
+      custom_fields: Record<string, unknown>;
+      created_at: string;
+    }>;
+    deals: Array<{
+      id: string;
+      title: string;
+      stage_slug: string;
+      status: 'open' | 'won' | 'lost';
+      amount_cents: number;
+      company_id: string | null;
+      primary_person_id: string | null;
+      custom_fields: Record<string, unknown>;
+      created_at: string;
+      updated_at: string;
+    }>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        people: Array<{
+          id: string;
+          primary_email_norm: string | null;
+          first_name: string | null;
+          last_name: string | null;
+          company_id: string | null;
+          custom_fields: Record<string, unknown>;
+          created_at: string;
+        }>;
+        companies: Array<{
+          id: string;
+          name: string;
+          domain_norm: string | null;
+          custom_fields: Record<string, unknown>;
+          created_at: string;
+        }>;
+        deals: Array<{
+          id: string;
+          title: string;
+          stage_slug: string;
+          status: 'open' | 'won' | 'lost';
+          amount_cents: number;
+          company_id: string | null;
+          primary_person_id: string | null;
+          custom_fields: Record<string, unknown>;
+          created_at: string;
+          updated_at: string;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'people', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', p.id,
+             'primary_email_norm', p.primary_email_norm,
+             'first_name', p.first_name,
+             'last_name', p.last_name,
+             'company_id', p.company_id,
+             'custom_fields', COALESCE(p.custom_fields, '{}'::jsonb),
+             'created_at', p.created_at
+           ) ORDER BY p.created_at DESC)
+           FROM (
+             SELECT id, primary_email_norm, first_name, last_name, company_id, custom_fields, created_at
+             FROM public.crm_people
+             WHERE archived_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 500
+           ) p
+         ), '[]'::jsonb),
+         'companies', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', c.id,
+             'name', c.name,
+             'domain_norm', c.domain_norm,
+             'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
+             'created_at', c.created_at
+           ) ORDER BY c.created_at DESC)
+           FROM (
+             SELECT id, name, domain_norm, custom_fields, created_at
+             FROM public.crm_companies
+             WHERE archived_at IS NULL
+             ORDER BY created_at DESC
+             LIMIT 300
+           ) c
+         ), '[]'::jsonb),
+         'deals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', d.id,
+             'title', d.title,
+             'stage_slug', d.stage_slug,
+             'status', d.status,
+             'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+             'company_id', d.company_id,
+             'primary_person_id', d.primary_person_id,
+             'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
+             'created_at', d.created_at,
+             'updated_at', d.updated_at
+           ) ORDER BY d.updated_at DESC)
+           FROM (
+             SELECT id, title, stage_slug, status, amount_cents, company_id, primary_person_id, custom_fields, created_at, updated_at
+             FROM public.crm_deals
+             WHERE archived_at IS NULL
+             ORDER BY updated_at DESC
+             LIMIT 400
+           ) d
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    return res.rows[0]?.payload ?? { people: [], companies: [], deals: [] };
   }
 
   // =========================================================================

@@ -3,6 +3,7 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { AlertTriangle, ArrowRightLeft, Lock, ShieldCheck, X } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 export interface DealTransferPipelineDialogProps {
   open: boolean;
@@ -260,6 +261,38 @@ export function DealTransferPipelineDialog({
     [currentPipeline, currentStageSlug],
   );
 
+  const pipelineSelectOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      pipelines.map((p) => ({
+        value: p.slug,
+        label: `${p.name} (${p.currency})${p.slug === currentPipelineSlug ? ' · Current' : ''}${p.is_default ? ' · Default' : ''}`,
+      })),
+    [pipelines, currentPipelineSlug],
+  );
+
+  const stageSelectOptions = useMemo<CrmSelectOption[]>(
+    () =>
+      (selectedPipeline?.stages ?? []).map((st) => {
+        const gateParts: string[] = [];
+        if (st.stage_gate.requires_approval || st.stage_category === 'won') {
+          gateParts.push('Approval');
+        }
+        if (st.stage_gate.required_fields.length > 0) {
+          gateParts.push(
+            `${st.stage_gate.required_fields.length} ${
+              st.stage_gate.required_fields.length === 1 ? 'field' : 'fields'
+            }`,
+          );
+        }
+        const gateSuffix = gateParts.length > 0 ? ` · ${gateParts.join(', ')}` : '';
+        return {
+          value: st.slug,
+          label: `${st.name} · ${formatHumanLabel(st.stage_category)} · ${Math.round(st.probability_bps / 100)}%${gateSuffix}`,
+        };
+      }),
+    [selectedPipeline],
+  );
+
   if (!open) return null;
 
   const isSameDestination =
@@ -499,61 +532,34 @@ export function DealTransferPipelineDialog({
                     minWidth: 0,
                   }}
                 >
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                    <span>Target pipeline</span>
-                    <select
-                      aria-label="Target pipeline"
-                      className="crm-select"
-                      style={{ width: '100%', minWidth: 0 }}
+                  <div className="crm-form-field">
+                    <label htmlFor={`${titleId}-pipeline`} className="crm-form-label">Target pipeline</label>
+                    <CrmSelect
+                      id={`${titleId}-pipeline`}
+                      ariaLabel="Target pipeline"
                       disabled={submitting}
                       value={targetPipelineSlug}
-                      onChange={(e) => handlePipelineChange(e.target.value)}
-                    >
-                      {pipelines.map((p) => (
-                        <option key={p.slug} value={p.slug}>
-                          {p.name} ({p.currency})
-                          {p.slug === currentPipelineSlug ? ' · Current' : ''}
-                          {p.is_default ? ' · Default' : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      options={pipelineSelectOptions}
+                      onChange={handlePipelineChange}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
 
-                  <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                    <span>Target stage</span>
-                    <select
-                      aria-label="Target stage"
-                      className="crm-select"
-                      style={{ width: '100%', minWidth: 0 }}
+                  <div className="crm-form-field">
+                    <label htmlFor={`${titleId}-stage`} className="crm-form-label">Target stage</label>
+                    <CrmSelect
+                      id={`${titleId}-stage`}
+                      ariaLabel="Target stage"
                       disabled={submitting || !selectedPipeline || selectedPipeline.stages.length === 0}
                       value={targetStageSlug}
-                      onChange={(e) => {
-                        setTargetStageSlug(e.target.value);
+                      options={stageSelectOptions}
+                      onChange={(nextStage) => {
+                        setTargetStageSlug(nextStage);
                         setFeedback(null);
                       }}
-                    >
-                      {(selectedPipeline?.stages ?? []).map((st) => {
-                        const gateParts: string[] = [];
-                        if (st.stage_gate.requires_approval || st.stage_category === 'won') {
-                          gateParts.push('Approval');
-                        }
-                        if (st.stage_gate.required_fields.length > 0) {
-                          gateParts.push(
-                            `${st.stage_gate.required_fields.length} ${
-                              st.stage_gate.required_fields.length === 1 ? 'field' : 'fields'
-                            }`,
-                          );
-                        }
-                        const gateSuffix = gateParts.length > 0 ? ` · ${gateParts.join(', ')}` : '';
-                        return (
-                          <option key={st.slug} value={st.slug}>
-                            {st.name} · {formatHumanLabel(st.stage_category)} · {Math.round(st.probability_bps / 100)}%
-                            {gateSuffix}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </label>
+                      style={{ width: '100%' }}
+                    />
+                  </div>
                 </div>
 
                 {/* Selected Stage Metadata & Stage-Gate Badges */}
@@ -642,9 +648,10 @@ export function DealTransferPipelineDialog({
                   </div>
                 )}
 
-                <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', fontWeight: 500, minWidth: 0 }}>
-                  <span>Transfer reason note (optional)</span>
+                <div className="crm-form-field">
+                  <label htmlFor={`${titleId}-notes`} className="crm-form-label">Transfer reason note (optional)</label>
                   <textarea
+                    id={`${titleId}-notes`}
                     className="crm-textarea"
                     style={{ width: '100%', minWidth: 0, minHeight: '4.25rem' }}
                     maxLength={1000}
@@ -653,7 +660,7 @@ export function DealTransferPipelineDialog({
                     value={notes}
                     onChange={(e) => setNotes(e.target.value)}
                   />
-                </label>
+                </div>
 
                 {isSameDestination && (
                   <p className="crm-dim" style={{ margin: 0 }}>

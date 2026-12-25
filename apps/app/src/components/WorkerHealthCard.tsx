@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
 import { formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 export interface WorkerHeartbeat {
   status: string;
@@ -43,6 +44,7 @@ export function WorkerHealthCard({
   initialStatus?: { ok?: boolean; heartbeat?: WorkerHeartbeat | null } | null;
   deferLoad?: boolean;
 } = {}) {
+  const initialKey = initialStatus?.ok ? stableInitialJsonKey('workers/status', initialStatus) : null;
   /** `undefined` until the first successful load. `null` means no worker has reported. */
   const [heartbeat, setHeartbeat] = useState<WorkerHeartbeat | null | undefined>(() =>
     initialStatus?.ok ? (initialStatus.heartbeat ?? null) : undefined,
@@ -50,6 +52,9 @@ export function WorkerHealthCard({
   const [loading, setLoading] = useState(!initialStatus?.ok);
   const [failed, setFailed] = useState(false);
   const requestRef = useRef<AbortController | null>(null);
+  const initialStatusRef = useRef(initialStatus);
+  initialStatusRef.current = initialStatus;
+  const appliedInitialKey = useRef<string | null>(initialKey);
 
   const load = useCallback(async () => {
     requestRef.current?.abort();
@@ -71,16 +76,20 @@ export function WorkerHealthCard({
   }, []);
 
   useEffect(() => {
-    if (initialStatus?.ok) {
-      setHeartbeat(initialStatus.heartbeat ?? null);
-      setFailed(false);
-      setLoading(false);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && initialStatusRef.current?.ok) {
+        appliedInitialKey.current = initialKey;
+        setHeartbeat(initialStatusRef.current.heartbeat ?? null);
+        setFailed(false);
+        setLoading(false);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void load();
     return () => requestRef.current?.abort();
-  }, [load, initialStatus, deferLoad]);
+  }, [load, initialKey, deferLoad]);
 
   const summary = heartbeat === undefined ? null : formatWorkerHealthSummary(heartbeat);
 

@@ -3,7 +3,7 @@
  * Zero external dependencies; uses standard Fetch API.
  */
 
-import { buildClipperPayload } from './extractors.js';
+import { buildClipperPayload, defaultOriginBucketForSourceKind } from './extractors.js';
 
 export const DEFAULT_BASE_URL = 'https://api.crm.archwayai.com';
 
@@ -33,6 +33,106 @@ function normalizeBaseUrl(baseUrl) {
     });
   }
   return parsed.toString().replace(/\/+$/, '');
+}
+
+const SAVE_TOOL = 'crm_clip_upsert';
+const NOTE_TOOL = 'crm_log_activity';
+
+function refusalMessage(code, tool) {
+  if (code === 'TOOL_NOT_ALLOWED') return `This key does not name ${tool}.`;
+  if (code === 'SHADOW_MODE_ONLY') return 'This key is in shadow mode, which cannot save.';
+  return null;
+}
+
+function badResponse() {
+  return new ArchwayApiError('The reply was not the expected MCP result. Check the API base URL.', {
+    code: 'BAD_RESPONSE',
+  });
+}
+
+/** True when a request may have reached the server and changed something. */
+function outcomeUnknown(err) {
+  return err.status >= 500 || ['TIMEOUT', 'NETWORK_ERROR', 'BAD_RESPONSE'].includes(err.code);
+}
+
+// The server checks the whole clip before it writes, and reports what it does
+// not accept as a JSON list.
+function refusedFields(message) {
+  try {
+    return JSON.parse(message)
+      .map((issue) => `${issue.path.join(' ').replaceAll('_', ' ')} (${issue.message})`)
+      .join(', ');
+  } catch {
+    return '';
+  }
+}
+
+function explainSaveFailure(err, clip) {
+  const refused = err.code === 'TOOL_ERROR' && refusedFields(err.message);
+  if (refused) {
+    err.code = 'INVALID_REQUEST';
+    err.message = `Nothing was saved. The CRM did not accept ${refused}.`;
+  } else if (outcomeUnknown(err)) {
+    err.message = `This may have been saved. Check in the CRM before saving again. ${err.message}`;
+  } else if (refusalMessage(err.code, SAVE_TOOL)) {
+    err.message = `${err.message} Nothing was saved.`;
+  } else if (err.code !== 'MCP_ERROR' && err.status === 200 && ((clip.company && clip.person) || clip.note)) {
+    err.message = `Part of this may have been saved. Check before saving again. ${err.message}`;
+  }
+  return err;
+}
+
+/** Sent fields that the returned records do not hold. */
+function fieldsNotStored(clip, saved) {
+  const { company, person, source_url, source_kind, note } = clip;
+  const records = [saved.company, saved.person];
+  const held = (key, value) => records.some((r) => r?.custom_fields?.[key] === value);
+  const missing = [];
+  if (company?.domain && !saved.company.domain_norm) missing.push('company domain');
+  if (company?.industry && saved.company.industry !== company.industry) missing.push('company industry');
+  if (company?.linkedin_url && saved.company.custom_fields?.linkedin_url !== company.linkedin_url) {
+    missing.push('company LinkedIn URL');
+  }
+  if (person?.linkedin_url && saved.person.custom_fields?.linkedin_url !== person.linkedin_url) {
+    missing.push('contact LinkedIn URL');
+  }
+  if (!held('source_url', source_url)) missing.push('page address');
+  if (!held('source_kind', source_kind)) missing.push('source type');
+  if (note && !saved.note?.id) missing.push('note');
+  return missing;
+}
+
+/** Stored names that differ from the clipped ones. A clip never renames a record. */
+function namesKept({ company, person }, saved) {
+  const kept = [];
+  if (company && saved.company.name !== company.name) kept.push(saved.company.name);
+  if (person) {
+    const differs = ['first_name', 'last_name'].some(
+      (part) => person[part] && saved.person[part]?.toLowerCase() !== person[part].toLowerCase(),
+    );
+    if (differs) kept.push([saved.person.first_name, saved.person.last_name].filter(Boolean).join(' '));
+  }
+  return kept.filter(Boolean);
+}
+
+/** Turns an `upsertClip` result into the banner text shown after a save. */
+export function describeClipResult({ person, company, notStored, keptNames, noDomain, origin_bucket, origin_locked, router }) {
+  const lanePart = router?.motion_lane
+    ? `Lane ${router.motion_lane} (${router.total_score ?? 0}/100${router.promoted ? ', PROMOTED' : ''})`
+    : '';
+  const originPart = origin_bucket
+    ? `Origin: ${origin_bucket}${origin_locked ? ' (locked)' : ''}`
+    : '';
+  const summaryBits = [person && `Person ${person.id}`, company && `Company ${company.id}`, lanePart, originPart].filter(Boolean);
+  const lines = [`${summaryBits.join(' • ')}.`];
+  if (noDomain) lines.push('No domain was stored.');
+  if (keptNames.length > 0) lines.push(`The CRM kept the name it had: ${keptNames.join(', ')}.`);
+  if (notStored.length > 0) lines.push(`Not stored: ${notStored.join(', ')}.`);
+  return {
+    complete: notStored.length === 0,
+    title: 'Saved to Archway CRM',
+    detail: lines.join(' '),
+  };
 }
 
 export class ArchwayCrmExtensionClient {
@@ -113,12 +213,10 @@ export class ArchwayCrmExtensionClient {
     if (!response.ok) {
       const errObj = data && typeof data === 'object' ? (data.error ?? data) : null;
       const code = (typeof errObj?.code === 'string' && errObj.code) || `HTTP_${response.status}`;
-      const isRefusedAgentKey = code === 'AGENT_SCOPED_TO_MCP' || code === 'SHADOW_MODE_ONLY';
-      const message = isRefusedAgentKey
-        ? 'This is an agent key, and agent keys cannot save records or run Ask. Paste a person’s token in Settings.'
-        : (typeof errObj?.message === 'string' && errObj.message) ||
-          response.statusText ||
-          `Archway CRM API error (HTTP ${response.status})`;
+      const message =
+        (typeof errObj?.message === 'string' && errObj.message) ||
+        response.statusText ||
+        `Archway CRM API error (HTTP ${response.status})`;
       throw new ArchwayApiError(message, {
         status: response.status,
         code,
@@ -131,92 +229,115 @@ export class ArchwayCrmExtensionClient {
   }
 
   /**
-   * Checks Archway CRM for existing person/company matches by email, domain, or free-text query.
-   * Calls GET /v1/clipper/lookup and falls back to POST /v1/search/hybrid when /v1/clipper/lookup returns 404.
+   * Calls one MCP tool and returns its structured result. Writes go through MCP
+   * because a key that names its tools cannot write over REST.
    */
-  async lookupDuplicate({ email = '', domain = '', query = '' } = {}) {
-    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
-    const cleanDomain = typeof domain === 'string' ? domain.trim().toLowerCase() : '';
-    const cleanQuery = typeof query === 'string' ? query.trim() : '';
-
-    if (!cleanEmail && !cleanDomain && !cleanQuery) {
-      return {
-        ok: true,
-        found: false,
-        person: null,
-        company: null,
-        matches: [],
-        relationship_score: null,
-      };
+  async callTool(name, args) {
+    const reply = await this.request('POST', '/v1/mcp', {
+      body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+    });
+    if (reply.error) {
+      throw new ArchwayApiError(reply.error.message || 'MCP request failed', { status: 200, code: 'MCP_ERROR' });
     }
-
-    const params = new URLSearchParams();
-    if (cleanEmail) params.set('email', cleanEmail);
-    if (cleanDomain) params.set('domain', cleanDomain);
-    if (cleanQuery) params.set('q', cleanQuery);
-
-    try {
-      const res = await this.request('GET', `/v1/clipper/lookup?${params.toString()}`);
-      const matches = Array.isArray(res?.matches) ? res.matches : [];
-      const person = res?.person ?? matches.find((m) => m.object_slug === 'person') ?? null;
-      const company = res?.company ?? matches.find((m) => m.object_slug === 'company') ?? null;
-      const found = typeof res?.found === 'boolean'
-        ? res.found
-        : Boolean(person || company || matches.length > 0);
-      return {
-        ok: true,
-        found,
-        person,
-        company,
-        matches,
-        relationship_score: res?.relationship_score ?? null,
-      };
-    } catch (err) {
-      if (!(err instanceof ArchwayApiError) || err.status !== 404) {
-        throw err;
+    const result = reply.result;
+    if (result?.isError) {
+      let failure = {};
+      try {
+        failure = JSON.parse(result.content[0].text);
+      } catch {
+        failure = { message: result.content?.[0]?.text };
       }
-      const fallbackQuery = cleanEmail || cleanDomain || cleanQuery;
-      const searchRes = await this.request('POST', '/v1/search/hybrid', {
-        body: {
-          query: fallbackQuery,
-          object_slugs: ['person', 'company'],
-          limit: 10,
-        },
+      const code = failure.code || 'TOOL_ERROR';
+      throw new ArchwayApiError(refusalMessage(code, name) ?? (failure.message || `${name} failed`), {
+        status: 200,
+        code,
+        details: failure.details,
       });
-      const hits = Array.isArray(searchRes?.hits) ? searchRes.hits : [];
-      const matches = hits.map((hit) => ({
-        object_slug: hit.object_slug ?? hit.objectSlug ?? 'person',
-        record_id: hit.record_id ?? hit.id,
-        title: hit.title ?? hit.name ?? hit.primary_email_norm ?? hit.domain_norm ?? hit.id,
-        subtitle: hit.subtitle ?? hit.primary_email_norm ?? hit.domain_norm ?? '',
-        score: hit.score ?? null,
-      }));
-      const person = matches.find((m) => m.object_slug === 'person') ?? null;
-      const company = matches.find((m) => m.object_slug === 'company') ?? null;
-      return {
-        ok: true,
-        found: matches.length > 0,
-        person,
-        company,
-        matches,
-        relationship_score: null,
-      };
     }
+    if (!result?.structuredContent) throw badResponse();
+    return result.structuredContent;
   }
 
   /**
-   * Upserts a clipped person/company/note into Archway CRM using `clipperUpsertRequestSchema`.
+   * Finds existing person and company records by email, domain, or free text.
    */
-  async upsertClip(payload, { idempotencyKey = undefined } = {}) {
-    const strictPayload = buildClipperPayload(payload);
-    return this.request('POST', '/v1/clipper/upsert', {
-      body: strictPayload,
+  async lookupDuplicate({ email = '', domain = '', query = '' } = {}) {
+    const clean = (value) => (typeof value === 'string' ? value.trim() : '');
+    const term = clean(email).toLowerCase() || clean(domain).toLowerCase() || clean(query);
+    const found = term
+      ? await this.callTool('crm_hybrid_search', {
+          query: term.slice(0, 500),
+          object_slugs: ['person', 'company'],
+          limit: 10,
+        })
+      : { hits: [] };
+    const matches = Array.isArray(found.hits) ? found.hits : [];
+    return {
+      ok: true,
+      found: matches.length > 0,
+      person: matches.find((m) => m.object_slug === 'person') ?? null,
+      company: matches.find((m) => m.object_slug === 'company') ?? null,
+      matches,
+      relationship_score: null,
+    };
+  }
+
+  /**
+   * Saves a clipped person, company and note in one call. Throws when the
+   * records were not confirmed saved. A save is never retried.
+   */
+  async upsertClip(payload) {
+    const clip = buildClipperPayload(payload);
+    if (!clip.person && !clip.company) {
+      throw new ArchwayApiError('Nothing to save. Add a person name or email, or a company name.', {
+        code: 'INVALID_REQUEST',
+      });
+    }
+
+    let saved;
+    try {
+      saved = await this.callTool(SAVE_TOOL, clip);
+      if ((clip.person && !saved.person?.id) || (clip.company && !saved.company?.id)) throw badResponse();
+    } catch (err) {
+      throw explainSaveFailure(err, clip);
+    }
+
+    return {
+      person: saved.person ?? null,
+      company: saved.company ?? null,
+      notStored: fieldsNotStored(clip, saved),
+      keptNames: namesKept(clip, saved),
+      noDomain: Boolean(clip.company) && !clip.company.domain,
+      ...(saved.origin_bucket !== undefined ? { origin_bucket: saved.origin_bucket } : {}),
+      ...(saved.origin_locked !== undefined ? { origin_locked: saved.origin_locked } : {}),
+      ...(saved.router !== undefined ? { router: saved.router } : {}),
+    };
+  }
+
+  /**
+   * Routes a captured contact/company through the middle-out GTM Router (`POST /v1/gtm/capture`),
+   * locking immutable `origin_bucket` and evaluating dynamic HIGH / MID / LOW motion lanes.
+   */
+  async captureToRouter(payload, { idempotencyKey = undefined } = {}) {
+    const strict = buildClipperPayload(payload);
+    const originBucket = strict.origin_bucket ?? defaultOriginBucketForSourceKind(strict.source_kind);
+    const body = {
+      origin_bucket: originBucket,
+      event_type: `extension_${strict.source_kind}`,
+      source_url: strict.source_url,
+      ...(strict.person ? { person: strict.person } : {}),
+      ...(strict.company ? { company: strict.company } : {}),
+      ...(strict.note ? { note: strict.note } : {}),
+      auto_enrich: strict.auto_enrich,
+    };
+    return this.request('POST', '/v1/gtm/capture', {
+      body,
       idempotencyKey,
     });
   }
 
   /**
-   * Queries the grounded Ask & Act revenue assistant (`askRequestV24Schema`).
+   * Queries the grounded Ask & Act revenue assistant.
    */
   async askQuick(question, context = {}) {
     const trimmed = typeof question === 'string' ? question.trim() : '';
@@ -227,22 +348,18 @@ export class ArchwayCrmExtensionClient {
       });
     }
 
-    const threadId = context.thread_id ?? context.threadId;
     const routeContext = context.route_context ?? context.routeContext ?? 'browser_extension_sidepanel';
     const recordObjectSlug = context.record_object_slug ?? context.recordObjectSlug;
     const recordId = context.record_id ?? context.recordId;
 
-    const body = {
+    const args = {
       question: trimmed.slice(0, 4000),
       route_context: String(routeContext).slice(0, 200),
-      enable_tools: context.enable_tools ?? context.enableTools ?? true,
-      stream: false,
     };
-    if (threadId) body.thread_id = threadId;
-    if (recordObjectSlug) body.record_object_slug = recordObjectSlug;
-    if (recordId) body.record_id = recordId;
+    if (recordObjectSlug) args.record_object_slug = recordObjectSlug;
+    if (recordId) args.record_id = recordId;
 
-    return this.request('POST', '/v1/agent/ask', { body });
+    return this.callTool('crm_ask_revenue_agent', args);
   }
 
   /**
@@ -272,7 +389,9 @@ export class ArchwayCrmExtensionClient {
       body.body_text = cleanBody.slice(0, 16000);
     }
 
-    return this.request('POST', '/v1/activities', { body });
+    const logged = await this.callTool(NOTE_TOOL, body);
+    if (!logged.activity?.id) throw badResponse();
+    return logged;
   }
 
   /**

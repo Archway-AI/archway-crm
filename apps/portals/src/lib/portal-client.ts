@@ -24,8 +24,20 @@ export interface PublicSigner {
   signed_at?: string | null;
 }
 
+export interface PublicPortalBranding {
+  brand_name: string;
+  logo_url?: string;
+  accent_color?: string;
+  support_email?: string;
+  footer_text?: string;
+}
+
 export interface PublicQuoteData {
   source: 'live' | 'preview';
+  portal_booking_url?: string | null;
+  abm_headline?: string | null;
+  abm_welcome_note?: string | null;
+  branding?: PublicPortalBranding | null;
   quote: {
     id: string;
     version_num: number;
@@ -85,6 +97,7 @@ export function getCrmApiUrl(): string {
 
 const PREVIEW_QUOTE: PublicQuoteData = {
   source: 'preview',
+  portal_booking_url: '/book/demo?company=Northstar%20Roasters',
   quote: {
     id: '01944444-5000-7000-8000-000000000001',
     version_num: 2,
@@ -232,6 +245,10 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
         ok: true,
         data: {
           source: 'live',
+          portal_booking_url: json.portal_booking_url ?? null,
+          abm_headline: json.abm_headline ?? null,
+          abm_welcome_note: json.abm_welcome_note ?? null,
+          branding: json.branding ?? null,
           quote: json.quote,
           line_items: json.line_items ?? [],
           deal: json.deal!,

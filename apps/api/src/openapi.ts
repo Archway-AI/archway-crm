@@ -321,6 +321,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Replayed delivery'),
         },
       },
+      '/v1/webhooks/{id}/test': {
+        post: {
+          tags: ['Webhooks'],
+          security: bearerSecurity,
+          summary: 'Send a live signed test delivery (with native Slack/Discord formatting) to a webhook subscription',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Test delivery result'),
+        },
+      },
       '/v1/agents/principals': {
         get: { tags: ['Agent Governance'], security: bearerSecurity, summary: 'List scoped AI agent principals and Autonomy Ladder readiness', responses: okResponse('Agent principals') },
         post: {
@@ -333,7 +342,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
             properties: {
               allowed_tools: {
                 type: 'array',
-                description: 'Exact MCP tool names the agent may call. Omitted or empty means none.',
+                description: 'Exact MCP tool names allowed (empty = none).',
                 default: [],
                 maxItems: 128,
                 items: { type: 'string', maxLength: 128, pattern: '^[A-Za-z][A-Za-z0-9_.:-]*$' },
@@ -460,6 +469,98 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       '/v1/analytics/attribution': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Multi-touch campaign & channel revenue attribution report', responses: okResponse('Attribution breakdown') },
       },
+      '/v1/analytics/web-funnel': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, archway.js hot buying intent signals, self-reported attribution, and booking funnel rollup', responses: okResponse('Website funnel analytics') },
+      },
+      '/v1/analytics/renewals': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Recurring revenue (ARR/MRR), expansion pipeline, net dollar retention, and 30/60/90-day renewal radar', responses: okResponse('Renewal radar analytics') },
+      },
+      '/v1/renewals/queue-proposals': {
+        post: {
+          tags: ['Revenue & CPQ'],
+          security: bearerSecurity,
+          summary: 'Queue deduplicated human-in-the-loop renewal check-in proposals to /today for upcoming 30-60 day renewals',
+          requestBody: jsonBody('Renewal queue options', { type: 'object' }),
+          responses: okResponse('Queued renewal proposals'),
+        },
+      },
+      '/v1/workspace/gtm-scoring': {
+        get: { tags: ['Portals & Capture'], security: bearerSecurity, summary: 'Read workspace 2026-2027 GTM ICP scoring rules, key buyer pages for Viewed/Skipped call prep, and Speed-to-Lead toggles', responses: okResponse('GTM scoring policy') },
+        put: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Update workspace GTM ICP scoring weights, Tier 1/2 cutoffs, key buyer pages, and Speed-to-Lead webhook alerts (admin only)',
+          requestBody: jsonBody('GTM scoring policy', { type: 'object' }),
+          responses: okResponse('Saved GTM scoring policy'),
+        },
+      },
+      '/v1/workspace/sync-readiness': {
+        get: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'First-15-minutes workspace live sync readiness (mailboxes, calendars, auto-enrichment, Slack HITL, and website capture)',
+          responses: okResponse('Workspace sync readiness'),
+        },
+      },
+      '/v1/abm/rooms': {
+        post: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Generate a 1:1 ABM personalized Buyer Quote Room microsite with starter Mutual Action Plan for any Company or Deal record',
+          requestBody: jsonBody('ABM room config', { type: 'object' }),
+          responses: okResponse('Generated 1:1 ABM Buyer Room'),
+        },
+      },
+      '/v1/gtm/config/export': {
+        get: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Export the full workspace GTM engine (branding, ICP scoring, pipelines, sequences, playbooks, knowledge) as a versioned GitOps JSON bundle with SHA-256 hash',
+          responses: okResponse('Exported GTM config bundle'),
+        },
+      },
+      '/v1/gtm/config/diff': {
+        post: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Dry-run diff a proposed archway.gtm.bundle.v1 JSON payload against the live workspace before applying',
+          requestBody: jsonBody('Proposed GTM bundle', { type: 'object' }),
+          responses: okResponse('GTM config diff'),
+        },
+      },
+      '/v1/gtm/config/apply': {
+        post: {
+          tags: ['Portals & Capture'],
+          security: bearerSecurity,
+          summary: 'Idempotently apply a versioned archway.gtm.bundle.v1 JSON bundle (branding, scoring, pipelines, sequences, playbooks, knowledge)',
+          requestBody: jsonBody('GTM bundle to apply', { type: 'object' }),
+          responses: okResponse('Applied GTM config bundle'),
+        },
+      },
+      '/v1/public/estimator/{token}': {
+        get: {
+          tags: ['Portals & Capture'],
+          summary: 'Read public white-label interactive pricing estimator configuration and package catalog',
+          responses: okResponse('Pricing estimator config'),
+        },
+      },
+      '/v1/public/estimator/{token}/submit': {
+        post: {
+          tags: ['Portals & Capture'],
+          summary: 'Submit interactive pricing selections to route lead, create draft Quote + Mutual Action Plan, and return an instant 1:1 Buyer Quote Room URL',
+          requestBody: jsonBody('Pricing estimator submission', { type: 'object' }),
+          responses: okResponse('Generated instant proposal room'),
+        },
+      },
+      '/v1/reports/executive-digest': {
+        post: {
+          tags: ['Revenue & CPQ'],
+          security: bearerSecurity,
+          summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
+          requestBody: jsonBody('Executive digest options', { type: 'object' }),
+          responses: okResponse('Executive GTM digest'),
+        },
+      },
       '/v1/products': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ product catalog items with volume tiers', responses: okResponse('Products') },
         post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ product SKU', responses: okResponse('Created product') },
@@ -550,13 +651,96 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Ingested buyer reply'),
         },
       },
+      '/v1/workspace/starter-packs': {
+        get: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'List curated vertical workspace starter packs (B2B SaaS GTM, Digital Agency & Studio, B2B Wholesale)',
+          responses: okResponse('Starter packs catalog'),
+        },
+      },
+      '/v1/workspace/starter-packs/{packId}/apply': {
+        post: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
+          responses: okResponse('Applied starter pack'),
+        },
+      },
+      '/v1/workspace/portal-branding': {
+        get: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Read workspace white-label portal branding (brand name, logo URL, accent color, support email, footer copy)',
+          responses: okResponse('Portal branding settings'),
+        },
+        put: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Update workspace white-label branding applied across Quote Rooms, Web Forms, and Booking Schedulers',
+          requestBody: jsonBody('Portal branding settings', { type: 'object', required: ['brand_name'] }),
+          responses: okResponse('Saved portal branding'),
+        },
+      },
       '/v1/portals/tokens': {
+        get: {
+          tags: ['Public Portals'],
+          security: bearerSecurity,
+          summary: 'List minted website lead forms, booking links, and quote room tokens',
+          responses: okResponse('Portal tokens'),
+        },
         post: {
           tags: ['Public Portals'],
           security: bearerSecurity,
           summary: 'Mint a signed, expiring buyer portal URL (quote_room, lead_form, or booking_link)',
           requestBody: jsonBody('Portal link request', { type: 'object', required: ['kind'] }),
           responses: okResponse('Minted portal link'),
+        },
+      },
+      '/v1/portals/tokens/{id}': {
+        delete: {
+          tags: ['Public Portals'],
+          security: bearerSecurity,
+          summary: 'Revoke a minted portal token or website lead capture form immediately',
+          responses: okResponse('Revoked portal link'),
+        },
+      },
+      '/v1/public/forms/{token}': {
+        get: {
+          tags: ['Public Portals'],
+          summary: 'Fetch public display configuration for a hosted or embedded website lead form',
+          responses: okResponse('Public lead form config'),
+        },
+      },
+      '/v1/public/forms/{token}/submit': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'CORS-enabled website form submission with UTM attribution, spam honeypot, optional Turnstile, and deterministic lead routing',
+          requestBody: jsonBody('Lead form submission', { type: 'object', required: ['email', 'first_name'] }),
+          responses: okResponse('Routed inbound website lead'),
+        },
+      },
+      '/v1/public/tracker/{token}/archway.js': {
+        get: {
+          tags: ['Public Portals'],
+          summary: 'Serve the zero-dependency archway.js website and SaaS product intent tracking SDK for a signed portal token',
+          responses: okResponse('JavaScript tracker SDK'),
+        },
+      },
+      '/v1/public/tracker/{token}/events': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
+          requestBody: jsonBody('Tracker event or batch', { type: 'object' }),
+          responses: okResponse('Accepted intent events'),
+        },
+      },
+      '/v1/public/quotes/{token}/documents': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'Allow buyers and agency clients to submit signed POs, brand asset links, or security documents directly inside a Deal Room',
+          requestBody: jsonBody('Buyer document submission', { type: 'object', required: ['title', 'url', 'submitted_by_name'] }),
+          responses: okResponse('Shared buyer document'),
         },
       },
       '/v1/public/bookings/{token}/slots': {
@@ -723,6 +907,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           summary: 'Create or update a saved custom report widget',
           requestBody: jsonBody('Report widget', { type: 'object', required: ['slug', 'title', 'widget_type', 'object_slug', 'metric'] }),
           responses: okResponse('Saved report widget'),
+        },
+      },
+      '/v1/reports/widgets/reorder': {
+        put: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Persist shared display_order for custom report widgets on a dashboard tab',
+          requestBody: jsonBody('Widget order', { type: 'object', required: ['slugs'] }),
+          responses: okResponse('Reordered report widgets'),
         },
       },
       '/v1/analytics/query': {
@@ -1527,7 +1720,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Extension'],
           security: bearerSecurity,
-          summary: 'Upsert and optionally auto-enrich a LinkedIn, Gmail, or web clip from the browser clipper extension',
+          summary: 'Upsert and optionally auto-enrich a LinkedIn, Gmail, or web clip from the browser clipper extension. A match keeps its stored names',
           responses: okResponse('Clipped record'),
         },
       },
@@ -1613,7 +1806,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['SCIM'],
           security: bearerSecurity,
-          summary: 'RFC 7644 SCIM 2.0 Groups directory listing mapped to CRM teams',
+          summary: 'SCIM 2.0 Groups list mapped to CRM teams',
           responses: okResponse('SCIM ListResponse'),
         },
       },
@@ -1621,13 +1814,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'List all deal pipelines with stages, Stage-Gate Blueprints, live deal counts, and starter templates',
-          responses: okResponse('Pipelines list'),
+          summary: 'List deal pipelines, stages, and templates',
+          responses: okResponse('Pipelines'),
         },
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Create a new deal pipeline with ordered stages and Stage-Gate Blueprints',
+          summary: 'Create a deal pipeline with stages',
           responses: okResponse('Created pipeline'),
         },
       },
@@ -1635,30 +1828,30 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Get one deal pipeline with ordered stages and per-stage deal counts',
+          summary: 'Get one deal pipeline and stage counts',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Pipeline'),
         },
         patch: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Update pipeline name, description, currency, display order, default flag, or unarchive',
+          summary: 'Update pipeline settings',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Updated pipeline'),
         },
         delete: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Dry-run, archive, or delete a pipeline with atomic deal migration. Agent keys use crm_manage_pipeline over /v1/mcp',
+          summary: 'Archive or delete pipeline (MCP: crm_manage_pipeline)',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Pipeline removal result or dry-run preview'),
+          responses: okResponse('Pipeline removal result'),
         },
       },
       '/v1/pipelines/{slug}/set-default': {
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Promote an active pipeline to the workspace default pipeline',
+          summary: 'Set default pipeline',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Updated default pipeline'),
         },
@@ -1667,54 +1860,119 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Add a new stage to a pipeline at an explicit or appended position',
+          summary: 'Add a stage to a pipeline',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Updated pipeline'),
         },
         put: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Atomically reorder, upsert, or safely remove stages with deal migration and Stage-Gate weakening governance',
+          summary: 'Reorder, upsert, or remove stages',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Updated pipeline or dry-run preview'),
+          responses: okResponse('Updated pipeline'),
         },
       },
       '/v1/pipelines/{slug}/stages/{stageSlug}': {
         patch: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Update a pipeline stage name, position, probability, category, rotting SLA, or Stage-Gate Blueprint',
+          summary: 'Update pipeline stage and gates',
           parameters: [
             { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
           ],
-          responses: okResponse('Updated stage and weakening report'),
+          responses: okResponse('Updated stage'),
         },
         delete: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Dry-run or delete a stage with mandatory deal migration to another stage',
+          summary: 'Delete pipeline stage with deal migration',
           parameters: [
             { name: 'slug', in: 'path', required: true, schema: { type: 'string' } },
             { name: 'stageSlug', in: 'path', required: true, schema: { type: 'string' } },
           ],
-          responses: okResponse('Stage deletion result or dry-run preview'),
+          responses: okResponse('Stage deletion result'),
         },
       },
       '/v1/deals/{id}/transfer-pipeline': {
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Transfer a deal across pipelines into a target stage with Stage-Gate Blueprint and Action Ledger governance',
+          summary: 'Transfer deal across pipelines',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
           responses: okResponse('Transferred deal'),
+        },
+      },
+      '/v1/deals/{id}/outcome': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Record closed-deal outcome return stroke',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Deal outcome'),
+        },
+      },
+      '/v1/gtm/capture': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Capture lead into GTM router with immutable origin bucket',
+          responses: okResponse('Routed lead'),
+        },
+      },
+      '/v1/analytics/origin-buckets': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Origin-bucket ROI and motion lanes',
+          responses: okResponse('Origin-bucket ROI'),
+        },
+      },
+      '/v1/analytics/revival-radar': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Closed-lost revival timing radar',
+          responses: okResponse('Revival radar'),
+        },
+      },
+      '/v1/revivals/queue-proposals': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Queue closed-lost revival drafts to Today',
+          responses: okResponse('Queued revivals'),
+        },
+      },
+      '/v1/reports/evidence-drop': {
+        post: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Generate zero-PII GTM evidence drop brief',
+          responses: okResponse('Evidence drop'),
+        },
+      },
+      '/v1/records/{slug}/{id}/gtm-journey': {
+        get: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Get account GTM journey, signals, and motion lane',
+          responses: okResponse('Account GTM journey'),
+        },
+      },
+      '/v1/records/{slug}/{id}/promote-lane': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Promote record motion lane and queue Today draft',
+          responses: okResponse('Promoted motion lane'),
         },
       },
       '/v1/agent/ask/apply-pipeline': {
         post: {
           tags: ['Agents'],
           security: bearerSecurity,
-          summary: 'Apply a governed pipeline creation or stage customization proposal generated by Ask & Act',
+          summary: 'Apply Ask & Act pipeline proposal',
           responses: okResponse('Applied pipeline proposal'),
         },
       },
@@ -1722,7 +1980,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['MCP'],
           security: bearerSecurity,
-          summary: 'JSON-RPC 2.0 Model Context Protocol endpoint (94 tools, 6 live resources, 4 workflow prompts)',
+          summary: 'JSON-RPC 2.0 MCP endpoint (94 tools, 6 resources, 4 prompts)',
           responses: okResponse('JSON-RPC 2.0 response'),
         },
       },

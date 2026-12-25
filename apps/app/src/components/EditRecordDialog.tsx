@@ -1,9 +1,10 @@
 'use client';
 
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { Save, X } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
 interface LookupOption {
   id: string;
@@ -15,6 +16,32 @@ const CURRENCY_OPTIONS = ['USD', 'EUR', 'GBP', 'CAD', 'AUD'];
 const LIFECYCLE_OPTIONS = ['prospect', 'lead', 'opportunity', 'customer', 'partner', 'churned'];
 const CONSENT_OPTIONS = ['unknown', 'granted', 'withdrawn'];
 const DEAL_STATUS_OPTIONS = ['open', 'won', 'lost'];
+
+const CURRENCY_SELECT_OPTIONS: readonly CrmSelectOption[] = CURRENCY_OPTIONS.map((ccy) => ({
+  value: ccy,
+  label: ccy,
+}));
+
+const LIFECYCLE_SELECT_OPTIONS: readonly CrmSelectOption[] = LIFECYCLE_OPTIONS.map((stage) => ({
+  value: stage,
+  label: formatHumanLabel(stage),
+}));
+
+const CONSENT_SELECT_OPTIONS: readonly CrmSelectOption[] = CONSENT_OPTIONS.map((c) => ({
+  value: c,
+  label: formatHumanLabel(c),
+}));
+
+const DEAL_STATUS_SELECT_OPTIONS: readonly CrmSelectOption[] = DEAL_STATUS_OPTIONS.map((st) => ({
+  value: st,
+  label: formatHumanLabel(st),
+}));
+
+const BOOLEAN_SELECT_OPTIONS: readonly CrmSelectOption[] = [
+  { value: '', label: 'Unset' },
+  { value: 'true', label: 'Yes' },
+  { value: 'false', label: 'No' },
+];
 
 function centsToInput(raw: unknown): string {
   if (raw === null || raw === undefined || raw === '') return '';
@@ -53,6 +80,7 @@ export function EditRecordDialog({
   onSaved: (updated: Record<string, unknown>) => void;
 }) {
   const router = useRouter();
+  const fieldId = useId();
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [companies, setCompanies] = useState<LookupOption[]>([]);
@@ -210,6 +238,39 @@ export function EditRecordDialog({
     };
   }, [open, slug]);
 
+  const personCompanySelectOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'No company linked' },
+      ...companies.map((c) => ({
+        value: c.id,
+        label: c.sublabel ? `${c.label} (${c.sublabel})` : c.label,
+      })),
+    ],
+    [companies],
+  );
+
+  const dealCompanySelectOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'No company linked' },
+      ...companies.map((c) => ({
+        value: c.id,
+        label: c.label,
+      })),
+    ],
+    [companies],
+  );
+
+  const dealPersonSelectOptions = useMemo<CrmSelectOption[]>(
+    () => [
+      { value: '', label: 'No contact linked' },
+      ...people.map((p) => ({
+        value: p.id,
+        label: p.label,
+      })),
+    ],
+    [people],
+  );
+
   if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -328,14 +389,19 @@ export function EditRecordDialog({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="crm-modal crm-modal-lg">
+      <div
+        className="crm-modal crm-modal-lg"
+        style={{ maxHeight: '86vh', display: 'flex', flexDirection: 'column', minWidth: 0 }}
+      >
         <div
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
+            gap: '0.75rem',
             padding: '1.125rem 1.375rem',
             borderBottom: '1px solid var(--ds-line)',
+            flexShrink: 0,
           }}
         >
           <div>
@@ -344,13 +410,24 @@ export function EditRecordDialog({
               Field changes append an immutable diff to the record audit history.
             </p>
           </div>
-          <button type="button" className="crm-btn crm-btn-ghost" onClick={onClose} aria-label="Close">
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
             <X size={16} />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit}>
-          <div style={{ padding: '1rem 1.375rem', display: 'grid', gap: '0.875rem' }}>
+        <form
+          onSubmit={handleSubmit}
+          style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}
+        >
+          <div
+            style={{
+              padding: '1rem 1.375rem',
+              display: 'grid',
+              gap: '0.875rem',
+              overflowY: 'auto',
+              minWidth: 0,
+            }}
+          >
             {error && (
               <div className="crm-gate-callout" role="alert">
                 {error}
@@ -360,89 +437,79 @@ export function EditRecordDialog({
             {slug === 'person' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    First name
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-first-name`} className="crm-form-label">First name</label>
                     <input
+                      id={`${fieldId}-first-name`}
                       autoFocus
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={firstName}
                       onChange={(e) => setFirstName(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Last name
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-last-name`} className="crm-form-label">Last name</label>
                     <input
+                      id={`${fieldId}-last-name`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={lastName}
                       onChange={(e) => setLastName(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Work email
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-work-email`} className="crm-form-label">Work email</label>
                     <input
+                      id={`${fieldId}-work-email`}
                       type="email"
                       className="crm-input crm-mono"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Job title
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-job-title`} className="crm-form-label">Job title</label>
                     <input
+                      id={`${fieldId}-job-title`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={jobTitle}
                       onChange={(e) => setJobTitle(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Company
-                    <select
-                      className="crm-select"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-person-company`} className="crm-form-label">Company</label>
+                    <CrmSelect
+                      id={`${fieldId}-person-company`}
+                      ariaLabel="Company"
                       value={personCompanyId}
-                      onChange={(e) => setPersonCompanyId(e.target.value)}
-                    >
-                      <option value="">No company linked</option>
-                      {companies.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.label}
-                          {c.sublabel ? ` (${c.sublabel})` : ''}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Email consent
-                    <select
-                      className="crm-select"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                      options={personCompanySelectOptions}
+                      onChange={setPersonCompanyId}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-person-consent`} className="crm-form-label">Email consent</label>
+                    <CrmSelect
+                      id={`${fieldId}-person-consent`}
+                      ariaLabel="Email consent"
                       value={consentState}
-                      onChange={(e) => setConsentState(e.target.value)}
-                    >
-                      {CONSENT_OPTIONS.map((c) => (
-                        <option key={c} value={c}>
-                          {formatHumanLabel(c)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Owner
+                      options={CONSENT_SELECT_OPTIONS}
+                      onChange={setConsentState}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-person-owner`} className="crm-form-label">Owner</label>
                     <input
+                      id={`${fieldId}-person-owner`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={ownerId}
                       onChange={(e) => setOwnerId(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
               </div>
             )}
@@ -450,203 +517,179 @@ export function EditRecordDialog({
             {slug === 'company' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Company name
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-name`} className="crm-form-label">Company name</label>
                     <input
+                      id={`${fieldId}-company-name`}
                       autoFocus
                       required
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={companyName}
                       onChange={(e) => setCompanyName(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Website domain
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-domain`} className="crm-form-label">Website domain</label>
                     <input
+                      id={`${fieldId}-company-domain`}
                       className="crm-input crm-mono"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={companyDomain}
                       onChange={(e) => setCompanyDomain(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Industry
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-industry`} className="crm-form-label">Industry</label>
                     <input
+                      id={`${fieldId}-company-industry`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={companyIndustry}
                       onChange={(e) => setCompanyIndustry(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Lifecycle stage
-                    <select
-                      className="crm-select"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-lifecycle`} className="crm-form-label">Lifecycle stage</label>
+                    <CrmSelect
+                      id={`${fieldId}-company-lifecycle`}
+                      ariaLabel="Lifecycle stage"
                       value={companyLifecycle}
-                      onChange={(e) => setCompanyLifecycle(e.target.value)}
-                    >
-                      {LIFECYCLE_OPTIONS.map((stage) => (
-                        <option key={stage} value={stage}>
-                          {formatHumanLabel(stage)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Owner
+                      options={LIFECYCLE_SELECT_OPTIONS}
+                      onChange={setCompanyLifecycle}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-owner`} className="crm-form-label">Owner</label>
                     <input
+                      id={`${fieldId}-company-owner`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={ownerId}
                       onChange={(e) => setOwnerId(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9.5rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Annual revenue / ARR
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-arr`} className="crm-form-label">Annual revenue / ARR</label>
                     <input
+                      id={`${fieldId}-company-arr`}
                       type="number"
                       min="0"
                       step="1"
                       className="crm-input crm-num"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Currency
-                    <select
-                      className="crm-select crm-mono"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-company-currency`} className="crm-form-label">Currency</label>
+                    <CrmSelect
+                      id={`${fieldId}-company-currency`}
+                      ariaLabel="Currency"
                       value={companyCurrency}
-                      onChange={(e) => setCompanyCurrency(e.target.value)}
-                    >
-                      {CURRENCY_OPTIONS.map((ccy) => (
-                        <option key={ccy} value={ccy}>
-                          {ccy}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      options={CURRENCY_SELECT_OPTIONS}
+                      onChange={setCompanyCurrency}
+                      mono
+                      style={{ width: '100%' }}
+                    />
+                  </div>
                 </div>
               </div>
             )}
 
             {slug === 'deal' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                  Deal title
+                <div className="crm-form-field">
+                  <label htmlFor={`${fieldId}-deal-title`} className="crm-form-label">Deal title</label>
                   <input
+                    id={`${fieldId}-deal-title`}
                     autoFocus
                     required
                     className="crm-input"
-                    style={{ width: '100%', marginTop: '0.25rem' }}
                     value={dealTitle}
                     onChange={(e) => setDealTitle(e.target.value)}
                   />
-                </label>
+                </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9.5rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Amount
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-amount`} className="crm-form-label">Amount</label>
                     <input
+                      id={`${fieldId}-deal-amount`}
                       type="number"
                       min="0"
                       step="1"
                       className="crm-input crm-num"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={dealAmount}
                       onChange={(e) => setDealAmount(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Currency
-                    <select
-                      className="crm-select crm-mono"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-currency`} className="crm-form-label">Currency</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-currency`}
+                      ariaLabel="Currency"
                       value={dealCurrency}
-                      onChange={(e) => setDealCurrency(e.target.value)}
-                    >
-                      {CURRENCY_OPTIONS.map((ccy) => (
-                        <option key={ccy} value={ccy}>
-                          {ccy}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Expected close date
+                      options={CURRENCY_SELECT_OPTIONS}
+                      onChange={setDealCurrency}
+                      mono
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-close-date`} className="crm-form-label">Expected close date</label>
                     <input
+                      id={`${fieldId}-deal-close-date`}
                       type="date"
                       className="crm-input crm-num"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={dealCloseDate}
                       onChange={(e) => setDealCloseDate(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Status
-                    <select
-                      className="crm-select"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-status`} className="crm-form-label">Status</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-status`}
+                      ariaLabel="Status"
                       value={dealStatus}
-                      onChange={(e) => setDealStatus(e.target.value)}
-                    >
-                      {DEAL_STATUS_OPTIONS.map((st) => (
-                        <option key={st} value={st}>
-                          {formatHumanLabel(st)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Company
-                    <select
-                      className="crm-select"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                      options={DEAL_STATUS_SELECT_OPTIONS}
+                      onChange={setDealStatus}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-company`} className="crm-form-label">Company</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-company`}
+                      ariaLabel="Company"
                       value={dealCompanyId}
-                      onChange={(e) => setDealCompanyId(e.target.value)}
-                    >
-                      <option value="">No company linked</option>
-                      {companies.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Primary contact
-                    <select
-                      className="crm-select"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
+                      options={dealCompanySelectOptions}
+                      onChange={setDealCompanyId}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-person`} className="crm-form-label">Primary contact</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-person`}
+                      ariaLabel="Primary contact"
                       value={dealPersonId}
-                      onChange={(e) => setDealPersonId(e.target.value)}
-                    >
-                      <option value="">No contact linked</option>
-                      {people.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Owner
+                      options={dealPersonSelectOptions}
+                      onChange={setDealPersonId}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-owner`} className="crm-form-label">Owner</label>
                     <input
+                      id={`${fieldId}-deal-owner`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={ownerId}
                       onChange={(e) => setOwnerId(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
               </div>
             )}
@@ -654,26 +697,26 @@ export function EditRecordDialog({
             {slug !== 'person' && slug !== 'company' && slug !== 'deal' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Display name
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-custom-name`} className="crm-form-label">Display name</label>
                     <input
+                      id={`${fieldId}-custom-name`}
                       autoFocus
                       required
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={customDisplayName}
                       onChange={(e) => setCustomDisplayName(e.target.value)}
                     />
-                  </label>
-                  <label style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                    Owner
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-custom-owner`} className="crm-form-label">Owner</label>
                     <input
+                      id={`${fieldId}-custom-owner`}
                       className="crm-input"
-                      style={{ width: '100%', marginTop: '0.25rem' }}
                       value={ownerId}
                       onChange={(e) => setOwnerId(e.target.value)}
                     />
-                  </label>
+                  </div>
                 </div>
                 {customFields.length > 0 && (
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
@@ -681,18 +724,62 @@ export function EditRecordDialog({
                       const val = customValues[field.slug] ?? '';
                       const setVal = (next: string) =>
                         setCustomValues((prev) => ({ ...prev, [field.slug]: next }));
+                      const inputId = `${fieldId}-custom-${field.slug}`;
+                      if (field.field_type === 'select' && Array.isArray(field.options) && field.options.length > 0) {
+                        const fieldSelectOptions: CrmSelectOption[] = [
+                          { value: '', label: `Select ${field.label.toLowerCase()}` },
+                          ...field.options.map((opt) => {
+                            const optVal = typeof opt === 'string' ? opt : opt.value;
+                            const optLabel =
+                              typeof opt === 'string'
+                                ? formatHumanLabel(opt)
+                                : (opt.label ?? formatHumanLabel(opt.value));
+                            return { value: optVal, label: optLabel };
+                          }),
+                        ];
+                        return (
+                          <div key={field.slug} className="crm-form-field">
+                            <label htmlFor={inputId} className="crm-form-label">{field.label}</label>
+                            <CrmSelect
+                              id={inputId}
+                              ariaLabel={field.label}
+                              value={val}
+                              options={fieldSelectOptions}
+                              onChange={setVal}
+                              style={{ width: '100%' }}
+                            />
+                          </div>
+                        );
+                      }
+                      if (field.field_type === 'boolean') {
+                        return (
+                          <div key={field.slug} className="crm-form-field">
+                            <label htmlFor={inputId} className="crm-form-label">{field.label}</label>
+                            <CrmSelect
+                              id={inputId}
+                              ariaLabel={field.label}
+                              value={val}
+                              options={BOOLEAN_SELECT_OPTIONS}
+                              onChange={setVal}
+                              style={{ width: '100%' }}
+                            />
+                          </div>
+                        );
+                      }
                       return (
-                        <label key={field.slug} style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                          {field.label}
-                          {field.field_type === 'money' ? ' (USD)' : ''}
+                        <div key={field.slug} className="crm-form-field">
+                          <label htmlFor={inputId} className="crm-form-label">
+                            {field.label}
+                            {field.field_type === 'money' ? ' (USD)' : ''}
+                          </label>
                           <input
+                            id={inputId}
                             type={field.field_type === 'date' ? 'date' : field.field_type === 'number' || field.field_type === 'money' ? 'number' : 'text'}
                             className={`crm-input ${field.field_type === 'money' || field.field_type === 'number' || field.field_type === 'date' ? 'crm-num' : ''}`}
-                            style={{ width: '100%', marginTop: '0.25rem' }}
                             value={val}
                             onChange={(e) => setVal(e.target.value)}
                           />
-                        </label>
+                        </div>
                       );
                     })}
                   </div>
@@ -701,9 +788,12 @@ export function EditRecordDialog({
             )}
           </div>
 
-          <div className="crm-cmd-footer" style={{ padding: '0.875rem 1.375rem' }}>
+          <div
+            className="crm-cmd-footer"
+            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem', flexShrink: 0 }}
+          >
             <span>Stage moves with approval gates stay governed on Pipeline.</span>
-            <div style={{ display: 'flex', gap: '0.5rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
                 Cancel
               </button>

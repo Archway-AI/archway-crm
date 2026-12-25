@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Plus, Search, Sparkles } from 'lucide-react';
+import { ArrowRight, Keyboard, Plus, Search, Sparkles } from 'lucide-react';
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 
 interface CustomObjectLink {
@@ -28,6 +28,8 @@ interface CommandItem {
   hint: string;
   href?: string;
   createSlug?: string;
+  onSelect?: () => void;
+  keywords?: string;
 }
 
 export function CommandBar({
@@ -35,11 +37,13 @@ export function CommandBar({
   onClose,
   customObjects,
   onCreate,
+  onOpenShortcuts,
 }: {
   open: boolean;
   onClose: () => void;
   customObjects: CustomObjectLink[];
   onCreate?: (slug: string) => void;
+  onOpenShortcuts?: () => void;
 }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -97,7 +101,7 @@ export function CommandBar({
 
   const items = useMemo<CommandItem[]>(() => {
     const out: CommandItem[] = [];
-    if (nlPreview && trimmed) {
+    if (nlPreview && trimmed && trimmed !== '?') {
       const targetLabel =
         inferredSlug === 'company' ? 'Companies' : inferredSlug === 'person' ? 'People' : 'Deals';
       out.push({
@@ -120,6 +124,8 @@ export function CommandBar({
       href: h.href,
     }));
 
+    const qLower = trimmed.toLowerCase();
+
     const createActions: CommandItem[] = onCreate
       ? (
           [
@@ -137,40 +143,69 @@ export function CommandBar({
           ] satisfies CommandItem[]
         ).filter(
           (item) =>
-            !trimmed ||
-            item.label.toLowerCase().includes(trimmed.toLowerCase()) ||
-            (item.detail ?? '').toLowerCase().includes(trimmed.toLowerCase()) ||
+            !qLower ||
+            item.label.toLowerCase().includes(qLower) ||
+            (item.detail ?? '').toLowerCase().includes(qLower) ||
             /\b(new|add|create)\b/i.test(trimmed),
         )
       : [];
 
     const allNav: CommandItem[] = [
-      { id: 'nav-today', section: 'nav', label: 'Today · Action & Briefing Inbox', hint: '/today', href: '/today' },
-      { id: 'nav-pipeline', section: 'nav', label: 'Pipeline · Focused Deal Board', hint: '/pipeline', href: '/pipeline' },
-      { id: 'nav-inbox', section: 'nav', label: 'Inbox · Threads, Templates & Sequences', hint: '/inbox', href: '/inbox' },
-      { id: 'nav-reports', section: 'nav', label: 'Reports · Revenue, Funnel & Attribution', hint: '/reports', href: '/reports' },
-      { id: 'nav-deals', section: 'nav', label: 'Directory · Deals', hint: '/directory/deal', href: '/directory/deal' },
-      { id: 'nav-companies', section: 'nav', label: 'Directory · Companies', hint: '/directory/company', href: '/directory/company' },
-      { id: 'nav-people', section: 'nav', label: 'Directory · People & Warm Intros', hint: '/directory/person', href: '/directory/person' },
-      { id: 'nav-lists', section: 'nav', label: 'Directory · Curated Lists', hint: '/directory/lists', href: '/directory/lists' },
-      { id: 'nav-catalog', section: 'nav', label: 'Catalog & Settings · SKUs, FX & Calendars', hint: '/catalog', href: '/catalog' },
-      { id: 'nav-governance', section: 'nav', label: 'Governance · Agents, Webhooks & OAuth', hint: '/governance', href: '/governance' },
+      { id: 'nav-today', section: 'nav', label: 'Today', detail: 'Action & briefing inbox', hint: 'G T', href: '/today', keywords: 'today briefing decisions' },
+      { id: 'nav-ask', section: 'nav', label: 'Ask & Act', detail: 'Revenue agent workspace', hint: 'G A', href: '/ask', keywords: 'ask act agent ai chat' },
+      { id: 'nav-inbox', section: 'nav', label: 'Inbox', detail: 'Threads, templates & sequences', hint: 'G I', href: '/inbox', keywords: 'inbox email threads sequences' },
+      { id: 'nav-pipeline', section: 'nav', label: 'Pipeline', detail: 'Focused deal board, list & forecast', hint: 'G P', href: '/pipeline', keywords: 'pipeline board forecast kanban' },
+      { id: 'nav-companies', section: 'nav', label: 'Companies', detail: 'Accounts directory', hint: 'G C', href: '/directory/company', keywords: 'companies accounts directory' },
+      { id: 'nav-people', section: 'nav', label: 'People', detail: 'Contacts & warm intros', hint: 'G O', href: '/directory/person', keywords: 'people contacts directory warm intros' },
+      { id: 'nav-deals', section: 'nav', label: 'Deals', detail: 'Deals directory', hint: 'G D', href: '/directory/deal', keywords: 'deals opportunities directory' },
+      { id: 'nav-lists', section: 'nav', label: 'Lists', detail: 'Curated lists & segments', hint: 'G L', href: '/directory/lists', keywords: 'lists segments directory' },
+      { id: 'nav-reports', section: 'nav', label: 'Reports', detail: 'Revenue, funnel & attribution', hint: 'G R', href: '/reports', keywords: 'reports analytics dashboard' },
+      { id: 'nav-knowledge', section: 'nav', label: 'Knowledge & Skills', detail: 'Playbooks, SOPs & agent skills', hint: 'G K', href: '/catalog?tab=knowledge', keywords: 'knowledge skills playbooks' },
+      { id: 'nav-catalog', section: 'nav', label: 'Catalog & Settings', detail: 'SKUs, FX, fields & calendars', hint: 'G S', href: '/catalog', keywords: 'catalog settings sku schema' },
+      { id: 'nav-forms', section: 'nav', label: 'Web Forms & Embeds', detail: 'SaaS, agency & website lead forms', hint: '/catalog?tab=forms', href: '/catalog?tab=forms', keywords: 'web forms embed iframe webflow framer saas agency lead capture utm' },
+      { id: 'nav-governance', section: 'nav', label: 'Governance', detail: 'Agents, webhooks & OAuth', hint: 'G G', href: '/governance', keywords: 'governance audit webhooks oauth' },
       ...customObjects.map((o) => ({
         id: `nav-custom-${o.slug}`,
         section: 'nav' as const,
-        label: `${o.pluralName} · Custom Object`,
+        label: o.pluralName,
+        detail: 'Custom object directory',
         hint: `/directory/${o.slug}`,
         href: `/directory/${o.slug}`,
+        keywords: `${o.slug} custom object directory`,
       })),
+      ...(onOpenShortcuts
+        ? [
+            {
+              id: 'action-shortcuts',
+              section: 'nav' as const,
+              label: 'Keyboard shortcuts',
+              detail: 'Navigation chords & hotkeys',
+              hint: '?',
+              onSelect: onOpenShortcuts,
+              keywords: 'keyboard shortcuts hotkeys keybindings ?',
+            },
+          ]
+        : []),
     ];
-    const nav = allNav.filter((item) => !trimmed || item.label.toLowerCase().includes(trimmed.toLowerCase()));
+    const nav = allNav.filter(
+      (item) =>
+        !qLower ||
+        item.label.toLowerCase().includes(qLower) ||
+        (item.detail ?? '').toLowerCase().includes(qLower) ||
+        (item.keywords ?? '').toLowerCase().includes(qLower) ||
+        item.hint.toLowerCase().includes(qLower),
+    );
 
     return [...out, ...createActions, ...hybridItems, ...nav];
-  }, [customObjects, hybridHits, inferredSlug, nlPreview, onCreate, trimmed]);
+  }, [customObjects, hybridHits, inferredSlug, nlPreview, onCreate, onOpenShortcuts, trimmed]);
 
   const activate = useCallback(
     (item: CommandItem) => {
       onClose();
+      if (item.onSelect) {
+        item.onSelect();
+        return;
+      }
       if (item.createSlug && onCreate) {
         onCreate(item.createSlug);
         return;
@@ -398,9 +433,33 @@ export function CommandBar({
                     onMouseEnter={() => setFocusIdx(idx)}
                     onClick={() => activate(item)}
                   >
-                    <span>{item.label}</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                      <span className="crm-mono crm-dim">{item.hint}</span>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
+                      {item.id === 'action-shortcuts' ? (
+                        <Keyboard size={14} style={{ color: 'var(--ds-muted)', flexShrink: 0 }} />
+                      ) : null}
+                      <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: '0.5rem', minWidth: 0 }}>
+                        <strong style={{ fontWeight: 500 }}>{item.label}</strong>
+                        {item.detail && (
+                          <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                            {item.detail}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+                      {item.hint.startsWith('G ') ? (
+                        <span className="crm-kbd-pair">
+                          {item.hint.split(' ').map((part, i) => (
+                            <kbd key={i} className="crm-kbd">
+                              {part}
+                            </kbd>
+                          ))}
+                        </span>
+                      ) : item.hint === '?' ? (
+                        <kbd className="crm-kbd">?</kbd>
+                      ) : (
+                        <span className="crm-mono crm-dim">{item.hint}</span>
+                      )}
                       {idx === focusIdx && <ArrowRight size={13} style={{ color: 'var(--ds-muted)' }} />}
                     </span>
                   </button>

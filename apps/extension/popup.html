@@ -37,14 +37,15 @@
             <input id="cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
           </label>
           <label class="field field-full">
-            <span class="field-label">Your Token (not an agent key)</span>
-            <input id="cfg-bearer-token" type="password" class="input" placeholder="Console sign-in or operator token" autocomplete="off" />
+            <span class="field-label">Agent Key</span>
+            <input id="cfg-bearer-token" type="password" class="input" placeholder="acrm_ag.…" autocomplete="off" />
           </label>
           <label class="field field-full">
             <span class="field-label">Org ID (optional)</span>
             <input id="cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
           </label>
         </div>
+        <p class="empty-copy">Use an agent key from Governance. Saving needs only <code>crm_clip_upsert</code>. Add <code>crm_hybrid_search</code> for lookups, <code>crm_log_activity</code> for sidebar notes and <code>crm_ask_revenue_agent</code> for Ask.</p>
         <div class="row-between">
           <span id="settings-status" class="empty-copy"></span>
           <button id="save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
@@ -64,6 +65,22 @@
       </section>
 
       <form id="clipper-form" class="card" novalidate>
+        <div class="card-header">
+          <h2 class="card-title">GTM Capture Bucket</h2>
+          <span class="pill">Immutable 1st Touch</span>
+        </div>
+        <div id="origin-bucket-group" class="chip-row" role="group" aria-label="LinkedIn and web capture bucket">
+          <button type="button" class="chip-btn" data-bucket="linkedin_profile_viewer" aria-pressed="true">Profile Viewer</button>
+          <button type="button" class="chip-btn" data-bucket="linkedin_post_engager" aria-pressed="false">Post Engager</button>
+          <button type="button" class="chip-btn" data-bucket="linkedin_connection" aria-pressed="false">New Connection</button>
+          <button type="button" class="chip-btn" data-bucket="linkedin_dm" aria-pressed="false">Inbound DM</button>
+          <button type="button" class="chip-btn" data-bucket="linkedin_company_page" aria-pressed="false">Company Page</button>
+          <button type="button" class="chip-btn" data-bucket="website_intent" aria-pressed="false">Web Intent</button>
+          <button type="button" class="chip-btn" data-bucket="gmail_thread" aria-pressed="false">Gmail Thread</button>
+        </div>
+
+        <hr class="divider" />
+
         <div class="card-header">
           <h2 class="card-title">Person</h2>
           <span class="pill">Editable</span>
@@ -101,6 +118,10 @@
             <span class="field-label">Domain</span>
             <input id="company-domain" name="company_domain" type="text" class="input" maxlength="200" placeholder="acme.com" />
           </label>
+          <div id="company-host-offer" class="row-gap field-full hidden">
+            <button id="use-host-btn" type="button" class="btn btn-sm"></button>
+            <span class="empty-copy">Only if this is the company's own website.</span>
+          </div>
           <label class="field">
             <span class="field-label">Industry</span>
             <input id="company-industry" name="company_industry" type="text" class="input" maxlength="120" placeholder="Enterprise Software" />
@@ -115,15 +136,10 @@
           </label>
         </div>
 
-        <label class="checkbox-row">
-          <input id="auto-enrich" type="checkbox" checked />
-          <span>Auto-enrich record after saving</span>
-        </label>
-
         <div id="submit-status" class="status-banner hidden" role="status" aria-live="polite"></div>
 
         <button id="save-clip-btn" type="submit" class="btn btn-primary btn-block">
-          Save &amp; Enrich to Archway CRM
+          Save to Archway CRM
         </button>
       </form>
     </main>

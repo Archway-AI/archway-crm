@@ -4,6 +4,45 @@ import { fileURLToPath } from 'node:url';
 import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryResultRow } from 'pg';
 
 const ORG_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const DEFAULT_SQL_DIR = fileURLToPath(new URL('../../../sql', import.meta.url));
+const MIGRATION_FILE_RE = /^(\d{4})_.+\.sql$/;
+
+export function resolveOrderedMigrationFiles(sqlDir: string = DEFAULT_SQL_DIR): string[] {
+  const entries = readdirSync(sqlDir)
+    .filter((f) => f.endsWith('.sql'))
+    .sort();
+  const migrationFiles: string[] = [];
+  const seenPrefixes = new Map<string, string>();
+  let prevSeq = 0;
+
+  for (const file of entries) {
+    if (!/^\d/.test(file)) continue;
+    const match = MIGRATION_FILE_RE.exec(file);
+    if (!match) {
+      throw new Error(
+        `Invalid SQL migration filename '${file}': expected 4-digit prefix NNNN_<name>.sql`,
+      );
+    }
+    const prefix = match[1]!;
+    const existing = seenPrefixes.get(prefix);
+    if (existing) {
+      throw new Error(
+        `Duplicate SQL migration prefix '${prefix}': '${existing}' and '${file}'`,
+      );
+    }
+    const seq = Number(prefix);
+    if (seq <= prevSeq) {
+      throw new Error(
+        `SQL migration prefixes must be strictly ascending: '${file}' (${seq}) after ${String(prevSeq).padStart(4, '0')}`,
+      );
+    }
+    seenPrefixes.set(prefix, file);
+    prevSeq = seq;
+    migrationFiles.push(file);
+  }
+
+  return migrationFiles;
+}
 
 export function createCrmPool(connectionString: string, extra: Omit<PoolConfig, 'connectionString'> = {}): Pool {
   return new Pool({
@@ -174,12 +213,9 @@ export async function applyCrmMigrations(
   adminPool: Pool,
   opts: { appRole?: string; appPassword?: string } = {},
 ): Promise<void> {
-  const sqlDir = fileURLToPath(new URL('../../../sql', import.meta.url));
-  const migrationFiles = readdirSync(sqlDir)
-    .filter((f) => /^\d{4}_.+\.sql$/.test(f))
-    .sort();
+  const migrationFiles = resolveOrderedMigrationFiles(DEFAULT_SQL_DIR);
   for (const file of migrationFiles) {
-    const sql = readFileSync(path.join(sqlDir, file), 'utf8');
+    const sql = readFileSync(path.join(DEFAULT_SQL_DIR, file), 'utf8');
     await adminPool.query(sql);
   }
 

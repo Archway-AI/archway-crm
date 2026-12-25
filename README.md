@@ -35,7 +35,7 @@ Archway CRM is an Apache-2.0, agent-first B2B CRM for the Archway Estate and sta
 - `crates/crm-kernel` compiles Filter ASTs to parameterized Postgres SQL, evaluates Stage-Gate Blueprints and formulas, scores dedupe and relationship warmth, computes RFC 8785 digests, and scans for raw secrets.
 - `packages/kernel-wasm` loads the WebAssembly build of `crm-kernel` in Node and browsers.
 - `packages/contracts` holds Zod request schemas, natural-language filter parsing, CSV and incumbent CRM importers, signed portal tokens, quote PDF rendering, and Console JWT verification.
-- `packages/db` and `sql/` contain migrations `0001` through `0020` and then `default_deny_agent_principals` (89 `FORCE RLS` tables), least-privilege role setup, 1-RTT CTE repositories, multi-pipeline administration, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
+- `packages/db` and `sql/` contain migrations `0001` through `0022` (89 `FORCE RLS` tables), least-privilege role setup, 1-RTT CTE repositories, multi-pipeline administration, hybrid RRF and semantic search, zero-write simulation, multi-agent leases, webhooks, RBAC, forecasting, CPQ, calendars, documents, and enterprise admin repositories.
 - `packages/config` plans and applies `archway.crm.config.v1` starter packs with `$secretRef` validation.
 - `packages/mail` implements 4 Lane 1 rep email adapters (Gmail, Microsoft 365, IMAP/SMTP, Cloudflare BCC) and 2 Lane 2 transactional transports (Resend, Amazon SES) with cold-outbound blocking.
 - `packages/semantic-layer` exports the `crm_revenue` metrics group and integer-cents Pipeline Waterfall analytics.

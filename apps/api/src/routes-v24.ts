@@ -69,6 +69,7 @@ import {
   type CrmAiClient,
   type CrmWorkerDeps,
 } from '@archwayai/crm-workers';
+import { storeClip } from './clipper.js';
 
 export interface V24RouteDeps {
   repo: CrmRepository;
@@ -1126,72 +1127,14 @@ export function registerV24Routes(
       throw new CrmDomainError(422, 'INVALID_CLIP', 'Clip payload must include at least a company or person');
     }
 
-    let companyRecord: Record<string, unknown> | null = null;
-    let personRecord: Record<string, unknown> | null = null;
+    const {
+      company: companyRecord,
+      person: personRecord,
+      origin_bucket: lockedOriginBucket,
+      origin_locked: originLocked,
+      router: routerDecision,
+    } = await storeClip(repo, actor, parsed);
     let enrichment: Record<string, unknown> | null = null;
-
-    if (parsed.company) {
-      const domain = parsed.company.domain?.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
-      if (domain && domain.includes('.')) {
-        const upserted = await repo.upsertByUniqueField(actor, 'company', 'domain_norm', domain, {
-          name: parsed.company.name,
-          domain,
-          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
-          custom_fields: {
-            source_url: parsed.source_url,
-            ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
-          },
-        });
-        companyRecord = upserted.record;
-      } else {
-        companyRecord = await repo.createRecord(actor, 'company', {
-          name: parsed.company.name,
-          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
-          custom_fields: { source_url: parsed.source_url },
-        });
-      }
-    }
-
-    if (parsed.person) {
-      const fullName = parsed.person.full_name?.trim() ?? '';
-      const nameParts = fullName ? fullName.split(/\s+/) : [];
-      const firstName = parsed.person.first_name?.trim() || nameParts[0] || 'Contact';
-      const lastName = parsed.person.last_name?.trim() || nameParts.slice(1).join(' ') || '';
-      const email = parsed.person.email?.trim().toLowerCase();
-      const baseFields: Record<string, unknown> = {
-        first_name: firstName,
-        last_name: lastName,
-        ...(parsed.person.title ? { title: parsed.person.title } : {}),
-        ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
-        custom_fields: {
-          source_url: parsed.source_url,
-          source_kind: parsed.source_kind,
-          ...(parsed.person.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
-        },
-      };
-      if (email) {
-        const upserted = await repo.upsertByUniqueField(actor, 'person', 'primary_email_norm', email, {
-          ...baseFields,
-          primary_email: email,
-        });
-        personRecord = upserted.record;
-      } else {
-        personRecord = await repo.createRecord(actor, 'person', baseFields);
-      }
-    }
-
-    if (parsed.note?.trim()) {
-      const targetSlug = personRecord ? 'person' : 'company';
-      const targetId = String(personRecord?.id ?? companyRecord?.id);
-      await repo.createActivity(actor, {
-        object_slug: targetSlug,
-        record_id: targetId,
-        kind: 'note',
-        summary: `Clipped from ${parsed.source_kind}`,
-        body_text: `${parsed.note.trim()}\nSource: ${parsed.source_url}`,
-      });
-    }
-
     if (parsed.auto_enrich) {
       const policy = await v24.getEnrichmentPolicy(actor).catch(() => null);
       const providers = policy ? resolveEnrichmentProvidersFromPolicy(policy) : [];
@@ -1216,6 +1159,9 @@ export function registerV24Routes(
       company: companyRecord,
       person: personRecord,
       enrichment,
+      origin_bucket: lockedOriginBucket,
+      origin_locked: originLocked,
+      router: routerDecision,
     }, 201);
   });
 

@@ -6,8 +6,6 @@ import type { EnrichmentPolicyUpsert, EnrichmentProviderSlug } from '@archwayai/
 import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
   CARD,
-  FORM_GRID,
-  FULL_WIDTH,
   Field,
   LIST,
   PanelHeading,
@@ -21,6 +19,7 @@ import {
   useCrmAction,
 } from '@/components/KnowledgeSkillsPanel';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 
 const SECRET_REF_RE = /^(connect|env|vault|custody|secret):[A-Za-z][A-Za-z0-9._/-]{1,160}$/;
 
@@ -317,6 +316,7 @@ export function EnrichmentProvidersPanel({
   initialData = null,
   deferLoad = true,
 }: EnrichmentProvidersPanelProps = {}) {
+  const initialKey = initialData ? stableInitialJsonKey('enrichment/policy', initialData) : null;
   const initialSlices = extractInitialSlices(initialData);
 
   const [draft, setDraft] = useState<EnrichmentPolicyDraft>(() => initialSlices.policy ?? defaultPolicyDraft());
@@ -328,6 +328,9 @@ export function EnrichmentProvidersPanel({
 
   const { busy, error, notice, run } = useCrmAction();
   const latestLoad = useRef(0);
+  const initialDataRef = useRef(initialData);
+  initialDataRef.current = initialData;
+  const appliedInitialKey = useRef<string | null>(initialKey);
 
   const reload = useCallback(async () => {
     const id = ++latestLoad.current;
@@ -352,22 +355,26 @@ export function EnrichmentProvidersPanel({
   }, []);
 
   useEffect(() => {
-    if (initialData) {
-      const slices = extractInitialSlices(initialData);
-      if (slices.policy) setDraft(slices.policy);
-      if (slices.relationships) setRelStatus(slices.relationships);
-      if (slices.embeddings) setEmbStatus(slices.embeddings);
-      setLoaded(slices.policy !== null);
-      setLoading(false);
-      setLoadError(null);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && initialDataRef.current) {
+        appliedInitialKey.current = initialKey;
+        const slices = extractInitialSlices(initialDataRef.current);
+        if (slices.policy) setDraft(slices.policy);
+        if (slices.relationships) setRelStatus(slices.relationships);
+        if (slices.embeddings) setEmbStatus(slices.embeddings);
+        setLoaded(slices.policy !== null);
+        setLoading(false);
+        setLoadError(null);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void reload();
     return () => {
       latestLoad.current += 1;
     };
-  }, [initialData, deferLoad, reload]);
+  }, [initialKey, deferLoad, reload]);
 
   const moveProvider = (index: number, delta: -1 | 1) => {
     setDraft((prev) => {
@@ -470,9 +477,9 @@ export function EnrichmentProvidersPanel({
         notice={notice}
       />
 
-      <form onSubmit={savePolicy} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.75rem', minWidth: 0 }}>
-        <div style={FORM_GRID}>
-          <div style={ROW}>
+      <form onSubmit={savePolicy} className="crm-form-panel">
+        <div className="crm-form-grid" style={{ alignItems: 'stretch' }}>
+          <div style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
             <div style={SPREAD_ROW}>
               <div style={{ minWidth: 0 }}>
                 <strong style={{ fontSize: '0.8125rem' }}>Auto-enrich on create</strong>
@@ -491,7 +498,7 @@ export function EnrichmentProvidersPanel({
             </div>
           </div>
 
-          <div style={ROW}>
+          <div style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
             <div style={SPREAD_ROW}>
               <div style={{ minWidth: 0 }}>
                 <strong style={{ fontSize: '0.8125rem' }}>Auto-enrich on capture</strong>
@@ -510,11 +517,11 @@ export function EnrichmentProvidersPanel({
             </div>
           </div>
 
-          <div style={ROW}>
-            <Field label="Refresh stale records after (days)">
+          <div style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
+            <Field label="Refresh stale records after (days)" htmlFor="enrich-refresh-days">
               <input
+                id="enrich-refresh-days"
                 className="crm-input crm-num"
-                style={FULL_WIDTH}
                 type="number"
                 min={1}
                 max={365}
@@ -536,7 +543,7 @@ export function EnrichmentProvidersPanel({
             const meta = PROVIDER_META[slug];
             const cfg = draft.providers_config[slug];
             return (
-              <li key={slug} style={ROW}>
+              <li key={slug} style={{ ...ROW, backgroundColor: 'var(--ds-card)' }}>
                 <div style={SPREAD_ROW}>
                   <div style={{ ...WRAP_ROW, flex: '1 1 12rem' }}>
                     <span className="crm-pill crm-num">#{index + 1}</span>
@@ -547,15 +554,7 @@ export function EnrichmentProvidersPanel({
                     )}
                   </div>
                   <div style={WRAP_ROW}>
-                    <label
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: '0.375rem',
-                        fontSize: '0.8125rem',
-                        cursor: 'pointer',
-                      }}
-                    >
+                    <label className="crm-checkbox-label">
                       <input
                         type="checkbox"
                         checked={cfg.enabled}
@@ -591,12 +590,12 @@ export function EnrichmentProvidersPanel({
                 <div className="crm-dim">{meta.hint}</div>
 
                 {(meta.needsCredential || meta.needsEndpoint) && (
-                  <div style={FORM_GRID}>
+                  <div className="crm-form-grid">
                     {meta.needsCredential && (
-                      <Field label="Credential Ref ($secretRef)">
+                      <Field label="Credential Ref ($secretRef)" htmlFor={`enrich-cred-${slug}`}>
                         <input
+                          id={`enrich-cred-${slug}`}
                           className="crm-input crm-mono"
-                          style={FULL_WIDTH}
                           autoComplete="off"
                           placeholder={meta.credentialPlaceholder}
                           value={cfg.credential_ref}
@@ -605,10 +604,10 @@ export function EnrichmentProvidersPanel({
                       </Field>
                     )}
                     {meta.needsEndpoint && (
-                      <Field label="Custom Webhook URL">
+                      <Field label="Custom Webhook URL" htmlFor={`enrich-endpoint-${slug}`}>
                         <input
+                          id={`enrich-endpoint-${slug}`}
                           className="crm-input crm-mono"
-                          style={FULL_WIDTH}
                           type="url"
                           placeholder="https://enrich.example.com/v1/lookup"
                           value={cfg.endpoint_url}
@@ -623,13 +622,15 @@ export function EnrichmentProvidersPanel({
           })}
         </ol>
 
-        <div style={SPREAD_ROW}>
+        <div className="crm-form-footer">
+          {draft.updated_at ? (
+            <span className="crm-dim">Policy updated {formatRelativeTime(draft.updated_at)}</span>
+          ) : (
+            <span className="crm-dim">Waterfall evaluates enabled providers top to bottom until fields resolve.</span>
+          )}
           <button type="submit" className="crm-btn crm-btn-primary" disabled={busy !== null}>
             {busy === 'save' ? 'Saving...' : 'Save Enrichment Policy'}
           </button>
-          {draft.updated_at && (
-            <span className="crm-dim">Policy updated {formatRelativeTime(draft.updated_at)}</span>
-          )}
         </div>
       </form>
 

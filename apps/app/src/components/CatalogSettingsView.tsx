@@ -3,8 +3,22 @@
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useCallback, useEffect, useState } from 'react';
-import { Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
+import { ArrowRight, Blocks, BookOpen, Brain, CalendarClock, Coins, GitBranch, Globe, Lock, Package, Plus, RefreshCw, ShieldCheck, Zap } from 'lucide-react';
 import { formatCurrencyCents } from '@/lib/format';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+
+const BILLING_INTERVAL_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'one_time', label: 'One-time' },
+  { value: 'monthly', label: 'Monthly' },
+  { value: 'annual', label: 'Annual' },
+];
+
+const CALENDAR_PROVIDER_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'local', label: 'Local availability' },
+  { value: 'google_calendar', label: 'Google Calendar' },
+  { value: 'm365_calendar', label: 'Microsoft 365 Calendar' },
+  { value: 'caldav', label: 'CalDAV' },
+];
 
 const CaptureRulesStudioPanel = dynamic(
   () => import('./CaptureRulesStudioPanel').then((m) => m.CaptureRulesStudioPanel),
@@ -22,12 +36,20 @@ const RolesAndRulesPanel = dynamic(
   () => import('./RolesAndRulesPanel').then((m) => m.RolesAndRulesPanel),
   { ssr: false },
 );
+const WebFormsStudioPanel = dynamic(
+  () => import('./WebFormsStudioPanel').then((m) => m.WebFormsStudioPanel),
+  { ssr: false },
+);
+const TeamAlertsStudioPanel = dynamic(
+  () => import('./TeamAlertsStudioPanel').then((m) => m.TeamAlertsStudioPanel),
+  { ssr: false },
+);
 const WorkspaceStudioPanel = dynamic(
   () => import('./WorkspaceStudioPanel').then((m) => m.WorkspaceStudioPanel),
   { ssr: false },
 );
 
-type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'playbooks' | 'rbac';
+type SettingsTab = 'products' | 'price_books' | 'fx_rates' | 'calendars' | 'pipelines' | 'studio' | 'knowledge' | 'capture_rules' | 'forms' | 'playbooks' | 'rbac';
 
 interface VolumeTier {
   min_qty: number;
@@ -110,13 +132,51 @@ function normalizeSlug(input: string): string {
   return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `pb_${cleaned}`.slice(0, 62);
 }
 
-export function CatalogSettingsView({ initialData = null }: { initialData?: Record<string, unknown> | null }) {
+const VALID_TABS: readonly SettingsTab[] = [
+  'products',
+  'price_books',
+  'fx_rates',
+  'calendars',
+  'pipelines',
+  'studio',
+  'knowledge',
+  'capture_rules',
+  'forms',
+  'playbooks',
+  'rbac',
+];
+
+function resolveSettingsTab(raw?: string | null): SettingsTab {
+  if (raw && (VALID_TABS as readonly string[]).includes(raw)) return raw as SettingsTab;
+  return 'products';
+}
+
+export function CatalogSettingsView({
+  initialData = null,
+  initialTab,
+}: {
+  initialData?: Record<string, unknown> | null;
+  initialTab?: string | null;
+}) {
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.products));
   const initialCalendars =
     hasInitial && Array.isArray(initialData!.calendars) ? (initialData!.calendars as CalendarRow[]) : [];
   const firstCal = initialCalendars[0];
 
-  const [tab, setTab] = useState<SettingsTab>('products');
+  const [tab, setTabState] = useState<SettingsTab>(() => resolveSettingsTab(initialTab));
+
+  useEffect(() => {
+    if (initialTab) setTabState(resolveSettingsTab(initialTab));
+  }, [initialTab]);
+
+  const setTab = useCallback((next: SettingsTab) => {
+    setTabState(next);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      url.searchParams.set('tab', next);
+      window.history.replaceState(null, '', url.pathname + url.search);
+    }
+  }, []);
   const [products, setProducts] = useState<ProductRow[]>(
     hasInitial ? (initialData!.products as ProductRow[]) : [],
   );
@@ -413,129 +473,157 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
   };
 
   return (
-    <div style={{ display: 'grid', gap: '1.125rem' }}>
-      <div className="crm-underline-bar">
-        <div className="crm-underline-tabs" role="tablist" aria-label="Catalog and settings sections">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'products'}
-            data-active={tab === 'products'}
-            className="crm-underline-tab"
-            onClick={() => setTab('products')}
-          >
-            <Package size={13} />
-            Products ({products.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'price_books'}
-            data-active={tab === 'price_books'}
-            className="crm-underline-tab"
-            onClick={() => setTab('price_books')}
-          >
-            <BookOpen size={13} />
-            Price Books ({priceBooks.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'fx_rates'}
-            data-active={tab === 'fx_rates'}
-            className="crm-underline-tab"
-            onClick={() => setTab('fx_rates')}
-          >
-            <Coins size={13} />
-            FX Rates ({fxRates.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'calendars'}
-            data-active={tab === 'calendars'}
-            className="crm-underline-tab"
-            onClick={() => setTab('calendars')}
-          >
-            <CalendarClock size={13} />
-            Calendar &amp; Availability ({calendars.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'pipelines'}
-            data-active={tab === 'pipelines'}
-            className="crm-underline-tab"
-            onClick={() => setTab('pipelines')}
-          >
-            <GitBranch size={13} />
-            Pipelines
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'studio'}
-            data-active={tab === 'studio'}
-            className="crm-underline-tab"
-            onClick={() => setTab('studio')}
-          >
-            <Blocks size={13} />
-            Data Model &amp; Stages
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'knowledge'}
-            data-active={tab === 'knowledge'}
-            className="crm-underline-tab"
-            onClick={() => setTab('knowledge')}
-          >
-            <Brain size={13} />
-            Knowledge &amp; Skills
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'capture_rules'}
-            data-active={tab === 'capture_rules'}
-            className="crm-underline-tab"
-            onClick={() => setTab('capture_rules')}
-          >
-            <ShieldCheck size={13} />
-            Capture &amp; Rules
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'playbooks'}
-            data-active={tab === 'playbooks'}
-            className="crm-underline-tab"
-            onClick={() => setTab('playbooks')}
-          >
-            <Zap size={13} />
-            Playbooks
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'rbac'}
-            data-active={tab === 'rbac'}
-            className="crm-underline-tab"
-            onClick={() => setTab('rbac')}
-          >
-            <Lock size={13} />
-            Roles &amp; RBAC
-          </button>
-        </div>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
-          <Link href="/governance" className="crm-btn crm-btn-sm">
-            OAuth &amp; Mailboxes →
-          </Link>
-          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw size={13} /> {loading ? 'Loading...' : 'Refresh'}
-          </button>
-        </div>
-      </div>
+    <div className="crm-page crm-page-wide">
+      <div className="crm-settings-shell">
+        <aside className="crm-settings-nav" aria-label="Catalog and settings sections">
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Workspace &amp; AI</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'knowledge'}
+              data-active={tab === 'knowledge'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('knowledge')}
+            >
+              <span className="crm-settings-nav-item-left"><Brain size={14} /> Knowledge &amp; Skills</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'capture_rules'}
+              data-active={tab === 'capture_rules'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('capture_rules')}
+            >
+              <span className="crm-settings-nav-item-left"><ShieldCheck size={14} /> Capture &amp; Rules</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'forms'}
+              data-active={tab === 'forms'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('forms')}
+            >
+              <span className="crm-settings-nav-item-left"><Globe size={14} /> Web Forms &amp; Embeds</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'playbooks'}
+              data-active={tab === 'playbooks'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('playbooks')}
+            >
+              <span className="crm-settings-nav-item-left"><Zap size={14} /> Playbooks</span>
+            </button>
+          </div>
+
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">CRM Structure</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'pipelines'}
+              data-active={tab === 'pipelines'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('pipelines')}
+            >
+              <span className="crm-settings-nav-item-left"><GitBranch size={14} /> Pipelines</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'studio'}
+              data-active={tab === 'studio'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('studio')}
+            >
+              <span className="crm-settings-nav-item-left"><Blocks size={14} /> Data Model</span>
+            </button>
+          </div>
+
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Commercial Catalog</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'products'}
+              data-active={tab === 'products'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('products')}
+            >
+              <span className="crm-settings-nav-item-left"><Package size={14} /> Products</span>
+              <span className="crm-settings-nav-count">{products.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'price_books'}
+              data-active={tab === 'price_books'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('price_books')}
+            >
+              <span className="crm-settings-nav-item-left"><BookOpen size={14} /> Price Books</span>
+              <span className="crm-settings-nav-count">{priceBooks.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'fx_rates'}
+              data-active={tab === 'fx_rates'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('fx_rates')}
+            >
+              <span className="crm-settings-nav-item-left"><Coins size={14} /> FX Rates</span>
+              <span className="crm-settings-nav-count">{fxRates.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'calendars'}
+              data-active={tab === 'calendars'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('calendars')}
+            >
+              <span className="crm-settings-nav-item-left"><CalendarClock size={14} /> Calendar</span>
+              <span className="crm-settings-nav-count">{calendars.length}</span>
+            </button>
+          </div>
+
+          <div className="crm-settings-group">
+            <div className="crm-settings-group-label">Access &amp; Governance</div>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === 'rbac'}
+              data-active={tab === 'rbac'}
+              className="crm-settings-nav-item"
+              onClick={() => setTab('rbac')}
+            >
+              <span className="crm-settings-nav-item-left"><Lock size={14} /> Roles &amp; RBAC</span>
+            </button>
+            <Link href="/governance" className="crm-settings-nav-item">
+              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Agents &amp; Mailboxes</span>
+            </Link>
+          </div>
+        </aside>
+
+        <div className="crm-settings-body">
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+            <div className="crm-dim" style={{ fontSize: '0.8125rem' }}>
+              Workspace configuration synced to Postgres 18 FORCE RLS
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Link href="/governance" className="crm-btn crm-btn-sm">
+                Mailboxes &amp; OAuth <ArrowRight size={12} />
+              </Link>
+              <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
+                <RefreshCw size={12} /> {loading ? 'Loading...' : 'Refresh'}
+              </button>
+            </div>
+          </div>
 
       {feedback && (
         <div
@@ -558,86 +646,99 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
 
       {tab === 'products' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <form className="crm-card" onSubmit={handleCreateProduct} style={{ display: 'grid', gap: '0.75rem' }}>
+          <form className="crm-card" onSubmit={handleCreateProduct} style={{ display: 'grid', gap: '0.875rem' }}>
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Add Catalog SKU</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-              <input
-                className="crm-input crm-mono"
-                required
-                placeholder="SKU (e.g. SKU-ROAST-96)"
-                value={sku}
-                onChange={(e) => setSku(e.target.value)}
-              />
-              <input
-                className="crm-input"
-                required
-                placeholder="Product name"
-                value={prodName}
-                onChange={(e) => setProdName(e.target.value)}
-              />
-              <select
-                aria-label="Billing interval"
-                className="crm-select"
-                value={billingInterval}
-                onChange={(e) => setBillingInterval(e.target.value as 'one_time' | 'monthly' | 'annual')}
-              >
-                <option value="one_time">One-time</option>
-                <option value="monthly">Monthly</option>
-                <option value="annual">Annual</option>
-              </select>
-              <input
-                aria-label="Unit price"
-                className="crm-input crm-num"
-                type="number"
-                min="0"
-                step="0.01"
-                required
-                placeholder="Unit price"
-                value={unitDollars}
-                onChange={(e) => setUnitDollars(e.target.value)}
-              />
-              <select
-                aria-label="Product currency"
-                className="crm-select crm-mono"
-                value={prodCurrency}
-                onChange={(e) => setProdCurrency(e.target.value)}
-              >
-                {CURRENCIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                <span className="crm-dim">Optional volume tier</span>
-                <input
-                  aria-label="Volume tier minimum quantity"
-                  className="crm-input crm-num"
-                  style={{ width: '7.5rem', minHeight: '2rem' }}
-                  type="number"
-                  min="1"
-                  placeholder="Min qty (10)"
-                  value={tierMinQty}
-                  onChange={(e) => setTierMinQty(e.target.value)}
-                />
-                <input
-                  aria-label="Volume tier discount percent"
-                  className="crm-input crm-num"
-                  style={{ width: '7.5rem', minHeight: '2rem' }}
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.5"
-                  placeholder="Disc % (5)"
-                  value={tierDiscountPct}
-                  onChange={(e) => setTierDiscountPct(e.target.value)}
-                />
+            <div className="crm-form-panel">
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
+                <div className="crm-form-field">
+                  <label htmlFor="cat-sku" className="crm-form-label">SKU</label>
+                  <input
+                    id="cat-sku"
+                    className="crm-input crm-mono"
+                    required
+                    placeholder="e.g. SKU-ROAST-96"
+                    value={sku}
+                    onChange={(e) => setSku(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cat-prod-name" className="crm-form-label">Product name</label>
+                  <input
+                    id="cat-prod-name"
+                    className="crm-input"
+                    required
+                    placeholder="e.g. Wholesale Espresso Blend"
+                    value={prodName}
+                    onChange={(e) => setProdName(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cat-billing" className="crm-form-label">Billing interval</label>
+                  <CrmSelect
+                    id="cat-billing"
+                    ariaLabel="Billing interval"
+                    value={billingInterval}
+                    options={BILLING_INTERVAL_OPTIONS}
+                    onChange={(val) => setBillingInterval(val as 'one_time' | 'monthly' | 'annual')}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cat-price" className="crm-form-label">Unit price</label>
+                  <input
+                    id="cat-price"
+                    aria-label="Unit price"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="0"
+                    step="0.01"
+                    required
+                    placeholder="0.00"
+                    value={unitDollars}
+                    onChange={(e) => setUnitDollars(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cat-currency" className="crm-form-label">Currency</label>
+                  <CrmSelect
+                    id="cat-currency"
+                    ariaLabel="Product currency"
+                    mono
+                    value={prodCurrency}
+                    options={CURRENCIES.map((c) => ({ value: c, label: c }))}
+                    onChange={setProdCurrency}
+                  />
+                </div>
               </div>
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingProduct}>
-                <Plus size={13} /> {savingProduct ? 'Saving...' : 'Save SKU'}
-              </button>
+              <div className="crm-form-footer">
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+                  <span className="crm-form-label">Optional volume tier</span>
+                  <input
+                    aria-label="Volume tier minimum quantity"
+                    className="crm-input crm-num"
+                    style={{ width: '7.5rem', minHeight: '2rem' }}
+                    type="number"
+                    min="1"
+                    placeholder="Min qty (10)"
+                    value={tierMinQty}
+                    onChange={(e) => setTierMinQty(e.target.value)}
+                  />
+                  <input
+                    aria-label="Volume tier discount percent"
+                    className="crm-input crm-num"
+                    style={{ width: '7.5rem', minHeight: '2rem' }}
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    placeholder="Disc % (5)"
+                    value={tierDiscountPct}
+                    onChange={(e) => setTierDiscountPct(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={savingProduct}>
+                  <Plus size={14} /> {savingProduct ? 'Saving...' : 'Save SKU'}
+                </button>
+              </div>
             </div>
           </form>
 
@@ -694,62 +795,75 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
 
       {tab === 'price_books' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <form className="crm-card" onSubmit={handleCreatePriceBook} style={{ display: 'grid', gap: '0.75rem' }}>
+          <form className="crm-card" onSubmit={handleCreatePriceBook} style={{ display: 'grid', gap: '0.875rem' }}>
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Create Price Book</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))', gap: '0.5rem' }}>
-              <input
-                className="crm-input"
-                required
-                placeholder="Name (e.g. EMEA Enterprise)"
-                value={pbName}
-                onChange={(e) => {
-                  setPbName(e.target.value);
-                  if (!pbSlug) setPbSlug(normalizeSlug(e.target.value));
-                }}
-              />
-              <input
-                className="crm-input crm-mono"
-                required
-                placeholder="slug (e.g. emea_enterprise)"
-                value={pbSlug}
-                onChange={(e) => setPbSlug(e.target.value)}
-              />
-              <select
-                aria-label="Price book currency"
-                className="crm-select crm-mono"
-                value={pbCurrency}
-                onChange={(e) => setPbCurrency(e.target.value)}
-              >
-                {CURRENCIES.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-              <input
-                aria-label="Default discount percent"
-                className="crm-input crm-num"
-                type="number"
-                min="0"
-                max="100"
-                step="0.5"
-                placeholder="Default discount %"
-                value={pbDiscountPct}
-                onChange={(e) => setPbDiscountPct(e.target.value)}
-              />
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
-                <input
-                  type="checkbox"
-                  checked={pbDefault}
-                  onChange={(e) => setPbDefault(e.target.checked)}
-                />
-                Default workspace price book
-              </label>
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingBook}>
-                <Plus size={13} /> {savingBook ? 'Saving...' : 'Save Price Book'}
-              </button>
+            <div className="crm-form-panel">
+              <div className="crm-form-grid">
+                <div className="crm-form-field">
+                  <label htmlFor="pb-name" className="crm-form-label">Price book name</label>
+                  <input
+                    id="pb-name"
+                    className="crm-input"
+                    required
+                    placeholder="e.g. EMEA Enterprise"
+                    value={pbName}
+                    onChange={(e) => {
+                      setPbName(e.target.value);
+                      if (!pbSlug) setPbSlug(normalizeSlug(e.target.value));
+                    }}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="pb-slug" className="crm-form-label">Slug</label>
+                  <input
+                    id="pb-slug"
+                    className="crm-input crm-mono"
+                    required
+                    placeholder="e.g. emea_enterprise"
+                    value={pbSlug}
+                    onChange={(e) => setPbSlug(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="pb-currency" className="crm-form-label">Currency</label>
+                  <CrmSelect
+                    id="pb-currency"
+                    ariaLabel="Price book currency"
+                    mono
+                    value={pbCurrency}
+                    options={CURRENCIES.map((c) => ({ value: c, label: c }))}
+                    onChange={setPbCurrency}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="pb-discount" className="crm-form-label">Default discount %</label>
+                  <input
+                    id="pb-discount"
+                    aria-label="Default discount percent"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    placeholder="0"
+                    value={pbDiscountPct}
+                    onChange={(e) => setPbDiscountPct(e.target.value)}
+                  />
+                </div>
+              </div>
+              <div className="crm-form-footer">
+                <label className="crm-checkbox-label">
+                  <input
+                    type="checkbox"
+                    checked={pbDefault}
+                    onChange={(e) => setPbDefault(e.target.checked)}
+                  />
+                  Default workspace price book
+                </label>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={savingBook}>
+                  <Plus size={14} /> {savingBook ? 'Saving...' : 'Save Price Book'}
+                </button>
+              </div>
             </div>
           </form>
 
@@ -781,7 +895,7 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
                         {(pb.default_discount_bps / 100).toFixed(2)}%
                       </td>
                       <td>
-                        <span className="crm-pill" data-tone={pb.is_default ? 'success' : 'neutral'}>
+                        <span className={`crm-pill ${pb.is_default ? 'crm-pill-ok' : ''}`}>
                           {pb.is_default ? 'Default' : 'Active'}
                         </span>
                       </td>
@@ -796,50 +910,56 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
 
       {tab === 'fx_rates' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <form className="crm-card" onSubmit={handleUpsertFx} style={{ display: 'grid', gap: '0.75rem' }}>
-            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Upsert FX Conversion Pair</h2>
-            <p className="crm-dim" style={{ margin: 0 }}>
-              Stored as exact integer rate_micros (1,000,000 equals 1.0000) for zero floating-point drift during quote pricing.
-            </p>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9rem, 1fr))', gap: '0.5rem', alignItems: 'center' }}>
-              <select
-                aria-label="From currency"
-                className="crm-select crm-mono"
-                value={fxFrom}
-                onChange={(e) => setFxFrom(e.target.value)}
-              >
-                {CURRENCIES.map((c) => (
-                  <option key={c} value={c}>
-                    From {c}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="To currency"
-                className="crm-select crm-mono"
-                value={fxTo}
-                onChange={(e) => setFxTo(e.target.value)}
-              >
-                {CURRENCIES.map((c) => (
-                  <option key={c} value={c}>
-                    To {c}
-                  </option>
-                ))}
-              </select>
-              <input
-                aria-label="Decimal exchange rate"
-                className="crm-input crm-num"
-                type="number"
-                min="0.0001"
-                step="0.0001"
-                required
-                placeholder="Rate (e.g. 0.9200)"
-                value={fxDecimal}
-                onChange={(e) => setFxDecimal(e.target.value)}
-              />
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingFx}>
-                <Plus size={13} /> {savingFx ? 'Saving...' : 'Save FX Rate'}
-              </button>
+          <form className="crm-card" onSubmit={handleUpsertFx} style={{ display: 'grid', gap: '0.875rem' }}>
+            <div>
+              <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Upsert FX Conversion Pair</h2>
+              <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
+                Stored as exact integer rate_micros (1,000,000 equals 1.0000) for zero floating-point drift during quote pricing.
+              </p>
+            </div>
+            <div className="crm-form-panel">
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
+                <div className="crm-form-field">
+                  <label htmlFor="fx-from" className="crm-form-label">From currency</label>
+                  <CrmSelect
+                    id="fx-from"
+                    ariaLabel="From currency"
+                    mono
+                    value={fxFrom}
+                    options={CURRENCIES.map((c) => ({ value: c, label: c }))}
+                    onChange={setFxFrom}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="fx-to" className="crm-form-label">To currency</label>
+                  <CrmSelect
+                    id="fx-to"
+                    ariaLabel="To currency"
+                    mono
+                    value={fxTo}
+                    options={CURRENCIES.map((c) => ({ value: c, label: c }))}
+                    onChange={setFxTo}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="fx-rate" className="crm-form-label">Exchange rate</label>
+                  <input
+                    id="fx-rate"
+                    aria-label="Decimal exchange rate"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="0.0001"
+                    step="0.0001"
+                    required
+                    placeholder="e.g. 0.9200"
+                    value={fxDecimal}
+                    onChange={(e) => setFxDecimal(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={savingFx}>
+                  <Plus size={14} /> {savingFx ? 'Saving...' : 'Save FX Rate'}
+                </button>
+              </div>
             </div>
           </form>
 
@@ -893,126 +1013,137 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
                 </p>
               </div>
               <Link href="/governance" className="crm-btn crm-btn-ghost crm-btn-sm">
-                Connect Google / M365 OAuth →
+                Connect Google / M365 OAuth <ArrowRight size={13} />
               </Link>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.5rem' }}>
-              <select
-                aria-label="Calendar provider"
-                className="crm-select"
-                value={calProvider}
-                onChange={(e) => setCalProvider(e.target.value as CalendarRow['provider'])}
-              >
-                <option value="local">Local availability</option>
-                <option value="google_calendar">Google Calendar</option>
-                <option value="m365_calendar">Microsoft 365 Calendar</option>
-                <option value="caldav">CalDAV</option>
-              </select>
-              <input
-                aria-label="Calendar email"
-                className="crm-input"
-                type="email"
-                required
-                placeholder="rep@company.com"
-                value={calEmail}
-                onChange={(e) => setCalEmail(e.target.value)}
-              />
-              <select
-                aria-label="Timezone"
-                className="crm-select"
-                value={calTimezone}
-                onChange={(e) => setCalTimezone(e.target.value)}
-              >
-                {TIMEZONES.map((tz) => (
-                  <option key={tz} value={tz}>
-                    {tz}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div style={{ display: 'grid', gap: '0.375rem' }}>
-              <span className="crm-dim">Working days</span>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                {WEEKDAYS.map((d) => {
-                  const active = calDays.includes(d.day);
-                  return (
-                    <button
-                      key={d.day}
-                      type="button"
-                      className={`crm-btn crm-btn-sm ${active ? 'crm-btn-primary' : ''}`}
-                      aria-pressed={active}
-                      onClick={() => toggleDay(d.day)}
-                    >
-                      {d.label}
-                    </button>
-                  );
-                })}
+            <div className="crm-form-panel">
+              <div className="crm-form-grid">
+                <div className="crm-form-field">
+                  <label htmlFor="cal-provider" className="crm-form-label">Calendar provider</label>
+                  <CrmSelect
+                    id="cal-provider"
+                    ariaLabel="Calendar provider"
+                    value={calProvider}
+                    options={CALENDAR_PROVIDER_OPTIONS}
+                    onChange={(val) => setCalProvider(val as CalendarRow['provider'])}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-email" className="crm-form-label">Calendar email</label>
+                  <input
+                    id="cal-email"
+                    aria-label="Calendar email"
+                    className="crm-input"
+                    type="email"
+                    required
+                    placeholder="rep@company.com"
+                    value={calEmail}
+                    onChange={(e) => setCalEmail(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-tz" className="crm-form-label">Timezone</label>
+                  <CrmSelect
+                    id="cal-tz"
+                    ariaLabel="Timezone"
+                    value={calTimezone}
+                    options={TIMEZONES.map((tz) => ({ value: tz, label: tz }))}
+                    onChange={setCalTimezone}
+                  />
+                </div>
               </div>
-            </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(8.5rem, 1fr))', gap: '0.5rem' }}>
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
-                <span className="crm-dim">Start hour (0-23)</span>
-                <input
-                  className="crm-input crm-num"
-                  type="number"
-                  min="0"
-                  max="23"
-                  value={calStartHour}
-                  onChange={(e) => setCalStartHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))}
-                />
-              </label>
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
-                <span className="crm-dim">End hour (1-24)</span>
-                <input
-                  className="crm-input crm-num"
-                  type="number"
-                  min="1"
-                  max="24"
-                  value={calEndHour}
-                  onChange={(e) => setCalEndHour(Math.max(1, Math.min(24, Number(e.target.value) || 17)))}
-                />
-              </label>
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
-                <span className="crm-dim">Slot (mins)</span>
-                <input
-                  className="crm-input crm-num"
-                  type="number"
-                  min="15"
-                  max="120"
-                  step="15"
-                  value={calSlotMinutes}
-                  onChange={(e) => setCalSlotMinutes(Math.max(15, Math.min(120, Number(e.target.value) || 30)))}
-                />
-              </label>
-              <label style={{ display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
-                <span className="crm-dim">Buffer (mins)</span>
-                <input
-                  className="crm-input crm-num"
-                  type="number"
-                  min="0"
-                  max="60"
-                  step="5"
-                  value={calBufferMinutes}
-                  onChange={(e) => setCalBufferMinutes(Math.max(0, Math.min(60, Number(e.target.value) || 0)))}
-                />
-              </label>
-            </div>
+              <div className="crm-form-field">
+                <span className="crm-form-label">Working days</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+                  {WEEKDAYS.map((d) => {
+                    const active = calDays.includes(d.day);
+                    return (
+                      <button
+                        key={d.day}
+                        type="button"
+                        className="crm-chip-toggle"
+                        data-active={active ? 'true' : undefined}
+                        aria-pressed={active}
+                        onClick={() => toggleDay(d.day)}
+                      >
+                        {d.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <input
-                aria-label="Meeting link template"
-                className="crm-input"
-                style={{ flex: '1 1 16rem' }}
-                placeholder="Meeting link template (e.g. https://meet.google.com/archway-intro)"
-                value={calMeetingLink}
-                onChange={(e) => setCalMeetingLink(e.target.value)}
-              />
-              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingCal}>
-                <Plus size={13} /> {savingCal ? 'Saving...' : 'Save Availability'}
-              </button>
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))' }}>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-start" className="crm-form-label">Start hour (0-23)</label>
+                  <input
+                    id="cal-start"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="0"
+                    max="23"
+                    value={calStartHour}
+                    onChange={(e) => setCalStartHour(Math.max(0, Math.min(23, Number(e.target.value) || 0)))}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-end" className="crm-form-label">End hour (1-24)</label>
+                  <input
+                    id="cal-end"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="1"
+                    max="24"
+                    value={calEndHour}
+                    onChange={(e) => setCalEndHour(Math.max(1, Math.min(24, Number(e.target.value) || 17)))}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-slot" className="crm-form-label">Slot (mins)</label>
+                  <input
+                    id="cal-slot"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="15"
+                    max="120"
+                    step="15"
+                    value={calSlotMinutes}
+                    onChange={(e) => setCalSlotMinutes(Math.max(15, Math.min(120, Number(e.target.value) || 30)))}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-buffer" className="crm-form-label">Buffer (mins)</label>
+                  <input
+                    id="cal-buffer"
+                    className="crm-input crm-num"
+                    type="number"
+                    min="0"
+                    max="60"
+                    step="5"
+                    value={calBufferMinutes}
+                    onChange={(e) => setCalBufferMinutes(Math.max(0, Math.min(60, Number(e.target.value) || 0)))}
+                  />
+                </div>
+              </div>
+
+              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
+                <div className="crm-form-field">
+                  <label htmlFor="cal-link" className="crm-form-label">Meeting link template</label>
+                  <input
+                    id="cal-link"
+                    aria-label="Meeting link template"
+                    className="crm-input"
+                    placeholder="e.g. https://meet.google.com/archway-intro"
+                    value={calMeetingLink}
+                    onChange={(e) => setCalMeetingLink(e.target.value)}
+                  />
+                </div>
+                <button type="submit" className="crm-btn crm-btn-primary" disabled={savingCal}>
+                  <Plus size={14} /> {savingCal ? 'Saving...' : 'Save Availability'}
+                </button>
+              </div>
             </div>
           </form>
 
@@ -1052,7 +1183,7 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
                           {dayNames} · {wh?.startHour ?? 9}:00-{wh?.endHour ?? 17}:00 ({wh?.slotMinutes ?? 30}m)
                         </td>
                         <td>
-                          <span className="crm-pill" data-tone={c.status === 'active' || !c.status ? 'success' : 'warning'}>
+                          <span className={`crm-pill ${c.status === 'active' || !c.status ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
                             {c.status ?? 'active'}
                           </span>
                         </td>
@@ -1069,13 +1200,17 @@ export function CatalogSettingsView({ initialData = null }: { initialData?: Reco
       {tab === 'studio' && <WorkspaceStudioPanel mode="studio" />}
       {tab === 'knowledge' && <KnowledgeSkillsPanel />}
       {tab === 'capture_rules' && <CaptureRulesStudioPanel />}
+      {tab === 'forms' && <WebFormsStudioPanel />}
       {tab === 'playbooks' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
+          <TeamAlertsStudioPanel />
           <RolesAndRulesPanel mode="rules" />
           <WorkspaceStudioPanel mode="playbooks" />
         </div>
       )}
       {tab === 'rbac' && <RolesAndRulesPanel mode="rbac" />}
+        </div>
+      </div>
     </div>
   );
 }

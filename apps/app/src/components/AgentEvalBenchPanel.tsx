@@ -1,8 +1,10 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, FlaskConical, GitCompare, KeyRound, OctagonAlert, Play, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 
 interface AgentPrincipal {
   id: string;
@@ -52,6 +54,11 @@ const NEXT_RUNG: Record<string, string | undefined> = {
   human_approved: 'bounded_autonomous',
 };
 const BANNER_COLOR = { ok: 'var(--ds-success)', warn: 'var(--ds-warning)', err: 'var(--ds-danger)' } as const;
+
+const EVAL_MODE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'deterministic', label: 'Deterministic rules', hint: 'Fast zero-cost rules replay' },
+  { value: 'shadow_ai', label: 'Shadow AI', hint: 'Live LLM evaluation replay' },
+];
 
 const STARTER_AGENT = {
   slug: 'hermes-sdr',
@@ -129,10 +136,14 @@ export function AgentEvalBenchPanel({
   initialRuns?: EvalRun[] | null;
   deferLoad?: boolean;
 }) {
+  const initialKey = Array.isArray(initialRuns) ? stableInitialJsonKey('agents/eval/runs', initialRuns) : null;
   const [runs, setRuns] = useState<EvalRun[]>(() => (Array.isArray(initialRuns) ? initialRuns : []));
   const [loadState, setLoadState] = useState<'loading' | 'error' | 'ready'>(() =>
     Array.isArray(initialRuns) ? 'ready' : 'loading',
   );
+  const initialRunsRef = useRef(initialRuns);
+  initialRunsRef.current = initialRuns;
+  const appliedInitialKey = useRef<string | null>(initialKey);
   const [selectedId, setSelectedId] = useState('');
   const [mode, setMode] = useState<EvalMode>('deterministic');
   const [busy, setBusy] = useState(false);
@@ -145,7 +156,19 @@ export function AgentEvalBenchPanel({
 
   // Parent data is authoritative once it refreshes.
   useEffect(() => setUpdated({}), [parentAgents]);
-  const agents = parentAgents.length === 0 && starter ? [starter] : parentAgents;
+  const agents = useMemo(
+    () => (parentAgents.length === 0 && starter ? [starter] : parentAgents),
+    [parentAgents, starter],
+  );
+  const agentOptions = useMemo<readonly CrmSelectOption[]>(
+    () =>
+      agents.map((a) => ({
+        value: a.id,
+        label: a.display_name,
+        hint: `${a.slug} · ${formatHumanLabel(a.autonomy_rung)}`,
+      })),
+    [agents],
+  );
 
   const loadRuns = useCallback(async () => {
     try {
@@ -158,14 +181,18 @@ export function AgentEvalBenchPanel({
   }, []);
 
   useEffect(() => {
-    if (Array.isArray(initialRuns)) {
-      setRuns(initialRuns);
-      setLoadState('ready');
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && Array.isArray(initialRunsRef.current)) {
+        appliedInitialKey.current = initialKey;
+        setRuns(initialRunsRef.current);
+        setLoadState('ready');
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void loadRuns();
-  }, [loadRuns, initialRuns, deferLoad]);
+  }, [loadRuns, initialKey, deferLoad]);
 
   const selectedBase = agents.find((a) => a.id === selectedId) ?? agents[0];
   const agent = selectedBase ? (updated[selectedBase.id] ?? selectedBase) : undefined;
@@ -317,35 +344,42 @@ export function AgentEvalBenchPanel({
         </div>
       ) : (
         <>
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: '0.5rem' }}>
-            <label style={{ display: 'grid', gap: '0.25rem', flex: '1 1 12rem', minWidth: 0 }}>
-              <span className="crm-kpi-label">Agent</span>
-              <select
-                className="crm-select"
-                value={agent.id}
-                disabled={busy}
-                onChange={(e) => {
-                  setSelectedId(e.target.value);
-                  setBanner(null);
-                }}
-              >
-                {agents.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.display_name} ({a.slug})
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label style={{ display: 'grid', gap: '0.25rem', flex: '1 1 10rem', minWidth: 0 }}>
-              <span className="crm-kpi-label">Eval mode</span>
-              <select className="crm-select" value={mode} disabled={busy} onChange={(e) => setMode(e.target.value as EvalMode)}>
-                <option value="deterministic">Deterministic rules</option>
-                <option value="shadow_ai">Shadow AI</option>
-              </select>
-            </label>
-            <button type="button" className="crm-btn" disabled={busy} onClick={() => handleRun(agent)}>
-              <Play size={13} /> {busy ? 'Working...' : 'Run Shadow Eval Replay'}
-            </button>
+          <div className="crm-form-panel" style={{ padding: '0.75rem 0.875rem' }}>
+            <div
+              className="crm-form-grid"
+              style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))' }}
+            >
+              <div className="crm-form-field">
+                <label htmlFor="eval-target-agent" className="crm-form-label">Agent</label>
+                <CrmSelect
+                  id="eval-target-agent"
+                  ariaLabel="Agent"
+                  size="sm"
+                  value={agent.id}
+                  options={agentOptions}
+                  disabled={busy}
+                  onChange={(value) => {
+                    setSelectedId(value);
+                    setBanner(null);
+                  }}
+                />
+              </div>
+              <div className="crm-form-field">
+                <label htmlFor="eval-mode" className="crm-form-label">Eval mode</label>
+                <CrmSelect
+                  id="eval-mode"
+                  ariaLabel="Eval mode"
+                  size="sm"
+                  value={mode}
+                  options={EVAL_MODE_OPTIONS}
+                  disabled={busy}
+                  onChange={(value) => setMode(value as EvalMode)}
+                />
+              </div>
+              <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleRun(agent)}>
+                <Play size={13} /> {busy ? 'Working...' : 'Run Shadow Eval Replay'}
+              </button>
+            </div>
           </div>
 
           <div className="crm-subtle-banner">
@@ -395,22 +429,22 @@ export function AgentEvalBenchPanel({
       {comparison && <ComparisonStrip report={comparison} />}
 
       <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
-        <table className="crm-table">
+        <table className="crm-table" aria-label="Agent evaluation runs">
           <thead>
             <tr>
               <th>Agent</th>
               <th>Model</th>
-              <th>Accuracy</th>
-              <th>Opt-Out Gate</th>
-              <th>Stage Violations</th>
-              <th>Latency</th>
-              <th>Gate Verdict</th>
+              <th style={{ textAlign: 'right' }}>Accuracy</th>
+              <th style={{ textAlign: 'right' }}>Opt-Out Gate</th>
+              <th style={{ textAlign: 'right' }}>Stage Violations</th>
+              <th style={{ textAlign: 'right' }}>Latency</th>
+              <th style={{ textAlign: 'right' }}>Gate Verdict</th>
             </tr>
           </thead>
           <tbody>
             {runs.length === 0 ? (
               <tr>
-                <td colSpan={7} className="crm-muted" style={{ textAlign: 'center' }}>
+                <td colSpan={7} className="crm-muted" style={{ textAlign: 'center', padding: '1.25rem' }}>
                   {loadState === 'loading' ? (
                     'Loading eval runs...'
                   ) : loadState === 'error' ? (
@@ -429,31 +463,47 @@ export function AgentEvalBenchPanel({
               runs.map((run) => (
                 <tr key={run.id}>
                   <td>
-                    <div style={{ fontWeight: 600 }}>
-                      {agents.find((a) => a.slug === run.agent_slug)?.display_name ?? run.agent_slug}
+                    <div style={{ display: 'grid', gap: '0.125rem' }}>
+                      <span style={{ fontWeight: 600 }}>
+                        {agents.find((a) => a.slug === run.agent_slug)?.display_name ?? run.agent_slug}
+                      </span>
+                      <span className="crm-dim crm-mono">{formatRelativeTime(run.created_at)}</span>
                     </div>
-                    <div className="crm-dim crm-mono">{formatRelativeTime(run.created_at)}</div>
                   </td>
                   <td>
-                    <div className="crm-mono" style={{ fontSize: '0.75rem' }}>{run.model_label}</div>
-                    <div className="crm-dim crm-num">{run.case_count} cases</div>
+                    <div style={{ display: 'grid', gap: '0.125rem' }}>
+                      <span className="crm-mono" style={{ fontSize: '0.75rem' }}>{run.model_label}</span>
+                      <span className="crm-dim crm-num">{run.case_count} {run.case_count === 1 ? 'case' : 'cases'}</span>
+                    </div>
                   </td>
-                  <td className="crm-num">{formatBps(run.accuracy_bps)}</td>
-                  <td>
+                  <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
+                    {formatBps(run.accuracy_bps)}
+                  </td>
+                  <td style={{ textAlign: 'right' }}>
                     <span className={`crm-pill crm-num ${run.opt_out_compliance_bps === 10000 ? 'crm-pill-ok' : 'crm-pill-danger'}`}>
+                      <span className="crm-pill-dot" aria-hidden="true" />
                       {formatBps(run.opt_out_compliance_bps)}
                     </span>
                   </td>
-                  <td className="crm-num" style={run.stage_gate_violation_count > 0 ? { color: 'var(--ds-danger)' } : undefined}>
+                  <td
+                    className="crm-num"
+                    style={{
+                      textAlign: 'right',
+                      fontWeight: run.stage_gate_violation_count > 0 ? 600 : 500,
+                      color: run.stage_gate_violation_count > 0 ? 'var(--ds-danger)' : undefined,
+                    }}
+                  >
                     {run.stage_gate_violation_count}
                   </td>
-                  <td className="crm-num">{run.avg_latency_ms}ms</td>
-                  <td>
+                  <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                    {run.avg_latency_ms.toLocaleString()} ms
+                  </td>
+                  <td style={{ textAlign: 'right' }}>
                     <span
                       className={`crm-pill ${run.passed_promotion_gate ? 'crm-pill-ok' : 'crm-pill-danger'}`}
                       title={run.results_json?.gate_reasons?.join(' ') || undefined}
                     >
-                      {run.passed_promotion_gate ? <ShieldCheck size={11} /> : <ShieldAlert size={11} />}
+                      {run.passed_promotion_gate ? <ShieldCheck size={11} aria-hidden="true" /> : <ShieldAlert size={11} aria-hidden="true" />}
                       {run.passed_promotion_gate ? 'Passed' : 'Failed'}
                     </span>
                   </td>

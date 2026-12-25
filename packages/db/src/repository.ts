@@ -46,6 +46,12 @@ export interface ActorContext {
   agentPrincipal?: AgentPrincipalContext;
 }
 
+/** Turns an upsert's patch into the one to write, given the stored record. */
+export type ReviseUpdate = (
+  stored: Record<string, unknown>,
+  patch: Record<string, unknown>,
+) => Record<string, unknown>;
+
 export class CrmDomainError extends Error {
   readonly status: number;
   readonly code: string;
@@ -1339,6 +1345,30 @@ export class CrmRepository {
       const stageChanged =
         (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
+      if (stageChanged && (patch.status === undefined || patch.probability_bps === undefined)) {
+        const targetStageRes = await client.query<{
+          stage_category: string | null;
+          probability_bps: number | null;
+        }>(
+          `SELECT s.stage_category, s.probability_bps
+           FROM public.crm_pipeline_stages s
+           JOIN public.crm_pipelines p ON p.id = s.pipeline_id
+           WHERE p.slug = $1 AND s.slug = $2
+           LIMIT 1`,
+          [String(merged.pipeline_slug), String(merged.stage_slug)],
+        );
+        const targetStage = targetStageRes.rows[0];
+        if (targetStage) {
+          const cat = String(targetStage.stage_category ?? 'open');
+          if (patch.status === undefined) {
+            merged.status = cat === 'won' ? 'won' : cat === 'lost' ? 'lost' : 'open';
+          }
+          if (patch.probability_bps === undefined) {
+            merged.probability_bps =
+              cat === 'lost' ? 0 : cat === 'won' ? 10000 : Number(targetStage.probability_bps ?? merged.probability_bps ?? 0);
+          }
+        }
+      }
       await enforceValidationAndStageGate(client, meta, merged, {
         recordId: id,
         pipelineSlug: String(merged.pipeline_slug),
@@ -1539,9 +1569,10 @@ export class CrmRepository {
     uniqueField: string,
     rawValue: string,
     data: Record<string, unknown>,
+    revise?: ReviseUpdate,
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      return this.upsertByUniqueFieldTx(client, ctx, objectSlug, uniqueField, rawValue, data);
+      return this.upsertByUniqueFieldTx(client, ctx, objectSlug, uniqueField, rawValue, data, revise);
     });
   }
 
@@ -1552,6 +1583,7 @@ export class CrmRepository {
     uniqueField: string,
     rawValue: string,
     data: Record<string, unknown>,
+    revise?: ReviseUpdate,
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
@@ -1560,11 +1592,11 @@ export class CrmRepository {
       const norm = normalizeDomain(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid domain '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateRecordTx(client, ctx, 'company', found.rows[0].id, { ...data, domain_norm: norm });
+        const record = await this.updateMatchTx(client, ctx, 'company', found.rows[0].id, { ...data, domain_norm: norm }, revise);
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'company', { ...data, domain_norm: norm });
@@ -1575,11 +1607,11 @@ export class CrmRepository {
       const norm = normalizeEmail(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid email '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1`,
+        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateRecordTx(client, ctx, 'person', found.rows[0].id, { ...data, primary_email_norm: norm });
+        const record = await this.updateMatchTx(client, ctx, 'person', found.rows[0].id, { ...data, primary_email_norm: norm }, revise);
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
@@ -1598,7 +1630,7 @@ export class CrmRepository {
       );
       const mergedData = { ...data, [uniqueField]: rawValue };
       if (found.rows[0]) {
-        const record = await this.updateRecordTx(client, ctx, objectSlug, found.rows[0].record_id, mergedData);
+        const record = await this.updateMatchTx(client, ctx, objectSlug, found.rows[0].record_id, mergedData, revise);
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, objectSlug, mergedData);
@@ -1606,6 +1638,19 @@ export class CrmRepository {
     }
 
     throw new CrmDomainError(422, 'UNSUPPORTED_UPSERT_FIELD', `Cannot upsert '${objectSlug}' by '${uniqueField}'`);
+  }
+
+  private async updateMatchTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    patch: Record<string, unknown>,
+    revise?: ReviseUpdate,
+  ): Promise<Record<string, unknown>> {
+    if (!revise) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
+    const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId);
+    return this.updateRecordTx(client, ctx, objectSlug, recordId, revise(stored, patch), { preloadedExisting: stored });
   }
 
   /**
@@ -2300,7 +2345,7 @@ export class CrmRepository {
       ? await withOrgReadQuery<Record<string, unknown>>(
           this.pool,
           ctx.orgId,
-          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility, created_at, updated_at
            FROM public.crm_views
            WHERE object_slug = $1
            ORDER BY name ASC`,
@@ -2309,7 +2354,7 @@ export class CrmRepository {
       : await withOrgReadQuery<Record<string, unknown>>(
           this.pool,
           ctx.orgId,
-          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at
+          `SELECT id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility, created_at, updated_at
            FROM public.crm_views
            ORDER BY object_slug ASC, name ASC`,
         );
@@ -2325,22 +2370,25 @@ export class CrmRepository {
       view_type?: 'table' | 'kanban' | 'calendar';
       filter_ast_json?: unknown;
       sort_json?: unknown;
+      columns_config_json?: unknown;
       visibility?: 'private' | 'team' | 'workspace';
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const hasColumnsConfig = input.columns_config_json !== undefined;
       const res = await client.query<Record<string, unknown>>(
-        `INSERT INTO public.crm_views (org_id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility)
-         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8)
+        `INSERT INTO public.crm_views (org_id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb, $9)
          ON CONFLICT (org_id, slug) DO UPDATE SET
            name = EXCLUDED.name,
            object_slug = EXCLUDED.object_slug,
            view_type = EXCLUDED.view_type,
            filter_ast_json = EXCLUDED.filter_ast_json,
            sort_json = EXCLUDED.sort_json,
+           columns_config_json = CASE WHEN $10::boolean THEN EXCLUDED.columns_config_json ELSE public.crm_views.columns_config_json END,
            visibility = EXCLUDED.visibility,
            updated_at = now()
-         RETURNING id, slug, name, object_slug, view_type, filter_ast_json, sort_json, visibility, created_at, updated_at`,
+         RETURNING id, slug, name, object_slug, view_type, filter_ast_json, sort_json, columns_config_json, visibility, created_at, updated_at`,
         [
           ctx.orgId,
           input.slug,
@@ -2349,7 +2397,9 @@ export class CrmRepository {
           input.view_type ?? 'table',
           input.filter_ast_json ? JSON.stringify(input.filter_ast_json) : null,
           input.sort_json ? JSON.stringify(input.sort_json) : null,
+          input.columns_config_json ? JSON.stringify(input.columns_config_json) : null,
           input.visibility ?? 'workspace',
+          hasColumnsConfig,
         ],
       );
       return res.rows[0]!;
@@ -3467,18 +3517,21 @@ export class CrmRepository {
       const columns = stages.map((rawStage) => {
         const stage = hydrateNumericCols(rawStage);
         const stSlug = String(stage.slug);
+        const stageCat = String(stage.stage_category ?? 'open');
         const stageProb = Number(stage.probability_bps ?? 0);
         const rottingDays = stage.rotting_days ? Number(stage.rotting_days) : null;
         const deals: Array<Record<string, unknown>> = (dealsByStage.get(stSlug) ?? []).map((d) => {
           const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
           const isRotting =
-            d.status === 'open' && rottingDays !== null && daysInStage >= rottingDays;
+            d.status === 'open' && stageCat === 'open' && rottingDays !== null && daysInStage >= rottingDays;
           const amount = Number(d.amount_cents ?? 0);
-          const prob = Number(d.probability_bps ?? stageProb);
+          const prob =
+            stageCat === 'lost' ? 0 : stageCat === 'won' ? 10000 : Number(d.probability_bps ?? stageProb);
           const weighted = Math.round((amount * prob) / 10000);
           if (typeof d.currency === 'string') currency = d.currency;
           return {
             ...d,
+            probability_bps: prob,
             days_in_stage: daysInStage,
             is_rotting: isRotting,
             weighted_cents: weighted,

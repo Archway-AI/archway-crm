@@ -2,8 +2,8 @@
  * Gmail & LinkedIn Record 360 Sidebar controller for Archway CRM Manifest V3 extension.
  */
 
-import { detectPageContext } from './src/extractors.js';
-import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
+import { defaultOriginBucketForSourceKind, detectPageContext, domainToCompanyName, pageHost } from './src/extractors.js';
+import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
 
@@ -29,6 +29,9 @@ const state = {
     orgId: '',
   },
   detectedContext: null,
+  selectedBucket: 'linkedin_profile_viewer',
+  pageHost: undefined,
+  lookupSeq: 0,
   activeRecord: null, // { object_slug, record_id, title }
 };
 
@@ -233,33 +236,61 @@ function renderRecord360(objectSlug, recordId, context360, relationshipScore) {
   renderTimeline(context360?.activities);
 }
 
+/** Draws one record, unless a later lookup has started. */
+async function showRecord(client, seq, objectSlug, recordId, fallback, score) {
+  const [ctx360, relScore] = await Promise.all([
+    client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: fallback, activities: [], tasks: [] })),
+    score ? Promise.resolve(score) : client.getRelationshipScore(objectSlug, recordId).catch(() => null),
+  ]);
+
+  if (seq !== state.lookupSeq) return false;
+  renderRecord360(objectSlug, recordId, ctx360, relScore);
+  return true;
+}
+
+/** A record found by the page host alone may belong to another company. */
+function markPossibleMatch(host) {
+  setBanner(
+    $('sp-record-status'),
+    'is-warn',
+    `Possible match for ${host}`,
+    'Found by the site address only. It may be another company.',
+  );
+  $('sp-unmatched-actions').classList.remove('hidden');
+  $('sp-note-target').textContent += ' (possible match)';
+}
+
 async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
+  const seq = ++state.lookupSeq;
   if (!state.config.bearerToken) {
     clearActiveRecord(
       'Connect Archway CRM',
-      'Open Settings to add your API URL and your own token, not an agent key.',
+      'Open Settings to add your API URL and agent key.',
       'is-warn',
     );
     return;
   }
 
-  setBanner(
-    $('sp-record-status'),
-    '',
-    'Searching Archway CRM…',
-    email || domain || query || 'Checking active tab',
-  );
+  const term = email || domain || query;
+  if (!term) {
+    clearActiveRecord('No automatic lookup here', 'Look up a name, email, or domain above.');
+    return;
+  }
+
+  setBanner($('sp-record-status'), '', 'Searching Archway CRM…', term);
   $('sp-record-body').classList.add('hidden');
   $('sp-unmatched-actions').classList.add('hidden');
+  const host = term.toLowerCase() === state.pageHost ? state.pageHost : undefined;
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
     const lookup = await client.lookupDuplicate({ email, domain, query });
+    if (seq !== state.lookupSeq) return;
     const primary = lookup.person || lookup.company || lookup.matches[0] || null;
     if (!primary || !primary.record_id) {
       clearActiveRecord(
         'Not in Archway CRM yet',
-        'Clip this page in one click to create and enrich the record.',
+        'Clip this page in one click to save the record.',
         '',
       );
       return;
@@ -268,15 +299,10 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     const objectSlug = primary.object_slug || (lookup.person ? 'person' : 'company');
     const recordId = primary.record_id || primary.id;
 
-    const [ctx360, relScore] = await Promise.all([
-      client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: primary, activities: [], tasks: [] })),
-      lookup.relationship_score
-        ? Promise.resolve(lookup.relationship_score)
-        : client.getRelationshipScore(objectSlug, recordId).catch(() => null),
-    ]);
-
-    renderRecord360(objectSlug, recordId, ctx360, relScore);
+    const shown = await showRecord(client, seq, objectSlug, recordId, primary, lookup.relationship_score);
+    if (shown && host) markPossibleMatch(host);
   } catch (err) {
+    if (seq !== state.lookupSeq) return;
     const detail = err instanceof ArchwayApiError
       ? `${err.code}: ${err.message}`
       : (err?.message || 'Unable to load Record 360');
@@ -284,8 +310,16 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   }
 }
 
+function offerHost(host) {
+  state.pageHost = host;
+  $('sp-host-offer').classList.toggle('hidden', !host);
+  $('sp-use-host-label').textContent = host ? `Use ${host}` : '';
+  $('sp-use-host').checked = false;
+}
+
 async function syncActiveTab() {
   let detected = null;
+  $('sp-clip-status').classList.add('hidden');
 
   if (typeof chrome !== 'undefined' && chrome.tabs?.query) {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -302,41 +336,66 @@ async function syncActiveTab() {
   }
 
   state.detectedContext = detected;
+  offerHost(pageHost(detected));
+  state.selectedBucket = detected ? defaultOriginBucketForSourceKind(detected.source_kind) : 'linkedin_profile_viewer';
+  const spBucketGroup = $('sp-bucket-group');
+  if (spBucketGroup) {
+    for (const btn of spBucketGroup.querySelectorAll?.('button[data-bucket]') ?? []) {
+      btn.setAttribute('aria-pressed', btn.getAttribute('data-bucket') === state.selectedBucket ? 'true' : 'false');
+    }
+  }
   $('sp-context-pill').textContent = detected ? (SOURCE_LABELS[detected.source_kind] || 'Webpage') : 'No active page';
   $('sp-tab-url').textContent = detected?.source_url || '';
 
+  // The page host is only searched for. It is not stored unless the person takes it.
+  // The title of a plain web page is not searched for, because any word in it can match.
+  const domain = detected?.company?.domain || state.pageHost || '';
+  const companyName = detected?.source_kind === 'webpage' ? '' : detected?.company?.name;
   const seedQuery =
     detected?.person?.email ||
-    detected?.company?.domain ||
+    domain ||
     detected?.person?.full_name ||
-    detected?.company?.name ||
+    companyName ||
     '';
 
   $('sp-lookup-input').value = seedQuery;
 
   await lookupAndLoadRecord({
     email: detected?.person?.email || '',
-    domain: detected?.company?.domain || '',
+    domain,
     query: seedQuery,
   });
 }
 
 async function handleQuickClip() {
-  if (!state.detectedContext || !state.config.bearerToken) return;
+  const context = state.detectedContext;
+  if (!context || !state.config.bearerToken) return;
+  const host = $('sp-use-host').checked ? state.pageHost : undefined;
   const btn = $('sp-quick-clip-btn');
   btn.disabled = true;
-  btn.textContent = 'Saving & Enriching…';
+  btn.textContent = 'Saving…';
+  $('sp-clip-status').classList.add('hidden');
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    await client.upsertClip(state.detectedContext);
-    await syncActiveTab();
+    const company = { ...context.company, domain: host, name: domainToCompanyName(host) };
+    const clip = host
+      ? { ...context, company, origin_bucket: state.selectedBucket }
+      : { ...context, origin_bucket: state.selectedBucket };
+    const result = await client.upsertClip(clip);
+    const outcome = describeClipResult(result);
+    // Searching again could bring up another company that shares the page host.
+    if (state.detectedContext === context) {
+      const saved = result.person ?? result.company;
+      await showRecord(client, ++state.lookupSeq, result.person ? 'person' : 'company', saved.id, saved);
+    }
+    setBanner($('sp-clip-status'), outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
   } catch (err) {
     const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Clip failed');
-    setBanner($('sp-record-status'), 'is-error', 'Quick clip failed', detail);
+    setBanner($('sp-clip-status'), 'is-error', 'Quick clip failed', detail);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Save & Enrich Current Page to Archway CRM';
+    btn.textContent = 'Save Current Page to Archway CRM';
   }
 }
 
@@ -346,7 +405,7 @@ async function handleLogNote(event) {
   const submitBtn = $('sp-note-submit-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your own token in Settings first. Agent keys cannot save or run Ask.');
+    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your agent key in Settings first.');
     return;
   }
   if (!state.activeRecord) {
@@ -394,7 +453,7 @@ async function handleAskSubmit(event) {
   const submitBtn = $('sp-ask-submit-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your own token in Settings first. Agent keys cannot save or run Ask.');
+    setBanner(statusEl, 'is-warn', 'Connection required', 'Add your agent key in Settings first.');
     return;
   }
 
@@ -490,6 +549,20 @@ function bindEvents() {
   $('sp-quick-clip-btn').addEventListener('click', () => {
     handleQuickClip();
   });
+
+  const spBucketGroup = $('sp-bucket-group');
+  if (spBucketGroup) {
+    spBucketGroup.addEventListener('click', (event) => {
+      const target = event.target?.closest?.('button[data-bucket]');
+      if (!target) return;
+      const next = target.getAttribute('data-bucket');
+      if (!next) return;
+      state.selectedBucket = next;
+      for (const btn of spBucketGroup.querySelectorAll?.('button[data-bucket]') ?? []) {
+        btn.setAttribute('aria-pressed', btn.getAttribute('data-bucket') === next ? 'true' : 'false');
+      }
+    });
+  }
 
   $('sp-note-form').addEventListener('submit', handleLogNote);
   $('sp-ask-form').addEventListener('submit', handleAskSubmit);

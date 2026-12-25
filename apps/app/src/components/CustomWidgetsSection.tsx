@@ -1,9 +1,43 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
-import { BarChart3, Plus, Send, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BarChart3, ChevronLeft, ChevronRight, GripVertical, Plus, RotateCcw, Send, Trash2 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
+import {
+  applyWidgetOrder,
+  hasServerWidgetOrder,
+  readWidgetOrder,
+  reorderKeys,
+  writeWidgetOrder,
+} from '@/lib/power-user';
+import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
+
+const DIGEST_SCHEDULE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'off', label: 'No scheduled digest' },
+  { value: 'daily', label: 'Daily Slack digest' },
+  { value: 'weekly', label: 'Weekly Slack digest' },
+];
+
+const WIDGET_TYPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'bar', label: 'Bar Chart (SVG)' },
+  { value: 'stacked_bar', label: 'Stacked Bar (Cohort)' },
+  { value: 'line', label: 'Line Chart (Time Series)' },
+  { value: 'area', label: 'Area Chart (Time Series)' },
+  { value: 'funnel', label: 'Conversion Funnel (SVG)' },
+  { value: 'pivot', label: 'Cross-Object Pivot Table' },
+  { value: 'kpi', label: 'KPI Metric Tile' },
+  { value: 'table', label: 'Summary Table' },
+];
+
+const TIME_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
+  { value: '', label: 'No time bucket' },
+  { value: 'day', label: 'By Day' },
+  { value: 'week', label: 'By Week' },
+  { value: 'month', label: 'By Month' },
+  { value: 'quarter', label: 'By Quarter' },
+];
 
 interface ReportWidget {
   slug: string;
@@ -18,6 +52,7 @@ interface ReportWidget {
   join_object?: 'company' | null;
   join_field?: 'industry' | 'lifecycle_stage' | 'currency' | 'owner_id' | 'domain_norm' | null;
   filter_json?: Record<string, unknown> | null;
+  display_order?: number;
 }
 
 interface ReportDashboard {
@@ -68,6 +103,13 @@ export function CustomWidgetsSection({
   initialObjects?: Array<{ slug: string; plural_name: string }> | null;
   deferLoad?: boolean;
 } = {}) {
+  const initialKey = Array.isArray(initialWidgets)
+    ? stableInitialJsonKey('reports/widgets', {
+        widgets: initialWidgets,
+        results: initialResults ?? null,
+        objects: initialObjects ?? null,
+      })
+    : null;
   const [widgets, setWidgets] = useState<ReportWidget[]>(() => (Array.isArray(initialWidgets) ? initialWidgets : []));
   const [results, setResults] = useState<Record<string, AnalyticsRow[]>>(() => initialResults ?? {});
   const [objects, setObjects] = useState<Array<{ slug: string; plural_name: string }>>(() =>
@@ -79,6 +121,9 @@ export function CustomWidgetsSection({
           { slug: 'person', plural_name: 'People' },
         ],
   );
+  const initialRef = useRef({ widgets: initialWidgets, results: initialResults, objects: initialObjects });
+  initialRef.current = { widgets: initialWidgets, results: initialResults, objects: initialObjects };
+  const appliedInitialKey = useRef<string | null>(initialKey);
   const [dashboards, setDashboards] = useState<ReportDashboard[]>([
     { slug: 'overview', name: 'Overview', digest_schedule: 'off', digest_channel: 'slack' },
   ]);
@@ -97,6 +142,9 @@ export function CustomWidgetsSection({
   const [saving, setSaving] = useState(false);
   const [sendingDigest, setSendingDigest] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [widgetOrder, setWidgetOrder] = useState<string[]>([]);
+  const [draggingSlug, setDraggingSlug] = useState<string | null>(null);
+  const [dropSlug, setDropSlug] = useState<string | null>(null);
 
   const loadWidgets = useCallback(async () => {
     const [wRes, mRes, dRes] = await Promise.all([
@@ -150,15 +198,21 @@ export function CustomWidgetsSection({
   }, []);
 
   useEffect(() => {
-    if (Array.isArray(initialWidgets)) {
-      setWidgets(initialWidgets);
-      if (initialResults) setResults(initialResults);
-      if (Array.isArray(initialObjects) && initialObjects.length > 0) setObjects(initialObjects);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && Array.isArray(initialRef.current.widgets)) {
+        appliedInitialKey.current = initialKey;
+        setWidgets(initialRef.current.widgets);
+        if (initialRef.current.results) setResults(initialRef.current.results);
+        if (Array.isArray(initialRef.current.objects) && initialRef.current.objects.length > 0) {
+          setObjects(initialRef.current.objects);
+        }
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     void loadWidgets();
-  }, [loadWidgets, initialWidgets, initialResults, initialObjects, deferLoad]);
+  }, [loadWidgets, initialKey, deferLoad]);
 
   const handleCreateDashboard = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -242,7 +296,13 @@ export function CustomWidgetsSection({
   };
 
   const handleDelete = async (slug: string) => {
+    const dashboardSlug = activeDashboard;
     await fetch(`/api/crm/reports/widgets/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+    if (widgetOrder.includes(slug)) {
+      const pruned = widgetOrder.filter((s) => s !== slug);
+      setWidgetOrder(pruned);
+      writeWidgetOrder(dashboardSlug, pruned.length > 0 ? pruned : null);
+    }
     await loadWidgets();
   };
 
@@ -253,7 +313,68 @@ export function CustomWidgetsSection({
   };
 
   const groupChoices = GROUP_OPTIONS[objectSlug] ?? ['owner_id'];
-  const visibleWidgets = widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard);
+  const visibleWidgets = useMemo(
+    () => widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard),
+    [widgets, activeDashboard],
+  );
+  const serverOrdered = useMemo(() => hasServerWidgetOrder(visibleWidgets), [visibleWidgets]);
+  const orderedWidgets = useMemo(
+    () => applyWidgetOrder(visibleWidgets, widgetOrder),
+    [visibleWidgets, widgetOrder],
+  );
+
+  useEffect(() => {
+    const serverTabWidgets = widgets.filter((w) => (w.dashboard_slug ?? 'overview') === activeDashboard);
+    const nextOrder = hasServerWidgetOrder(serverTabWidgets)
+      ? [...serverTabWidgets]
+          .sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0) || a.slug.localeCompare(b.slug))
+          .map((w) => w.slug)
+      : readWidgetOrder(activeDashboard);
+    if (hasServerWidgetOrder(serverTabWidgets)) {
+      writeWidgetOrder(activeDashboard, nextOrder);
+    }
+    setWidgetOrder((prev) => (prev.join('|') === nextOrder.join('|') ? prev : nextOrder));
+    setDraggingSlug(null);
+    setDropSlug(null);
+  }, [activeDashboard, widgets]);
+
+  const persistWidgetOrder = useCallback(
+    (dashboardSlug: string, nextOrder: string[]) => {
+      setWidgetOrder(nextOrder);
+      writeWidgetOrder(dashboardSlug, nextOrder.length > 0 ? nextOrder : null);
+      setWidgets((prev) =>
+        prev.map((w) => {
+          if ((w.dashboard_slug ?? 'overview') !== dashboardSlug) return w;
+          if (nextOrder.length === 0) return { ...w, display_order: 0 };
+          const pos = nextOrder.indexOf(w.slug);
+          return { ...w, display_order: pos >= 0 ? pos + 1 : nextOrder.length + 1 };
+        }),
+      );
+      void fetch('/api/crm/reports/widgets/reorder', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ dashboard_slug: dashboardSlug, slugs: nextOrder }),
+      }).catch(() => null);
+    },
+    [],
+  );
+
+  const handleMoveWidget = useCallback(
+    (slug: string, delta: -1 | 1) => {
+      const slugs = orderedWidgets.map((x) => x.slug);
+      const idx = slugs.indexOf(slug);
+      if (idx < 0) return;
+      const targetSlug = slugs[idx + delta];
+      if (!targetSlug) return;
+      const nextOrder = reorderKeys(slugs, slug, targetSlug);
+      persistWidgetOrder(activeDashboard, nextOrder);
+    },
+    [activeDashboard, orderedWidgets, persistWidgetOrder],
+  );
+
+  const handleResetOrder = useCallback(() => {
+    persistWidgetOrder(activeDashboard, []);
+  }, [activeDashboard, persistWidgetOrder]);
 
   return (
     <div className="crm-card" style={{ gap: '0.875rem' }}>
@@ -262,9 +383,18 @@ export function CustomWidgetsSection({
           <BarChart3 size={15} /> Interactive Dashboards &amp; Cross-Object Charts
         </h2>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+          {(widgetOrder.length > 0 || serverOrdered) && (
+            <button
+              type="button"
+              className="crm-btn crm-btn-ghost crm-btn-sm"
+              onClick={handleResetOrder}
+            >
+              <RotateCcw size={12} /> Reset order
+            </button>
+          )}
           <button
             type="button"
-            className="crm-btn crm-btn-secondary crm-btn-sm"
+            className="crm-btn crm-btn-sm"
             disabled={sendingDigest}
             onClick={() => void handleSendDigest()}
           >
@@ -272,7 +402,7 @@ export function CustomWidgetsSection({
           </button>
           <button
             type="button"
-            className="crm-btn crm-btn-secondary crm-btn-sm"
+            className="crm-btn crm-btn-sm"
             onClick={() => setShowDashForm((v) => !v)}
           >
             <Plus size={12} /> New Tab
@@ -309,193 +439,265 @@ export function CustomWidgetsSection({
       )}
 
       {showDashForm && (
-        <form
-          onSubmit={handleCreateDashboard}
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))',
-            gap: '0.5rem',
-            padding: '0.75rem',
-            borderRadius: '0.5rem',
-            backgroundColor: 'var(--ds-subtle)',
-          }}
-        >
-          <input
-            className="crm-input"
-            required
-            placeholder="Dashboard name (e.g. Q1 Board Deck)"
-            value={newDashName}
-            onChange={(e) => setNewDashName(e.target.value)}
-          />
-          <select
-            aria-label="Digest schedule"
-            className="crm-input"
-            value={newDashSchedule}
-            onChange={(e) => setNewDashSchedule(e.target.value as 'off' | 'daily' | 'weekly')}
-          >
-            <option value="off">No scheduled digest</option>
-            <option value="daily">Daily Slack digest</option>
-            <option value="weekly">Weekly Slack digest</option>
-          </select>
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving}>
-            Save Dashboard Tab
-          </button>
+        <form onSubmit={handleCreateDashboard} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="new-dash-name" className="crm-form-label">Dashboard name</label>
+              <input
+                id="new-dash-name"
+                className="crm-input"
+                required
+                placeholder="e.g. Q1 Board Deck"
+                value={newDashName}
+                onChange={(e) => setNewDashName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="new-dash-schedule" className="crm-form-label">Scheduled digest</label>
+              <CrmSelect
+                id="new-dash-schedule"
+                ariaLabel="Digest schedule"
+                value={newDashSchedule}
+                options={DIGEST_SCHEDULE_OPTIONS}
+                onChange={(val) => setNewDashSchedule(val as 'off' | 'daily' | 'weekly')}
+              />
+            </div>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
+              Save Dashboard Tab
+            </button>
+          </div>
         </form>
       )}
 
       {showBuilder && (
-        <form
-          onSubmit={handleCreateWidget}
-          style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(10rem, 1fr))',
-            gap: '0.5rem',
-            padding: '0.75rem',
-            borderRadius: '0.5rem',
-            backgroundColor: 'var(--ds-subtle)',
-          }}
-        >
-          <input
-            className="crm-input"
-            required
-            placeholder="Widget title (e.g. Deals by Company Industry)"
-            value={title}
-            onChange={(e) => setTitle(e.target.value)}
-          />
-          <select
-            aria-label="Widget type"
-            className="crm-input"
-            value={widgetType}
-            onChange={(e) => setWidgetType(e.target.value as ReportWidget['widget_type'])}
-          >
-            <option value="bar">Bar Chart (SVG)</option>
-            <option value="stacked_bar">Stacked Bar (Cohort)</option>
-            <option value="line">Line Chart (Time Series)</option>
-            <option value="area">Area Chart (Time Series)</option>
-            <option value="funnel">Conversion Funnel (SVG)</option>
-            <option value="pivot">Cross-Object Pivot Table</option>
-            <option value="kpi">KPI Metric Tile</option>
-            <option value="table">Summary Table</option>
-          </select>
-          <select
-            aria-label="Object"
-            className="crm-input"
-            value={objectSlug}
-            onChange={(e) => {
-              const nextObj = e.target.value;
-              setObjectSlug(nextObj);
-              setGroupBy((GROUP_OPTIONS[nextObj] ?? ['owner_id'])[0] ?? 'owner_id');
-              if (nextObj === 'company') {
-                setMetric('sum_arr_cents');
-                setJoinField('');
-              } else if (nextObj === 'deal') setMetric('sum_amount_cents');
-              else setMetric('count');
-            }}
-          >
-            {objects.map((o) => (
-              <option key={o.slug} value={o.slug}>
-                {o.plural_name}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label="Metric"
-            className="crm-input"
-            value={metric}
-            onChange={(e) => setMetric(e.target.value as ReportWidget['metric'])}
-          >
-            <option value="count">Record Count</option>
-            <option value="sum_amount_cents">Sum Deal Value</option>
-            <option value="avg_amount_cents">Avg Deal Value</option>
-            <option value="sum_arr_cents">Sum Company ARR</option>
-            {objectSlug === 'deal' && <option value="win_rate">Win Rate (%)</option>}
-          </select>
-          {widgetType !== 'kpi' && (
-            <>
-              <select
-                aria-label="Time bucket"
+        <form onSubmit={handleCreateWidget} className="crm-form-panel">
+          <div className="crm-form-grid">
+            <div className="crm-form-field">
+              <label htmlFor="widget-title" className="crm-form-label">Widget title</label>
+              <input
+                id="widget-title"
                 className="crm-input"
-                value={timeBucket}
-                onChange={(e) => setTimeBucket(e.target.value as typeof timeBucket)}
-              >
-                <option value="">No time bucket</option>
-                <option value="day">By Day</option>
-                <option value="week">By Week</option>
-                <option value="month">By Month</option>
-                <option value="quarter">By Quarter</option>
-              </select>
-              <select
-                aria-label="Group by field"
-                className="crm-input"
-                value={groupBy}
-                onChange={(e) => setGroupBy(e.target.value)}
-              >
-                {groupChoices.map((g) => (
-                  <option key={g} value={g}>
-                    Group by {formatHumanLabel(g)}
-                  </option>
-                ))}
-              </select>
-              {(objectSlug === 'deal' || objectSlug === 'person') && (
-                <select
-                  aria-label="Cross-object company join"
-                  className="crm-input"
-                  value={joinField}
-                  onChange={(e) => setJoinField(e.target.value as typeof joinField)}
-                >
-                  <option value="">No company join</option>
-                  {JOIN_COMPANY_FIELDS.map((jf) => (
-                    <option key={jf} value={jf}>
-                      Join Company.{formatHumanLabel(jf)}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </>
-          )}
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={saving}>
-            {saving ? 'Saving...' : 'Save Widget'}
-          </button>
+                required
+                placeholder="e.g. Deals by Company Industry"
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="widget-type" className="crm-form-label">Visualization</label>
+              <CrmSelect
+                id="widget-type"
+                ariaLabel="Widget type"
+                value={widgetType}
+                options={WIDGET_TYPE_OPTIONS}
+                onChange={(val) => setWidgetType(val as ReportWidget['widget_type'])}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="widget-object" className="crm-form-label">Object</label>
+              <CrmSelect
+                id="widget-object"
+                ariaLabel="Object"
+                value={objectSlug}
+                options={objects.map((o) => ({ value: o.slug, label: o.plural_name }))}
+                onChange={(nextObj) => {
+                  setObjectSlug(nextObj);
+                  setGroupBy((GROUP_OPTIONS[nextObj] ?? ['owner_id'])[0] ?? 'owner_id');
+                  if (nextObj === 'company') {
+                    setMetric('sum_arr_cents');
+                    setJoinField('');
+                  } else if (nextObj === 'deal') setMetric('sum_amount_cents');
+                  else setMetric('count');
+                }}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="widget-metric" className="crm-form-label">Metric</label>
+              <CrmSelect
+                id="widget-metric"
+                ariaLabel="Metric"
+                value={metric}
+                options={[
+                  { value: 'count', label: 'Record Count' },
+                  { value: 'sum_amount_cents', label: 'Sum Deal Value' },
+                  { value: 'avg_amount_cents', label: 'Avg Deal Value' },
+                  { value: 'sum_arr_cents', label: 'Sum Company ARR' },
+                  ...(objectSlug === 'deal' ? [{ value: 'win_rate', label: 'Win Rate (%)' }] : []),
+                ]}
+                onChange={(val) => setMetric(val as ReportWidget['metric'])}
+              />
+            </div>
+          </div>
+
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
+            {widgetType !== 'kpi' && (
+              <>
+                <div className="crm-form-field">
+                  <label htmlFor="widget-time-bucket" className="crm-form-label">Time bucket</label>
+                  <CrmSelect
+                    id="widget-time-bucket"
+                    ariaLabel="Time bucket"
+                    value={timeBucket}
+                    options={TIME_BUCKET_OPTIONS}
+                    onChange={(val) => setTimeBucket(val as typeof timeBucket)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="widget-group-by" className="crm-form-label">Group by</label>
+                  <CrmSelect
+                    id="widget-group-by"
+                    ariaLabel="Group by field"
+                    value={groupBy}
+                    options={groupChoices.map((g) => ({ value: g, label: formatHumanLabel(g) }))}
+                    onChange={setGroupBy}
+                  />
+                </div>
+                {(objectSlug === 'deal' || objectSlug === 'person') && (
+                  <div className="crm-form-field">
+                    <label htmlFor="widget-join-company" className="crm-form-label">Cross-object join</label>
+                    <CrmSelect
+                      id="widget-join-company"
+                      ariaLabel="Cross-object company join"
+                      value={joinField}
+                      options={[
+                        { value: '', label: 'No company join' },
+                        ...JOIN_COMPANY_FIELDS.map((jf) => ({
+                          value: jf,
+                          label: `Company · ${formatHumanLabel(jf)}`,
+                        })),
+                      ]}
+                      onChange={(val) => setJoinField(val as typeof joinField)}
+                    />
+                  </div>
+                )}
+              </>
+            )}
+            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+              <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
+                {saving ? 'Saving...' : 'Save Widget'}
+              </button>
+            </div>
+          </div>
         </form>
       )}
 
-      {visibleWidgets.length === 0 ? (
+      {orderedWidgets.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
           No custom widgets on this tab yet. Add an interactive SVG time-series chart, stacked cohort bar, funnel, or cross-object pivot powered by bounded crm-kernel analytics.
         </p>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.75rem' }}>
-          {visibleWidgets.map((w) => {
+          {orderedWidgets.map((w, idx) => {
             const rows = results[w.slug] ?? [];
             return (
               <div
                 key={w.slug}
-                style={{
-                  border: '1px solid var(--ds-line)',
-                  borderRadius: '0.5rem',
-                  padding: '0.75rem',
-                  display: 'grid',
-                  gap: '0.5rem',
-                  minWidth: 0,
+                className="crm-widget-card"
+                draggable
+                data-dragging={draggingSlug === w.slug ? 'true' : undefined}
+                data-drop-target={dropSlug === w.slug ? 'true' : undefined}
+                onDragStart={(e) => {
+                  setDraggingSlug(w.slug);
+                  e.dataTransfer.effectAllowed = 'move';
+                  e.dataTransfer.setData('text/plain', w.slug);
+                }}
+                onDragOver={(e) => {
+                  if (!draggingSlug || draggingSlug === w.slug) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropSlug !== w.slug) setDropSlug(w.slug);
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropSlug === w.slug) {
+                    setDropSlug(null);
+                  }
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const sourceSlug = draggingSlug || e.dataTransfer.getData('text/plain');
+                  setDropSlug(null);
+                  setDraggingSlug(null);
+                  if (!sourceSlug || sourceSlug === w.slug) return;
+                  const nextOrder = reorderKeys(
+                    orderedWidgets.map((x) => x.slug),
+                    sourceSlug,
+                    w.slug,
+                  );
+                  persistWidgetOrder(activeDashboard, nextOrder);
+                }}
+                onDragEnd={() => {
+                  setDraggingSlug(null);
+                  setDropSlug(null);
                 }}
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
-                  <div style={{ minWidth: 0 }}>
-                    <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
-                    <div className="crm-dim crm-mono" style={{ fontSize: '0.6875rem' }}>
-                      {w.object_slug} · {w.metric}
-                      {w.time_bucket ? ` · ${w.time_bucket}` : ''}
-                      {w.join_field ? ` · company.${w.join_field}` : w.group_by ? ` · by ${w.group_by}` : ''}
+                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.375rem', minWidth: 0 }}>
+                    <span
+                      className="crm-widget-drag-handle"
+                      title="Drag to reorder widget"
+                      aria-hidden="true"
+                    >
+                      <GripVertical size={13} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
+                      <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                        {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)} ·{' '}
+                        {w.metric === 'sum_amount_cents'
+                          ? 'Deal value'
+                          : w.metric === 'avg_amount_cents'
+                            ? 'Avg deal value'
+                            : w.metric === 'sum_arr_cents'
+                              ? 'Company ARR'
+                              : w.metric === 'win_rate'
+                                ? 'Win rate'
+                                : 'Count'}
+                        {w.time_bucket ? ` · by ${w.time_bucket}` : ''}
+                        {w.join_field
+                          ? ` · Company ${formatHumanLabel(w.join_field)}`
+                          : w.group_by
+                            ? ` · by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
+                            : ''}
+                      </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    aria-label={`Delete widget ${w.title}`}
-                    className="crm-btn crm-btn-ghost crm-btn-sm"
-                    onClick={() => void handleDelete(w.slug)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.125rem', flexShrink: 0 }}>
+                    {orderedWidgets.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          aria-label={`Move widget ${w.title} left`}
+                          title="Move earlier"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
+                          disabled={idx === 0}
+                          onClick={() => handleMoveWidget(w.slug, -1)}
+                        >
+                          <ChevronLeft size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move widget ${w.title} right`}
+                          title="Move later"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
+                          disabled={idx === orderedWidgets.length - 1}
+                          onClick={() => handleMoveWidget(w.slug, 1)}
+                        >
+                          <ChevronRight size={12} />
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Delete widget ${w.title}`}
+                      className="crm-btn crm-btn-ghost crm-btn-sm"
+                      style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
+                      onClick={() => void handleDelete(w.slug)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
                 </div>
 
                 {rows.length === 0 ? (

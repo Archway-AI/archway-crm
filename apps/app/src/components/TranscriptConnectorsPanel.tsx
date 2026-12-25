@@ -1,8 +1,9 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, FileText, Sparkles } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
 import {
   SAMPLE_B2B_CALL,
   TRANSCRIPT_PROVIDER_PRESETS,
@@ -150,6 +151,10 @@ export function TranscriptConnectorsPanel({
   initialConfig?: { ok?: boolean; providers?: DirectWebhookProviderConfig[] } | null;
   deferLoad?: boolean;
 }) {
+  const initialKey =
+    initialConfig?.ok && Array.isArray(initialConfig.providers)
+      ? stableInitialJsonKey('webhooks/transcripts/config', initialConfig.providers)
+      : null;
   const [preset, setPreset] = useState<TranscriptProviderPreset>(TRANSCRIPT_PROVIDER_PRESETS[0]!);
   const [directConfig, setDirectConfig] = useState<Record<string, DirectWebhookProviderConfig>>(() => {
     const byProvider: Record<string, DirectWebhookProviderConfig> = {};
@@ -158,6 +163,9 @@ export function TranscriptConnectorsPanel({
     }
     return byProvider;
   });
+  const initialConfigRef = useRef(initialConfig);
+  initialConfigRef.current = initialConfig;
+  const appliedInitialKey = useRef<string | null>(initialKey);
   const [copied, setCopied] = useState(false);
   const [copiedSecret, setCopiedSecret] = useState(false);
   const [dealId, setDealId] = useState('');
@@ -168,12 +176,16 @@ export function TranscriptConnectorsPanel({
   const [result, setResult] = useState<ExtractionResult | null>(null);
 
   useEffect(() => {
-    if (initialConfig?.ok && Array.isArray(initialConfig.providers)) {
-      const byProvider: Record<string, DirectWebhookProviderConfig> = {};
-      for (const item of initialConfig.providers) byProvider[item.provider] = item;
-      setDirectConfig(byProvider);
+    if (initialKey !== null) {
+      if (appliedInitialKey.current !== initialKey && initialConfigRef.current?.ok && Array.isArray(initialConfigRef.current.providers)) {
+        appliedInitialKey.current = initialKey;
+        const byProvider: Record<string, DirectWebhookProviderConfig> = {};
+        for (const item of initialConfigRef.current.providers) byProvider[item.provider] = item;
+        setDirectConfig(byProvider);
+      }
       return;
     }
+    appliedInitialKey.current = null;
     if (deferLoad) return;
     let active = true;
     fetch('/api/crm/webhooks/transcripts/config')
@@ -188,7 +200,7 @@ export function TranscriptConnectorsPanel({
     return () => {
       active = false;
     };
-  }, [initialConfig, deferLoad]);
+  }, [initialKey, deferLoad]);
 
   const activeDirect = directConfig[preset.id];
   const webhookUrl = activeDirect?.public_webhook_url ?? `${apiBaseUrl.replace(/\/+$/, '')}${preset.webhookPath}`;

@@ -1,30 +1,117 @@
 ---
 import PortalLayout from '../../layouts/PortalLayout.astro';
-import { getCrmApiUrl } from '../../lib/portal-client';
+import { getCrmApiUrl, type PublicPortalBranding } from '../../lib/portal-client';
+
+interface PublicFormConfig {
+  slug: string;
+  preset: string;
+  eyebrow: string;
+  title: string;
+  description: string;
+  submit_label: string;
+  success_message: string;
+  budget_label: string;
+  show_budget: boolean;
+  show_company_website: boolean;
+  show_job_title: boolean;
+  show_self_reported_attribution: boolean;
+  self_reported_label: string;
+  notes_label: string;
+  notes_placeholder: string;
+  redirect_url: string | null;
+  turnstile_required: boolean;
+}
+
+const DEFAULT_DEMO_FORM: PublicFormConfig = {
+  slug: 'wholesale-intake',
+  preset: 'wholesale_intake',
+  eyebrow: 'Partner & Wholesale Intake',
+  title: 'Apply for B2B Wholesale & Partnerships',
+  description:
+    'Share a few details about your organization. Inquiries route directly to your regional account lead with no manual handoffs.',
+  submit_label: 'Submit Application',
+  success_message: 'Your inquiry was routed cleanly. Expect a direct reply within 2 business hours.',
+  budget_label: 'Estimated Annual Volume (USD)',
+  show_budget: true,
+  show_company_website: true,
+  show_job_title: false,
+  show_self_reported_attribution: true,
+  self_reported_label: 'How did you hear about us?',
+  notes_label: 'Additional Notes',
+  notes_placeholder: 'Store locations, preferred delivery cadence, or Net-30 terms...',
+  redirect_url: null,
+  turnstile_required: false,
+};
 
 const token = Astro.params.token ?? '';
-let submitted: { assignedOwner: string; routingReason: string } | null = null;
+const embed = Astro.url.searchParams.get('embed') === '1';
+const apiUrl = getCrmApiUrl();
+
+const utmSource = Astro.url.searchParams.get('utm_source')?.trim() ?? '';
+const utmMedium = Astro.url.searchParams.get('utm_medium')?.trim() ?? '';
+const utmCampaign = Astro.url.searchParams.get('utm_campaign')?.trim() ?? '';
+const utmContent = Astro.url.searchParams.get('utm_content')?.trim() ?? '';
+const utmTerm = Astro.url.searchParams.get('utm_term')?.trim() ?? '';
+const headerReferrer = Astro.request.headers.get('referer')?.trim() ?? '';
+
+let formConfig: PublicFormConfig = DEFAULT_DEMO_FORM;
+let branding: PublicPortalBranding | null = null;
+let invalidFormError: string | null = null;
+
+if (apiUrl && token && token !== 'demo') {
+  try {
+    const cfgRes = await fetch(`${apiUrl}/v1/public/forms/${encodeURIComponent(token)}`);
+    if (cfgRes.ok) {
+      const cfgJson = (await cfgRes.json()) as {
+        ok?: boolean;
+        branding?: PublicPortalBranding | null;
+        form?: Partial<PublicFormConfig>;
+      };
+      if (cfgJson.ok && cfgJson.form) {
+        formConfig = {
+          ...DEFAULT_DEMO_FORM,
+          ...cfgJson.form,
+        };
+      }
+      if (cfgJson.branding) branding = cfgJson.branding;
+    } else if (cfgRes.status === 401 || cfgRes.status === 404) {
+      invalidFormError = 'This lead capture form link is invalid, expired, or has been revoked.';
+    }
+  } catch {
+    // Keep graceful fallback if backend is transiently unreachable during preview
+  }
+}
+
+let submitted: { assignedOwner: string; routingReason: string; message?: string; bookingUrl?: string | null } | null = null;
 let errorMsg: string | null = null;
 
-if (Astro.request.method === 'POST') {
+if (Astro.request.method === 'POST' && !invalidFormError) {
   const form = await Astro.request.formData();
-  const payload = {
+  const estRaw = Number(form.get('estimated_volume') ?? 0);
+  const payload: Record<string, unknown> = {
     first_name: String(form.get('first_name') ?? '').trim(),
     last_name: String(form.get('last_name') ?? '').trim() || undefined,
     email: String(form.get('email') ?? '').trim(),
-    company_name: String(form.get('company_name') ?? '').trim(),
+    company_name: String(form.get('company_name') ?? '').trim() || undefined,
+    title: String(form.get('title') ?? '').trim() || undefined,
     domain: String(form.get('domain') ?? '').trim() || undefined,
     industry: String(form.get('industry') ?? '').trim() || undefined,
-    estimated_annual_cents: Number(form.get('estimated_volume') ?? 0) > 0
-      ? Math.round(Number(form.get('estimated_volume')) * 100)
-      : undefined,
+    estimated_annual_cents: Number.isFinite(estRaw) && estRaw > 0 ? Math.round(estRaw * 100) : undefined,
     notes: String(form.get('notes') ?? '').trim() || undefined,
+    heard_about_us: String(form.get('heard_about_us') ?? '').trim() || undefined,
+    utm_source: String(form.get('utm_source') ?? '').trim() || undefined,
+    utm_medium: String(form.get('utm_medium') ?? '').trim() || undefined,
+    utm_campaign: String(form.get('utm_campaign') ?? '').trim() || undefined,
+    utm_content: String(form.get('utm_content') ?? '').trim() || undefined,
+    utm_term: String(form.get('utm_term') ?? '').trim() || undefined,
+    referrer_url: String(form.get('referrer_url') ?? '').trim() || undefined,
+    page_url: String(form.get('page_url') ?? '').trim() || undefined,
+    website_hp: String(form.get('website_hp') ?? '').trim() || undefined,
     ...(String(form.get('cf-turnstile-response') ?? '').trim()
       ? { turnstile_token: String(form.get('cf-turnstile-response')).trim() }
       : {}),
   };
 
-  const apiUrl = getCrmApiUrl();
   if (apiUrl && token !== 'demo') {
     const res = await fetch(`${apiUrl}/v1/public/forms/${encodeURIComponent(token)}/submit`, {
       method: 'POST',
@@ -35,102 +122,183 @@ if (Astro.request.method === 'POST') {
       ok?: boolean;
       assigned_owner_id?: string;
       routing_reason?: string;
+      success_message?: string;
+      redirect_url?: string;
+      booking_handoff_url?: string;
       error?: { message?: string };
     };
     if (!res.ok || !json.ok) {
-      errorMsg = json.error?.message ?? 'Application submission failed.';
+      errorMsg = json.error?.message ?? 'Form submission failed.';
+    } else if (json.redirect_url && json.redirect_url.startsWith('https://')) {
+      return Astro.redirect(json.redirect_url, 303);
     } else {
+      let handoff = json.booking_handoff_url && json.booking_handoff_url.startsWith('https://') ? json.booking_handoff_url : null;
+      if (handoff && embed) {
+        try {
+          const u = new URL(handoff);
+          u.searchParams.set('embed', '1');
+          handoff = u.toString();
+        } catch {
+          // keep original URL
+        }
+      }
       submitted = {
-        assignedOwner: json.assigned_owner_id ?? 'wholesale-team',
+        assignedOwner: json.assigned_owner_id ?? 'our team',
         routingReason: json.routing_reason ?? 'deterministic_routing',
+        message: json.success_message ?? formConfig.success_message,
+        bookingUrl: handoff,
       };
     }
-  } else if (payload.email && payload.company_name) {
-    submitted = { assignedOwner: 'alice', routingReason: 'preview_round_robin' };
+  } else if (payload.email && payload.first_name) {
+    submitted = {
+      assignedOwner: 'alice',
+      routingReason: 'preview_round_robin',
+      message: formConfig.success_message,
+    };
   } else {
-    errorMsg = 'Company name and work email are required.';
+    errorMsg = 'First name and work email are required.';
   }
 }
 ---
-<PortalLayout title="B2B Wholesale Application" eyebrow="Wholesale Application">
+<PortalLayout title={formConfig.title} eyebrow={formConfig.eyebrow} embed={embed} branding={branding}>
+  {invalidFormError && (
+    <section class="banner-err">
+      <strong>Form unavailable</strong>
+      <p>{invalidFormError}</p>
+    </section>
+  )}
   {submitted && (
     <section class="banner-ok">
-      <strong>Application Received</strong>
+      <strong>{formConfig.preset === 'wholesale_intake' ? 'Application Received' : 'Inquiry Received'}</strong>
       <p>
-        Your inquiry was routed to <strong>{submitted.assignedOwner}</strong>. Expect a direct reply within 2 business
-        hours.
+        {submitted.message ?? `Your inquiry was routed to ${submitted.assignedOwner}.`}
+        {submitted.assignedOwner && !submitted.message?.includes(submitted.assignedOwner)
+          ? ` Routed to ${submitted.assignedOwner}.`
+          : ''}
       </p>
+      {submitted.bookingUrl && (
+        <div style="margin-top: 0.5rem;">
+          <a href={submitted.bookingUrl} class="btn" style="display: inline-flex; text-decoration: none;">
+            Pick a Time on Our Calendar Now →
+          </a>
+        </div>
+      )}
     </section>
   )}
   {errorMsg && (
     <section class="banner-err">
-      <strong>Could not submit application</strong>
+      <strong>Could not submit inquiry</strong>
       <p>{errorMsg}</p>
     </section>
   )}
 
-  <section class="card">
-    <div>
-      <div class="eyebrow">Partner &amp; Wholesale Intake</div>
-      <h1 style="margin-top: 0.375rem;">Apply for B2B Wholesale &amp; Partnerships</h1>
-      <p style="margin-top: 0.5rem;">
-        Share a few details about your organization. Inquiries route directly to your regional account lead with no
-        manual handoffs.
-      </p>
-    </div>
-
-    <form method="post" class="portal-form">
-      <div class="grid-2">
-        <label class="field">
-          <span class="field-label">First Name</span>
-          <input type="text" name="first_name" required placeholder="Maya" autocomplete="given-name" />
-        </label>
-        <label class="field">
-          <span class="field-label">Last Name <span class="field-optional">(optional)</span></span>
-          <input type="text" name="last_name" placeholder="Chen" autocomplete="family-name" />
-        </label>
-        <label class="field">
-          <span class="field-label">Work Email</span>
-          <input type="email" name="email" required placeholder="maya@northstarroasters.com" autocomplete="email" />
-        </label>
-        <label class="field">
-          <span class="field-label">Company Name</span>
-          <input type="text" name="company_name" required placeholder="Northstar Roasters" autocomplete="organization" />
-        </label>
-        <label class="field">
-          <span class="field-label">Company Website <span class="field-optional">(optional)</span></span>
-          <input type="text" name="domain" placeholder="northstarroasters.com" />
-        </label>
-        <label class="field">
-          <span class="field-label">Industry <span class="field-optional">(optional)</span></span>
-          <input type="text" name="industry" placeholder="Specialty Beverage" />
-        </label>
+  {!invalidFormError && (
+    <section class="card">
+      <div>
+        <div class="eyebrow">{formConfig.eyebrow}</div>
+        <h1 style="margin-top: 0.375rem;">{formConfig.title}</h1>
+        <p style="margin-top: 0.5rem;">{formConfig.description}</p>
       </div>
 
-      <hr class="form-divider" />
+      <form method="post" class="portal-form">
+        <input type="hidden" name="utm_source" value={utmSource} />
+        <input type="hidden" name="utm_medium" value={utmMedium} />
+        <input type="hidden" name="utm_campaign" value={utmCampaign} />
+        <input type="hidden" name="utm_content" value={utmContent} />
+        <input type="hidden" name="utm_term" value={utmTerm} />
+        <input type="hidden" name="referrer_url" value={headerReferrer} />
+        <input type="hidden" name="page_url" value={Astro.url.toString()} />
 
-      <label class="field">
-        <span class="field-label">Estimated Annual Volume (USD) <span class="field-optional">(optional)</span></span>
-        <div class="input-prefix-wrap">
-          <span class="input-prefix">$</span>
-          <input type="number" name="estimated_volume" min="0" step="100" placeholder="50000" />
+        <div class="portal-hp" aria-hidden="true">
+          <label>
+            Leave this field blank
+            <input type="text" name="website_hp" tabindex="-1" autocomplete="off" />
+          </label>
         </div>
-      </label>
 
-      <label class="field">
-        <span class="field-label">Additional Notes <span class="field-optional">(optional)</span></span>
-        <textarea name="notes" placeholder="Store locations, preferred delivery cadence, or Net-30 terms..."></textarea>
-      </label>
+        <div class="grid-2">
+          <label class="field">
+            <span class="field-label">First Name</span>
+            <input type="text" name="first_name" required placeholder="Maya" autocomplete="given-name" />
+          </label>
+          <label class="field">
+            <span class="field-label">Last Name <span class="field-optional">(optional)</span></span>
+            <input type="text" name="last_name" placeholder="Chen" autocomplete="family-name" />
+          </label>
+          <label class="field">
+            <span class="field-label">Work Email</span>
+            <input type="email" name="email" required placeholder="maya@company.com" autocomplete="email" />
+          </label>
+          <label class="field">
+            <span class="field-label">
+              Company Name {formConfig.preset === 'website_contact' ? <span class="field-optional">(optional)</span> : null}
+            </span>
+            <input
+              type="text"
+              name="company_name"
+              required={formConfig.preset !== 'website_contact'}
+              placeholder="Northstar Roasters"
+              autocomplete="organization"
+            />
+          </label>
+          {formConfig.show_job_title && (
+            <label class="field">
+              <span class="field-label">Role / Job Title <span class="field-optional">(optional)</span></span>
+              <input type="text" name="title" placeholder="VP of Growth" autocomplete="organization-title" />
+            </label>
+          )}
+          {formConfig.show_company_website && (
+            <label class="field">
+              <span class="field-label">Company Website <span class="field-optional">(optional)</span></span>
+              <input type="text" name="domain" placeholder="northstarroasters.com" />
+            </label>
+          )}
+          <label class="field">
+            <span class="field-label">Industry <span class="field-optional">(optional)</span></span>
+            <input type="text" name="industry" placeholder="B2B SaaS" />
+          </label>
+        </div>
 
-      <div class="turnstile-slot" data-turnstile-slot>
-        <span>Anti-abuse verification ready</span>
-        <span class="mono" style="font-size: 0.75rem; color: var(--dim);">Turnstile · Zero-JS fallback</span>
-      </div>
+        <hr class="form-divider" />
 
-      <div class="form-actions">
-        <span class="trust-note">Typical response time: under 2 business hours.</span>
-        <button type="submit" class="btn">Submit Application</button>
-      </div>
-    </form>
-  </section>
+        {formConfig.show_budget && (
+          <label class="field">
+            <span class="field-label">{formConfig.budget_label} <span class="field-optional">(optional)</span></span>
+            <div class="input-prefix-wrap">
+              <span class="input-prefix">$</span>
+              <input type="number" name="estimated_volume" min="0" step="100" placeholder="50000" />
+            </div>
+          </label>
+        )}
+
+        <label class="field">
+          <span class="field-label">{formConfig.notes_label} <span class="field-optional">(optional)</span></span>
+          <textarea name="notes" placeholder={formConfig.notes_placeholder}></textarea>
+        </label>
+
+        {formConfig.show_self_reported_attribution && (
+          <label class="field">
+            <span class="field-label">{formConfig.self_reported_label} <span class="field-optional">(optional)</span></span>
+            <input
+              type="text"
+              name="heard_about_us"
+              placeholder="YouTube walkthrough, X / Twitter, ChatGPT / Claude, podcast, or referral..."
+            />
+          </label>
+        )}
+
+        <div class="turnstile-slot" data-turnstile-slot>
+          <span>Anti-abuse verification ready</span>
+          <span class="mono" style="font-size: 0.75rem; color: var(--dim);">
+            {formConfig.turnstile_required ? 'Cloudflare Turnstile enforced' : 'Honeypot + optional Turnstile'}
+          </span>
+        </div>
+
+        <div class="form-actions">
+          <span class="trust-note">Instant CRM routing · Multi-touch attribution enabled.</span>
+          <button type="submit" class="btn">{formConfig.submit_label}</button>
+        </div>
+      </form>
+    </section>
+  )}
 </PortalLayout>

@@ -3,7 +3,7 @@ export type InlineEditableObject = 'deal' | 'company' | 'person';
 /** Standard-object cells the directory edits in place through `parseInlineFieldValue`. */
 export const INLINE_EDITABLE_FIELDS: Readonly<Record<InlineEditableObject, readonly string[]>> = {
   deal: ['amount_cents', 'close_date', 'stage_slug', 'owner_id'],
-  company: ['arr_cents', 'lifecycle_stage', 'owner_id'],
+  company: ['domain_norm', 'industry', 'arr_cents', 'lifecycle_stage', 'owner_id'],
   person: ['title', 'owner_id'],
 };
 
@@ -39,6 +39,8 @@ const REQUIRED_TEXT_FIELDS: Record<string, string> = {
   owner_id: 'Owner',
   title: 'Title',
   name: 'Name',
+  industry: 'Industry',
+  domain_norm: 'Domain',
 };
 
 /** Stops Excel and Sheets from running a cell as a formula. */

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
-import { BookOpen, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, Check, Compass, Copy, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
 import {
   AgentAnswer,
   asObject,
@@ -12,6 +12,10 @@ import {
   type JsonObject,
 } from '@/components/RevenueAgentDrawer';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { stableInitialJsonKey } from '@/lib/hydration-key';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
+
+export { stableInitialJsonKey };
 
 /* Shared by the four v2.3 panels. */
 
@@ -43,15 +47,6 @@ export function asRows(...values: unknown[]): JsonObject[] {
 export function asId(...values: unknown[]): string {
   const id = values.find((v) => (typeof v === 'string' && v !== '') || typeof v === 'number');
   return id === undefined ? '' : String(id);
-}
-
-export function stableInitialJsonKey(path: string, initialJson: JsonObject | null): string | null {
-  if (!initialJson) return null;
-  try {
-    return `${path}\u0000${JSON.stringify(initialJson)}`;
-  } catch {
-    return `${path}\u0000unserializable`;
-  }
 }
 
 /** Loads one CRM resource. `parse` must keep the same identity between renders. */
@@ -168,10 +163,20 @@ export function PanelStatus({
   );
 }
 
-export function Field({ label, children }: { label: string; children: ReactNode }) {
+export function Field({ label, htmlFor, children }: { label: string; htmlFor?: string; children: ReactNode }) {
+  if (htmlFor) {
+    return (
+      <div className="crm-form-field">
+        <label htmlFor={htmlFor} className="crm-form-label">
+          {label}
+        </label>
+        {children}
+      </div>
+    );
+  }
   return (
-    <label style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.25rem', minWidth: 0, alignContent: 'start' }}>
-      <span className="crm-kpi-label">{label}</span>
+    <label className="crm-form-field" style={{ alignContent: 'start' }}>
+      <span className="crm-form-label">{label}</span>
       {children}
     </label>
   );
@@ -278,6 +283,16 @@ const MEMORY_KINDS = [
   { id: 'follow_up', label: 'Follow-up' },
 ] as const;
 
+const WRITABLE_SCOPE_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'workspace', label: 'Workspace', hint: 'Shared across your team' },
+  { value: 'user', label: 'Personal', hint: 'Private to your account' },
+];
+
+const MEMORY_KIND_OPTIONS: readonly CrmSelectOption[] = MEMORY_KINDS.map((k) => ({
+  value: k.id,
+  label: k.label,
+}));
+
 const SCOPE_LABELS: Record<string, string> = { workspace: 'Workspace', user: 'Personal', personal: 'Personal', system: 'System' };
 
 export function formatFileScopeLabel(scope: string): string {
@@ -339,6 +354,100 @@ function parseMemories(json: JsonObject): AgentMemory[] {
 
 const filePath = (path: string) => `filesystem/${encodeURIComponent(path)}`;
 
+const ONBOARD_ME_PROMPT =
+  'Onboard me: interview me about our company, ICP, sales motion, pricing, and preferred tone, then save the results to our Workspace Knowledge files.';
+
+interface CuratedSkillTemplate {
+  slug: string;
+  title: string;
+  category: string;
+  tone: 'emerald' | 'blue' | 'amber' | 'rose' | 'purple' | 'slate';
+  tldr: string;
+  prompt: string;
+  markdown: string;
+}
+
+const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
+  {
+    slug: 'onboard-me',
+    title: 'Onboard Me',
+    category: 'Setup',
+    tone: 'blue',
+    tldr: 'Interview me about our company, ICP, sales motion, pricing, and tone, then save to Workspace Knowledge.',
+    prompt: ONBOARD_ME_PROMPT,
+    markdown: `# Onboard Me\n\n1. Ask 5 crisp questions covering company positioning, Ideal Customer Profile (ICP), sales motion, pricing/approval ceilings, and outbound tone.\n2. Summarize the answers cleanly.\n3. Propose updates to \`knowledge/workspace/icp-and-pricing.md\` and \`knowledge/workspace/sales-tone.md\`.`,
+  },
+  {
+    slug: 'build-icp',
+    title: 'Build ICP',
+    category: 'Strategy',
+    tone: 'purple',
+    tldr: 'Synthesize closed-won deals and high-warmth accounts into firmographics, triggers, and disqualifiers.',
+    prompt: 'Analyze our won deals and strongest accounts to draft a concise Ideal Customer Profile (ICP) with firmographics, buying triggers, and disqualifiers.',
+    markdown: `# Build ICP\n\n1. Inspect closed-won deals, ARR tiers, and top-warmth accounts.\n2. Extract shared industry, company size, buying committee roles, and deal cycle length.\n3. Document hard disqualifiers and expansion signals.`,
+  },
+  {
+    slug: 'build-prospect-list',
+    title: 'Build Prospect List',
+    category: 'Prospecting',
+    tone: 'emerald',
+    tldr: 'Identify ICP-fit accounts with strong warmth or whitespace and rank top outreach targets.',
+    prompt: 'Build a prioritized prospect list of accounts matching our ICP that have no active open deal, ranked by warmth and potential ARR.',
+    markdown: `# Build Prospect List\n\n1. Filter companies matching our Workspace ICP without an active open deal.\n2. Rank by relationship warmth, recent activity, and estimated ARR.\n3. Recommend the top contact and tailored opening hook for each account.`,
+  },
+  {
+    slug: 'map-buying-committee',
+    title: 'Map Buying Committee',
+    category: 'Discovery',
+    tone: 'blue',
+    tldr: 'Audit open deals for Champion, Economic Buyer, Technical Evaluator, and Legal gaps.',
+    prompt: 'Inspect our active deals in Proposal and Negotiation to map each buying committee and flag missing Champions or Economic Buyers.',
+    markdown: `# Map Buying Committee\n\n1. Review stakeholders linked to each Proposal and Negotiation deal.\n2. Flag missing Champion or Economic Buyer coverage required by Stage-Gate Blueprints.\n3. Propose multi-threading intro questions for each gap.`,
+  },
+  {
+    slug: 'qualify-deal-meddicc',
+    title: 'Qualify Deal (MEDDICC)',
+    category: 'Qualification',
+    tone: 'amber',
+    tldr: 'Score Metrics, Economic Buyer, Decision Criteria, Process, Pain, Champion, and Competition.',
+    prompt: 'Run a MEDDICC qualification audit on our top open deals and highlight missing evidence required to clear stage gates.',
+    markdown: `# Qualify Deal (MEDDICC)\n\n1. Evaluate Metrics, Economic Buyer, Decision Criteria, Decision Process, Identify Pain, Champion, and Competition.\n2. Mark each dimension as Verified, Partial, or Missing.\n3. Propose the top 2 discovery questions to close the highest-risk gap.`,
+  },
+  {
+    slug: 're-engage-stalled-deals',
+    title: 'Re-engage Stalled Deals',
+    category: 'Rescue',
+    tone: 'rose',
+    tldr: 'Diagnose deals past stage SLA and draft crisp executive re-engagement notes.',
+    prompt: 'Find all stalled or rotting deals past their stage SLA, diagnose the likely blocker, and draft concise re-engagement messages.',
+    markdown: `# Re-engage Stalled Deals\n\n1. List open deals exceeding stage rotting SLA.\n2. Check recent emails, Helpdesk P1 tickets, and open commitments.\n3. Draft a low-friction 3-sentence check-in anchored on the buyer's last stated goal.`,
+  },
+  {
+    slug: 'executive-monday-digest',
+    title: 'Executive Monday Digest',
+    category: 'Forecast',
+    tone: 'slate',
+    tldr: 'Compile a leadership brief covering weighted forecast, commits, rotting risks, and weekly priorities.',
+    prompt: 'Prepare an Executive Monday Digest summarizing open vs. weighted pipeline, deals closing this month, rotting risks, and top actions for the week.',
+    markdown: `# Executive Monday Digest\n\n1. Summarize open pipeline, weighted forecast, and deals closing within 30 days.\n2. Highlight top 3 upside accelerators and top 3 slippage risks.\n3. List the 3 highest-leverage operator decisions for this week.`,
+  },
+  {
+    slug: 'draft-outbound-sequence',
+    title: 'Draft Outbound Sequence',
+    category: 'Outreach',
+    tone: 'emerald',
+    tldr: 'Generate a 3-step B2B follow-up cadence matched to our ICP, pricing, and preferred tone.',
+    prompt: 'Draft a 3-step B2B outbound email sequence using our workspace ICP and tone, with {{first_name}} and {{company_name}} personalization.',
+    markdown: `# Draft Outbound Sequence\n\n1. Read Workspace ICP and tone guidelines.\n2. Write a 3-step sequence (Day 0, Day 3, Day 7) with crisp subject lines under 50 characters.\n3. Use \`{{first_name}}\` and \`{{company_name}}\` merge variables and clear low-friction CTAs.`,
+  },
+];
+
+const SKILL_GROUPS: ReadonlyArray<{ scope: 'workspace' | 'user' | 'system'; label: string }> = [
+  { scope: 'workspace', label: 'Workspace' },
+  { scope: 'user', label: 'Personal' },
+  { scope: 'system', label: 'System' },
+];
+
 export function KnowledgeSkillsPanel() {
   const [tab, setTab] = useState<(typeof TABS)[number]['id']>('knowledge');
   const { data, loadError, reload } = useCrmLoad('filesystem', parseFilesystem);
@@ -359,7 +468,12 @@ export function KnowledgeSkillsPanel() {
       ) : (
         <>
           <PanelStatus loading={!data} loadError={loadError} onReload={() => void reload()} />
-          {data && <FilesTab key={tab} root={tab} state={data} reload={reload} />}
+          {data &&
+            (tab === 'skills' ? (
+              <SkillsSplitTab state={data} reload={reload} />
+            ) : (
+              <FilesTab key={tab} root={tab} state={data} reload={reload} />
+            ))}
         </>
       )}
     </section>
@@ -373,6 +487,523 @@ interface FileDraft {
   title: string;
   tldr: string;
   content: string;
+}
+
+function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () => Promise<void> }) {
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [loadedContents, setLoadedContents] = useState<Record<string, string>>({});
+  const [rightMode, setRightMode] = useState<'explore' | 'detail'>('explore');
+  const [copyScope, setCopyScope] = useState<WritableScope>('workspace');
+  const [draft, setDraft] = useState<FileDraft | null>(null);
+  const [preview, setPreview] = useState(false);
+  const { busy, error, notice, run } = useCrmAction();
+
+  const skills = state.files.filter((f) => f.root === 'skills');
+  const selectedFile = selectedPath ? skills.find((f) => f.path === selectedPath) ?? null : null;
+  const draftPath = draft && (draft.path ?? buildVirtualFilePath('skills', draft.scope, draft.title));
+
+  const openDraft = (next: FileDraft | null) => {
+    setDraft(next);
+    setPreview(false);
+    if (next) setRightMode('detail');
+  };
+
+  const selectSkill = async (file: VirtualFile) => {
+    setDraft(null);
+    setSelectedPath(file.path);
+    setRightMode('detail');
+    if (file.content !== null || loadedContents[file.path] !== undefined) return;
+    await run(`read:${file.path}`, async () => {
+      const json = await crmRequest(filePath(file.path));
+      const full = parseFile({ ...file, ...asObject(json.file ?? json) }, { scope: file.scope, root: 'skills' });
+      if (full.content !== null) {
+        setLoadedContents((prev) => ({ ...prev, [file.path]: full.content! }));
+      }
+      return '';
+    });
+  };
+
+  const editSkill = async (file: VirtualFile) => {
+    const existingContent = file.content ?? loadedContents[file.path] ?? null;
+    const open = (f: VirtualFile, content: string) =>
+      openDraft({
+        path: file.path,
+        scope: file.scope === 'user' ? 'user' : 'workspace',
+        title: f.title,
+        tldr: f.tldr,
+        content,
+      });
+    if (existingContent !== null) return open(file, existingContent);
+    await run(`edit:${file.path}`, async () => {
+      const json = await crmRequest(filePath(file.path));
+      const full = parseFile({ ...file, ...asObject(json.file ?? json) }, { scope: file.scope, root: 'skills' });
+      if (full.content === null) throw new Error(`Could not read ${file.path}, so it was not opened for editing.`);
+      setLoadedContents((prev) => ({ ...prev, [file.path]: full.content! }));
+      open(full, full.content);
+      return `Editing ${file.title}.`;
+    });
+  };
+
+  const saveSkill = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!draft || !draftPath) return;
+    const saved = await run('save', async () => {
+      if (!draft.path && state.files.some((f) => f.path === draftPath)) {
+        throw new Error(`${draftPath} already exists. Edit that skill or choose another title.`);
+      }
+      const body = {
+        path: draftPath,
+        root: 'skills',
+        scope: draft.scope,
+        title: draft.title.trim(),
+        tldr: draft.tldr.trim(),
+        content_markdown: draft.content,
+      };
+      if (state.kbConnected) await crmRequest('kb/propose', 'POST', body);
+      else await crmSend(filePath(draftPath), 'PUT', body);
+      setLoadedContents((prev) => ({ ...prev, [draftPath]: draft.content }));
+      await reload();
+      return state.kbConnected ? `Sent ${body.title} to Archway KB for review.` : `Saved ${body.title}.`;
+    });
+    if (saved) {
+      setSelectedPath(draftPath);
+      setRightMode('detail');
+      openDraft(null);
+    }
+  };
+
+  const removeSkill = async (file: VirtualFile) => {
+    const removed = await run(`delete:${file.path}`, async () => {
+      await crmSend(filePath(file.path), 'DELETE');
+      await reload();
+      return `Deleted ${file.title}.`;
+    });
+    if (removed) {
+      if (draft?.path === file.path) openDraft(null);
+      if (selectedPath === file.path) {
+        setSelectedPath(null);
+        setRightMode('explore');
+      }
+    }
+  };
+
+  const copyCuratedSkill = async (template: CuratedSkillTemplate) => {
+    const targetPath = buildVirtualFilePath('skills', copyScope, template.slug);
+    await run(`copy:${template.slug}`, async () => {
+      const body = {
+        path: targetPath,
+        root: 'skills',
+        scope: copyScope,
+        title: template.title,
+        tldr: template.tldr,
+        content_markdown: template.markdown,
+      };
+      await crmSend(filePath(targetPath), 'PUT', body);
+      setLoadedContents((prev) => ({ ...prev, [targetPath]: template.markdown }));
+      await reload();
+      return `Copied "${template.title}" to ${targetPath}.`;
+    });
+  };
+
+  const copySystemSkillToWorkspace = async (file: VirtualFile) => {
+    const targetPath = buildVirtualFilePath('skills', 'workspace', file.title);
+    const content = file.content ?? loadedContents[file.path] ?? `# ${file.title}\n\n${file.tldr}`;
+    await run(`clone:${file.path}`, async () => {
+      await crmSend(filePath(targetPath), 'PUT', {
+        path: targetPath,
+        root: 'skills',
+        scope: 'workspace',
+        title: file.title,
+        tldr: file.tldr,
+        content_markdown: content,
+      });
+      setLoadedContents((prev) => ({ ...prev, [targetPath]: content }));
+      await reload();
+      return `Copied "${file.title}" to ${targetPath}.`;
+    });
+  };
+
+  const showingExplore = !draft && (rightMode === 'explore' || !selectedFile);
+  const selectedContent = selectedFile ? selectedFile.content ?? loadedContents[selectedFile.path] ?? '' : '';
+
+  return (
+    <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+      <PanelStatus loading={false} loadError={null} onReload={() => void reload()} error={error} notice={notice || null} />
+
+      <div className="crm-skills-split">
+        {/* Left pane: Onboard me starter, Explore toggle, + New Skill, and scoped skill list */}
+        <aside style={{ display: 'grid', gap: '0.75rem', alignContent: 'start', minWidth: 0 }}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-primary"
+            style={{ width: '100%', justifyContent: 'flex-start' }}
+            onClick={() => dispatchRevenueAgentAsk({ question: ONBOARD_ME_PROMPT })}
+          >
+            <Sparkles size={14} aria-hidden="true" /> Onboard me
+          </button>
+
+          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-chip-toggle"
+              data-active={showingExplore ? 'true' : undefined}
+              onClick={() => {
+                setDraft(null);
+                setRightMode('explore');
+              }}
+            >
+              <Compass size={13} aria-hidden="true" /> Explore skills
+            </button>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={busy !== null}
+              onClick={() => openDraft({ path: null, scope: 'workspace', title: '', tldr: '', content: '' })}
+            >
+              <Plus size={13} aria-hidden="true" /> New Skill
+            </button>
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+            {SKILL_GROUPS.map((group) => {
+              const groupFiles = skills.filter((f) => f.scope === group.scope);
+              return (
+                <div key={group.scope} style={{ display: 'grid', gap: '0.3125rem', minWidth: 0 }}>
+                  <div style={SPREAD_ROW}>
+                    <span className="crm-kpi-label">{group.label}</span>
+                    <span className="crm-dim crm-mono">{groupFiles.length}</span>
+                  </div>
+                  {groupFiles.length === 0 ? (
+                    <span className="crm-dim" style={{ fontSize: '0.75rem', paddingLeft: '0.25rem' }}>
+                      No {group.label.toLowerCase()} skills yet
+                    </span>
+                  ) : (
+                    <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+                      {groupFiles.map((file) => {
+                        const isActive = !showingExplore && !draft && selectedPath === file.path;
+                        return (
+                          <button
+                            key={file.path}
+                            type="button"
+                            onClick={() => void selectSkill(file)}
+                            style={{
+                              width: '100%',
+                              display: 'grid',
+                              gap: '0.125rem',
+                              padding: '0.5rem 0.625rem',
+                              border: `1px solid ${isActive ? 'var(--ds-brand)' : 'var(--ds-line)'}`,
+                              borderRadius: 'var(--ds-radius-sm)',
+                              backgroundColor: isActive
+                                ? 'color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card))'
+                                : 'var(--ds-card)',
+                              color: 'var(--ds-foreground)',
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                              minWidth: 0,
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: '0.8125rem',
+                                fontWeight: isActive ? 600 : 500,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {file.title}
+                            </span>
+                            {file.tldr && (
+                              <span
+                                className="crm-dim"
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {file.tldr}
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </aside>
+
+        {/* Right pane: Editor, Selected Skill runner/viewer, or Explore Skills gallery */}
+        <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0, alignContent: 'start' }}>
+          {draft ? (
+            <form
+              onSubmit={(e) => void saveSkill(e)}
+              className="crm-form-panel"
+              aria-label={draft.path ? `Edit ${draft.title}` : 'New skill'}
+            >
+              <div style={SPREAD_ROW}>
+                <strong style={{ fontSize: '0.9375rem' }}>{draft.path ? `Edit ${draft.title}` : 'New Skill'}</strong>
+                <button
+                  type="button"
+                  className="crm-btn crm-btn-ghost crm-btn-sm"
+                  disabled={busy !== null}
+                  onClick={() => openDraft(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+              <div className="crm-form-grid">
+                <Field label="Title" htmlFor="ks-skill-title">
+                  <input
+                    id="ks-skill-title"
+                    className="crm-input"
+                    required
+                    value={draft.title}
+                    onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+                  />
+                </Field>
+                {!draft.path && (
+                  <Field label="Scope" htmlFor="ks-skill-scope">
+                    <CrmSelect
+                      id="ks-skill-scope"
+                      ariaLabel="Skill scope"
+                      value={draft.scope}
+                      options={WRITABLE_SCOPE_OPTIONS}
+                      disabled={busy !== null}
+                      onChange={(value) => setDraft({ ...draft, scope: value as WritableScope })}
+                    />
+                  </Field>
+                )}
+              </div>
+              <Field label="Summary (TL;DR)" htmlFor="ks-skill-tldr">
+                <input
+                  id="ks-skill-tldr"
+                  className="crm-input"
+                  value={draft.tldr}
+                  onChange={(e) => setDraft({ ...draft, tldr: e.target.value })}
+                />
+              </Field>
+              <TabButtons
+                label="Editor mode"
+                options={[{ id: 'write', label: 'Write' }, { id: 'preview', label: 'Preview' }]}
+                value={preview ? 'preview' : 'write'}
+                onChange={(mode) => setPreview(mode === 'preview')}
+              />
+              {preview ? (
+                <AgentAnswer markdown={draft.content || 'Nothing to preview.'} />
+              ) : (
+                <Field label="Markdown" htmlFor="ks-skill-markdown">
+                  <textarea
+                    id="ks-skill-markdown"
+                    className="crm-textarea crm-mono"
+                    style={{ minHeight: '12rem' }}
+                    required
+                    value={draft.content}
+                    onChange={(e) => setDraft({ ...draft, content: e.target.value })}
+                  />
+                </Field>
+              )}
+              <div className="crm-form-footer">
+                <span className="crm-dim crm-mono">{draftPath}</span>
+                <div style={WRAP_ROW}>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm"
+                    disabled={busy !== null}
+                    onClick={() => openDraft(null)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="crm-btn crm-btn-primary crm-btn-sm"
+                    disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}
+                  >
+                    {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : 'Save skill'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          ) : showingExplore ? (
+            <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
+              <div style={SPREAD_ROW}>
+                <div style={{ display: 'grid', gap: '0.125rem' }}>
+                  <strong style={{ fontSize: '0.9375rem' }}>Explore skills</strong>
+                  <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
+                    Run ready-made GTM playbooks right away or copy them into your workspace to customize.
+                  </span>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+                  <label htmlFor="ks-explore-copy-scope" className="crm-form-label" style={{ whiteSpace: 'nowrap' }}>
+                    Copy to
+                  </label>
+                  <CrmSelect
+                    id="ks-explore-copy-scope"
+                    ariaLabel="Destination scope for copied skills"
+                    size="sm"
+                    style={{ minWidth: '7.5rem' }}
+                    value={copyScope}
+                    options={WRITABLE_SCOPE_OPTIONS}
+                    disabled={busy !== null}
+                    onChange={(value) => setCopyScope(value as WritableScope)}
+                  />
+                </div>
+              </div>
+
+              <div className="crm-skill-gallery-grid">
+                {CURATED_GTM_SKILLS.map((skill) => {
+                  const targetPath = buildVirtualFilePath('skills', copyScope, skill.slug);
+                  const alreadySaved = state.files.some((f) => f.path === targetPath);
+                  const copying = busy === `copy:${skill.slug}`;
+                  return (
+                    <article
+                      key={skill.slug}
+                      style={{
+                        display: 'grid',
+                        gap: '0.5rem',
+                        alignContent: 'space-between',
+                        padding: '0.875rem',
+                        border: '1px solid var(--ds-line)',
+                        borderRadius: 'var(--ds-radius-md)',
+                        backgroundColor: 'var(--ds-card)',
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
+                        <div style={SPREAD_ROW}>
+                          <span className="crm-pastel-tag" data-tone={skill.tone}>
+                            {skill.category}
+                          </span>
+                          {alreadySaved && (
+                            <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                              <Check size={11} aria-hidden="true" /> Saved
+                            </span>
+                          )}
+                        </div>
+                        <strong style={{ fontSize: '0.875rem' }}>{skill.title}</strong>
+                        <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45 }}>
+                          {skill.tldr}
+                        </p>
+                      </div>
+                      <div style={{ ...WRAP_ROW, paddingTop: '0.25rem' }}>
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-sm"
+                          aria-label={`Try ${skill.title}`}
+                          onClick={() => dispatchRevenueAgentAsk({ question: skill.prompt })}
+                        >
+                          <Sparkles size={12} aria-hidden="true" /> Try
+                        </button>
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          aria-label={`Copy ${skill.title} to ${formatFileScopeLabel(copyScope)}`}
+                          disabled={busy !== null}
+                          onClick={() => void copyCuratedSkill(skill)}
+                        >
+                          <Copy size={12} aria-hidden="true" /> {copying ? 'Copying...' : '+ Copy'}
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            selectedFile && (
+              <div style={{ ...ROW, padding: '1rem', gap: '0.75rem' }}>
+                <div style={SPREAD_ROW}>
+                  <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
+                    <div style={WRAP_ROW}>
+                      <strong style={{ fontSize: '0.9375rem' }}>{selectedFile.title}</strong>
+                      <span className="crm-pastel-tag" data-tone={selectedFile.scope === 'system' ? 'blue' : selectedFile.scope === 'user' ? 'purple' : 'emerald'}>
+                        {formatFileScopeLabel(selectedFile.scope)}
+                      </span>
+                      {selectedFile.scope === 'system' && <span className="crm-pill crm-pill-agent">Read-only</span>}
+                    </div>
+                    <span className="crm-dim crm-mono">{selectedFile.path}</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-ghost crm-btn-sm"
+                    onClick={() => setRightMode('explore')}
+                  >
+                    <Compass size={12} aria-hidden="true" /> Explore skills
+                  </button>
+                </div>
+
+                {selectedFile.tldr && (
+                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                    {selectedFile.tldr}
+                  </p>
+                )}
+
+                <div style={WRAP_ROW}>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-primary crm-btn-sm"
+                    aria-label={`Try ${selectedFile.title} in Ask Agent`}
+                    onClick={() =>
+                      dispatchRevenueAgentAsk({ question: extractSkillRunPrompt(selectedFile.title, selectedFile.path) })
+                    }
+                  >
+                    <Sparkles size={12} aria-hidden="true" /> Try in Ask Agent
+                  </button>
+                  {selectedFile.scope === 'system' ? (
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      disabled={busy !== null}
+                      onClick={() => void copySystemSkillToWorkspace(selectedFile)}
+                    >
+                      <Copy size={12} aria-hidden="true" /> {busy === `clone:${selectedFile.path}` ? 'Copying...' : '+ Copy to Workspace'}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        aria-label={`Edit ${selectedFile.title}`}
+                        disabled={busy !== null}
+                        onClick={() => void editSkill(selectedFile)}
+                      >
+                        <Pencil size={12} aria-hidden="true" /> {busy === `edit:${selectedFile.path}` ? 'Opening...' : 'Edit'}
+                      </button>
+                      <ConfirmButton
+                        label="Delete"
+                        subject={selectedFile.title}
+                        disabled={busy !== null}
+                        onConfirm={() => void removeSkill(selectedFile)}
+                      />
+                    </>
+                  )}
+                </div>
+
+                <div
+                  style={{
+                    padding: '0.875rem 1rem',
+                    border: '1px solid var(--ds-line)',
+                    borderRadius: 'var(--ds-radius-sm)',
+                    backgroundColor: 'var(--ds-subtle)',
+                    fontSize: '0.8125rem',
+                  }}
+                >
+                  {busy === `read:${selectedFile.path}` ? (
+                    <span className="crm-muted">Loading skill instructions...</span>
+                  ) : (
+                    <AgentAnswer markdown={selectedContent || selectedFile.tldr || 'No instructions written yet.'} />
+                  )}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemState; reload: () => Promise<void> }) {
@@ -445,22 +1076,41 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
       <PanelStatus loading={false} loadError={null} onReload={() => void reload()} error={error} notice={notice} />
 
       {draft && (
-        <form onSubmit={(e) => void save(e)} style={ROW} aria-label={draft.path ? `Edit ${draft.title}` : `New ${noun}`}>
-          <div style={FORM_GRID}>
-            <Field label="Title">
-              <input className="crm-input" style={FULL_WIDTH} required value={draft.title} onChange={(e) => setDraft({ ...draft, title: e.target.value })} />
+        <form
+          onSubmit={(e) => void save(e)}
+          className="crm-form-panel"
+          aria-label={draft.path ? `Edit ${draft.title}` : `New ${noun}`}
+        >
+          <div className="crm-form-grid">
+            <Field label="Title" htmlFor={`ks-file-title-${root}`}>
+              <input
+                id={`ks-file-title-${root}`}
+                className="crm-input"
+                required
+                value={draft.title}
+                onChange={(e) => setDraft({ ...draft, title: e.target.value })}
+              />
             </Field>
             {!draft.path && (
-              <Field label="Scope">
-                <select className="crm-select" style={FULL_WIDTH} value={draft.scope} onChange={(e) => setDraft({ ...draft, scope: e.target.value as WritableScope })}>
-                  <option value="workspace">Workspace</option>
-                  <option value="user">Personal</option>
-                </select>
+              <Field label="Scope" htmlFor={`ks-file-scope-${root}`}>
+                <CrmSelect
+                  id={`ks-file-scope-${root}`}
+                  ariaLabel="Knowledge scope"
+                  value={draft.scope}
+                  options={WRITABLE_SCOPE_OPTIONS}
+                  disabled={busy !== null}
+                  onChange={(value) => setDraft({ ...draft, scope: value as WritableScope })}
+                />
               </Field>
             )}
           </div>
-          <Field label="Summary (TL;DR)">
-            <input className="crm-input" style={FULL_WIDTH} value={draft.tldr} onChange={(e) => setDraft({ ...draft, tldr: e.target.value })} />
+          <Field label="Summary (TL;DR)" htmlFor={`ks-file-tldr-${root}`}>
+            <input
+              id={`ks-file-tldr-${root}`}
+              className="crm-input"
+              value={draft.tldr}
+              onChange={(e) => setDraft({ ...draft, tldr: e.target.value })}
+            />
           </Field>
           <TabButtons
             label="Editor mode"
@@ -471,22 +1121,27 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
           {preview ? (
             <AgentAnswer markdown={draft.content || 'Nothing to preview.'} />
           ) : (
-            <Field label="Markdown">
+            <Field label="Markdown" htmlFor={`ks-file-markdown-${root}`}>
               <textarea
+                id={`ks-file-markdown-${root}`}
                 className="crm-textarea crm-mono"
-                style={{ ...FULL_WIDTH, minHeight: '12rem' }}
+                style={{ minHeight: '12rem' }}
                 required
                 value={draft.content}
                 onChange={(e) => setDraft({ ...draft, content: e.target.value })}
               />
             </Field>
           )}
-          <div className="crm-dim crm-mono">{draftPath}</div>
-          <div style={WRAP_ROW}>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}>
-              {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : `Save ${noun}`}
-            </button>
-            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy !== null} onClick={() => openDraft(null)}>Cancel</button>
+          <div className="crm-form-footer">
+            <span className="crm-dim crm-mono">{draftPath}</span>
+            <div style={WRAP_ROW}>
+              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy !== null} onClick={() => openDraft(null)}>
+                Cancel
+              </button>
+              <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}>
+                {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : `Save ${noun}`}
+              </button>
+            </div>
           </div>
         </form>
       )}
@@ -568,22 +1223,30 @@ function MemoryTab() {
   return (
     <>
       <p className="crm-muted" style={{ margin: 0 }}>Private to you. Your agent uses these in every chat.</p>
-      <form onSubmit={(e) => void add(e)} style={ROW}>
-        <Field label="Kind">
-          <select className="crm-select" style={{ ...FULL_WIDTH, maxWidth: '14rem' }} value={kind} onChange={(e) => setKind(e.target.value)}>
-            {MEMORY_KINDS.map((k) => <option key={k.id} value={k.id}>{k.label}</option>)}
-          </select>
-        </Field>
-        <Field label="What should your agent remember?">
-          <input
-            className="crm-input"
-            style={FULL_WIDTH}
-            placeholder="Keep deal summaries under five bullets"
-            value={content}
-            onChange={(e) => setContent(e.target.value)}
-          />
-        </Field>
-        <div>
+      <form onSubmit={(e) => void add(e)} className="crm-form-panel">
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 0.45fr) minmax(16rem, 1fr)' }}>
+          <Field label="Kind" htmlFor="ks-memory-kind">
+            <CrmSelect
+              id="ks-memory-kind"
+              ariaLabel="Memory kind"
+              value={kind}
+              options={MEMORY_KIND_OPTIONS}
+              disabled={busy !== null}
+              onChange={setKind}
+            />
+          </Field>
+          <Field label="What should your agent remember?" htmlFor="ks-memory-content">
+            <input
+              id="ks-memory-content"
+              className="crm-input"
+              placeholder="Keep deal summaries under five bullets"
+              value={content}
+              onChange={(e) => setContent(e.target.value)}
+            />
+          </Field>
+        </div>
+        <div className="crm-form-footer">
+          <span className="crm-dim">Applied privately to your Revenue Agent chats.</span>
           <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !content.trim()}>
             <Plus size={13} aria-hidden="true" /> {busy === 'add' ? 'Saving...' : 'Add memory'}
           </button>

@@ -43,17 +43,25 @@ const OPEN_TO_AGENT_KEYS = [
   'POST /v1/objects/:slug/query',
   'POST /v1/quotes/price-preview',
   'POST /v1/search/hybrid',
-  // No bearer auth, so the key is ignored: each checks its own signature or signed token.
+  // No bearer auth, so the key is ignored: each checks its own signature or signed token,
+  // or serves public CORS preflight for embedded forms, estimators, and tracker scripts.
+  'OPTIONS /v1/public/estimator/:token/submit',
+  'OPTIONS /v1/public/forms/:token',
+  'OPTIONS /v1/public/forms/:token/submit',
+  'OPTIONS /v1/public/tracker/:token/events',
   'POST /v1/commerce/payments/webhook',
   'POST /v1/mail/inbound/bcc',
   'POST /v1/mail/inbound/reply',
   'POST /v1/public/bookings/:token',
+  'POST /v1/public/estimator/:token/submit',
   'POST /v1/public/forms/:token/submit',
   'POST /v1/public/quotes/:token/accept',
   'POST /v1/public/quotes/:token/checkout',
   'POST /v1/public/quotes/:token/comments',
+  'POST /v1/public/quotes/:token/documents',
   'POST /v1/public/quotes/:token/milestones/:milestoneId',
   'POST /v1/public/slack/interactions/:orgId',
+  'POST /v1/public/tracker/:token/events',
   'POST /v1/public/webhooks/transcripts/:orgId/:provider',
 ];
 

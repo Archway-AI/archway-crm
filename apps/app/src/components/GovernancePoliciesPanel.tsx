@@ -3,11 +3,10 @@
 import { useState, type FormEvent } from 'react';
 import { Bot, Lock, Plug, Plus, RotateCcw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { asObject, asText, crmRequest, type JsonObject } from '@/components/RevenueAgentDrawer';
+import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   CARD,
   ConfirmButton,
-  FORM_GRID,
-  FULL_WIDTH,
   Field,
   LIST,
   PanelHeading,
@@ -43,6 +42,12 @@ const POLICY_LEVELS: Record<string, string> = {
   owners_and_admins: 'Owners and admins',
   no_one: 'No one',
 };
+
+const POLICY_LEVEL_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'owners_only', label: 'Owners only' },
+  { value: 'owners_and_admins', label: 'Owners and admins' },
+  { value: 'no_one', label: 'No one' },
+];
 
 export function formatPolicyLevel(level: string): string {
   return POLICY_LEVELS[level] ?? formatHumanLabel(level, 'Not set');
@@ -136,10 +141,21 @@ function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonOb
       <p className="crm-muted" style={{ margin: 0 }}>Choose who can make each kind of change, by channel.</p>
       <PanelStatus loading={!matrix} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {matrix && (
-        <>
+        <div className="crm-form-panel">
           <div style={LIST}>
             {POLICY_DOMAINS.map((domain) => (
-              <div key={domain.id} role="group" aria-label={domain.label} style={{ ...ROW, ...FORM_GRID, alignItems: 'end' }}>
+              <div
+                key={domain.id}
+                role="group"
+                aria-label={domain.label}
+                className="crm-form-grid"
+                style={{
+                  ...ROW,
+                  backgroundColor: 'var(--ds-card)',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))',
+                  alignItems: 'end',
+                }}
+              >
                 <div style={{ minWidth: 0, alignSelf: 'center' }}>
                   <strong style={{ fontSize: '0.875rem' }}>{domain.label}</strong>
                   <div className="crm-dim">{domain.hint}</div>
@@ -147,31 +163,37 @@ function ChannelPolicySection({ initialJson, deferLoad }: { initialJson?: JsonOb
                 {POLICY_CHANNELS.map((channel) => {
                   const key = cellKey(domain.id, channel.id);
                   const level = matrix[key] ?? '';
+                  const cellOptions: readonly CrmSelectOption[] =
+                    level && !(level in POLICY_LEVELS)
+                      ? [{ value: level, label: formatPolicyLevel(level), disabled: true }, ...POLICY_LEVEL_OPTIONS]
+                      : POLICY_LEVEL_OPTIONS;
+                  const selectId = `gov-policy-${domain.id}-${channel.id}`;
                   return (
-                    <Field key={channel.id} label={channel.label}>
-                      <select
-                        className="crm-select"
-                        style={FULL_WIDTH}
-                        aria-label={`${domain.label}, ${channel.label}`}
+                    <Field key={channel.id} label={channel.label} htmlFor={selectId}>
+                      <CrmSelect
+                        id={selectId}
+                        ariaLabel={`${domain.label}, ${channel.label}`}
+                        size="sm"
+                        style={{ width: '100%' }}
                         value={level}
+                        options={cellOptions}
+                        placeholder="Not set"
                         disabled={busy !== null}
-                        onChange={(e) => setMatrix({ ...matrix, [key]: e.target.value })}
-                      >
-                        {!(level in POLICY_LEVELS) && <option value={level} disabled>{formatPolicyLevel(level)}</option>}
-                        {Object.keys(POLICY_LEVELS).map((l) => <option key={l} value={l}>{formatPolicyLevel(l)}</option>)}
-                      </select>
+                        onChange={(value) => setMatrix({ ...matrix, [key]: value })}
+                      />
                     </Field>
                   );
                 })}
               </div>
             ))}
           </div>
-          <div>
+          <div className="crm-form-footer">
+            <span className="crm-dim">Changes apply immediately across In App, Agents, and API traffic.</span>
             <button type="button" className="crm-btn crm-btn-primary" disabled={busy !== null || Object.keys(matrix).length === 0} onClick={() => void save()}>
               {busy ? 'Saving...' : 'Save Channel Policy'}
             </button>
           </div>
-        </>
+        </div>
       )}
     </section>
   );
@@ -312,18 +334,18 @@ function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonOb
       <PanelStatus loading={!connectors} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
 
       {draft && (
-        <form onSubmit={(e) => void register(e)} style={ROW} aria-label="Register MCP connector">
-          <div style={FORM_GRID}>
-            <Field label="Slug">
-              <input className="crm-input" style={FULL_WIDTH} required placeholder="helpdesk" value={draft.slug} onChange={(e) => setDraft({ ...draft, slug: e.target.value })} />
+        <form onSubmit={(e) => void register(e)} className="crm-form-panel" aria-label="Register MCP connector">
+          <div className="crm-form-grid">
+            <Field label="Slug" htmlFor="mcp-conn-slug">
+              <input id="mcp-conn-slug" className="crm-input crm-mono" required placeholder="helpdesk" value={draft.slug} onChange={(e) => setDraft({ ...draft, slug: e.target.value })} />
             </Field>
-            <Field label="Name">
-              <input className="crm-input" style={FULL_WIDTH} placeholder="Archway Helpdesk" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+            <Field label="Name" htmlFor="mcp-conn-name">
+              <input id="mcp-conn-name" className="crm-input" placeholder="Archway Helpdesk" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
             </Field>
-            <Field label="Endpoint URL">
+            <Field label="Endpoint URL" htmlFor="mcp-conn-endpoint">
               <input
-                className="crm-input"
-                style={FULL_WIDTH}
+                id="mcp-conn-endpoint"
+                className="crm-input crm-mono"
                 type="url"
                 required
                 placeholder="https://mcp.example.com/mcp"
@@ -331,10 +353,10 @@ function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonOb
                 onChange={(e) => setDraft({ ...draft, endpointUrl: e.target.value })}
               />
             </Field>
-            <Field label="Credential reference (optional)">
+            <Field label="Credential reference (optional)" htmlFor="mcp-conn-cred">
               <input
-                className="crm-input"
-                style={FULL_WIDTH}
+                id="mcp-conn-cred"
+                className="crm-input crm-mono"
                 autoComplete="off"
                 placeholder="connect:profile/binding"
                 value={draft.credentialRef}
@@ -342,8 +364,8 @@ function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?: JsonOb
               />
             </Field>
           </div>
-          <div className="crm-dim">Enter a reference such as connect:profile/binding or env:NAME, never the key itself.</div>
-          <div>
+          <div className="crm-form-footer">
+            <span className="crm-dim">Enter a reference such as connect:profile/binding or env:NAME, never the key itself.</span>
             <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null}>
               {busy === 'register' ? 'Registering...' : 'Register connector'}
             </button>

@@ -12,6 +12,87 @@ export interface CrmStreamEvent {
   properties: Record<string, unknown>;
 }
 
+export interface CrmStreamSubscriber {
+  onStatus?: (connected: boolean) => void;
+  onRawFrame?: (rawData: string) => void;
+  onEvent?: (evt: CrmStreamEvent) => void;
+}
+
+interface SharedStreamHub {
+  source: EventSource | null;
+  connected: boolean;
+  subscribers: Set<CrmStreamSubscriber>;
+}
+
+const sharedHub: SharedStreamHub = {
+  source: null,
+  connected: false,
+  subscribers: new Set(),
+};
+
+function broadcastStatus(connected: boolean) {
+  sharedHub.connected = connected;
+  for (const sub of sharedHub.subscribers) {
+    sub.onStatus?.(connected);
+  }
+}
+
+function ensureSharedStream() {
+  if (sharedHub.source || typeof EventSource === 'undefined') return;
+  const es = new EventSource('/api/crm/events/stream');
+  const handleReady = () => broadcastStatus(true);
+  const handleCrmEvent = (raw: MessageEvent) => {
+    const rawData = String(raw.data);
+    broadcastStatus(true);
+    let parsed: CrmStreamEvent | null = null;
+    try {
+      parsed = JSON.parse(rawData) as CrmStreamEvent;
+    } catch {
+      parsed = null;
+    }
+    for (const sub of sharedHub.subscribers) {
+      sub.onRawFrame?.(rawData);
+      if (parsed) sub.onEvent?.(parsed);
+    }
+  };
+  es.onopen = () => broadcastStatus(true);
+  es.onerror = () => broadcastStatus(false);
+  es.addEventListener('ready', handleReady);
+  es.addEventListener('crm', handleCrmEvent as EventListener);
+  sharedHub.source = es;
+}
+
+function teardownSharedStreamIfIdle() {
+  if (sharedHub.subscribers.size > 0 || !sharedHub.source) return;
+  sharedHub.source.close();
+  sharedHub.source = null;
+  sharedHub.connected = false;
+}
+
+export function subscribeCrmStream(subscriber: CrmStreamSubscriber): () => void {
+  if (typeof EventSource === 'undefined') {
+    subscriber.onStatus?.(false);
+    return () => {};
+  }
+  sharedHub.subscribers.add(subscriber);
+  ensureSharedStream();
+  if (sharedHub.connected) {
+    subscriber.onStatus?.(true);
+  }
+  return () => {
+    sharedHub.subscribers.delete(subscriber);
+    teardownSharedStreamIfIdle();
+  };
+}
+
+export function getSharedCrmStreamStats() {
+  return {
+    subscriberCount: sharedHub.subscribers.size,
+    hasActiveSource: sharedHub.source !== null,
+    connected: sharedHub.connected,
+  };
+}
+
 export function formatCrmEventToast(evt: CrmStreamEvent): string {
   const props = evt.properties ?? {};
   switch (evt.event_name) {
@@ -63,35 +144,19 @@ export function useCrmStream(opts: {
     }
 
     let toastTimer: ReturnType<typeof setTimeout> | null = null;
-    const es = new EventSource('/api/crm/events/stream');
-
-    const handleReady = () => {
-      setConnected(true);
-    };
-
-    const handleCrmEvent = (raw: MessageEvent) => {
-      try {
-        const evt = JSON.parse(String(raw.data)) as CrmStreamEvent;
-        setConnected(true);
+    const unsubscribe = subscribeCrmStream({
+      onStatus: setConnected,
+      onEvent: (evt) => {
         setLastToast(formatCrmEventToast(evt));
         if (toastTimer) clearTimeout(toastTimer);
         toastTimer = setTimeout(() => setLastToast(null), 6000);
         onEventRef.current?.(evt);
-      } catch {
-        // Ignore malformed frame
-      }
-    };
-
-    es.onopen = () => setConnected(true);
-    es.onerror = () => setConnected(false);
-    es.addEventListener('ready', handleReady);
-    es.addEventListener('crm', handleCrmEvent as EventListener);
+      },
+    });
 
     return () => {
       if (toastTimer) clearTimeout(toastTimer);
-      es.removeEventListener('ready', handleReady);
-      es.removeEventListener('crm', handleCrmEvent as EventListener);
-      es.close();
+      unsubscribe();
       setConnected(false);
     };
   }, [enabled]);
