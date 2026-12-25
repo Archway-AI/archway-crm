@@ -560,6 +560,84 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
     assert.equal(cfPatchedBody.record.custom_fields.custom_note, 'manual-edit');
     assert.equal(cfPatchedBody.record.custom_fields.capture_event_count, 2);
     assert.ok(Array.isArray(cfPatchedBody.record.custom_fields.capture_history) && cfPatchedBody.record.custom_fields.capture_history.length === 2);
+
+    // 4. Astra Wave 1 P2-06 regression: a stale 1-event editor (holding the initial 1-event snapshot)
+    //    cannot erase a concurrently committed 2nd capture event or regress capture counters over HTTP PATCH.
+    const staleOneEventCf = initial.person.custom_fields;
+    assert.equal(staleOneEventCf.capture_event_count, 1);
+    assert.equal(staleOneEventCf.capture_history.length, 1);
+
+    const staleReplayRes = await app.request(`/v1/objects/person/records/${personId}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${TOKEN}`, 'x-archway-org-id': org, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        custom_fields: {
+          ...staleOneEventCf,
+          tier: 'stale-editor-save',
+        },
+      }),
+    });
+    assert.equal(staleReplayRes.status, 200);
+    const staleReplayed = (await staleReplayRes.json()).record.custom_fields;
+    assert.equal(staleReplayed.origin_bucket, 'linkedin_dm');
+    assert.equal(staleReplayed.origin_captured_at, originalCapturedAt);
+    assert.equal(staleReplayed.tier, 'stale-editor-save');
+    assert.equal(staleReplayed.capture_event_count, 2);
+    assert.equal(staleReplayed.distinct_bucket_count, 2);
+    assert.equal(staleReplayed.latest_capture_bucket, 'pricing_estimator');
+    assert.equal(staleReplayed.capture_history.length, 2);
+    assert.deepEqual(
+      staleReplayed.capture_history.map((e) => e.bucket),
+      ['linkedin_dm', 'pricing_estimator'],
+    );
+
+    // 5. Concurrent lock-ordered race: a PATCH omitting capture_history waits on an open transaction
+    //    committing a 3rd capture event and merges monotonically from the locked 3-event row.
+    const thirdEvent = {
+      bucket: 'website_form',
+      event: 'form_submitted',
+      signal_score: 76,
+      captured_at: new Date(Date.now() + 60_000).toISOString(),
+    };
+    await clipBehind(
+      `UPDATE public.crm_people
+       SET custom_fields = custom_fields
+         || jsonb_build_object(
+              'capture_history', COALESCE(custom_fields->'capture_history', '[]'::jsonb) || $2::jsonb,
+              'capture_event_count', 3,
+              'distinct_bucket_count', 3,
+              'latest_capture_bucket', 'website_form',
+              'last_seen_at', $3::text
+            )
+       WHERE org_id = $1`,
+      [org, JSON.stringify([thirdEvent]), thirdEvent.captured_at],
+      async () => {
+        const res = await app.request(`/v1/objects/person/records/${personId}`, {
+          method: 'PATCH',
+          headers: { authorization: `Bearer ${TOKEN}`, 'x-archway-org-id': org, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            custom_fields: {
+              ...staleOneEventCf,
+              tier: 'locked-race-save',
+            },
+          }),
+        });
+        assert.equal(res.status, 200);
+      },
+    );
+
+    const afterRace = (await stored(org)).people[0].custom_fields;
+    assert.equal(afterRace.origin_bucket, 'linkedin_dm');
+    assert.equal(afterRace.origin_captured_at, originalCapturedAt);
+    assert.equal(afterRace.tier, 'locked-race-save');
+    assert.equal(afterRace.capture_event_count, 3);
+    assert.equal(afterRace.distinct_bucket_count, 3);
+    assert.equal(afterRace.latest_capture_bucket, 'website_form');
+    assert.equal(afterRace.last_seen_at, thirdEvent.captured_at);
+    assert.deepEqual(
+      afterRace.capture_history.map((e) => e.bucket),
+      ['linkedin_dm', 'pricing_estimator', 'website_form'],
+    );
   });
 });
 
