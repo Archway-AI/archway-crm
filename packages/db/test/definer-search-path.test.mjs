@@ -247,10 +247,14 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
     let createdLiteralCrmApp = false;
     try {
       if (existingCrmApp.rows.length === 0) {
-        await adminPool.query(
-          `CREATE ROLE crm_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION`,
-        );
-        createdLiteralCrmApp = true;
+        try {
+          await adminPool.query(
+            `CREATE ROLE crm_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION`,
+          );
+          createdLiteralCrmApp = true;
+        } catch (err) {
+          if (err?.code !== '42710') throw err;
+        }
       }
       if (!existingCrmApp.rows[0]?.rolsuper) {
         await adminPool.query(`GRANT TEMPORARY ON DATABASE ${scratch} TO crm_app`);
@@ -267,7 +271,11 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
         await adminPool.query(`REVOKE ALL ON ALL TABLES IN SCHEMA public FROM crm_app`);
         await adminPool.query(`REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM crm_app`);
         await adminPool.query(`REVOKE ALL ON DATABASE ${scratch} FROM crm_app`);
-        await adminPool.query(`DROP ROLE IF EXISTS crm_app`);
+        // Parallel test databases may hold grants on the cluster-global `crm_app` role;
+        // drop only when no sibling scratch database still depends on it.
+        await adminPool.query(`DROP ROLE IF EXISTS crm_app`).catch((err) => {
+          if (err?.code !== '2BP01') throw err;
+        });
       }
     }
   });
