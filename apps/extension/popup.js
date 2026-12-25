@@ -2,7 +2,14 @@
  * Quick Clipper popup controller for Archway CRM Manifest V3 extension.
  */
 
-import { buildClipperPayload, detectPageContext, pageHost, splitPersonName } from './src/extractors.js';
+import {
+  buildClipperPayload,
+  detectPageContext,
+  normalizeDomain,
+  normalizeEmail,
+  pageHost,
+  splitPersonName,
+} from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -257,6 +264,17 @@ async function runDuplicateLookup() {
   }
 }
 
+/** The payload builder drops what it cannot use, so a typed value is checked first. */
+function rejectedInput() {
+  const email = $('person-email').value.trim();
+  if (email && !normalizeEmail(email)) return `Email "${email}" is not valid. Correct it or leave it empty.`;
+  const domain = $('company-domain').value.trim();
+  if (domain && !normalizeDomain(domain)) {
+    return `Domain "${domain}" is not accepted. Enter the company's own website, like acme.com, or leave it empty.`;
+  }
+  return null;
+}
+
 async function handleClipSubmit(event) {
   event.preventDefault();
   const submitBanner = $('submit-status');
@@ -266,6 +284,12 @@ async function handleClipSubmit(event) {
     setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your agent key in Settings before saving.');
     $('settings-panel').classList.remove('hidden');
     $('settings-toggle-btn').setAttribute('aria-expanded', 'true');
+    return;
+  }
+
+  const rejected = rejectedInput();
+  if (rejected) {
+    setBanner(submitBanner, 'is-error', 'Nothing was saved', rejected);
     return;
   }
 

@@ -190,6 +190,23 @@ describe('popup company domain on a plain web page', () => {
   });
 });
 
+describe('popup typed domain and email', () => {
+  for (const [field, value, message] of [
+    ['company-domain', 'acme', 'Domain "acme" is not accepted'],
+    ['company-domain', 'gmail.com', 'Domain "gmail.com" is not accepted'],
+    ['person-email', 'maya@acme', 'Email "maya@acme" is not valid'],
+  ]) {
+    it(`says so and saves nothing for ${value}`, async () => {
+      const popup = await open('popup', ALPHA);
+
+      popup.$(field).value = value;
+      await popup.click('clipper-form', 'submit');
+      assert.deepEqual(popup.saves(), []);
+      assert.ok(popup.$('submit-status').textContent.startsWith(`Nothing was saved ${message}`));
+    });
+  }
+});
+
 describe('sidebar save of a plain web page', () => {
   const host = () => [{ object_slug: 'company', record_id: 'other' }];
 
