@@ -1802,13 +1802,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'List all deal pipelines with stages, Stage-Gate Blueprints, live deal counts, and starter templates',
-          responses: okResponse('Pipelines list'),
+          summary: 'List deal pipelines, stages, and templates',
+          responses: okResponse('Pipelines'),
         },
         post: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Create a new deal pipeline with ordered stages and Stage-Gate Blueprints',
+          summary: 'Create a deal pipeline with stages',
           responses: okResponse('Created pipeline'),
         },
       },
@@ -1816,23 +1816,23 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Get one deal pipeline with ordered stages and per-stage deal counts',
+          summary: 'Get one deal pipeline and stage counts',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Pipeline'),
         },
         patch: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Update pipeline name, description, currency, display order, default flag, or unarchive',
+          summary: 'Update pipeline settings',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
           responses: okResponse('Updated pipeline'),
         },
         delete: {
           tags: ['Pipelines'],
           security: bearerSecurity,
-          summary: 'Dry-run, archive, or delete a pipeline with atomic deal migration and agent Action Ledger governance',
+          summary: 'Archive or delete a pipeline with deal migration',
           parameters: [{ name: 'slug', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: okResponse('Pipeline removal result or dry-run preview'),
+          responses: okResponse('Pipeline removal result'),
         },
       },
       '/v1/pipelines/{slug}/set-default': {
@@ -1938,6 +1938,22 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Generate zero-PII GTM evidence drop brief',
           responses: okResponse('Evidence drop'),
+        },
+      },
+      '/v1/records/{slug}/{id}/gtm-journey': {
+        get: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Get account GTM journey, signals, and motion lane',
+          responses: okResponse('Account GTM journey'),
+        },
+      },
+      '/v1/records/{slug}/{id}/promote-lane': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Promote record motion lane and queue Today draft',
+          responses: okResponse('Promoted motion lane'),
         },
       },
       '/v1/agent/ask/apply-pipeline': {

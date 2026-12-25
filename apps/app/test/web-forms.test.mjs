@@ -18,7 +18,9 @@ import {
 import {
   AGENCY_LAUNCH_MAP_TEMPLATE,
   buildAgencyLaunchMap,
+  buildCollisonInstallMap,
   buildSaasPilotMap,
+  COLLISON_INSTALL_MAP_TEMPLATE,
   MAP_TEMPLATE_CATALOG,
   SAAS_PILOT_MAP_TEMPLATE,
 } from '../src/lib/deal-room-helpers.ts';
@@ -70,13 +72,17 @@ describe('Wave G website forms and embed helpers', () => {
     assert.ok(buildTrackerSaasEventsSnippet().includes('trial_activated'));
   });
 
-  it('provides SaaS Pilot and Agency Launch Mutual Action Plan templates alongside Enterprise', () => {
-    assert.equal(MAP_TEMPLATE_CATALOG.length, 3);
+  it('provides SaaS Pilot, Agency Launch, and 15-Minute Collison Install MAP templates alongside Enterprise', () => {
+    assert.equal(MAP_TEMPLATE_CATALOG.length, 4);
     assert.equal(SAAS_PILOT_MAP_TEMPLATE.length, 5);
     assert.equal(AGENCY_LAUNCH_MAP_TEMPLATE.length, 5);
+    assert.equal(COLLISON_INSTALL_MAP_TEMPLATE.length, 5);
     const saas = buildSaasPilotMap('2026-12-24');
     assert.equal(saas[0]?.due_date, '2026-12-27');
     const agency = buildAgencyLaunchMap('2026-12-24');
     assert.equal(agency[0]?.due_date, '2026-12-27');
+    const collison = buildCollisonInstallMap('2026-12-24');
+    assert.equal(collison[0]?.due_date, '2026-12-24');
+    assert.equal(collison[4]?.due_date, '2026-12-31');
   });
 });

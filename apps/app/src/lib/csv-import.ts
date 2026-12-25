@@ -25,6 +25,9 @@ export const CSV_TARGET_FIELDS: Record<'company' | 'person' | 'deal', readonly C
     { slug: 'first_name', label: 'First Name', required: true },
     { slug: 'last_name', label: 'Last Name' },
     { slug: 'title', label: 'Job Title' },
+    { slug: 'company_name', label: 'Company Name (GTM Router)' },
+    { slug: 'domain_norm', label: 'Company Domain (GTM Router)' },
+    { slug: 'linkedin_url', label: 'LinkedIn Profile URL' },
     { slug: 'phone', label: 'Phone' },
     { slug: 'owner_id', label: 'Owner ID' },
   ],
@@ -75,6 +78,16 @@ const ALIAS_MAP: Record<string, Record<string, string>> = {
     title: 'title',
     'job title': 'title',
     role: 'title',
+    company: 'company_name',
+    'company name': 'company_name',
+    organization: 'company_name',
+    domain: 'domain_norm',
+    website: 'domain_norm',
+    'company domain': 'domain_norm',
+    linkedin: 'linkedin_url',
+    'linkedin url': 'linkedin_url',
+    'profile url': 'linkedin_url',
+    linkedin_url: 'linkedin_url',
     phone: 'phone',
     'phone number': 'phone',
     owner: 'owner_id',
@@ -259,6 +272,81 @@ export function buildNormalizedCsv(
     previewRows,
   };
 }
+
+export interface GtmRouterBatchRow {
+  origin_bucket: string;
+  event_type: string;
+  person: {
+    first_name?: string;
+    last_name?: string;
+    email: string;
+    title?: string;
+    linkedin_url?: string;
+  };
+  company?: {
+    name: string;
+    domain?: string;
+  };
+  auto_enrich: boolean;
+}
+
+/** Extracts deduplicated GTM Router payloads (`POST /v1/gtm/capture`) from a parsed people CSV. */
+export function extractGtmRouterRows(
+  parsed: ParsedCsvPreview,
+  mapping: Record<string, string>,
+  originBucket: string,
+  maxRows = 100,
+): { rows: GtmRouterBatchRow[]; skippedMissingEmail: number; duplicateEmails: number } {
+  const activePairs = parsed.headers
+    .map((h, idx) => ({ idx, target: mapping[h] ?? '' }))
+    .filter((p) => p.target.length > 0);
+  const seen = new Set<string>();
+  const out: GtmRouterBatchRow[] = [];
+  let skippedMissingEmail = 0;
+  let duplicateEmails = 0;
+
+  for (const row of parsed.rows) {
+    const obj: Record<string, string> = {};
+    for (const pair of activePairs) {
+      obj[pair.target] = normalizeCellValue(pair.target, row[pair.idx] ?? '');
+    }
+    const email = (obj.primary_email_norm ?? '').trim().toLowerCase();
+    if (!email || !email.includes('@')) {
+      skippedMissingEmail += 1;
+      continue;
+    }
+    if (seen.has(email)) {
+      duplicateEmails += 1;
+      continue;
+    }
+    seen.add(email);
+    const linkedinRaw = (obj.linkedin_url ?? '').trim();
+    const validLinkedin = /^https?:\/\//i.test(linkedinRaw) ? linkedinRaw : undefined;
+    const companyName = (obj.company_name ?? '').trim();
+    const domain = (obj.domain_norm ?? '').trim() || undefined;
+    out.push({
+      origin_bucket: originBucket,
+      event_type: 'csv_batch_capture',
+      person: {
+        email,
+        ...(obj.first_name ? { first_name: obj.first_name } : {}),
+        ...(obj.last_name ? { last_name: obj.last_name } : {}),
+        ...(obj.title ? { title: obj.title } : {}),
+        ...(validLinkedin ? { linkedin_url: validLinkedin } : {}),
+      },
+      ...(companyName ? { company: { name: companyName, ...(domain ? { domain } : {}) } } : {}),
+      auto_enrich: false,
+    });
+    if (out.length >= maxRows) break;
+  }
+
+  return { rows: out, skippedMissingEmail, duplicateEmails };
+}
+
+export const SAMPLE_LINKEDIN_AUDIENCE_CSV = `First Name,Last Name,Work Email,Job Title,Company Name,Website,LinkedIn URL
+Elena,Park,elena@velocitycloud.io,VP of Revenue Operations,Velocity Cloud,https://velocitycloud.io,https://www.linkedin.com/in/elena-park
+Devon,Brooks,devon@northstarstudio.co,Managing Partner,Northstar Studio,https://northstarstudio.co,https://www.linkedin.com/in/devon-brooks
+Sam,Rivera,sam@gmail.com,Growth Analyst,Independent,,https://www.linkedin.com/in/sam-rivera`;
 
 export const SAMPLE_CSV_BY_OBJECT: Record<'company' | 'person' | 'deal', string> = {
   company: `Company Name,Website URL,Industry,Annual Revenue,Company Owner

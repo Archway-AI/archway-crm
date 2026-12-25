@@ -2465,6 +2465,70 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  const gtmJourneyMatch = joined.match(/^records\/(person|company|deal)\/([^/]+)\/gtm-journey$/);
+  if (gtmJourneyMatch && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      journey: {
+        object_slug: gtmJourneyMatch[1],
+        record_id: gtmJourneyMatch[2],
+        origin_bucket: 'linkedin_post_engager',
+        origin_label: 'LinkedIn Post Engager',
+        origin_captured_at: new Date(Date.now() - 86_400_000 * 14).toISOString(),
+        first_seen_at: new Date(Date.now() - 86_400_000 * 14).toISOString(),
+        last_seen_at: new Date(Date.now() - 3_600_000 * 4).toISOString(),
+        motion_lane: 'MID',
+        previous_motion_lane: 'LOW',
+        promoted: true,
+        gtm_score: 74,
+        fit_score: 36,
+        intent_score: 26,
+        capture_event_count: 3,
+        distinct_bucket_count: 2,
+        heard_about_us: 'YouTube + Claude search',
+        viewed_paths: ['/pricing', '/docs'],
+        skipped_paths: ['/security', '/case-studies'],
+        stuck_signal: 'Repeated 2x views on /pricing without completing step',
+        return_stroke: null,
+        touches: [
+          {
+            bucket: 'linkedin_post_engager',
+            bucket_label: 'LinkedIn Post Engager',
+            event: 'commented_on_post',
+            signal_score: 48,
+            captured_at: new Date(Date.now() - 86_400_000 * 14).toISOString(),
+            source_url: 'https://www.linkedin.com/in/maya-chen',
+          },
+          {
+            bucket: 'website_intent',
+            bucket_label: 'Website Intent (archway.js)',
+            event: 'archway_js_intent_burst',
+            signal_score: 74,
+            captured_at: new Date(Date.now() - 3_600_000 * 4).toISOString(),
+            source_url: 'https://www.archwayai.com/pricing',
+          },
+        ],
+      },
+    });
+  }
+
+  const promoteLaneMatch = joined.match(/^records\/(person|company|deal)\/([^/]+)\/promote-lane$/);
+  if (promoteLaneMatch && req.method === 'POST') {
+    const lane = String(parsedBody.target_lane ?? 'HIGH').toUpperCase();
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      object_slug: promoteLaneMatch[1],
+      record_id: promoteLaneMatch[2],
+      previous_lane: 'MID',
+      motion_lane: lane,
+      promoted: lane === 'HIGH',
+      origin_bucket: 'linkedin_post_engager',
+      proposal_queued: lane === 'HIGH',
+    });
+  }
+
   if (joined === 'gtm/capture' && req.method === 'POST') {
     const bucket = String(parsedBody.origin_bucket ?? 'linkedin_post_engager');
     return NextResponse.json(

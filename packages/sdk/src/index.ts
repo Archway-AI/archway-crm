@@ -553,6 +553,16 @@ export function createCrmClient(cfg: CrmClientConfig) {
       request('POST', '/v1/revivals/queue-proposals', { body: opts }),
     generateEvidenceDrop: (opts: { quarter?: string } = {}) =>
       request('POST', '/v1/reports/evidence-drop', { body: opts }),
+    getAccountGtmJourney: (objectSlug: 'person' | 'company' | 'deal', recordId: string) =>
+      request('GET', `/v1/records/${encodeURIComponent(objectSlug)}/${encodeURIComponent(recordId)}/gtm-journey`),
+    promoteRecordMotionLane: (
+      objectSlug: 'person' | 'company' | 'deal',
+      recordId: string,
+      input: { target_lane?: 'HIGH' | 'MID' | 'LOW'; reason?: string; queue_today_draft?: boolean } = {},
+    ) =>
+      request('POST', `/v1/records/${encodeURIComponent(objectSlug)}/${encodeURIComponent(recordId)}/promote-lane`, {
+        body: input,
+      }),
     getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
     queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
       request('POST', '/v1/renewals/queue-proposals', { body: opts }),

@@ -264,6 +264,7 @@ import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
 import { diffGtmConfigBundles, hashGtmConfigBundle } from './gtm-config-bundle.js';
+import { buildAccountGtmJourney } from './gtm-journey.js';
 import {
   computeGtmRouterDecision,
   computeOriginBucketAnalytics,
@@ -7498,6 +7499,147 @@ export function createCrmApp(cfg: CrmApiConfig) {
       measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
     });
     return c.json({ ok: true, evidence_drop: evidenceDrop });
+  });
+
+  // =========================================================================
+  // WAVE S: LIVING ACCOUNT GTM JOURNEY BRIEF & MANUAL MOTION-LANE PROMOTION
+  // =========================================================================
+
+  app.get('/v1/records/:slug/:id/gtm-journey', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    if (slug !== 'person' && slug !== 'company' && slug !== 'deal') {
+      throw new CrmDomainError(422, 'INVALID_OBJECT', 'GTM journey is supported for person, company, and deal records');
+    }
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'read');
+    const [{ record }, memories] = await Promise.all([
+      cfg.repo.getRecord(actor, slug, id),
+      workspace.listAccountMemories(actor, { objectSlug: slug, recordId: id }).catch(() => []),
+    ]);
+    const relatedCompany =
+      slug !== 'company' && record.company_id
+        ? await cfg.repo.getRecord(actor, 'company', String(record.company_id)).then((r) => r.record).catch(() => null)
+        : null;
+    const relatedPerson =
+      slug === 'deal' && record.primary_person_id
+        ? await cfg.repo.getRecord(actor, 'person', String(record.primary_person_id)).then((r) => r.record).catch(() => null)
+        : null;
+    const extraMemories = relatedCompany?.id
+      ? await workspace.listAccountMemories(actor, { objectSlug: 'company', recordId: String(relatedCompany.id) }).catch(() => [])
+      : [];
+
+    const journey = buildAccountGtmJourney({
+      objectSlug: slug,
+      record,
+      relatedCompany,
+      relatedPerson,
+      memories: [...memories, ...extraMemories],
+    });
+    return c.json({ ok: true, journey });
+  });
+
+  app.post('/v1/records/:slug/:id/promote-lane', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot promote motion lanes');
+    }
+    const slug = c.req.param('slug');
+    const id = c.req.param('id');
+    if (slug !== 'person' && slug !== 'company' && slug !== 'deal') {
+      throw new CrmDomainError(422, 'INVALID_OBJECT', 'Motion-lane promotion is supported for person, company, and deal records');
+    }
+    const policy = await resolveActorPolicy(actor);
+    assertObjectAccess(policy, slug, 'update');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      target_lane?: string;
+      reason?: string;
+      queue_today_draft?: boolean;
+    };
+    const targetRaw = String(body.target_lane ?? 'HIGH').trim().toUpperCase();
+    const targetLane: 'HIGH' | 'MID' | 'LOW' =
+      targetRaw === 'MID' ? 'MID' : targetRaw === 'LOW' ? 'LOW' : 'HIGH';
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 500) : null;
+    const nowIso = new Date().toISOString();
+
+    const { record: existing } = await cfg.repo.getRecord(actor, slug, id);
+    const cf =
+      existing.custom_fields && typeof existing.custom_fields === 'object' && !Array.isArray(existing.custom_fields)
+        ? { ...(existing.custom_fields as Record<string, unknown>) }
+        : {};
+    const prevRaw = typeof cf.gtm_motion_lane === 'string' ? cf.gtm_motion_lane.toUpperCase() : 'LOW';
+    const prevLane: 'HIGH' | 'MID' | 'LOW' = prevRaw === 'HIGH' ? 'HIGH' : prevRaw === 'MID' ? 'MID' : 'LOW';
+    const rank = { LOW: 1, MID: 2, HIGH: 3 } as const;
+    const promoted = rank[targetLane] > rank[prevLane];
+
+    const lockedOrigin = normalizeOriginBucket(cf.origin_bucket, 'other');
+    const merged = mergeImmutableOriginBucket(cf, lockedOrigin, {
+      eventType: `manual_lane_${targetLane.toLowerCase()}`,
+      signalScore: targetLane === 'HIGH' ? 90 : targetLane === 'MID' ? 65 : 30,
+      nowIso,
+      extraFields: {
+        gtm_motion_lane: targetLane,
+        gtm_previous_motion_lane: prevLane,
+        gtm_promoted: Boolean(cf.gtm_promoted) || promoted,
+        gtm_tier: targetLane === 'HIGH' ? 'tier_1' : targetLane === 'MID' ? 'tier_2' : 'tier_3',
+        gtm_score: Math.max(Number(cf.gtm_score ?? 0) || 0, targetLane === 'HIGH' ? 90 : targetLane === 'MID' ? 65 : 30),
+      },
+    });
+
+    const updated = await cfg.repo.updateRecord(actor, slug, id, {
+      custom_fields: merged.custom_fields,
+    });
+
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: slug,
+        record_id: id,
+        kind: 'note',
+        summary: `GTM motion lane set to ${targetLane} (from ${prevLane})${reason ? `: ${reason}` : ''}`,
+      })
+      .catch(() => null);
+
+    let proposalQueued = false;
+    if (targetLane === 'HIGH' && body.queue_today_draft !== false) {
+      const label =
+        String(
+          existing.name ??
+            existing.title ??
+            ([existing.first_name, existing.last_name].filter(Boolean).join(' ') || existing.primary_email || id),
+        );
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'manual_high_lane_promotion',
+          confidenceBps: 9200,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: slug,
+          recordId: id,
+          ...(slug === 'deal' ? { dealId: id } : {}),
+          ...(slug === 'person' ? { personId: id } : {}),
+          headline: `HIGH lane manual touch: ${label}`,
+          rationale: reason ?? `Manually promoted from ${prevLane} to HIGH lane on Record 360.`,
+          draftReplySubject: `Quick follow-up — ${label}`,
+          draftReplyText: `Hi there,\n\nWanted to reach out directly with a quick note tailored to ${label}. Happy to share concrete next steps or jump on a 15-minute live walkthrough whenever timing works.\n\nBest,\nYour Archway Team`,
+          payload: { previous_lane: prevLane, motion_lane: targetLane, origin_bucket: merged.origin_bucket },
+        })
+        .catch(() => null);
+      proposalQueued = Boolean(created);
+    }
+
+    return c.json({
+      ok: true,
+      object_slug: slug,
+      record_id: id,
+      previous_lane: prevLane,
+      motion_lane: targetLane,
+      promoted,
+      origin_bucket: merged.origin_bucket,
+      proposal_queued: proposalQueued,
+      record: updated,
+    });
   });
 
   app.post('/v1/renewals/queue-proposals', async (c) => {

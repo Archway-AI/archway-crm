@@ -1,14 +1,16 @@
 'use client';
 
 import { useMemo, useRef, useState } from 'react';
-import { Check, FileSpreadsheet, Upload, X } from 'lucide-react';
+import { Check, FileSpreadsheet, GitBranch, Upload, X } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   autoMapCsvHeaders,
   buildNormalizedCsv,
   CSV_TARGET_FIELDS,
+  extractGtmRouterRows,
   parsePreviewCsv,
   SAMPLE_CSV_BY_OBJECT,
+  SAMPLE_LINKEDIN_AUDIENCE_CSV,
   type CsvImportSource,
 } from '@/lib/csv-import';
 
@@ -17,6 +19,17 @@ const SOURCE_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'hubspot', label: 'HubSpot Export CSV' },
   { value: 'salesforce', label: 'Salesforce Export CSV' },
   { value: 'folk', label: 'Folk CRM Export CSV' },
+];
+
+const BATCH_ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
+  { value: 'linkedin_post_engager', label: 'LinkedIn Post Engager' },
+  { value: 'linkedin_profile_viewer', label: 'LinkedIn Profile Viewer' },
+  { value: 'linkedin_connection', label: 'LinkedIn New Connection' },
+  { value: 'linkedin_dm', label: 'LinkedIn Inbound DM' },
+  { value: 'linkedin_company_page', label: 'LinkedIn Company Page' },
+  { value: 'website_form', label: 'Website Lead Form / Webinar' },
+  { value: 'referral', label: 'Referral / Partner List' },
+  { value: 'cold_outbound', label: 'Outbound Sequence List' },
 ];
 
 export function CsvImportWizardDialog({
@@ -32,6 +45,8 @@ export function CsvImportWizardDialog({
 }) {
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [source, setSource] = useState<CsvImportSource>('generic');
+  const [importMode, setImportMode] = useState<'standard' | 'gtm_router'>('standard');
+  const [originBucket, setOriginBucket] = useState<string>('linkedin_post_engager');
   const [csvRaw, setCsvRaw] = useState('');
   const [customMapping, setCustomMapping] = useState<Record<string, string>>({});
   const [importing, setImporting] = useState(false);
@@ -57,6 +72,13 @@ export function CsvImportWizardDialog({
     () => buildNormalizedCsv(parsed, effectiveMapping, dedupKey),
     [dedupKey, effectiveMapping, parsed],
   );
+  const gtmBatch = useMemo(
+    () =>
+      objectSlug === 'person' && importMode === 'gtm_router'
+        ? extractGtmRouterRows(parsed, effectiveMapping, originBucket, 100)
+        : null,
+    [effectiveMapping, importMode, objectSlug, originBucket, parsed],
+  );
 
   if (!open) return null;
 
@@ -70,11 +92,65 @@ export function CsvImportWizardDialog({
 
   const handleLoadSample = () => {
     setErrorMsg(null);
-    setCsvRaw(SAMPLE_CSV_BY_OBJECT[objectSlug]);
+    setCsvRaw(
+      objectSlug === 'person' && importMode === 'gtm_router'
+        ? SAMPLE_LINKEDIN_AUDIENCE_CSV
+        : SAMPLE_CSV_BY_OBJECT[objectSlug],
+    );
     setCustomMapping({});
   };
 
   const handleImport = async () => {
+    if (objectSlug === 'person' && importMode === 'gtm_router') {
+      const batchRows = gtmBatch?.rows ?? [];
+      if (batchRows.length === 0) {
+        setErrorMsg('No valid rows with a mapped work email found for GTM Router routing.');
+        return;
+      }
+      setImporting(true);
+      setErrorMsg(null);
+      let routed = 0;
+      let highCount = 0;
+      let midCount = 0;
+      let lowCount = 0;
+      let promotedCount = 0;
+      let draftsQueued = 0;
+      try {
+        for (const payload of batchRows) {
+          const res = await fetch('/api/crm/gtm/capture', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload),
+          }).catch(() => null);
+          const json = res?.ok
+            ? ((await res.json().catch(() => null)) as {
+                ok?: boolean;
+                proposal_queued?: boolean;
+                router?: { motion_lane?: string; promoted?: boolean };
+              } | null)
+            : null;
+          if (res?.ok && json?.ok) {
+            routed += 1;
+            const lane = json.router?.motion_lane ?? 'LOW';
+            if (lane === 'HIGH') highCount += 1;
+            else if (lane === 'MID') midCount += 1;
+            else lowCount += 1;
+            if (json.router?.promoted) promotedCount += 1;
+            if (json.proposal_queued) draftsQueued += 1;
+          }
+        }
+        onImported(
+          `Routed ${routed} leads via GTM Router (origin=${originBucket}): ${highCount} HIGH, ${midCount} MID, ${lowCount} LOW${promotedCount > 0 ? `, ${promotedCount} promoted` : ''}${draftsQueued > 0 ? `, ${draftsQueued} Today drafts queued` : ''}.`,
+        );
+        onClose();
+      } catch {
+        setErrorMsg('Network error routing batch through GTM capture.');
+      } finally {
+        setImporting(false);
+      }
+      return;
+    }
+
     if (normalized.validRowCount === 0) {
       setErrorMsg(`No valid rows with a mapped "${dedupKey}" column found to import.`);
       return;
@@ -185,17 +261,55 @@ export function CsvImportWizardDialog({
           </div>
         )}
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))', gap: '0.625rem', alignItems: 'end' }}>
-          <div className="crm-form-field">
-            <label htmlFor="csv-source" className="crm-form-label">Export source preset</label>
-            <CrmSelect
-              id="csv-source"
-              ariaLabel="CSV export source"
-              value={source}
-              options={SOURCE_OPTIONS}
-              onChange={(val) => setSource(val as CsvImportSource)}
-            />
+        {objectSlug === 'person' && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }} role="tablist" aria-label="Import pipeline mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={importMode === 'standard'}
+              className="crm-chip-toggle"
+              data-active={importMode === 'standard' ? 'true' : undefined}
+              onClick={() => setImportMode('standard')}
+            >
+              Standard Bulk Upsert
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={importMode === 'gtm_router'}
+              className="crm-chip-toggle"
+              data-active={importMode === 'gtm_router' ? 'true' : undefined}
+              onClick={() => setImportMode('gtm_router')}
+            >
+              <GitBranch size={12} /> GTM Router Batch (Lock Origin + 3-Lane Score)
+            </button>
           </div>
+        )}
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))', gap: '0.625rem', alignItems: 'end' }}>
+          {objectSlug === 'person' && importMode === 'gtm_router' ? (
+            <div className="crm-form-field">
+              <label htmlFor="csv-origin-bucket" className="crm-form-label">Immutable first-touch origin bucket</label>
+              <CrmSelect
+                id="csv-origin-bucket"
+                ariaLabel="Immutable origin bucket"
+                value={originBucket}
+                options={BATCH_ORIGIN_BUCKET_OPTIONS}
+                onChange={setOriginBucket}
+              />
+            </div>
+          ) : (
+            <div className="crm-form-field">
+              <label htmlFor="csv-source" className="crm-form-label">Export source preset</label>
+              <CrmSelect
+                id="csv-source"
+                ariaLabel="CSV export source"
+                value={source}
+                options={SOURCE_OPTIONS}
+                onChange={(val) => setSource(val as CsvImportSource)}
+              />
+            </div>
+          )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
             <input
               ref={fileRef}
@@ -299,10 +413,22 @@ export function CsvImportWizardDialog({
             <button
               type="button"
               className="crm-btn crm-btn-primary crm-btn-sm"
-              disabled={importing || normalized.validRowCount === 0}
+              disabled={
+                importing ||
+                (objectSlug === 'person' && importMode === 'gtm_router'
+                  ? (gtmBatch?.rows.length ?? 0) === 0
+                  : normalized.validRowCount === 0)
+              }
               onClick={() => void handleImport()}
             >
-              <Check size={13} /> {importing ? 'Importing...' : `Import ${normalized.validRowCount} Records`}
+              <Check size={13} />{' '}
+              {importing
+                ? importMode === 'gtm_router'
+                  ? 'Routing...'
+                  : 'Importing...'
+                : objectSlug === 'person' && importMode === 'gtm_router'
+                  ? `Route ${gtmBatch?.rows.length ?? 0} Leads via GTM Router`
+                  : `Import ${normalized.validRowCount} Records`}
             </button>
           </div>
         </div>

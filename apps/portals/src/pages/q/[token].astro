@@ -450,8 +450,16 @@ const safeBookingHref =
         <section class="card" id="action-plan">
           <div class="room-head">
             <div>
-              <h2>Mutual Action Plan</h2>
-              <p class="room-note">The steps both teams agreed to. Mark yours done as you finish them.</p>
+              <h2>
+                {milestones.some((m) => /15-minute|live install/i.test(m.title))
+                  ? 'Live Install & Onboarding Checklist'
+                  : 'Mutual Action Plan'}
+              </h2>
+              <p class="room-note">
+                {milestones.some((m) => /15-minute|live install/i.test(m.title))
+                  ? 'Co-check each step live on the call to go from signed deal to working production in 15 minutes.'
+                  : 'The steps both teams agreed to. Mark yours done as you finish them.'}
+              </p>
             </div>
             <span class="pill mono" id="milestone-count">{completedCount} of {milestones.length} done</span>
           </div>

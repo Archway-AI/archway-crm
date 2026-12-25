@@ -301,6 +301,17 @@ try {
   assert.equal(hasSyncCard, 'true', 'Expected Live Sync & GTM Setup onboarding card on /inbox');
   await snap('09-inbox-sync-desktop.png');
 
+  // Wave S: Living Account GTM Journey & Signal Brief card on Record 360
+  await runB('goto', `${baseUrl}/records/company/01944444-0000-7000-8000-000000000001`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 450));
+  const hasJourneyBrief = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('GTM Journey & Signal Brief') && document.body.textContent?.includes('Promote to HIGH'))`,
+  );
+  assert.equal(hasJourneyBrief, 'true', 'Expected Living Account GTM Journey & Signal Brief card on Record 360');
+  await snap('11-record360-journey-desktop.png');
+
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [
     { label: 'mobile', size: '390x844' },

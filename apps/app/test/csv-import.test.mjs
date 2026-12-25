@@ -3,8 +3,10 @@ import { describe, it } from 'node:test';
 import {
   autoMapCsvHeaders,
   buildNormalizedCsv,
+  extractGtmRouterRows,
   parsePreviewCsv,
   SAMPLE_CSV_BY_OBJECT,
+  SAMPLE_LINKEDIN_AUDIENCE_CSV,
 } from '../src/lib/csv-import.ts';
 
 describe('Wave L CSV quick-import parser and auto-mapper', () => {
@@ -47,5 +49,22 @@ describe('Wave L CSV quick-import parser and auto-mapper', () => {
     assert.equal(norm.validRowCount, 2);
     assert.equal(norm.duplicateKeyCount, 1);
     assert.equal(norm.missingDedupCount, 1);
+  });
+
+  it('extracts deduplicated GTM Router batch payloads with immutable origin_bucket (Wave S)', () => {
+    const parsed = parsePreviewCsv(SAMPLE_LINKEDIN_AUDIENCE_CSV);
+    const mapping = autoMapCsvHeaders(parsed.headers, 'person');
+    assert.equal(mapping['LinkedIn URL'], 'linkedin_url');
+    assert.equal(mapping['Company Name'], 'company_name');
+    assert.equal(mapping.Website, 'domain_norm');
+
+    const batch = extractGtmRouterRows(parsed, mapping, 'linkedin_post_engager');
+    assert.equal(batch.rows.length, 3);
+    assert.equal(batch.skippedMissingEmail, 0);
+    assert.equal(batch.rows[0]?.origin_bucket, 'linkedin_post_engager');
+    assert.equal(batch.rows[0]?.person.email, 'elena@velocitycloud.io');
+    assert.equal(batch.rows[0]?.person.linkedin_url, 'https://www.linkedin.com/in/elena-park');
+    assert.equal(batch.rows[0]?.company?.name, 'Velocity Cloud');
+    assert.equal(batch.rows[0]?.company?.domain, 'velocitycloud.io');
   });
 });

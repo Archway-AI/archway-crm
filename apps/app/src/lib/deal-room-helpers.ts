@@ -52,7 +52,15 @@ export const AGENCY_LAUNCH_MAP_TEMPLATE: ReadonlyArray<Omit<MilestoneInput, 'due
   { title: 'DNS Cutover, Launch & Post-Launch Training', owner_side: 'joint', owner_name: 'Agency & Client Team', due_in_days: 30 },
 ];
 
-export type MapTemplateId = 'enterprise' | 'saas_pilot' | 'agency_launch';
+export const COLLISON_INSTALL_MAP_TEMPLATE: ReadonlyArray<Omit<MilestoneInput, 'due_date'> & { due_in_days: number }> = [
+  { title: 'Live 15-Minute Install: Connect API Key & Workspace', owner_side: 'joint', owner_name: 'Founder & Solutions Lead', due_in_days: 0 },
+  { title: 'Drop archway.js Tracker & Verify First Live Event', owner_side: 'joint', owner_name: 'Buyer Dev & Deal Team', due_in_days: 0 },
+  { title: 'Connect Slack Channel & Approve First Test Card', owner_side: 'buyer', owner_name: 'Buyer Ops Lead', due_in_days: 1 },
+  { title: 'Invite Core Team & Sync First Mailbox / Calendar', owner_side: 'buyer', owner_name: 'Buyer Admin', due_in_days: 3 },
+  { title: '7-Day Live Production Value Review', owner_side: 'joint', owner_name: 'Deal Team and Buyer', due_in_days: 7 },
+];
+
+export type MapTemplateId = 'enterprise' | 'saas_pilot' | 'agency_launch' | 'collison_install';
 
 export const MAP_TEMPLATE_CATALOG: ReadonlyArray<{
   id: MapTemplateId;
@@ -62,6 +70,7 @@ export const MAP_TEMPLATE_CATALOG: ReadonlyArray<{
   { id: 'enterprise', label: 'Enterprise Procurement MAP', milestones: ENTERPRISE_MAP_TEMPLATE },
   { id: 'saas_pilot', label: 'SaaS Pilot & Security Go-Live', milestones: SAAS_PILOT_MAP_TEMPLATE },
   { id: 'agency_launch', label: 'Agency Website & Sprint Launch', milestones: AGENCY_LAUNCH_MAP_TEMPLATE },
+  { id: 'collison_install', label: '15-Minute Live Install Checklist (Collison)', milestones: COLLISON_INSTALL_MAP_TEMPLATE },
 ];
 
 function addDays(baseIso: string, days: number): string {
@@ -91,6 +100,10 @@ export function buildSaasPilotMap(baseIso: string): MilestoneInput[] {
 
 export function buildAgencyLaunchMap(baseIso: string): MilestoneInput[] {
   return buildMapFromTemplate('agency_launch', baseIso);
+}
+
+export function buildCollisonInstallMap(baseIso: string): MilestoneInput[] {
+  return buildMapFromTemplate('collison_install', baseIso);
 }
 
 export const DEFAULT_SIGNER_CHAIN_PRESET: readonly SignerRole[] = ['legal', 'finance', 'business'];

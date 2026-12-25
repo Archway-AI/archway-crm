@@ -1004,6 +1004,24 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(evidenceRes.json.evidence_drop.loss_themes.length >= 1);
     assert.doesNotMatch(evidenceRes.json.evidence_drop.markdown, /karen\.vance@gmail\.com|Revival Window Co/i);
 
+    // 5h. Wave S: Living Account GTM Journey Brief & Manual Motion-Lane Promotion under FORCE RLS
+    const journeyRes = await api('GET', `/v1/records/deal/${revivalDealId}/gtm-journey`);
+    assert.equal(journeyRes.status, 200, `Expected 200 loading GTM journey: ${JSON.stringify(journeyRes.json)}`);
+    assert.equal(journeyRes.json.journey.origin_bucket, 'linkedin_post_engager');
+    assert.equal(journeyRes.json.journey.return_stroke.deal_outcome, 'lost');
+
+    const promoteRes = await api('POST', `/v1/records/company/${revivalComp.json.record.id}/promote-lane`, {
+      target_lane: 'HIGH',
+      reason: 'Founder requested live 15-minute Collison install walkthrough.',
+    });
+    assert.equal(promoteRes.status, 200, `Expected 200 promoting lane: ${JSON.stringify(promoteRes.json)}`);
+    assert.equal(promoteRes.json.motion_lane, 'HIGH');
+    assert.equal(promoteRes.json.promoted, true);
+    assert.equal(promoteRes.json.proposal_queued, true);
+
+    const bJourney = await api('GET', `/v1/records/deal/${revivalDealId}/gtm-journey`, undefined, { orgId: 'org_p2_b' });
+    assert.equal(bJourney.status, 404, 'Cross-tenant GTM journey read must fail closed under FORCE RLS');
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);

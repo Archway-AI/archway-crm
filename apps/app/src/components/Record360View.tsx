@@ -65,6 +65,7 @@ import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { DealRoomSellerPanel } from './DealRoomSellerPanel';
 import { EstateSignalsCard, type EstateSignalsPayload } from './EstateSignalsCard';
+import { AccountSignalBriefCard } from './AccountSignalBriefCard';
 import { EditRecordDialog } from './EditRecordDialog';
 import { LinkRecordDialog } from './LinkRecordDialog';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
@@ -2676,7 +2677,26 @@ export function Record360View({
             </section>
           )}
 
-          {/* 4. Account Signals */}
+          {/* 4. Living GTM Journey & Signal Brief + Account Signals */}
+          {!isCustom && (
+            <div className="crm-inspector-section">
+              <AccountSignalBriefCard
+                objectSlug={slug}
+                recordId={recordId}
+                onLanePromoted={(lane) => {
+                  setRecord((prev) => ({
+                    ...prev,
+                    custom_fields: {
+                      ...((prev.custom_fields as Record<string, unknown> | undefined) ?? {}),
+                      gtm_motion_lane: lane,
+                      gtm_promoted: true,
+                    },
+                  }));
+                }}
+              />
+            </div>
+          )}
+
           {!isCustom && isSectionVisible('estate_signals') && (
             <div className="crm-inspector-section">
               <EstateSignalsCard objectSlug={slug} recordId={recordId} initialSignals={initialEstateSignals} />
