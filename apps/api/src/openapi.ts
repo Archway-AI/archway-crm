@@ -448,6 +448,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       '/v1/analytics/attribution': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Multi-touch campaign & channel revenue attribution report', responses: okResponse('Attribution breakdown') },
       },
+      '/v1/analytics/web-funnel': {
+        get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Website lead capture, archway.js hot buying intent signals, and booking funnel rollup', responses: okResponse('Website funnel analytics') },
+      },
       '/v1/products': {
         get: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'List CPQ product catalog items with volume tiers', responses: okResponse('Products') },
         post: { tags: ['Revenue & CPQ'], security: bearerSecurity, summary: 'Create CPQ product SKU', responses: okResponse('Created product') },
@@ -605,6 +608,14 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           summary: 'CORS-enabled website and SaaS product intent event ingestion with real-time buying signal scoring and deduplicated /today outreach proposals',
           requestBody: jsonBody('Tracker event or batch', { type: 'object' }),
           responses: okResponse('Accepted intent events'),
+        },
+      },
+      '/v1/public/quotes/{token}/documents': {
+        post: {
+          tags: ['Public Portals'],
+          summary: 'Allow buyers and agency clients to submit signed POs, brand asset links, or security documents directly inside a Deal Room',
+          requestBody: jsonBody('Buyer document submission', { type: 'object', required: ['title', 'url', 'submitted_by_name'] }),
+          responses: okResponse('Shared buyer document'),
         },
       },
       '/v1/public/bookings/{token}/slots': {

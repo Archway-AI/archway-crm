@@ -469,6 +469,19 @@ export const publicTrackerIngestSchema = z.union([
   publicTrackerEventSchema,
 ]);
 
+export const publicQuoteDocumentSubmitSchema = z.object({
+  title: z.string().trim().min(1).max(180),
+  doc_kind: z.enum(['w9', 'msa', 'soc2', 'proposal_pdf', 'order_form', 'other']).default('other'),
+  url: z
+    .string()
+    .trim()
+    .url()
+    .max(1000)
+    .refine((v) => v.startsWith('https://'), 'Document or asset link must start with https://'),
+  submitted_by_name: z.string().trim().min(1).max(160),
+  submitted_by_email: z.string().trim().email().max(254).optional(),
+}).strict();
+
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),
   company_name: z.string().min(1).max(256),

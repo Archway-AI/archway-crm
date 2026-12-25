@@ -210,6 +210,21 @@ try {
   await snap('02-web-forms-studio-dark.png');
   await runB('js', `document.documentElement.removeAttribute('data-ds-mode')`);
 
+  // Wave J: Website Capture, Intent & Booking Funnel on /reports
+  await runB('goto', `${baseUrl}/reports`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 400));
+  const hasFunnelCard = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Recent Hot Intent & Qualified Leads'))`,
+  );
+  assert.equal(hasFunnelCard, 'true', 'Expected Website Capture, Intent & Booking Funnel card on /reports');
+  await snap('04-reports-funnel-desktop.png');
+  await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
+  await new Promise((r) => setTimeout(r, 150));
+  await snap('05-reports-funnel-dark.png');
+  await runB('js', `document.documentElement.removeAttribute('data-ds-mode')`);
+
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [
     { label: 'mobile', size: '390x844' },

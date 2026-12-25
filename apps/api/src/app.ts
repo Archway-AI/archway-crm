@@ -64,6 +64,7 @@ import {
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
   publicQuoteCheckoutSchema,
+  publicQuoteDocumentSubmitSchema,
   queueAgentProposalRequestSchema,
   RbacDeniedError,
   releaseAgentLeaseSchema,
@@ -4739,6 +4740,77 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, milestone: safeMilestone });
   });
 
+  app.post('/v1/public/quotes/:token/documents', async (c) => {
+    const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
+    if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
+    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    if (!room.deal?.id) {
+      throw new CrmDomainError(404, 'DEAL_NOT_FOUND', 'Deal room not found for quote token');
+    }
+    const parsed = publicQuoteDocumentSubmitSchema.parse(await c.req.json());
+    const safeUrl = sanitizePublicHttpsUrl(parsed.url);
+    if (!safeUrl) {
+      throw new CrmDomainError(422, 'INVALID_DOCUMENT_URL', 'Document or asset link must be a valid public https:// URL');
+    }
+
+    const buyerActor: ActorContext = {
+      orgId: verified.orgId,
+      actorId: parsed.submitted_by_email ? `buyer:${parsed.submitted_by_email}` : `buyer:${parsed.submitted_by_name}`,
+      actorKind: 'person',
+      sourceKind: 'ui',
+      role: 'admin',
+    };
+
+    const doc = await workspace.createDealDocument(buyerActor, 'deal', String(room.deal.id), {
+      title: parsed.title,
+      doc_kind: parsed.doc_kind,
+      storage_ref: safeUrl,
+      content_type: 'text/uri-list',
+      byte_size: 0,
+      share_with_buyer_portal: true,
+    });
+
+    await cfg.repo
+      .createActivity(buyerActor, {
+        object_slug: 'deal',
+        record_id: String(room.deal.id),
+        kind: 'note',
+        summary: `Buyer shared document (${parsed.doc_kind}): ${parsed.title} — ${parsed.submitted_by_name}`,
+      })
+      .catch(() => null);
+
+    await events.emit(verified.orgId, 'crm_deal_room_document_shared', {
+      deal_id: String(room.deal.id),
+      document_id: String(doc.id),
+      title: parsed.title,
+      doc_kind: parsed.doc_kind,
+      submitted_by_name: parsed.submitted_by_name,
+      occurred_at: new Date().toISOString(),
+    });
+
+    await notifyAndBroadcast(
+      {
+        orgId: verified.orgId,
+        actorId: parsed.submitted_by_name,
+        actorKind: 'sync',
+        sourceKind: 'sync',
+        role: 'admin',
+      },
+      {
+        recipient_actor_id: room.deal.owner_id ? String(room.deal.owner_id) : 'operator',
+        kind: 'deal_room_question',
+        title: `${parsed.submitted_by_name} shared "${parsed.title}" in the Deal Room`,
+        body: `${String(room.deal.title ?? 'Deal')} · ${parsed.doc_kind.toUpperCase()}`,
+        object_slug: 'deal',
+        record_id: String(room.deal.id),
+        href: `/records/deal/${String(room.deal.id)}`,
+      },
+    );
+
+    const { org_id: _org, ...safeDoc } = doc;
+    return c.json({ ok: true, document: safeDoc }, 201);
+  });
+
   app.get('/v1/public/quotes/:token/documents/:docId/download', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
@@ -7988,17 +8060,26 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...catalog });
   });
 
+  app.get('/v1/analytics/web-funnel', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
+    const funnel = canViewOrgAnalytics ? await phase2.getWebsiteFunnelAnalytics(actor) : null;
+    return c.json({ ok: true, funnel });
+  });
+
   app.get('/v1/reports/bootstrap', async (c) => {
     const actor = c.get('actor');
     const quarter = c.req.query('quarter') || undefined;
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? revenue.getMultiTouchAttribution(actor, { currency }).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
@@ -8046,6 +8127,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       board: boardFiltered,
       forecast: forecastFiltered,
       attribution: attrFiltered,
+      funnel: funnelRaw,
       widgets,
       widget_results: widgetResults,
       objects: Array.from(objectMap.values()),

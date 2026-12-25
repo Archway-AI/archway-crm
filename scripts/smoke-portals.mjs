@@ -85,6 +85,22 @@ try {
   assert.equal(quotePost.status, 200);
   assert.ok((await quotePost.text()).includes('Quote Accepted'));
 
+  const docSharePost = await fetch(`${baseUrl}/q/demo`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      intent: 'share_document',
+      doc_title: 'Signed PO #2026-991',
+      doc_kind: 'order_form',
+      doc_url: 'https://drive.google.com/file/d/po-991',
+      submitted_by_name: 'Maya Chen',
+    }),
+  });
+  assert.equal(docSharePost.status, 200);
+  const docShareHtml = await docSharePost.text();
+  assert.ok(docShareHtml.includes('Document Link Shared'));
+  assert.ok(docShareHtml.includes('Signed PO #2026-991'));
+
   const applyPost = await fetch(`${baseUrl}/apply/demo`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },

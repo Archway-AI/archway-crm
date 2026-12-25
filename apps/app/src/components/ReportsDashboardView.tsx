@@ -1,9 +1,10 @@
 'use client';
 
+import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Download, RefreshCw, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Camera, Download, ExternalLink, Radar, RefreshCw, Target, TrendingUp } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
-import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
 
 interface RevenueMeasures {
@@ -60,6 +61,37 @@ interface AttributionRow {
   open_pipeline_credit_cents: number;
 }
 
+interface WebsiteFunnelData {
+  active_forms: number;
+  active_trackers: number;
+  active_booking_links: number;
+  form_and_portal_views: number;
+  bookings_confirmed: number;
+  hot_intent_signals: number;
+  qualified_web_leads: number;
+  grade_a_leads: number;
+  recent_signals: Array<{
+    id: string;
+    object_slug: string;
+    record_id: string;
+    summary: string;
+    source: 'web_tracker' | 'web_form';
+    grade: string | null;
+    score: number | null;
+    signals: string[];
+    utm_source: string | null;
+    created_at: string;
+  }>;
+  top_forms: Array<{
+    id: string;
+    slug: string;
+    title: string;
+    mode: 'lead_form' | 'site_tracker' | 'booking_link';
+    access_count: number;
+    last_accessed_at: string | null;
+  }>;
+}
+
 const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 const QUARTER_OPTIONS: readonly CrmSelectOption[] = QUARTERS.map((q) => ({ value: q, label: q }));
 
@@ -110,6 +142,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [attribution, setAttribution] = useState<AttributionRow[]>(
     hasInitial && Array.isArray(initAttr) ? initAttr : [],
   );
+  const [funnel, setFunnel] = useState<WebsiteFunnelData | null>(
+    hasInitial && initialData?.funnel ? (initialData.funnel as WebsiteFunnelData) : null,
+  );
   const [loading, setLoading] = useState(!hasInitial);
   const [capturing, setCapturing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -151,6 +186,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         if (Array.isArray(bootRes.attribution?.by_channel)) {
           setAttribution(bootRes.attribution.by_channel);
         }
+        if (bootRes.funnel) {
+          setFunnel(bootRes.funnel as WebsiteFunnelData);
+        }
         setWidgetBoot({
           loaded: true,
           widgets: Array.isArray(bootRes.widgets) ? bootRes.widgets : null,
@@ -161,11 +199,12 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       setWidgetBoot({ loaded: true });
 
-      const [revRes, boardRes, fcRes, attrRes] = await Promise.all([
+      const [revRes, boardRes, fcRes, attrRes, funnelRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`/api/crm/forecast?quarter=${encodeURIComponent(quarter)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/attribution').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/analytics/web-funnel').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
@@ -174,6 +213,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       if (fcRes?.forecast) setForecast(fcRes.forecast);
       if (Array.isArray(attrRes?.attribution?.by_channel)) {
         setAttribution(attrRes.attribution.by_channel);
+      }
+      if (funnelRes?.funnel) {
+        setFunnel(funnelRes.funnel as WebsiteFunnelData);
       }
     } finally {
       setLoading(false);
@@ -420,6 +462,146 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                   </div>
                 );
               })
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="crm-card" style={{ gap: '0.875rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+            <Radar size={15} /> Website Capture, Intent &amp; Booking Funnel
+          </h2>
+          <Link href="/catalog?tab=forms" className="crm-btn crm-btn-sm">
+            Manage Forms &amp; Tracker <ExternalLink size={12} />
+          </Link>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11rem), 1fr))', gap: '0.625rem' }}>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Active Forms &amp; Trackers</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {(funnel?.active_forms ?? 0) + (funnel?.active_trackers ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {funnel?.active_forms ?? 0} forms · {funnel?.active_trackers ?? 0} archway.js tags
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Form &amp; Portal Views</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {(funnel?.form_and_portal_views ?? 0).toLocaleString()}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {funnel?.active_booking_links ?? 0} booking schedulers live
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">AI Qualified Web Leads</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-brand)' }}>
+              {funnel?.qualified_web_leads ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {funnel?.grade_a_leads ?? 0} Grade A high-fit leads
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Hot Intent &amp; Bookings</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-success)' }}>
+              {funnel?.hot_intent_signals ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              {funnel?.bookings_confirmed ?? measures?.bookings_confirmed ?? 0} confirmed meetings
+            </span>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 17rem), 1fr))', gap: '0.875rem' }}>
+          <div style={{ display: 'grid', gap: '0.5rem', alignContent: 'start', minWidth: 0 }}>
+            <div style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Recent Hot Intent &amp; Qualified Leads</div>
+            {!funnel || funnel.recent_signals.length === 0 ? (
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                No website lead scores or archway.js intent bursts recorded yet. Mint a form or install archway.js in Web Forms &amp; Embeds.
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gap: '0.4375rem' }}>
+                {funnel.recent_signals.slice(0, 6).map((sig) => (
+                  <Link
+                    key={sig.id}
+                    href={`/records/${encodeURIComponent(sig.object_slug)}/${encodeURIComponent(sig.record_id)}`}
+                    style={{
+                      display: 'grid',
+                      gap: '0.25rem',
+                      padding: '0.5625rem 0.6875rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-card)',
+                      textDecoration: 'none',
+                      color: 'inherit',
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                      <span className={`crm-pill ${sig.source === 'web_tracker' ? 'crm-pill-agent' : 'crm-pill-ok'}`}>
+                        {sig.source === 'web_tracker' ? 'Intent Signal' : sig.grade ? `Grade ${sig.grade}` : 'Web Lead'}
+                      </span>
+                      {typeof sig.score === 'number' && (
+                        <span className="crm-pill crm-mono">{sig.score}/100</span>
+                      )}
+                      {sig.utm_source && <span className="crm-pill crm-mono">utm:{sig.utm_source}</span>}
+                      <span className="crm-dim" style={{ marginLeft: 'auto', fontSize: '0.75rem' }}>
+                        {formatRelativeTime(sig.created_at)}
+                      </span>
+                    </div>
+                    <span style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>
+                      {sig.summary}
+                    </span>
+                  </Link>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div style={{ display: 'grid', gap: '0.5rem', alignContent: 'start', minWidth: 0 }}>
+            <div style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Top Forms, Trackers &amp; Schedulers</div>
+            {!funnel || funnel.top_forms.length === 0 ? (
+              <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                No active capture links yet. Install a Workspace Starter Pack to launch a SaaS or Agency funnel in one click.
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gap: '0.375rem' }}>
+                {funnel.top_forms.slice(0, 6).map((item) => (
+                  <div
+                    key={item.id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.5rem',
+                      padding: '0.5rem 0.6875rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-card)',
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
+                      <span style={{ fontSize: '0.8125rem', fontWeight: 600, overflowWrap: 'anywhere' }}>{item.title}</span>
+                      <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                        {item.slug}
+                      </span>
+                    </div>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
+                      <span className="crm-pill">
+                        {item.mode === 'site_tracker' ? 'Tracker' : item.mode === 'booking_link' ? 'Booking' : 'Form'}
+                      </span>
+                      <strong className="crm-num" style={{ fontSize: '0.8125rem' }}>
+                        {item.access_count.toLocaleString()}
+                      </strong>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
           </div>
         </div>

@@ -505,6 +505,40 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(publicQuoteWithBook.status, 200);
     assert.equal(publicQuoteWithBook.json.portal_booking_url, 'https://portals.crm.archwayai.com/book/demo');
 
+    // 3d. Wave J: Buyer document / asset handoff in Deal Room
+    const badBuyerDoc = await api(
+      'POST',
+      `/v1/public/quotes/${quoteRoomWithBook.json.token}/documents`,
+      {
+        title: 'Bad Link',
+        doc_kind: 'order_form',
+        url: 'http://insecure.example/po.pdf',
+        submitted_by_name: 'Maya Chen',
+      },
+      { unauth: true },
+    );
+    assert.equal(badBuyerDoc.status, 422);
+
+    const buyerDocRes = await api(
+      'POST',
+      `/v1/public/quotes/${quoteRoomWithBook.json.token}/documents`,
+      {
+        title: 'Signed PO #2026-884',
+        doc_kind: 'order_form',
+        url: 'https://drive.google.com/file/d/po-884',
+        submitted_by_name: 'Maya Chen',
+        submitted_by_email: 'maya@northstar.io',
+      },
+      { unauth: true },
+    );
+    assert.equal(buyerDocRes.status, 201, `Expected 201 sharing buyer doc: ${JSON.stringify(buyerDocRes.json)}`);
+    assert.equal('org_id' in buyerDocRes.json.document, false);
+    const quoteAfterBuyerDoc = await api('GET', `/v1/public/quotes/${quoteRoomWithBook.json.token}`, undefined, { unauth: true });
+    assert.ok(
+      quoteAfterBuyerDoc.json.documents.some((d) => String(d.title) === 'Signed PO #2026-884'),
+      'Expected buyer-shared document to appear in Deal Room documents list',
+    );
+
     // Public Meeting Scheduler -> creates crm_bookings + Lane 2 booking confirmation + auto-pauses active outbound cadence
     const cadenceEnroll = await api('POST', '/v1/cadences/enroll', {
       cadence_slug: 'saas_outbound_auto_pause',
@@ -546,6 +580,23 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(pausedRun?.stopped_reason, 'meeting_booked');
     assert.ok(mail.sent.some((m) => m.category === 'booking_confirmation'));
     assert.ok(mail.sent.some((m) => m.category === 'form_auto_reply'));
+
+    // 3e. Wave J: 1-RTT Website Capture, Intent & Booking Funnel Analytics (direct + folded into /v1/reports/bootstrap)
+    const funnelDirect = await api('GET', '/v1/analytics/web-funnel');
+    assert.equal(funnelDirect.status, 200, `Expected 200 from web-funnel: ${JSON.stringify(funnelDirect.json)}`);
+    assert.ok(funnelDirect.json.funnel.active_forms >= 1);
+    assert.ok(funnelDirect.json.funnel.active_trackers >= 1);
+    assert.ok(funnelDirect.json.funnel.active_booking_links >= 1);
+    assert.ok(funnelDirect.json.funnel.qualified_web_leads >= 1);
+    assert.ok(funnelDirect.json.funnel.grade_a_leads >= 1);
+    assert.ok(funnelDirect.json.funnel.hot_intent_signals >= 1);
+    assert.ok(funnelDirect.json.funnel.bookings_confirmed >= 1);
+    assert.ok(funnelDirect.json.funnel.recent_signals.some((s) => s.source === 'web_tracker'));
+    assert.ok(funnelDirect.json.funnel.recent_signals.some((s) => s.source === 'web_form'));
+
+    const reportsBoot = await api('GET', '/v1/reports/bootstrap');
+    assert.equal(reportsBoot.status, 200);
+    assert.equal(reportsBoot.json.funnel.hot_intent_signals, funnelDirect.json.funnel.hot_intent_signals);
 
     // 4. Deep Archway Estate Mesh (Commerce B2B, Subscriptions Renewal, Helpdesk Ticket)
     const commRes = await api('POST', '/v1/estate/commerce/order', {

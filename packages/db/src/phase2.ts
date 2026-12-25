@@ -897,6 +897,157 @@ export class CrmPhase2Repository {
     };
   }
 
+  /**
+   * 1-RTT Website Capture, Intent Signal & Booking Funnel summary under FORCE RLS.
+   * Powers the `/reports` Live Intent & Funnel Attribution dashboard.
+   */
+  async getWebsiteFunnelAnalytics(ctx: ActorContext): Promise<{
+    active_forms: number;
+    active_trackers: number;
+    active_booking_links: number;
+    form_and_portal_views: number;
+    bookings_confirmed: number;
+    hot_intent_signals: number;
+    qualified_web_leads: number;
+    grade_a_leads: number;
+    recent_signals: Array<{
+      id: string;
+      object_slug: string;
+      record_id: string;
+      summary: string;
+      source: 'web_tracker' | 'web_form';
+      grade: string | null;
+      score: number | null;
+      signals: string[];
+      utm_source: string | null;
+      created_at: string;
+    }>;
+    top_forms: Array<{
+      id: string;
+      slug: string;
+      title: string;
+      mode: 'lead_form' | 'site_tracker' | 'booking_link';
+      access_count: number;
+      last_accessed_at: string | null;
+    }>;
+  }> {
+    const res = await withOrgReadQuery<{
+      payload: {
+        active_forms: number;
+        active_trackers: number;
+        active_booking_links: number;
+        form_and_portal_views: number;
+        bookings_confirmed: number;
+        hot_intent_signals: number;
+        qualified_web_leads: number;
+        grade_a_leads: number;
+        recent_signals: Array<{
+          id: string;
+          object_slug: string;
+          record_id: string;
+          summary: string;
+          source: 'web_tracker' | 'web_form';
+          grade: string | null;
+          score: number | null;
+          signals: string[];
+          utm_source: string | null;
+          created_at: string;
+        }>;
+        top_forms: Array<{
+          id: string;
+          slug: string;
+          title: string;
+          mode: 'lead_form' | 'site_tracker' | 'booking_link';
+          access_count: number;
+          last_accessed_at: string | null;
+        }>;
+      };
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT jsonb_build_object(
+         'active_forms', (
+           SELECT COUNT(*)::int FROM public.crm_portal_tokens
+           WHERE kind = 'lead_form' AND revoked_at IS NULL
+             AND COALESCE(config_json->>'mode', 'lead_form') <> 'site_tracker'
+         ),
+         'active_trackers', (
+           SELECT COUNT(*)::int FROM public.crm_portal_tokens
+           WHERE kind = 'lead_form' AND revoked_at IS NULL
+             AND config_json->>'mode' = 'site_tracker'
+         ),
+         'active_booking_links', (
+           SELECT COUNT(*)::int FROM public.crm_portal_tokens
+           WHERE kind = 'booking_link' AND revoked_at IS NULL
+         ),
+         'form_and_portal_views', COALESCE((
+           SELECT SUM(access_count)::int FROM public.crm_portal_tokens
+           WHERE kind IN ('lead_form', 'booking_link')
+         ), 0),
+         'bookings_confirmed', (
+           SELECT COUNT(*)::int FROM public.crm_bookings
+           WHERE status = 'confirmed'
+         ),
+         'hot_intent_signals', (
+           SELECT COUNT(*)::int FROM public.crm_account_memories
+           WHERE category = 'enrichment' AND details_json->>'source' = 'web_tracker'
+         ),
+         'qualified_web_leads', (
+           SELECT COUNT(*)::int FROM public.crm_account_memories
+           WHERE category = 'enrichment' AND details_json ? 'form_slug'
+         ),
+         'grade_a_leads', (
+           SELECT COUNT(*)::int FROM public.crm_account_memories
+           WHERE category = 'enrichment' AND details_json ? 'form_slug' AND details_json->>'grade' = 'A'
+         ),
+         'recent_signals', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', m.id,
+             'object_slug', m.object_slug,
+             'record_id', m.record_id,
+             'summary', m.summary,
+             'source', CASE WHEN m.details_json->>'source' = 'web_tracker' THEN 'web_tracker' ELSE 'web_form' END,
+             'grade', m.details_json->>'grade',
+             'score', CASE WHEN (m.details_json->>'score') ~ '^[0-9]+$' THEN (m.details_json->>'score')::int ELSE NULL END,
+             'signals', COALESCE(m.details_json->'signals', '[]'::jsonb),
+             'utm_source', m.details_json->>'utm_source',
+             'created_at', m.created_at
+           ) ORDER BY m.created_at DESC)
+           FROM (
+             SELECT id, object_slug, record_id, summary, details_json, created_at
+             FROM public.crm_account_memories
+             WHERE category = 'enrichment'
+               AND (details_json->>'source' = 'web_tracker' OR details_json ? 'form_slug')
+             ORDER BY created_at DESC
+             LIMIT 10
+           ) m
+         ), '[]'::jsonb),
+         'top_forms', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'id', p.id,
+             'slug', COALESCE(p.slug, p.kind),
+             'title', COALESCE(NULLIF(p.config_json->>'title', ''), NULLIF(p.config_json->>'site_name', ''), p.slug, p.kind),
+             'mode', CASE
+               WHEN p.kind = 'booking_link' THEN 'booking_link'
+               WHEN p.config_json->>'mode' = 'site_tracker' THEN 'site_tracker'
+               ELSE 'lead_form'
+             END,
+             'access_count', p.access_count,
+             'last_accessed_at', p.last_accessed_at
+           ) ORDER BY p.access_count DESC, p.created_at DESC)
+           FROM (
+             SELECT id, kind, slug, config_json, access_count, last_accessed_at, created_at
+             FROM public.crm_portal_tokens
+             WHERE kind IN ('lead_form', 'booking_link') AND revoked_at IS NULL
+             ORDER BY access_count DESC, created_at DESC
+             LIMIT 8
+           ) p
+         ), '[]'::jsonb)
+       ) AS payload`,
+    );
+    return res.rows[0]!.payload;
+  }
+
   // =========================================================================
   // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
   // =========================================================================

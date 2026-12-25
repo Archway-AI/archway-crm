@@ -20,9 +20,12 @@ let partialSignature: { signerName: string } | null = null;
 // These forms return the buyer to their own section, so their errors render there and not at the top.
 let commentError: string | null = null;
 let milestoneError: string | null = null;
+let docError: string | null = null;
 let postedComment: PublicComment | null = null;
+let sharedBuyerDoc: { id: string; title: string; doc_kind: string; storage_ref: string; content_type: string } | null = null;
 let toggledMilestone: { id: string; status: PublicMilestone['status'] } | null = null;
 let commentDraft = { name: '', email: '', body: '' };
+let docDraft = { title: '', doc_kind: 'order_form', url: '', name: '', email: '' };
 
 if (Astro.request.method === 'POST') {
   const form = await Astro.request.formData();
@@ -74,6 +77,46 @@ if (Astro.request.method === 'POST') {
         if (!updated.ok) milestoneError = updated.error;
       }
       if (!milestoneError) toggledMilestone = { id: milestoneId, status };
+    }
+  } else if (intent === 'share_document') {
+    docDraft = {
+      title: String(form.get('doc_title') ?? '').trim(),
+      doc_kind: String(form.get('doc_kind') ?? 'other').trim() || 'other',
+      url: String(form.get('doc_url') ?? '').trim(),
+      name: String(form.get('submitted_by_name') ?? '').trim(),
+      email: String(form.get('submitted_by_email') ?? '').trim(),
+    };
+    const validKind = ['w9', 'msa', 'soc2', 'proposal_pdf', 'order_form', 'other'].includes(docDraft.doc_kind)
+      ? docDraft.doc_kind
+      : 'other';
+    if (!docDraft.title || !docDraft.name || !docDraft.url.startsWith('https://')) {
+      docError = 'Document title, your name, and a valid https:// link are required.';
+    } else {
+      if (apiUrl && token !== 'demo') {
+        const uploaded = await postToDealRoom(
+          token,
+          'documents',
+          {
+            title: docDraft.title,
+            doc_kind: validKind,
+            url: docDraft.url,
+            submitted_by_name: docDraft.name,
+            submitted_by_email: docDraft.email || undefined,
+          },
+          'Could not share this document link. Please verify the URL starts with https:// and try again.',
+        );
+        if (!uploaded.ok) docError = uploaded.error;
+      }
+      if (!docError) {
+        sharedBuyerDoc = {
+          id: 'just-shared',
+          title: docDraft.title,
+          doc_kind: validKind,
+          storage_ref: docDraft.url,
+          content_type: 'text/uri-list',
+        };
+        docDraft = { title: '', doc_kind: validKind, url: '', name: docDraft.name, email: docDraft.email };
+      }
     }
   } else if (intent === 'checkout') {
     submitErrorTitle = 'Unable to record payment';
@@ -151,7 +194,11 @@ const result = await fetchPublicQuote(token);
 const rawStatus = acceptedReceipt ? 'accepted' : result.ok ? result.data.quote.status : 'draft';
 const paymentStatus = paymentReceipt?.paymentStatus ?? (result.ok ? result.data.quote.payment_status ?? 'unpaid' : 'unpaid');
 const paymentReference = paymentReceipt?.paymentReference ?? (result.ok ? result.data.quote.payment_reference ?? null : null);
-const sharedDocs = result.ok ? result.data.documents ?? [] : [];
+const isPreview = result.ok && result.data.source === 'preview';
+const sharedDocs = [
+  ...(isPreview && sharedBuyerDoc ? [sharedBuyerDoc] : []),
+  ...(result.ok ? result.data.documents ?? [] : []),
+];
 const statusLabel =
   rawStatus === 'accepted'
     ? 'Accepted'
@@ -163,7 +210,6 @@ const statusLabel =
 
 // The demo quote has no backend, so this request's change is layered over a copy of the sample data.
 // Live quotes are fetched after the POST and already include it.
-const isPreview = result.ok && result.data.source === 'preview';
 const milestones = (result.ok ? result.data.milestones ?? [] : []).map((m) =>
   isPreview && m.id === toggledMilestone?.id && m.owner_side !== 'seller' ? { ...m, status: toggledMilestone.status } : m,
 );
@@ -451,14 +497,28 @@ const safeBookingHref =
         </section>
       )}
 
-      {sharedDocs.length > 0 && (
-        <section class="card">
-          <div>
-            <h2>Compliance &amp; Deal Documents</h2>
-            <p style="margin-top: 0.25rem;">
-              Shared by the deal team for procurement review.
+      <section class="card" id="documents">
+        <div>
+          <h2>Compliance, Deal Documents &amp; Client Assets</h2>
+          <p style="margin-top: 0.25rem;">
+            Review files shared by the deal team or hand off signed POs, W-9s, brand assets, or security questionnaires directly below.
+          </p>
+        </div>
+        {sharedBuyerDoc && (
+          <div class="banner-ok" role="status">
+            <strong>Document Link Shared</strong>
+            <p>
+              Added &ldquo;{sharedBuyerDoc.title}&rdquo; to this deal room and notified your deal team.
             </p>
           </div>
+        )}
+        {docError && (
+          <div class="banner-err" role="alert">
+            <strong>Unable to share document</strong>
+            <p>{docError}</p>
+          </div>
+        )}
+        {sharedDocs.length > 0 && (
           <div style="display: grid; gap: 0.5rem;">
             {sharedDocs.map((doc) => {
               const isBlob = doc.storage_ref.startsWith('blob:');
@@ -494,8 +554,64 @@ const safeBookingHref =
               );
             })}
           </div>
-        </section>
-      )}
+        )}
+
+        <details style="margin-top: 0.5rem; border-top: 1px solid var(--line); padding-top: 0.75rem;" open={Boolean(docError)}>
+          <summary style="cursor: pointer; font-weight: 600; font-size: 0.875rem;">
+            + Share a PO, Brand Asset, or Compliance Link
+          </summary>
+          <form method="post" action="#documents" class="portal-form" style="margin-top: 0.75rem;">
+            <input type="hidden" name="intent" value="share_document" />
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Document or asset title</span>
+                <input
+                  type="text"
+                  name="doc_title"
+                  required
+                  value={docDraft.title}
+                  placeholder="Signed PO #2026-884 or Figma Brand Kit"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">Category</span>
+                <select name="doc_kind">
+                  <option value="order_form" selected={docDraft.doc_kind === 'order_form'}>Purchase Order / Order Form</option>
+                  <option value="other" selected={docDraft.doc_kind === 'other'}>Brand Assets / Figma / Drive Link</option>
+                  <option value="proposal_pdf" selected={docDraft.doc_kind === 'proposal_pdf'}>Project Brief / Scope Deck</option>
+                  <option value="w9" selected={docDraft.doc_kind === 'w9'}>W-9 / Tax &amp; Billing</option>
+                  <option value="msa" selected={docDraft.doc_kind === 'msa'}>Redlined MSA / Legal</option>
+                  <option value="soc2" selected={docDraft.doc_kind === 'soc2'}>Security / SOC 2 Questionnaire</option>
+                </select>
+              </label>
+              <label class="field">
+                <span class="field-label">Secure Link (https://)</span>
+                <input
+                  type="url"
+                  name="doc_url"
+                  required
+                  value={docDraft.url}
+                  placeholder="https://drive.google.com/file/..."
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">Your Name</span>
+                <input
+                  type="text"
+                  name="submitted_by_name"
+                  required
+                  value={docDraft.name}
+                  placeholder="Maya Chen"
+                />
+              </label>
+            </div>
+            <div class="form-actions">
+              <span class="trust-note">Links are logged to your deal room timeline and shared with your deal team.</span>
+              <button type="submit" class="btn btn-secondary btn-sm">Share Document Link</button>
+            </div>
+          </form>
+        </details>
+      </section>
 
       {signers.length > 0 && (
         <section class="card">
