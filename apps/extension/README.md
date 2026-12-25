@@ -40,7 +40,7 @@ A person is matched by email and a company by domain, so saving the same email o
 
 After a save the extension names any field the server did not store.
 
-On a plain web page the popup fills no company field, because neither the address nor the title says which company the page is about. A directory page is an example. The page title goes into the note. A company is saved only when you type one or select **Use** with the page's host, which fills the domain and, if the name is empty, a name. The sidebar's **Save Current Page** saves a company and no person. It names the company from the page title, or from the host when there is no title, and shows the same **Use** choice as a box above the button. Take the host only when the page is on the company's own website. Without a domain, each save creates another company.
+On a plain web page the popup fills no company field, because neither the address nor the title says which company the page is about. A directory page is an example. The page title goes into the note. A company is saved only when you type one or select **Use** with the page's host, which fills the domain and, if the name is empty, a name. The sidebar's **Save Current Page** saves a company and no person. It shows the same **Use** choice as a box above the button. The company is named from the host when the box is checked or the page has no title, and from the page title otherwise. Take the host only when the page is on the company's own website. Without a domain, each save creates another company.
 
 A record that the duplicate check or the sidebar finds by the page's host is only a possible match, and is labelled as one.
 

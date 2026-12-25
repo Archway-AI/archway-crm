@@ -2,7 +2,7 @@
  * Gmail & LinkedIn Record 360 Sidebar controller for Archway CRM Manifest V3 extension.
  */
 
-import { detectPageContext, pageHost } from './src/extractors.js';
+import { detectPageContext, domainToCompanyName, pageHost } from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -368,7 +368,8 @@ async function handleQuickClip() {
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const clip = host ? { ...context, company: { ...context.company, domain: host } } : context;
+    const company = { ...context.company, domain: host, name: domainToCompanyName(host) };
+    const clip = host ? { ...context, company } : context;
     const result = await client.upsertClip(clip);
     const outcome = describeClipResult(result);
     // Searching again could bring up another company that shares the page host.

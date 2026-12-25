@@ -327,11 +327,12 @@ describe('sidebar save of a plain web page', () => {
     assert.match(sidebar.$('sp-clip-status').textContent, /No domain was stored\./);
   });
 
-  it('sends the host as the domain when it is checked', async () => {
-    const sidebar = await open('sidepanel', ALPHA);
+  it('takes the domain and the company name from the host when it is checked', async () => {
+    const sidebar = await open('sidepanel', { url: 'https://www.acme.com/team', title: 'Team - Acme Robotics' });
 
     await take(sidebar);
-    assert.equal(sidebar.saves()[0].company.domain, 'directory.example');
+    assert.equal(sidebar.saves()[0].company.domain, 'acme.com');
+    assert.equal(sidebar.saves()[0].company.name, 'Acme');
   });
 
   it('forgets the choice when the tab changes', async () => {
