@@ -58,17 +58,21 @@ function reply(value, status = 200) {
   };
 }
 
-/** A CRM that stores what it is sent. `hits` answers a search by its query. */
-function crm(hits, calls, saveGate) {
+/**
+ * A CRM that stores what it is sent. `hits` answers a search by its query. `hold`
+ * may delay a reply: it gets the search query, the record id or 'save'.
+ */
+function crm(hits, calls, hold) {
   return async (url, init) => {
     const rpc = init.body ? JSON.parse(init.body) : null;
     if (!rpc) {
       const id = url.match(/records\/([^/]+)\/360/)?.[1];
+      if (id) await hold(id);
       return id ? reply({ record: { name: `Record ${id}` }, activities: [], tasks: [] }) : reply({}, 404);
     }
     const { name, arguments: args } = rpc.params;
     calls.push({ name, args });
-    if (name === 'crm_clip_upsert') await saveGate;
+    await hold(name === 'crm_clip_upsert' ? 'save' : args.query);
     const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
     const value = name === 'crm_hybrid_search'
       ? { hits: hits(args.query) }
@@ -88,14 +92,14 @@ function crm(hits, calls, saveGate) {
 }
 
 /** Runs one extension page script against its own markup and a stubbed `chrome`. */
-async function open(page, { url, title = '', hits = () => [], saveGate }) {
+async function open(page, { url, title = '', hits = () => [], hold = () => {} }) {
   const elements = new Map(
     [...source(`${page}.html`).matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
   );
   const $ = (id) => elements.get(id) ?? null;
   const calls = [];
   const browser = { tab: url ? { url, title, windowId: 1 } : undefined, onMessage: () => {} };
-  const fetch = crm(hits, calls, saveGate);
+  const fetch = crm(hits, calls, hold);
   class Client extends apiClient.ArchwayCrmExtensionClient {
     constructor(options) {
       super({ ...options, fetch });
@@ -131,6 +135,14 @@ async function open(page, { url, title = '', hits = () => [], saveGate }) {
     await settle();
   };
   return { $, calls, saves, click, goTo, browser, shown: (id) => !$(id).classList.contains('hidden') };
+}
+
+/** Delays the reply for `key` until the test lets it go or fails it. */
+function gate(key) {
+  const held = {};
+  const reply = new Promise((resolve, reject) => Object.assign(held, { release: resolve, fail: reject }));
+  held.hold = (asked) => (asked === key ? reply : undefined);
+  return held;
 }
 
 const ALPHA = { url: 'https://directory.example/organization/alpha', title: 'Alpha Foods - Directory' };
@@ -187,6 +199,15 @@ describe('popup company domain on a plain web page', () => {
     assert.match(popup.$('duplicate-banner').textContent, /Possible match for directory\.example\. It may be another company\./);
     await popup.click('use-host-btn');
     assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
+
+  it('searches a name the person typed instead of the host', async () => {
+    const popup = await open('popup', ALPHA);
+
+    popup.$('company-name').value = 'Alpha Foods';
+    await popup.$('company-name').dispatch('input');
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(popup.calls.at(-1).args.query, 'Alpha Foods');
   });
 
   it('does not put a match by a typed email down to the host', async () => {
@@ -280,16 +301,54 @@ describe('sidebar save of a plain web page', () => {
   });
 
   it('keeps showing the page in front when the tab changes during a save', async () => {
-    let finishSave;
-    const saveGate = new Promise((resolve) => (finishSave = resolve));
-    const sidebar = await open('sidepanel', { ...ALPHA, saveGate });
+    const save = gate('save');
+    const sidebar = await open('sidepanel', { ...ALPHA, hold: save.hold });
 
     await sidebar.click('sp-quick-clip-btn');
     await sidebar.goTo('https://acme.com/', 'Acme');
-    finishSave();
+    save.release();
     await settle();
     assert.equal(sidebar.shown('sp-record-body'), false);
     assert.match(sidebar.$('sp-clip-status').textContent, /Saved to Archway CRM/);
+  });
+
+  const ACME = 'https://acme.com/';
+  const acmeRecord = (query) => (query === 'acme.com' ? [{ object_slug: 'company', record_id: 'acme' }] : []);
+
+  for (const [name, end] of [['finds nothing', 'release'], ['fails', 'fail']]) {
+    it(`ignores a late lookup for the page before that ${name}`, async () => {
+      const late = gate('directory.example');
+      const sidebar = await open('sidepanel', { ...ALPHA, hits: acmeRecord, hold: late.hold });
+
+      await sidebar.goTo(ACME, 'Acme');
+      late[end](new Error('offline'));
+      await settle();
+      assert.equal(sidebar.shown('sp-record-body'), true);
+      assert.equal(sidebar.$('sp-record-name').textContent, 'Record acme');
+    });
+  }
+
+  it('ignores a record that arrives after the tab changed', async () => {
+    const late = gate('other');
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: (query) => (query === 'acme.com' ? [] : host()), hold: late.hold });
+
+    await sidebar.goTo(ACME, 'Acme');
+    late.release();
+    await settle();
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.equal(sidebar.$('sp-note-target').textContent, 'No record selected');
+  });
+
+  it('ignores the saved record when it arrives after the tab changed', async () => {
+    const late = gate('saved-company');
+    const sidebar = await open('sidepanel', { ...ALPHA, hold: late.hold });
+
+    await sidebar.click('sp-quick-clip-btn');
+    await sidebar.goTo(ACME, 'Acme');
+    late.release();
+    await settle();
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.equal(sidebar.$('sp-note-target').textContent, 'No record selected');
   });
 
   it('shows the record it saved, not another one found by the host', async () => {

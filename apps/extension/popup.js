@@ -30,6 +30,7 @@ const state = {
   sourceUrl: '',
   sourceKind: 'webpage',
   pageHost: undefined,
+  prefilledName: '',
   activeWindowId: undefined,
   lookupTimer: null,
   lookupSeq: 0,
@@ -132,6 +133,11 @@ function populateForm(context) {
   $('company-linkedin').value = context?.company?.linkedin_url || '';
 
   $('clip-note').value = context?.note || '';
+  state.prefilledName = nameOnForm();
+}
+
+function nameOnForm() {
+  return $('person-full-name').value.trim() || $('company-name').value.trim();
 }
 
 function collectPayloadFromForm() {
@@ -211,9 +217,9 @@ async function runDuplicateLookup() {
 
   const email = $('person-email').value.trim();
   const domain = $('company-domain').value.trim();
-  const query = $('person-full-name').value.trim() || $('company-name').value.trim();
+  const query = nameOnForm();
   // The page host is only searched for. It is not stored unless the person takes it.
-  const host = email || domain ? undefined : state.pageHost;
+  const host = email || domain || query !== state.prefilledName ? undefined : state.pageHost;
 
   if (!email && !domain && !query) {
     setBanner(banner, '', 'Duplicate check', 'Enter a person name, email, or company domain to check for matches.');

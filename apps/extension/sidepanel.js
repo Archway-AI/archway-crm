@@ -30,6 +30,7 @@ const state = {
   },
   detectedContext: null,
   pageHost: undefined,
+  lookupSeq: 0,
   activeRecord: null, // { object_slug, record_id, title }
 };
 
@@ -234,13 +235,16 @@ function renderRecord360(objectSlug, recordId, context360, relationshipScore) {
   renderTimeline(context360?.activities);
 }
 
-async function showRecord(client, objectSlug, recordId, fallback, score) {
+/** Draws one record, unless a later lookup has started. */
+async function showRecord(client, seq, objectSlug, recordId, fallback, score) {
   const [ctx360, relScore] = await Promise.all([
     client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: fallback, activities: [], tasks: [] })),
     score ? Promise.resolve(score) : client.getRelationshipScore(objectSlug, recordId).catch(() => null),
   ]);
 
+  if (seq !== state.lookupSeq) return false;
   renderRecord360(objectSlug, recordId, ctx360, relScore);
+  return true;
 }
 
 /** A record found by the page host alone may belong to another company. */
@@ -256,6 +260,7 @@ function markPossibleMatch(host) {
 }
 
 async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
+  const seq = ++state.lookupSeq;
   if (!state.config.bearerToken) {
     clearActiveRecord(
       'Connect Archway CRM',
@@ -279,6 +284,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
     const lookup = await client.lookupDuplicate({ email, domain, query });
+    if (seq !== state.lookupSeq) return;
     const primary = lookup.person || lookup.company || lookup.matches[0] || null;
     if (!primary || !primary.record_id) {
       clearActiveRecord(
@@ -292,9 +298,10 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     const objectSlug = primary.object_slug || (lookup.person ? 'person' : 'company');
     const recordId = primary.record_id || primary.id;
 
-    await showRecord(client, objectSlug, recordId, primary, lookup.relationship_score);
-    if (host) markPossibleMatch(host);
+    const shown = await showRecord(client, seq, objectSlug, recordId, primary, lookup.relationship_score);
+    if (shown && host) markPossibleMatch(host);
   } catch (err) {
+    if (seq !== state.lookupSeq) return;
     const detail = err instanceof ArchwayApiError
       ? `${err.code}: ${err.message}`
       : (err?.message || 'Unable to load Record 360');
@@ -367,7 +374,7 @@ async function handleQuickClip() {
     // Searching again could bring up another company that shares the page host.
     if (state.detectedContext === context) {
       const saved = result.person ?? result.company;
-      await showRecord(client, result.person ? 'person' : 'company', saved.id, saved);
+      await showRecord(client, ++state.lookupSeq, result.person ? 'person' : 'company', saved.id, saved);
     }
     setBanner($('sp-clip-status'), outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
   } catch (err) {
