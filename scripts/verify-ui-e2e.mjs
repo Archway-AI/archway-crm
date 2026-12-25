@@ -209,9 +209,19 @@ try {
   assert.equal(hasTrackerSnippet, 'true', 'Expected Intent Tracker (archway.js) and Pricing Estimator (/estimate/) snippets on /catalog?tab=forms');
   const hasLiveBrandPreview = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed') && document.body.textContent?.includes('GTM ICP Scoring, Viewed vs. Skipped Pages') && document.body.textContent?.includes('Git-Backed GTM Config-as-Code'))`,
+    `Boolean(document.body.textContent?.includes('Live Buyer Portal Preview') && document.body.textContent?.includes('Chromeless Embed') && document.body.textContent?.includes('GTM ICP Scoring, Viewed vs. Skipped Pages') && document.body.textContent?.includes('Git-Backed GTM Config-as-Code') && document.body.textContent?.includes('Live 15-Second Buyer Journey Simulator'))`,
   );
-  assert.equal(hasLiveBrandPreview, 'true', 'Expected Live Buyer Portal Preview, GTM ICP Scoring, and GitOps Config card on /catalog?tab=forms');
+  assert.equal(hasLiveBrandPreview, 'true', 'Expected Live Buyer Portal Preview, GTM ICP Scoring, GitOps Config, and Live Buyer Journey Simulator on /catalog?tab=forms');
+  await runB('js', `
+    const simBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Run Live Journey Test'));
+    if (simBtn) simBtn.click();
+  `);
+  await new Promise((r) => setTimeout(r, 450));
+  const hasSimSteps = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Origin locked: linkedin_post_engager') && document.body.textContent?.includes('Today Draft Queued'))`,
+  );
+  assert.equal(hasSimSteps, 'true', 'Expected Live 15-Second Buyer Journey Simulator to pass all 3 smoke-test steps');
   await snap('01-web-forms-studio-desktop.png');
   await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
   await new Promise((r) => setTimeout(r, 150));
@@ -224,9 +234,9 @@ try {
   await new Promise((r) => setTimeout(r, 400));
   const hasFunnelCard = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar') && document.body.textContent?.includes('GTM Router, Motion Lanes & Origin-Bucket ROI') && document.body.textContent?.includes('Closed-Lost Return Stroke') && document.body.textContent?.includes('Closed-Lost Revival Radar'))`,
+    `Boolean(document.body.textContent?.includes('Website Capture, Intent & Booking Funnel') && document.body.textContent?.includes('Self-Reported Attribution') && document.body.textContent?.includes('Recurring Revenue & Renewal Radar') && document.body.textContent?.includes('GTM Router, Motion Lanes & Origin-Bucket ROI') && document.body.textContent?.includes('Closed-Lost Return Stroke') && document.body.textContent?.includes('Closed-Lost Revival Radar') && document.body.textContent?.includes('Buying Committee Multi-Threading Gaps'))`,
   );
-  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, Renewal Radar, GTM Origin-Bucket ROI, and Closed-Lost Revival Radar cards on /reports');
+  assert.equal(hasFunnelCard, 'true', 'Expected Website Funnel, Self-Reported Attribution, Renewal Radar, GTM Origin-Bucket ROI, Closed-Lost Revival Radar, and Buying Committee Multi-Threading Gaps cards on /reports');
   await runB('js', `
     const evBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Evidence Drop'));
     if (evBtn) evBtn.click();
@@ -311,6 +321,27 @@ try {
   );
   assert.equal(hasJourneyBrief, 'true', 'Expected Living Account GTM Journey & Signal Brief card on Record 360');
   await snap('11-record360-journey-desktop.png');
+
+  // Wave T: Nightly GTM Knowledge Dreaming Loop on /catalog?tab=knowledge
+  await runB('goto', `${baseUrl}/catalog?tab=knowledge`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 450));
+  const hasDreamCard = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('GTM Knowledge Dreaming Loop') && document.body.textContent?.includes('Preview Dreaming Diff'))`,
+  );
+  assert.equal(hasDreamCard, 'true', 'Expected GTM Knowledge Dreaming Loop card on /catalog?tab=knowledge');
+  await runB('js', `
+    const dreamBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Preview Dreaming Diff'));
+    if (dreamBtn) dreamBtn.click();
+  `);
+  await new Promise((r) => setTimeout(r, 450));
+  const hasDreamDiff = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('knowledge/workspace/gtm-learnings.md') && document.body.textContent?.includes('Approve & Write'))`,
+  );
+  assert.equal(hasDreamDiff, 'true', 'Expected GTM Knowledge Dreaming diff preview and Approve & Write button on /catalog?tab=knowledge');
+  await snap('12-knowledge-dreaming-desktop.png');
 
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [

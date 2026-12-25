@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Check, Clock, Copy, Download, ExternalLink, FileSpreadsheet, GitBranch, Radar, RefreshCw, Repeat, Send, ShieldCheck, Sparkles, Target, TrendingUp } from 'lucide-react';
+import { BarChart3, Camera, Check, Clock, Copy, Download, ExternalLink, FileSpreadsheet, GitBranch, Radar, RefreshCw, Repeat, Send, ShieldCheck, Sparkles, Target, TrendingUp, Users } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
@@ -225,6 +225,33 @@ interface RevivalRadarData {
   }>;
 }
 
+interface ThreadingGapsData {
+  generated_at: string;
+  min_amount_cents: number;
+  open_deals_evaluated: number;
+  avg_stakeholders_per_deal: number;
+  single_threaded_count: number;
+  missing_champion_count: number;
+  at_risk_pipeline_cents: number;
+  gaps: Array<{
+    deal_id: string;
+    deal_title: string;
+    company_id: string | null;
+    company_name: string;
+    stage_slug: string;
+    owner_id: string | null;
+    primary_person_id: string | null;
+    amount_cents: number;
+    close_date: string | null;
+    stakeholder_count: number;
+    roles_present: string[];
+    missing_roles: string[];
+    severity: 'high' | 'medium';
+    gap_codes: string[];
+    summary: string;
+  }>;
+}
+
 interface EvidenceDropData {
   generated_at: string;
   quarter: string;
@@ -329,6 +356,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const [revivalRadar, setRevivalRadar] = useState<RevivalRadarData | null>(
     hasInitial && initialData?.revival_radar ? (initialData.revival_radar as RevivalRadarData) : null,
   );
+  const [threadingGaps, setThreadingGaps] = useState<ThreadingGapsData | null>(
+    hasInitial && initialData?.threading_gaps ? (initialData.threading_gaps as ThreadingGapsData) : null,
+  );
+  const [queueingThreading, setQueueingThreading] = useState(false);
   const [queueingRevivals, setQueueingRevivals] = useState(false);
   const [generatingEvidence, setGeneratingEvidence] = useState(false);
   const [evidenceDrop, setEvidenceDrop] = useState<EvidenceDropData | null>(null);
@@ -392,6 +423,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         if (bootRes.revival_radar) {
           setRevivalRadar(bootRes.revival_radar as RevivalRadarData);
         }
+        if (bootRes.threading_gaps) {
+          setThreadingGaps(bootRes.threading_gaps as ThreadingGapsData);
+        }
         setWidgetBoot({
           loaded: true,
           widgets: Array.isArray(bootRes.widgets) ? bootRes.widgets : null,
@@ -402,7 +436,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       setWidgetBoot({ loaded: true });
 
-      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes, originRes, revivalRes] = await Promise.all([
+      const [revRes, boardRes, fcRes, attrRes, funnelRes, renewalRes, originRes, revivalRes, threadRes] = await Promise.all([
         fetch('/api/crm/analytics/revenue').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines/board').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`/api/crm/forecast?quarter=${encodeURIComponent(quarter)}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
@@ -411,6 +445,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         fetch('/api/crm/analytics/renewals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/origin-buckets').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/analytics/revival-radar').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/analytics/threading-gaps').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
       if (revRes?.measures) setMeasures(revRes.measures);
@@ -431,6 +466,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       }
       if (revivalRes?.revival_radar) {
         setRevivalRadar(revivalRes.revival_radar as RevivalRadarData);
+      }
+      if (threadRes?.threading_gaps) {
+        setThreadingGaps(threadRes.threading_gaps as ThreadingGapsData);
       }
     } finally {
       setLoading(false);
@@ -517,6 +555,31 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
     } finally {
       setGeneratingDigest(false);
       setSendingDigest(false);
+    }
+  };
+
+  const handleQueueThreading = async (dealIds?: string[]) => {
+    setQueueingThreading(true);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/crm/analytics/threading-gaps/queue-proposals', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          max_count: 5,
+          ...(dealIds && dealIds.length > 0 ? { deal_ids: dealIds } : {}),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; queued?: number; skipped?: number } | null;
+      if (res.ok && json?.ok) {
+        setNotice(
+          json.queued
+            ? `Queued ${json.queued} multi-threading outreach draft${json.queued === 1 ? '' : 's'} onto /today for review.`
+            : 'All flagged single-threaded deals already have pending multi-threading drafts on /today.',
+        );
+      }
+    } finally {
+      setQueueingThreading(false);
     }
   };
 
@@ -1476,6 +1539,122 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 </div>
               );
             })}
+          </div>
+        )}
+      </div>
+
+      {/* Buying Committee Multi-Threading Gaps (Wave T) */}
+      <div className="crm-card" style={{ gap: '0.875rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Users size={15} />
+              <span>Buying Committee Multi-Threading Gaps</span>
+            </h2>
+            <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
+              Flags high-value open deals ({formatCurrencyCents(threadingGaps?.min_amount_cents ?? 2_500_000)}+) with single-threaded contacts or missing Champion and Economic Buyer roles.
+            </p>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={queueingThreading}
+              onClick={() => void handleQueueThreading()}
+            >
+              <Sparkles size={12} /> {queueingThreading ? 'Queueing...' : 'Queue Multi-Thread Drafts to Today'}
+            </button>
+          </div>
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))', gap: '0.625rem' }}>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Single-Threaded Deals</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: (threadingGaps?.single_threaded_count ?? 0) > 0 ? 'var(--ds-warning)' : 'var(--ds-success)' }}>
+              {threadingGaps?.single_threaded_count ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>1 or fewer contacts linked</span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Missing Champion</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {threadingGaps?.missing_champion_count ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>Needs internal sponsor role</span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">Avg Stakeholders</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem' }}>
+              {threadingGaps?.avg_stakeholders_per_deal ?? 0}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+              Across {threadingGaps?.open_deals_evaluated ?? 0} open deals
+            </span>
+          </div>
+          <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
+            <span className="crm-dim">At-Risk Pipeline</span>
+            <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-warning)' }}>
+              {formatCurrencyCents(threadingGaps?.at_risk_pipeline_cents ?? 0)}
+            </strong>
+            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>Exposure without full committee</span>
+          </div>
+        </div>
+
+        {!threadingGaps || threadingGaps.gaps.length === 0 ? (
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+            Every high-value open deal has multi-threaded stakeholder coverage.
+          </p>
+        ) : (
+          <div style={{ display: 'grid', gap: '0.4375rem' }}>
+            {threadingGaps.gaps.slice(0, 6).map((gap) => (
+              <div
+                key={gap.deal_id}
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '0.5rem',
+                  padding: '0.625rem 0.75rem',
+                  borderRadius: '8px',
+                  border: '1px solid var(--ds-line)',
+                  backgroundColor: 'var(--ds-card)',
+                }}
+              >
+                <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0, flex: '1 1 18rem' }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+                    <Link href={`/records/deal/${encodeURIComponent(gap.deal_id)}`} style={{ fontWeight: 600, fontSize: '0.8125rem', color: 'inherit', textDecoration: 'none' }}>
+                      {gap.company_name}
+                    </Link>
+                    <span className={`crm-pill ${gap.severity === 'high' ? 'crm-pill-warn' : 'crm-pill-agent'}`}>
+                      {gap.stakeholder_count} linked · {gap.severity}
+                    </span>
+                    <span className="crm-pill">{formatHumanLabel(gap.stage_slug)}</span>
+                    {gap.missing_roles.map((r) => (
+                      <span key={r} className="crm-pill">
+                        Missing {formatHumanLabel(r)}
+                      </span>
+                    ))}
+                  </div>
+                  <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+                    {gap.deal_title}
+                  </span>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
+                  <strong className="crm-num" style={{ fontSize: '0.875rem' }}>
+                    {formatCurrencyCents(gap.amount_cents)}
+                  </strong>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-sm"
+                    disabled={queueingThreading}
+                    onClick={() => void handleQueueThreading([gap.deal_id])}
+                  >
+                    Queue Draft
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </div>

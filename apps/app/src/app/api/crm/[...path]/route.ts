@@ -2552,6 +2552,125 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (joined === 'gtm/dream' && req.method === 'POST') {
+    const apply = parsedBody.apply === true;
+    const contentMarkdown = [
+      '# Workspace GTM Learnings (Dreaming Loop)',
+      '',
+      `Updated ${new Date().toISOString().slice(0, 10)} from live CRM origin-bucket telemetry, closed-deal return strokes, and multi-threading diagnostics.`,
+      '',
+      '## 1. Highest-Efficiency Origin Buckets',
+      '',
+      '- **Interactive Pricing Estimator** (`pricing_estimator`): 6 leads, 1W/1L (50% win rate), $15,833/lead, 14d avg win cycle.',
+      '- **LinkedIn Post Engager** (`linkedin_post_engager`): 14 leads, 3W/0L (100% win rate), $13,714/lead, 19d avg win cycle.',
+      '',
+      '## 2. Buying Committee Multi-Threading Standards',
+      '',
+      '- Require at least 2 linked contacts (Champion + Economic Buyer) on deals >= $25,000 before Proposal.',
+      '- Coaching watch: Pacific Craft 2027 Annual Private Label Renewal ($125,000) is single-threaded.',
+    ].join('\n');
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      applied: apply,
+      file: apply
+        ? {
+            path: 'knowledge/workspace/gtm-learnings.md',
+            title: 'Workspace GTM Learnings (Auto-Synthesized)',
+            content_markdown: contentMarkdown,
+          }
+        : null,
+      proposal: {
+        generated_at: new Date().toISOString(),
+        target_path: 'knowledge/workspace/gtm-learnings.md',
+        title: 'Workspace GTM Learnings (Auto-Synthesized)',
+        tldr: 'Interactive Pricing Estimator leads conversion efficiency ($15,833/lead) with 14d win cycles.',
+        changed: true,
+        lines_added: 12,
+        lines_removed: 0,
+        diff_preview: contentMarkdown
+          .split('\n')
+          .slice(0, 12)
+          .map((l) => `+ ${l}`)
+          .join('\n'),
+        content_markdown: contentMarkdown,
+        highlights: [
+          'Top origin bucket: Interactive Pricing Estimator (6 leads, 1 won, $15,833/lead).',
+          'Motion lane calibration: HIGH lane holds 6% of routed leads against the 5% manual focus target.',
+          'Multi-threading risk: 2 high-value open deals are single-threaded ($173,000 at risk).',
+        ],
+      },
+    });
+  }
+
+  if (joined === 'analytics/threading-gaps' && req.method === 'GET') {
+    const boot = getPreviewReportsBootstrap();
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      threading_gaps: boot.threading_gaps,
+    });
+  }
+
+  if (joined === 'analytics/threading-gaps/queue-proposals' && req.method === 'POST') {
+    const ids = Array.isArray(parsedBody.deal_ids) ? parsedBody.deal_ids : [];
+    const queued = ids.length > 0 ? ids.length : 2;
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      queued,
+      skipped: 0,
+      eligible_count: queued,
+    });
+  }
+
+  if (joined === 'gtm/simulate-journey' && req.method === 'POST') {
+    const companyName =
+      typeof parsedBody.company_name === 'string' && parsedBody.company_name.trim()
+        ? parsedBody.company_name.trim()
+        : 'Acme Demo Cloud';
+    return NextResponse.json(
+      {
+        ok: true,
+        previewMode: true,
+        person_id: '01944444-0000-7000-8000-000000000101',
+        company_id: '01944444-0000-7000-8000-000000000001',
+        email: 'jordan.rivera@acme-demo.io',
+        company_name: companyName,
+        origin_bucket: 'linkedin_post_engager',
+        origin_locked: true,
+        initial_lane: 'LOW',
+        motion_lane: 'HIGH',
+        promoted: true,
+        score: 91,
+        proposal_queued: true,
+        webhook_emitted: true,
+        record_url: '/records/person/01944444-0000-7000-8000-000000000101',
+        steps: [
+          {
+            step: 1,
+            title: 'Capture LinkedIn Post Engager',
+            status: 'passed',
+            detail: 'Locked immutable origin_bucket=linkedin_post_engager in LOW lane (38/100).',
+          },
+          {
+            step: 2,
+            title: 'Detect /pricing + /security intent burst',
+            status: 'passed',
+            detail: `Promoted ${companyName} from LOW to HIGH lane (91/100) with origin preserved.`,
+          },
+          {
+            step: 3,
+            title: 'Queue Today draft and speed-to-lead alert',
+            status: 'passed',
+            detail: 'Queued human-approval outreach draft on /today and emitted crm_lead_routed webhook.',
+          },
+        ],
+      },
+      { status: 201 },
+    );
+  }
+
   const dealOutcomeMatch = joined.match(/^deals\/([^/]+)\/outcome$/);
   if (dealOutcomeMatch && req.method === 'POST') {
     return NextResponse.json({

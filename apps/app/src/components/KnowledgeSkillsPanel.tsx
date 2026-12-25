@@ -1006,6 +1006,128 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
   );
 }
 
+interface GtmDreamingProposalView {
+  generated_at: string;
+  target_path: string;
+  title: string;
+  tldr: string;
+  changed: boolean;
+  lines_added: number;
+  lines_removed: number;
+  diff_preview: string;
+  content_markdown: string;
+  highlights: string[];
+}
+
+function GtmDreamingLoopCard({ reload }: { reload: () => Promise<void> }) {
+  const [proposal, setProposal] = useState<GtmDreamingProposalView | null>(null);
+  const [applied, setApplied] = useState(false);
+  const { busy, error, notice, run } = useCrmAction();
+
+  const runDream = async (apply: boolean) => {
+    await run(apply ? 'dream-apply' : 'dream-preview', async () => {
+      const json = await crmRequest('gtm/dream', 'POST', { apply });
+      const next = asObject(json.proposal) as unknown as GtmDreamingProposalView;
+      if (next && typeof next.target_path === 'string') {
+        setProposal(next);
+      }
+      if (apply) {
+        setApplied(true);
+        await reload();
+        return 'Approved and wrote synthesized learnings to knowledge/workspace/gtm-learnings.md.';
+      }
+      setApplied(false);
+      return next?.changed
+        ? `Synthesized ${next.lines_added} new lines for ${next.target_path}. Review diff before approving.`
+        : 'Knowledge file already matches latest live GTM telemetry.';
+    });
+  };
+
+  return (
+    <div
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'minmax(0, 1fr)',
+        gap: '0.625rem',
+        padding: '0.875rem',
+        borderRadius: 'var(--ds-radius-sm)',
+        border: '1px solid var(--ds-line)',
+        backgroundColor: 'var(--ds-subtle)',
+      }}
+    >
+      <div style={SPREAD_ROW}>
+        <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0, flex: '1 1 18rem' }}>
+          <div style={WRAP_ROW}>
+            <Sparkles size={14} aria-hidden="true" style={{ color: 'var(--ds-brand)' }} />
+            <strong style={{ fontSize: '0.875rem' }}>GTM Knowledge Dreaming Loop</strong>
+            <span className="crm-pill crm-pill-agent">Human-Approved Diff</span>
+          </div>
+          <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45 }}>
+            Synthesizes top origin-bucket ROI, buyer-verbatim loss objections, and buying-committee threading gaps into{' '}
+            <span className="crm-mono">knowledge/workspace/gtm-learnings.md</span>.
+          </p>
+        </div>
+        <div style={WRAP_ROW}>
+          <button
+            type="button"
+            className="crm-btn crm-btn-sm"
+            disabled={busy !== null}
+            onClick={() => void runDream(false)}
+          >
+            <Sparkles size={12} aria-hidden="true" /> {busy === 'dream-preview' ? 'Synthesizing...' : 'Preview Dreaming Diff'}
+          </button>
+          {proposal && (
+            <button
+              type="button"
+              className="crm-btn crm-btn-primary crm-btn-sm"
+              disabled={busy !== null}
+              onClick={() => void runDream(true)}
+            >
+              <Check size={12} aria-hidden="true" /> {busy === 'dream-apply' ? 'Writing...' : applied ? 'Re-Apply Learnings' : 'Approve & Write'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      <PanelStatus loading={false} loadError={null} onReload={() => void runDream(false)} error={error} notice={notice} />
+
+      {proposal && (
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem' }}>
+          <div style={WRAP_ROW}>
+            <span className="crm-pill crm-pill-ok">+{proposal.lines_added} lines</span>
+            {proposal.lines_removed > 0 && <span className="crm-pill">-{proposal.lines_removed} lines</span>}
+            <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{proposal.target_path}</span>
+          </div>
+          {Array.isArray(proposal.highlights) && proposal.highlights.length > 0 && (
+            <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem', fontSize: '0.75rem', color: 'var(--ds-ink-2)' }}>
+              {proposal.highlights.map((h, idx) => (
+                <li key={idx}>{h}</li>
+              ))}
+            </ul>
+          )}
+          <pre
+            className="crm-mono"
+            style={{
+              margin: 0,
+              padding: '0.75rem',
+              borderRadius: '8px',
+              border: '1px solid var(--ds-line)',
+              backgroundColor: 'var(--ds-card)',
+              fontSize: '0.75rem',
+              lineHeight: 1.45,
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              maxWidth: '100%',
+            }}
+          >
+            {proposal.diff_preview}
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemState; reload: () => Promise<void> }) {
   const [filter, setFilter] = useState<(typeof SCOPE_FILTERS)[number]['id']>('all');
   const [draft, setDraft] = useState<FileDraft | null>(null);
@@ -1062,6 +1184,7 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
 
   return (
     <>
+      {root === 'knowledge' && <GtmDreamingLoopCard reload={reload} />}
       <div style={SPREAD_ROW}>
         <TabButtons label="Scope" options={SCOPE_FILTERS} value={filter} onChange={setFilter} />
         <button

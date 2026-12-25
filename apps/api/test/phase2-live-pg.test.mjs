@@ -1022,6 +1022,58 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const bJourney = await api('GET', `/v1/records/deal/${revivalDealId}/gtm-journey`, undefined, { orgId: 'org_p2_b' });
     assert.equal(bJourney.status, 404, 'Cross-tenant GTM journey read must fail closed under FORCE RLS');
 
+    // 5i. Wave T: Buying Committee Multi-Threading Gaps, GTM Knowledge Dreaming & Live Buyer Journey Simulator
+    const threadComp = await api('POST', '/v1/objects/company/records', {
+      name: 'Single Thread Enterprise Co',
+      domain: 'singlethread.io',
+    });
+    assert.equal(threadComp.status, 201);
+    const threadDeal = await api('POST', '/v1/objects/deal/records', {
+      title: 'Single Thread Enterprise Expansion',
+      company_id: threadComp.json.record.id,
+      amount_cents: 6_000_000,
+      stage_slug: 'negotiation',
+    });
+    assert.equal(threadDeal.status, 201);
+    const threadDealId = threadDeal.json.record.id;
+
+    const threadRes = await api('GET', '/v1/analytics/threading-gaps?min_amount_cents=2500000');
+    assert.equal(threadRes.status, 200, `Expected 200 loading threading gaps: ${JSON.stringify(threadRes.json)}`);
+    assert.ok(threadRes.json.threading_gaps.single_threaded_count >= 1);
+    assert.ok(
+      threadRes.json.threading_gaps.gaps.some((g) => g.deal_id === threadDealId && g.severity === 'high'),
+      'Expected high-severity threading gap on $60k single-threaded negotiation deal',
+    );
+
+    const queueThreadRes = await api('POST', '/v1/analytics/threading-gaps/queue-proposals', {
+      deal_ids: [threadDealId],
+      max_count: 3,
+    });
+    assert.equal(queueThreadRes.status, 200, `Expected 200 queueing multi-thread drafts: ${JSON.stringify(queueThreadRes.json)}`);
+    assert.equal(queueThreadRes.json.queued, 1);
+
+    const dreamPreview = await api('POST', '/v1/gtm/dream', { apply: false });
+    assert.equal(dreamPreview.status, 200, `Expected 200 previewing GTM dreaming: ${JSON.stringify(dreamPreview.json)}`);
+    assert.equal(dreamPreview.json.applied, false);
+    assert.equal(dreamPreview.json.proposal.target_path, 'knowledge/workspace/gtm-learnings.md');
+    assert.equal(dreamPreview.json.proposal.changed, true);
+
+    const dreamApply = await api('POST', '/v1/gtm/dream', { apply: true });
+    assert.equal(dreamApply.status, 200, `Expected 200 applying GTM dreaming: ${JSON.stringify(dreamApply.json)}`);
+    assert.equal(dreamApply.json.applied, true);
+    assert.ok(dreamApply.json.file);
+
+    const simRes = await api('POST', '/v1/gtm/simulate-journey', {
+      company_name: 'Simulated GTM Smoke Co',
+    });
+    assert.equal(simRes.status, 201, `Expected 201 running buyer journey simulator: ${JSON.stringify(simRes.json)}`);
+    assert.equal(simRes.json.origin_bucket, 'linkedin_post_engager');
+    assert.equal(simRes.json.origin_locked, true);
+    assert.equal(simRes.json.motion_lane, 'HIGH');
+    assert.equal(simRes.json.promoted, true);
+    assert.equal(simRes.json.proposal_queued, true);
+    assert.equal(simRes.json.steps.length, 3);
+
     // 6. Strict Cross-Tenant FORCE RLS Isolation on Phase 2 Tables
     const bMailboxes = await api('GET', '/v1/mailboxes', undefined, { orgId: 'org_p2_b' });
     assert.equal(bMailboxes.json.mailboxes.length, 0);
@@ -1036,6 +1088,8 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(bOriginBuckets.json.origin_buckets.motion_lanes.total_routed, 0);
     const bRevivals = await api('GET', '/v1/analytics/revival-radar', undefined, { orgId: 'org_p2_b' });
     assert.equal(bRevivals.json.revival_radar.total_revivable_deals, 0);
+    const bThreading = await api('GET', '/v1/analytics/threading-gaps', undefined, { orgId: 'org_p2_b' });
+    assert.equal(bThreading.json.threading_gaps.gaps.length, 0);
     const bScoring = await api('GET', '/v1/workspace/gtm-scoring', undefined, { orgId: 'org_p2_b' });
     assert.equal(bScoring.json.policy.tier1_min_score, 78);
   } finally {

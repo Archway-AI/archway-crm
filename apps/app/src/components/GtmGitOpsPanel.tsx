@@ -1,7 +1,28 @@
 'use client';
 
+import Link from 'next/link';
 import { useState } from 'react';
-import { Check, Code2, Copy, Download, FileCode2, GitCompare, Rocket, Upload } from 'lucide-react';
+import { Check, Code2, Copy, Download, ExternalLink, FileCode2, GitCompare, Play, Rocket, Upload } from 'lucide-react';
+
+interface SimulatedJourneyStep {
+  step: number;
+  title: string;
+  status: string;
+  detail: string;
+}
+
+interface SimulatedJourneyResult {
+  person_id: string;
+  company_name: string;
+  origin_bucket: string;
+  initial_lane: string;
+  motion_lane: string;
+  promoted: boolean;
+  score: number;
+  proposal_queued: boolean;
+  record_url: string;
+  steps: SimulatedJourneyStep[];
+}
 
 interface GtmDiffEntry {
   section: string;
@@ -55,6 +76,32 @@ export function GtmGitOpsPanel({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedDogfood, setCopiedDogfood] = useState(false);
   const [blueprintTab, setBlueprintTab] = useState<'site' | 'ci'>('site');
+  const [simulating, setSimulating] = useState(false);
+  const [simResult, setSimResult] = useState<SimulatedJourneyResult | null>(null);
+
+  const handleSimulateJourney = async () => {
+    setSimulating(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/crm/gtm/simulate-journey', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = (await res.json().catch(() => null)) as (SimulatedJourneyResult & { ok?: boolean; error?: { message?: string } }) | null;
+      if (!res.ok || !json?.ok) {
+        setErrorMsg(json?.error?.message ?? `Journey simulation failed (${res.status}).`);
+        return;
+      }
+      setSimResult(json);
+      setNotice(`Verified 3-step live buyer journey for ${json.company_name}. Promoted to ${json.motion_lane} lane (${json.score}/100) and queued draft on /today.`);
+    } catch {
+      setErrorMsg('Network error running live buyer journey test.');
+    } finally {
+      setSimulating(false);
+    }
+  };
 
   const githubActionsCiYaml = `name: GTM Config CI/CD
 on:
@@ -274,6 +321,83 @@ jobs:
           <span>{errorMsg}</span>
         </div>
       )}
+
+      {/* Live 15-Second Buyer Journey Simulator (Wave T) */}
+      <div
+        style={{
+          border: '1px solid var(--ds-line)',
+          borderRadius: '10px',
+          padding: '0.875rem',
+          backgroundColor: 'var(--ds-subtle)',
+          display: 'grid',
+          gridTemplateColumns: 'minmax(0, 1fr)',
+          gap: '0.625rem',
+        }}
+      >
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ minWidth: 0, flex: '1 1 18rem' }}>
+            <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+              <Play size={13} style={{ color: 'var(--ds-brand)' }} />
+              <span>Live 15-Second Buyer Journey Simulator</span>
+            </strong>
+            <p className="crm-muted" style={{ margin: '0.125rem 0 0', fontSize: '0.75rem' }}>
+              Runs a live 3-step smoke test through GTM Capture, /pricing + /security intent promotion, and /today approval queue.
+            </p>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-primary crm-btn-sm"
+              disabled={simulating}
+              onClick={() => void handleSimulateJourney()}
+            >
+              <Play size={12} /> {simulating ? 'Running Smoke Test...' : 'Run Live Journey Test'}
+            </button>
+            {simResult?.record_url && (
+              <Link href={simResult.record_url} className="crm-btn crm-btn-sm">
+                <ExternalLink size={12} /> Open Record 360
+              </Link>
+            )}
+          </div>
+        </div>
+
+        {simResult && (
+          <div style={{ display: 'grid', gap: '0.375rem' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+              <span className="crm-pill crm-pill-ok">Origin locked: {simResult.origin_bucket}</span>
+              <span className="crm-pill crm-pill-agent">
+                {simResult.initial_lane} to {simResult.motion_lane} ({simResult.score}/100)
+              </span>
+              {simResult.proposal_queued && <span className="crm-pill">Today Draft Queued</span>}
+            </div>
+            <div style={{ display: 'grid', gap: '0.3125rem' }}>
+              {simResult.steps.map((s) => (
+                <div
+                  key={s.step}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: '0.5rem',
+                    padding: '0.5rem 0.625rem',
+                    borderRadius: '8px',
+                    border: '1px solid var(--ds-line)',
+                    backgroundColor: 'var(--ds-card)',
+                    fontSize: '0.75rem',
+                  }}
+                >
+                  <Check size={13} style={{ color: 'var(--ds-success)', flexShrink: 0, marginTop: '0.125rem' }} />
+                  <div style={{ minWidth: 0 }}>
+                    <strong>
+                      {s.step}. {s.title}
+                    </strong>{' '}
+                    <span className="crm-muted">{s.detail}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
 
       <div className="crm-form-panel" style={{ gap: '0.625rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>

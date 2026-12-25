@@ -563,6 +563,24 @@ export function createCrmClient(cfg: CrmClientConfig) {
       request('POST', `/v1/records/${encodeURIComponent(objectSlug)}/${encodeURIComponent(recordId)}/promote-lane`, {
         body: input,
       }),
+    runGtmDreaming: (opts: { apply?: boolean } = {}) =>
+      request('POST', '/v1/gtm/dream', { body: opts }),
+    getThreadingGaps: (opts: { min_amount_cents?: number } = {}) => {
+      const qs =
+        typeof opts.min_amount_cents === 'number'
+          ? `?min_amount_cents=${encodeURIComponent(String(opts.min_amount_cents))}`
+          : '';
+      return request('GET', `/v1/analytics/threading-gaps${qs}`);
+    },
+    queueThreadingProposals: (opts: { deal_ids?: string[]; max_count?: number; min_amount_cents?: number } = {}) =>
+      request('POST', '/v1/analytics/threading-gaps/queue-proposals', { body: opts }),
+    simulateGtmJourney: (opts: {
+      email?: string;
+      full_name?: string;
+      company_name?: string;
+      domain?: string;
+      title?: string;
+    } = {}) => request('POST', '/v1/gtm/simulate-journey', { body: opts }),
     getRenewalRadar: () => request('GET', '/v1/analytics/renewals'),
     queueRenewalProposals: (opts: { max_days?: number; max_count?: number } = {}) =>
       request('POST', '/v1/renewals/queue-proposals', { body: opts }),

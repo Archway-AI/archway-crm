@@ -766,6 +766,42 @@ export async function runCli(argv: string[]): Promise<number> {
       return res.ok ? 0 : 1;
     }
 
+    if (sub === 'dream') {
+      const res = await fetch(`${apiUrl}/v1/gtm/dream`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ apply: Boolean(flags.apply) }),
+      });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
+    if (sub === 'threading') {
+      const qs =
+        typeof flags['min-amount-cents'] === 'string' && flags['min-amount-cents'].trim()
+          ? `?min_amount_cents=${encodeURIComponent(flags['min-amount-cents'].trim())}`
+          : '';
+      const res = await fetch(`${apiUrl}/v1/analytics/threading-gaps${qs}`, { headers });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
+    if (sub === 'simulate') {
+      const res = await fetch(`${apiUrl}/v1/gtm/simulate-journey`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          ...(typeof flags.email === 'string' && flags.email.trim() ? { email: flags.email.trim() } : {}),
+          ...(typeof flags.company === 'string' && flags.company.trim() ? { company_name: flags.company.trim() } : {}),
+        }),
+      });
+      const data = await res.json();
+      emitFormatted(data, flags);
+      return res.ok ? 0 : 1;
+    }
+
     if (sub === 'capture') {
       const bucket = typeof flags.bucket === 'string' && flags.bucket.trim() ? flags.bucket.trim() : args[1];
       if (!bucket) {
@@ -804,7 +840,7 @@ export async function runCli(argv: string[]): Promise<number> {
       return res.ok ? 0 : 1;
     }
 
-    console.error('Usage: archway-crm gtm <export|diff|apply|capture|buckets|revivals|evidence> [args] [--out file] [--exit-code]');
+    console.error('Usage: archway-crm gtm <export|diff|apply|capture|buckets|revivals|evidence|dream|threading|simulate> [args] [--out file] [--exit-code]');
     return 2;
   }
 
@@ -824,7 +860,7 @@ export async function runCli(argv: string[]): Promise<number> {
         'ask "<question>" [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty] [--transform <path>]',
         'fs <ls|get|put|rm> [path] [localFile] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
         'pipelines <list|get|create|transfer> [args] [--api-url <url>] [--token <token>] [--format json|jsonl|yaml|pretty]',
-        'gtm <export|diff|apply|capture|buckets|revivals|evidence> [args] [--out file] [--exit-code] [--api-url <url>] [--token <token>]',
+        'gtm <export|diff|apply|capture|buckets|revivals|evidence|dream|threading|simulate> [args] [--out file] [--exit-code] [--apply] [--api-url <url>] [--token <token>]',
         'eval [--api-url <url>] [--token <token>] [--mode deterministic|live_ai|both]',
         'mcp-stdio [--api-url <url>] [--token <acrm_ag_or_token>] [--org <orgId>]',
       ],

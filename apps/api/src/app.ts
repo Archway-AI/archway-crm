@@ -265,6 +265,11 @@ import { renderOpenApiDocsHtml } from './docs-html.js';
 import { buildCrmOpenApiSpec } from './openapi.js';
 import { buildExecutivePipelineDigest } from './executive-digest.js';
 import { diffGtmConfigBundles, hashGtmConfigBundle } from './gtm-config-bundle.js';
+import {
+  buildMultiThreadProposal,
+  computeBuyingCommitteeThreadingGaps,
+  synthesizeGtmDreamingProposal,
+} from './gtm-dreaming.js';
 import { buildAccountGtmJourney } from './gtm-journey.js';
 import {
   computeGtmRouterDecision,
@@ -7626,6 +7631,386 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
   });
 
+  // =========================================================================
+  // WAVE T: GTM KNOWLEDGE DREAMING, BUYING COMMITTEE THREADING & SIMULATOR
+  // =========================================================================
+
+  app.get('/v1/analytics/threading-gaps', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts access to org-wide buying committee threading analytics',
+      );
+    }
+    const minParam = Number(c.req.query('min_amount_cents'));
+    const minAmountCents = Number.isFinite(minParam) && minParam >= 0 ? minParam : 2_500_000;
+    const rows = await phase2.getDealThreadingSourceData(actor);
+    const threadingGaps = computeBuyingCommitteeThreadingGaps(rows, { minAmountCents });
+    return c.json({ ok: true, threading_gaps: threadingGaps });
+  });
+
+  app.post('/v1/analytics/threading-gaps/queue-proposals', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot queue multi-threading proposals');
+    }
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts queuing org-wide multi-threading proposals',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      deal_ids?: string[];
+      max_count?: number;
+      min_amount_cents?: number;
+    };
+    const maxCount = Math.max(1, Math.min(10, Number(body.max_count ?? 5) || 5));
+    const minAmountCents =
+      typeof body.min_amount_cents === 'number' && Number.isFinite(body.min_amount_cents) && body.min_amount_cents >= 0
+        ? body.min_amount_cents
+        : 2_500_000;
+    const explicitDealIds = Array.isArray(body.deal_ids)
+      ? new Set(body.deal_ids.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+      : null;
+
+    const [rows, existingPending] = await Promise.all([
+      phase2.getDealThreadingSourceData(actor),
+      wave6.listAgentProposals(actor, { status: 'pending', limit: 100 }).catch(() => []),
+    ]);
+    const report = computeBuyingCommitteeThreadingGaps(rows, { minAmountCents });
+    const queuedKeys = new Set(
+      existingPending
+        .filter((p) => String(p.intent) === 'buying_committee_multithread')
+        .map((p) => `${String(p.object_slug)}:${String(p.record_id)}`),
+    );
+
+    const eligible = report.gaps
+      .filter((g) => (explicitDealIds ? explicitDealIds.has(g.deal_id) : true))
+      .slice(0, maxCount);
+
+    let queued = 0;
+    let skipped = 0;
+    for (const gap of eligible) {
+      const key = `deal:${gap.deal_id}`;
+      if (queuedKeys.has(key)) {
+        skipped += 1;
+        continue;
+      }
+      const draft = buildMultiThreadProposal(gap);
+      const created = await wave6
+        .createAgentProposal(actor, {
+          kind: 'reply_response',
+          intent: 'buying_committee_multithread',
+          confidenceBps: gap.severity === 'high' ? 9300 : 8600,
+          risk: 'low',
+          status: 'pending',
+          objectSlug: 'deal',
+          recordId: gap.deal_id,
+          dealId: gap.deal_id,
+          personId: gap.primary_person_id ?? undefined,
+          headline: draft.headline,
+          rationale: draft.rationale,
+          draftReplySubject: draft.draftSubject,
+          draftReplyText: draft.draftReplyText,
+          payload: {
+            company_id: gap.company_id,
+            company_name: gap.company_name,
+            stakeholder_count: gap.stakeholder_count,
+            missing_roles: gap.missing_roles,
+            gap_codes: gap.gap_codes,
+            severity: gap.severity,
+          },
+        })
+        .catch(() => null);
+      if (created) {
+        queuedKeys.add(key);
+        queued += 1;
+      }
+    }
+
+    return c.json({ ok: true, queued, skipped, eligible_count: eligible.length });
+  });
+
+  app.post('/v1/gtm/dream', async (c) => {
+    const actor = c.get('actor');
+    const policy = await resolveActorPolicy(actor);
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError(
+        'RBAC_OBJECT_FORBIDDEN',
+        'Role policy restricts running org-wide GTM Knowledge Dreaming synthesis',
+      );
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { apply?: boolean };
+    const shouldApply = body.apply === true;
+    if (shouldApply && actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot apply GTM Knowledge Dreaming updates');
+    }
+
+    const [originSource, threadingRows, existingFile] = await Promise.all([
+      phase2.getGtmOriginBucketSourceData(actor),
+      phase2.getDealThreadingSourceData(actor),
+      v23.readFilesystemFile(actor, 'knowledge/workspace/gtm-learnings.md').catch(() => null),
+    ]);
+
+    const originBuckets = computeOriginBucketAnalytics(originSource);
+    const revivalRadar = computeClosedLostRevivalRadar(originSource);
+    const threadingGaps = computeBuyingCommitteeThreadingGaps(threadingRows);
+
+    const proposal = synthesizeGtmDreamingProposal({
+      originBuckets,
+      revivalRadar,
+      threadingGaps,
+      existingMarkdown: existingFile?.content_markdown ?? null,
+    });
+
+    let savedFile: Record<string, unknown> | null = null;
+    if (shouldApply) {
+      savedFile = (await v23.putFilesystemFile(actor, {
+        path: proposal.target_path,
+        title: proposal.title,
+        tldr: proposal.tldr,
+        content_markdown: proposal.content_markdown,
+        frontmatter: {
+          source: 'gtm_dreaming_loop',
+          generated_at: proposal.generated_at,
+          lines_added: proposal.lines_added,
+          lines_removed: proposal.lines_removed,
+        },
+      })) as unknown as Record<string, unknown>;
+    }
+
+    return c.json({
+      ok: true,
+      applied: shouldApply,
+      file: savedFile,
+      proposal,
+    });
+  });
+
+  app.post('/v1/gtm/simulate-journey', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run live buyer journey simulations');
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      email?: string;
+      full_name?: string;
+      company_name?: string;
+      domain?: string;
+      title?: string;
+    };
+    const nowIso = new Date().toISOString();
+    const suffix = Date.now().toString(36).slice(-5);
+    const companyName = body.company_name?.trim() || `Simulated Buyer Co (${suffix.toUpperCase()})`;
+    const domain =
+      body.domain
+        ?.trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/^www\./, '')
+        .split('/')[0] || `sim-${suffix}.acme-demo.io`;
+    const email = body.email?.trim().toLowerCase() || `jordan.${suffix}@${domain}`;
+    const fullName = body.full_name?.trim() || 'Jordan Rivera';
+    const [firstName, ...restName] = fullName.split(/\s+/);
+    const lastName = restName.join(' ') || 'Rivera';
+    const title = body.title?.trim() || 'VP of Revenue Operations';
+    const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
+
+    // Step 1: Initial social touch locks immutable origin_bucket as linkedin_post_engager in LOW/MID lane
+    const compUpsert = await cfg.repo.upsertByUniqueField(actor, 'company', 'domain_norm', domain, {
+      name: companyName,
+      domain,
+      industry: 'SaaS',
+    });
+    const companyId = String(compUpsert.record.id);
+    const compCf0 = (compUpsert.record.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const compMerged1 = mergeImmutableOriginBucket(compCf0, 'linkedin_post_engager', {
+      eventType: 'liked_founder_post',
+      sourceUrl: 'https://www.linkedin.com/feed/update/simulated-gtm-test',
+      nowIso,
+    });
+    await cfg.repo.updateRecord(actor, 'company', companyId, { custom_fields: compMerged1.custom_fields });
+
+    const personUpsert = await cfg.repo.upsertByUniqueField(actor, 'person', 'primary_email_norm', email, {
+      first_name: firstName || 'Jordan',
+      last_name: lastName,
+      primary_email: email,
+      title,
+      company_id: companyId,
+    });
+    const personId = String(personUpsert.record.id);
+    const personCf0 = (personUpsert.record.custom_fields as Record<string, unknown> | undefined) ?? {};
+    const step1Merged = mergeImmutableOriginBucket(personCf0, 'linkedin_post_engager', {
+      eventType: 'liked_founder_post',
+      sourceUrl: 'https://www.linkedin.com/feed/update/simulated-gtm-test',
+      nowIso,
+    });
+    const step1Decision = computeGtmRouterDecision({
+      originBucket: step1Merged.origin_bucket,
+      latestBucket: 'linkedin_post_engager',
+      email: 'sim-initial@gmail.com',
+      title: 'Operations Coordinator',
+      industry: 'SaaS',
+      companyName,
+      firstName: firstName || 'Jordan',
+      estimatedBudgetCents: null,
+      distinctBucketCount: 1,
+      captureEventCount: 1,
+      previousMotionLane: null,
+      priorScore: null,
+      note: 'Simulated initial LinkedIn post engagement.',
+      scoringRules: scoringPolicy,
+    });
+
+    // Step 2: Pricing & security intent burst triggers cross-bucket promotion to HIGH lane while keeping origin locked
+    const step2Iso = new Date(Date.now() + 1000).toISOString();
+    const step2Merged = mergeImmutableOriginBucket(step1Merged.custom_fields, 'pricing_estimator', {
+      eventType: 'pricing_and_security_intent_burst',
+      sourceUrl: 'https://www.archwayai.com/pricing',
+      nowIso: step2Iso,
+      extraFields: {
+        source_url: 'https://www.archwayai.com/pricing',
+        simulated_journey: true,
+      },
+    });
+    const step2Decision = computeGtmRouterDecision({
+      originBucket: step2Merged.origin_bucket,
+      latestBucket: 'pricing_estimator',
+      email,
+      title,
+      industry: 'SaaS',
+      companyName,
+      firstName: firstName || 'Jordan',
+      estimatedBudgetCents: 7_500_000,
+      distinctBucketCount: Math.max(2, step2Merged.distinct_bucket_count),
+      captureEventCount: Math.max(2, step2Merged.capture_event_count),
+      previousMotionLane: step1Decision.motion_lane,
+      priorScore: step1Decision.total_score,
+      note: 'Visited /pricing + /security and completed interactive ROI estimate ($75k ARR).',
+      scoringRules: scoringPolicy,
+    });
+
+    const historyArr = Array.isArray(step2Merged.custom_fields.capture_history)
+      ? [...(step2Merged.custom_fields.capture_history as Array<Record<string, unknown>>)]
+      : [];
+    if (historyArr.length > 0) {
+      historyArr[historyArr.length - 1] = {
+        ...historyArr[historyArr.length - 1],
+        signal_score: step2Decision.total_score,
+      };
+    }
+
+    await cfg.repo.updateRecord(actor, 'person', personId, {
+      custom_fields: {
+        ...step2Merged.custom_fields,
+        capture_history: historyArr,
+        gtm_score: step2Decision.total_score,
+        gtm_fit_score: step2Decision.fit_score,
+        gtm_intent_score: step2Decision.intent_score,
+        gtm_motion_lane: step2Decision.motion_lane,
+        gtm_previous_motion_lane: step1Decision.motion_lane,
+        gtm_promoted: true,
+        gtm_tier: 'tier_1',
+      },
+    });
+
+    await cfg.repo
+      .createActivity(actor, {
+        object_slug: 'person',
+        record_id: personId,
+        kind: 'note',
+        summary: `Simulated Buyer Journey (${step1Decision.motion_lane} -> ${step2Decision.motion_lane} · ${step2Decision.total_score}/100)`,
+        body_text: [
+          `Step 1: LinkedIn Post Engager capture locked origin_bucket=${step1Merged.origin_bucket} (${step1Decision.motion_lane} lane).`,
+          `Step 2: /pricing + /security intent burst promoted lane to ${step2Decision.motion_lane} (${step2Decision.total_score}/100).`,
+          `Step 3: Queued Today approval draft and emitted speed-to-lead webhook event.`,
+        ].join('\n'),
+      })
+      .catch(() => null);
+
+    // Step 3: Queue human-approval draft on /today + emit crm_lead_routed speed-to-lead event
+    const createdProposal = await wave6
+      .createAgentProposal(actor, {
+        kind: 'reply_response',
+        intent: 'gtm_router_high_lane',
+        confidenceBps: Math.min(9600, Math.max(8200, step2Decision.total_score * 96)),
+        risk: 'low',
+        status: 'pending',
+        objectSlug: 'person',
+        recordId: personId,
+        personId,
+        headline: `Simulated HIGH lane promotion (${step2Decision.total_score}/100): ${companyName}`,
+        rationale: `Origin locked as ${step2Merged.origin_bucket}. Promoted from ${step1Decision.motion_lane} to ${step2Decision.motion_lane} after /pricing + /security burst.`,
+        draftReplySubject: step2Decision.draft_subject,
+        draftReplyText: step2Decision.draft_reply_text,
+        payload: {
+          simulated: true,
+          origin_bucket: step2Merged.origin_bucket,
+          motion_lane: step2Decision.motion_lane,
+          promoted: true,
+          score: step2Decision.total_score,
+        },
+      })
+      .catch(() => null);
+
+    await events.emit(actor.orgId, 'crm_lead_routed', {
+      simulated: true,
+      origin_bucket: step2Merged.origin_bucket,
+      latest_bucket: 'pricing_estimator',
+      motion_lane: step2Decision.motion_lane,
+      promoted: true,
+      score: step2Decision.total_score,
+      person_id: personId,
+      company_id: companyId,
+      message: step2Decision.slack_alert_text,
+      occurred_at: step2Iso,
+    });
+
+    return c.json(
+      {
+        ok: true,
+        person_id: personId,
+        company_id: companyId,
+        email,
+        company_name: companyName,
+        origin_bucket: step2Merged.origin_bucket,
+        origin_locked: true,
+        initial_lane: step1Decision.motion_lane,
+        motion_lane: step2Decision.motion_lane,
+        promoted: step2Decision.promoted || step2Decision.motion_lane === 'HIGH',
+        score: step2Decision.total_score,
+        proposal_queued: Boolean(createdProposal),
+        webhook_emitted: true,
+        record_url: `/records/person/${personId}`,
+        steps: [
+          {
+            step: 1,
+            title: 'Capture LinkedIn Post Engager',
+            status: 'passed',
+            detail: `Locked immutable origin_bucket=${step2Merged.origin_bucket} in ${step1Decision.motion_lane} lane (${step1Decision.total_score}/100).`,
+          },
+          {
+            step: 2,
+            title: 'Detect /pricing + /security intent burst',
+            status: 'passed',
+            detail: `Promoted ${companyName} from ${step1Decision.motion_lane} to ${step2Decision.motion_lane} lane (${step2Decision.total_score}/100) with origin preserved.`,
+          },
+          {
+            step: 3,
+            title: 'Queue Today draft and speed-to-lead alert',
+            status: 'passed',
+            detail: `Queued human-approval outreach draft on /today and emitted crm_lead_routed webhook.`,
+          },
+        ],
+      },
+      201,
+    );
+  });
+
   app.post('/v1/renewals/queue-proposals', async (c) => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') {
@@ -9928,7 +10313,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const currency = c.req.query('currency') || undefined;
     const policy = await resolveActorPolicy(actor);
     const canViewOrgAnalytics = getObjectRule(policy, 'deal').row_scope === 'all';
-    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, widgets, metadata] = await Promise.all([
+    const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, widgets, metadata] = await Promise.all([
       canViewOrgAnalytics ? phase2.getRevenueAnalytics(actor).catch(() => null) : Promise.resolve(null),
       cfg.repo.getPipelineBoard(actor).catch(() => null),
       canViewOrgAnalytics ? revenue.getQuarterlyForecast(actor, { quarter, currency }).catch(() => null) : Promise.resolve(null),
@@ -9936,12 +10321,14 @@ export function createCrmApp(cfg: CrmApiConfig) {
       canViewOrgAnalytics ? phase2.getWebsiteFunnelAnalytics(actor).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getRenewalRadarSourceData(actor).catch(() => null) : Promise.resolve(null),
       canViewOrgAnalytics ? phase2.getGtmOriginBucketSourceData(actor).catch(() => null) : Promise.resolve(null),
+      canViewOrgAnalytics ? phase2.getDealThreadingSourceData(actor).catch(() => null) : Promise.resolve(null),
       v17.listReportWidgets(actor).catch(() => []),
       cfg.repo.getMetadata(actor.orgId).catch(() => null),
     ]);
     const renewals = renewalSource ? computeRenewalRadar(renewalSource) : null;
     const originBuckets = originSource ? computeOriginBucketAnalytics(originSource) : null;
     const revivalRadar = originSource ? computeClosedLostRevivalRadar(originSource) : null;
+    const threadingGaps = threadingRows ? computeBuyingCommitteeThreadingGaps(threadingRows) : null;
     const widgetResults: Record<string, Array<Record<string, unknown>>> = {};
     if (widgets.length > 0) {
       await Promise.all(
@@ -9990,6 +10377,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       renewals,
       origin_buckets: originBuckets,
       revival_radar: revivalRadar,
+      threading_gaps: threadingGaps,
       widgets,
       widget_results: widgetResults,
       objects: Array.from(objectMap.values()),

@@ -1537,6 +1537,72 @@ export class CrmPhase2Repository {
     return res.rows[0]?.payload ?? { people: [], companies: [], deals: [] };
   }
 
+  /** Reads open deals and their linked person committee roles in 1-RTT under FORCE RLS for multi-threading risk alerts. */
+  async getDealThreadingSourceData(ctx: ActorContext): Promise<
+    Array<{
+      id: string;
+      title: string;
+      stage_slug: string;
+      amount_cents: number;
+      close_date: string | null;
+      company_id: string | null;
+      company_name: string | null;
+      owner_id: string | null;
+      primary_person_id: string | null;
+      linked_people: Array<{ person_id: string; role: string | null }>;
+    }>
+  > {
+    const res = await withOrgReadQuery<{
+      rows: Array<{
+        id: string;
+        title: string;
+        stage_slug: string;
+        amount_cents: number;
+        close_date: string | null;
+        company_id: string | null;
+        company_name: string | null;
+        owner_id: string | null;
+        primary_person_id: string | null;
+        linked_people: Array<{ person_id: string; role: string | null }>;
+      }>;
+    }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT COALESCE(jsonb_agg(jsonb_build_object(
+         'id', d.id,
+         'title', d.title,
+         'stage_slug', d.stage_slug,
+         'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
+         'close_date', d.close_date,
+         'company_id', d.company_id,
+         'company_name', c.name,
+         'owner_id', d.owner_id,
+         'primary_person_id', d.primary_person_id,
+         'linked_people', COALESCE(lp.people, '[]'::jsonb)
+       ) ORDER BY COALESCE(d.amount_cents, 0) DESC, d.updated_at DESC), '[]'::jsonb) AS rows
+       FROM (
+         SELECT id, title, stage_slug, amount_cents, close_date, company_id, owner_id, primary_person_id, updated_at
+         FROM public.crm_deals
+         WHERE archived_at IS NULL
+           AND status = 'open'
+           AND stage_slug NOT IN ('closed_won', 'closed_lost')
+         ORDER BY COALESCE(amount_cents, 0) DESC, updated_at DESC
+         LIMIT 200
+       ) d
+       LEFT JOIN public.crm_companies c ON c.id = d.company_id AND c.archived_at IS NULL
+       LEFT JOIN LATERAL (
+         SELECT jsonb_agg(jsonb_build_object(
+           'person_id', CASE WHEN l.source_object_slug = 'person' THEN l.source_record_id ELSE l.target_record_id END,
+           'role', l.role
+         )) AS people
+         FROM public.crm_record_links l
+         WHERE (l.source_object_slug = 'deal' AND l.source_record_id = d.id AND l.target_object_slug = 'person')
+            OR (l.target_object_slug = 'deal' AND l.target_record_id = d.id AND l.source_object_slug = 'person')
+       ) lp ON true`,
+    );
+    return res.rows[0]?.rows ?? [];
+  }
+
   // =========================================================================
   // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
   // =========================================================================

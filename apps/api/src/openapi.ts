@@ -1720,7 +1720,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['Extension'],
           security: bearerSecurity,
-          summary: 'Upsert and optionally auto-enrich a LinkedIn, Gmail, or web clip from the browser clipper extension. A match keeps its stored names',
+          summary: 'Upsert clipped record; a match keeps its stored names',
           responses: okResponse('Clipped record'),
         },
       },
@@ -1728,7 +1728,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Integrations'],
           security: bearerSecurity,
-          summary: 'List prebuilt Stripe, Linear, Slack, Segment, Intercom, and Snowflake connector templates',
+          summary: 'List connector templates',
           responses: okResponse('Connector catalog'),
         },
       },
@@ -1736,13 +1736,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'List sales teams, hierarchies, managers, and memberships',
+          summary: 'List teams',
           responses: okResponse('Teams'),
         },
         post: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'Create or update a sales team and its members',
+          summary: 'Save team',
           responses: okResponse('Saved team'),
         },
       },
@@ -1750,13 +1750,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'List priority-ordered territory auto-assignment rules',
+          summary: 'List territory rules',
           responses: okResponse('Territory rules'),
         },
         post: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'Create or update a deterministic territory assignment rule with optional round-robin',
+          summary: 'Save territory rule',
           responses: okResponse('Saved territory rule'),
         },
       },
@@ -1764,13 +1764,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'List configured SAML 2.0 and OIDC SSO providers',
+          summary: 'List SSO providers',
           responses: okResponse('SSO providers'),
         },
         post: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'Create or update a SAML 2.0 or OIDC SSO provider configuration',
+          summary: 'Save SSO provider',
           responses: okResponse('Saved SSO provider'),
         },
       },
@@ -1778,13 +1778,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'List SCIM 2.0 provisioning tokens (hashes only, never raw tokens)',
+          summary: 'List SCIM tokens',
           responses: okResponse('SCIM tokens'),
         },
         post: {
           tags: ['Admin'],
           security: bearerSecurity,
-          summary: 'Mint a new SCIM 2.0 provisioning bearer token',
+          summary: 'Mint SCIM token',
           responses: okResponse('Created SCIM token'),
         },
       },
@@ -1792,13 +1792,13 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         get: {
           tags: ['SCIM'],
           security: bearerSecurity,
-          summary: 'RFC 7644 SCIM 2.0 Users directory listing',
+          summary: 'List SCIM users',
           responses: okResponse('SCIM ListResponse'),
         },
         post: {
           tags: ['SCIM'],
           security: bearerSecurity,
-          summary: 'RFC 7644 SCIM 2.0 User provisioning upsert',
+          summary: 'Upsert SCIM user',
           responses: okResponse('SCIM User'),
         },
       },
@@ -1964,8 +1964,40 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['GTM Router'],
           security: bearerSecurity,
-          summary: 'Promote record motion lane and queue Today draft',
+          summary: 'Promote record motion lane',
           responses: okResponse('Promoted motion lane'),
+        },
+      },
+      '/v1/gtm/dream': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Synthesize or apply GTM Knowledge Dreaming diff',
+          responses: okResponse('Dreaming proposal'),
+        },
+      },
+      '/v1/analytics/threading-gaps': {
+        get: {
+          tags: ['Analytics'],
+          security: bearerSecurity,
+          summary: 'Buying committee multi-threading gaps',
+          responses: okResponse('Threading gaps'),
+        },
+      },
+      '/v1/analytics/threading-gaps/queue-proposals': {
+        post: {
+          tags: ['Agents'],
+          security: bearerSecurity,
+          summary: 'Queue multi-threading drafts to Today',
+          responses: okResponse('Queued drafts'),
+        },
+      },
+      '/v1/gtm/simulate-journey': {
+        post: {
+          tags: ['GTM Router'],
+          security: bearerSecurity,
+          summary: 'Run simulated buyer journey test',
+          responses: okResponse('Simulation result'),
         },
       },
       '/v1/agent/ask/apply-pipeline': {

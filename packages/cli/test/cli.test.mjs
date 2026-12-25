@@ -86,6 +86,20 @@ describe('@archwayai/crm-cli', () => {
           res.end(JSON.stringify({ ok: true, evidence_drop: { zero_pii_verified: true, headline: 'Benchmark', markdown: '# Benchmark' } }));
           return;
         }
+        if (req.url === '/v1/gtm/dream' && req.method === 'POST') {
+          const payload = JSON.parse(body || '{}');
+          res.end(JSON.stringify({ ok: true, applied: Boolean(payload.apply), proposal: { target_path: 'knowledge/workspace/gtm-learnings.md', changed: true } }));
+          return;
+        }
+        if (req.url?.startsWith('/v1/analytics/threading-gaps') && req.method === 'GET') {
+          res.end(JSON.stringify({ ok: true, threading_gaps: { single_threaded_count: 1, gaps: [] } }));
+          return;
+        }
+        if (req.url === '/v1/gtm/simulate-journey' && req.method === 'POST') {
+          res.statusCode = 201;
+          res.end(JSON.stringify({ ok: true, origin_bucket: 'linkedin_post_engager', motion_lane: 'HIGH', promoted: true }));
+          return;
+        }
         res.statusCode = 404;
         res.end(JSON.stringify({ ok: false }));
       });
@@ -136,6 +150,15 @@ describe('@archwayai/crm-cli', () => {
 
       const evidenceCode = await runCli(['gtm', 'evidence', '--quarter', '2026-Q4', '--api-url', apiUrl, '--token', 'test_tok']);
       assert.equal(evidenceCode, 0, 'Expected exit code 0 for gtm evidence');
+
+      const dreamCode = await runCli(['gtm', 'dream', '--apply', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(dreamCode, 0, 'Expected exit code 0 for gtm dream');
+
+      const threadingCode = await runCli(['gtm', 'threading', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(threadingCode, 0, 'Expected exit code 0 for gtm threading');
+
+      const simCode = await runCli(['gtm', 'simulate', '--api-url', apiUrl, '--token', 'test_tok']);
+      assert.equal(simCode, 0, 'Expected exit code 0 for gtm simulate');
     } finally {
       server.closeAllConnections?.();
       server.close();
