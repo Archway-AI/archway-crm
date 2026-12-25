@@ -613,7 +613,7 @@ export function CatalogSettingsView({
         <div className="crm-settings-body">
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <div className="crm-dim" style={{ fontSize: '0.8125rem' }}>
-              Workspace configuration synced to Postgres 18 FORCE RLS
+              Workspace configuration synced
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
               <Link href="/governance" className="crm-btn crm-btn-sm">
@@ -913,9 +913,6 @@ export function CatalogSettingsView({
           <form className="crm-card" onSubmit={handleUpsertFx} style={{ display: 'grid', gap: '0.875rem' }}>
             <div>
               <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Upsert FX Conversion Pair</h2>
-              <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
-                Stored as exact integer rate_micros (1,000,000 equals 1.0000) for zero floating-point drift during quote pricing.
-              </p>
             </div>
             <div className="crm-form-panel">
               <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10rem), 1fr))' }}>
@@ -1180,7 +1177,7 @@ export function CatalogSettingsView({
                         </td>
                         <td className="crm-mono">{c.timezone}</td>
                         <td className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                          {dayNames} · {wh?.startHour ?? 9}:00-{wh?.endHour ?? 17}:00 ({wh?.slotMinutes ?? 30}m)
+                          {dayNames}, {wh?.startHour ?? 9}:00-{wh?.endHour ?? 17}:00 ({wh?.slotMinutes ?? 30}m)
                         </td>
                         <td>
                           <span className={`crm-pill ${c.status === 'active' || !c.status ? 'crm-pill-ok' : 'crm-pill-warn'}`}>

@@ -293,7 +293,7 @@
 }
 
 .crm-cal-chip-meta > span + span::before {
-  content: ' · ';
+  content: ', ';
 }
 
 .crm-cal-more {

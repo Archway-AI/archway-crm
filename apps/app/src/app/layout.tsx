@@ -23,7 +23,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: 'Archway CRM',
-  description: 'Calm, agent-first B2B CRM governed by Action Ledger and crm-kernel.',
+  description: 'Calm, agent-first B2B CRM with Action Ledger approvals.',
 };
 
 export const dynamic = 'force-dynamic';
@@ -103,7 +103,6 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                 </span>
                 <div style={{ display: 'grid', lineHeight: 1.2 }}>
                   <span style={{ fontWeight: 600, fontSize: '0.9375rem' }}>Archway CRM</span>
-                  <span className="crm-dim">Archway Estate Workspace</span>
                 </div>
               </div>
 
@@ -112,8 +111,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
                   Sign in to continue
                 </h1>
                 <p className="crm-muted" style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.55 }}>
-                  Authenticate with Archway Console to access your organization&apos;s pipeline, accounts,
-                  quotes, and Action Ledger governed agents.
+                  Use your Archway Console account to open your organization&apos;s CRM.
                 </p>
               </div>
 
@@ -124,21 +122,6 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
               >
                 Sign in with Archway Console
               </a>
-
-              <div
-                className="crm-dim crm-mono"
-                style={{
-                  paddingTop: '0.75rem',
-                  borderTop: '1px solid var(--ds-line)',
-                  fontSize: '0.6875rem',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  gap: '0.5rem',
-                }}
-              >
-                <span>OAuth 2.1 PKCE</span>
-                <span>Postgres 18 FORCE RLS</span>
-              </div>
             </section>
           </main>
         ) : (

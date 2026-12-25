@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { ArrowDown, ArrowUp, Database, HeartHandshake, Layers, RefreshCw, Sparkles } from 'lucide-react';
+import { ArrowDown, ArrowUp, Database, HeartHandshake, Layers, RefreshCw } from 'lucide-react';
 import type { EnrichmentPolicyUpsert, EnrichmentProviderSlug } from '@archwayai/crm-contracts';
 import { asObject, asText, crmRequest, errorMessage, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
@@ -653,7 +653,7 @@ export function EnrichmentProvidersPanel({
               disabled={busy !== null}
               onClick={recomputeRelationships}
             >
-              <Sparkles size={12} aria-hidden="true" /> {busy === 'recompute' ? 'Recomputing...' : 'Recompute'}
+              <RefreshCw size={12} aria-hidden="true" /> {busy === 'recompute' ? 'Recomputing...' : 'Recompute'}
             </button>
           </div>
           <p className="crm-dim" style={{ margin: 0 }}>
@@ -677,7 +677,7 @@ export function EnrichmentProvidersPanel({
                 <div style={WRAP_ROW}>
                   {relStatus.top_tiers.map((item, idx) => (
                     <span key={`${item.object_slug}-${idx}`} className={`crm-pill ${tierTone(item.tier)}`} style={WRAP_PILL}>
-                      {formatHumanLabel(item.object_slug)} · {formatHumanLabel(item.tier)} ({item.score})
+                      {formatHumanLabel(item.object_slug)}, {formatHumanLabel(item.tier)} ({item.score})
                     </span>
                   ))}
                 </div>
@@ -718,7 +718,7 @@ export function EnrichmentProvidersPanel({
                   <span className="crm-pill crm-pill-agent crm-num">
                     Last run: +{embStatus.last_reindex.indexed_chunks}
                     {embStatus.last_reindex.dimensions ? ` (${embStatus.last_reindex.dimensions}d)` : ''}
-                    {embStatus.last_reindex.used_api ? ' · API' : ' · Local'}
+                    {embStatus.last_reindex.used_api ? ', API' : ', Local'}
                   </span>
                 )}
               </div>

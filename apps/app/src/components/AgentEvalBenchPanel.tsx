@@ -165,7 +165,7 @@ export function AgentEvalBenchPanel({
       agents.map((a) => ({
         value: a.id,
         label: a.display_name,
-        hint: `${a.slug} · ${formatHumanLabel(a.autonomy_rung)}`,
+        hint: `${a.slug}, ${formatHumanLabel(a.autonomy_rung)}`,
       })),
     [agents],
   );

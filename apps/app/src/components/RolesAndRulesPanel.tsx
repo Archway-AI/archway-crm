@@ -218,7 +218,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
           <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Lock size={15} /> Custom Human RBAC Policies (Object, Field &amp; Row Scope)
           </h2>
-          <span className="crm-dim crm-mono">Enforced at API + Postgres 18 FORCE RLS</span>
+          <span className="crm-dim crm-mono">Enforced by the API and the database</span>
         </div>
 
         {notice && <div className="crm-pill crm-pill-ok" style={{ width: 'fit-content' }}>{notice}</div>}
@@ -492,7 +492,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
                   <ShieldCheck size={10} /> {r.enabled ? 'Active' : 'Paused'}
                 </span>
                 <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem', marginTop: '0.2rem' }}>
-                  When {formatHumanLabel(r.trigger_event.replace(/^crm_/, ''))} · {r.actions_json.length} {r.actions_json.length === 1 ? 'action' : 'actions'}
+                  When {formatHumanLabel(r.trigger_event.replace(/^crm_/, ''))}, {r.actions_json.length} {r.actions_json.length === 1 ? 'action' : 'actions'}
                 </div>
               </div>
               <button

@@ -252,7 +252,7 @@ export function CsvImportWizardDialog({
 
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
           Upload or paste exports from HubSpot, Salesforce, Folk, Apollo, or Clay. Columns auto-map with deduplication on{' '}
-          <span className="crm-mono">{dedupKey}</span> before committing to Postgres 18 FORCE RLS.
+          <span className="crm-mono">{dedupKey}</span> before anything is saved.
         </p>
 
         {errorMsg && (

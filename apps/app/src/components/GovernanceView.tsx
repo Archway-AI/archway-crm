@@ -853,7 +853,7 @@ export function GovernanceView({
         >
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-              <Terminal size={14} /> Connect Any Agent (94-tool MCP · A2A Agent Card · SDK &amp; stdio)
+              <Terminal size={14} /> Connect Any Agent (94-tool MCP, A2A Agent Card, SDK &amp; stdio)
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
               <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">
@@ -1003,7 +1003,7 @@ export function GovernanceView({
           <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
             <Webhook size={16} /> Outbound Signed Webhooks &amp; DLQ Replay
           </h2>
-          <span className="crm-dim crm-mono">HMAC-SHA256 · SSRF-guarded HTTPS</span>
+          <span className="crm-dim crm-mono">HMAC-SHA256, SSRF-guarded HTTPS</span>
         </div>
 
         <form onSubmit={handleCreateWebhook} className="crm-form-panel">
@@ -1150,10 +1150,10 @@ export function GovernanceView({
                 >
                   <div style={{ minWidth: 0 }}>
                     <div style={{ fontWeight: 600 }}>
-                      {lease.holder_agent_slug} · <span className="crm-mono">{lease.object_slug}</span>
+                      {lease.holder_agent_slug}, <span className="crm-mono">{lease.object_slug}</span>
                     </div>
                     <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                      {lease.purpose} · {lease.record_id.slice(0, 8)}
+                      {lease.purpose}, {lease.record_id.slice(0, 8)}
                     </div>
                   </div>
                   <button
@@ -1254,7 +1254,7 @@ export function GovernanceView({
                 <div>
                   <div style={{ fontWeight: 600 }}>{formatHumanLabel(run.playbook_slug)}</div>
                   <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                    {run.trigger_event_name} · {(run.actions_executed_json ?? []).join(', ')}
+                    {run.trigger_event_name}, {(run.actions_executed_json ?? []).join(', ')}
                   </div>
                 </div>
                 <span className={`crm-pill ${run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
@@ -1383,7 +1383,7 @@ export function GovernanceView({
                 }}
               >
                 <div>
-                  <strong>{b.account_email}</strong> · <span className="crm-mono">{b.binding_ref}</span>
+                  <strong>{b.account_email}</strong>, <span className="crm-mono">{b.binding_ref}</span>
                 </div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
                   <span className={`crm-pill ${b.status === 'active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>{b.status}</span>
@@ -1485,7 +1485,7 @@ export function GovernanceView({
                   <div>
                     <strong>{cal.calendar_email}</strong>
                     <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                      {cal.provider} · {cal.timezone}
+                      {cal.provider}, {cal.timezone}
                     </div>
                   </div>
                   <span className={`crm-pill ${cal.status === 'active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>{cal.status}</span>

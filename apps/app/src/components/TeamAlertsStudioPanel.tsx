@@ -254,7 +254,7 @@ export function TeamAlertsStudioPanel() {
             Stream Grade A web leads, hot archway.js intent spikes, Deal Room PO uploads, and Closed Won alerts straight into Slack, Discord, Zapier, or any HMAC-verified endpoint.
           </p>
         </div>
-        <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>HMAC-SHA256 · Native Slack &amp; Discord</span>
+        <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>HMAC-SHA256, native Slack &amp; Discord</span>
       </div>
 
       {notice && (

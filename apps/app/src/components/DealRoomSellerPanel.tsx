@@ -270,7 +270,7 @@ function ShareDealRoomSection({ dealTitle, quotes }: { dealTitle: string; quotes
     () =>
       quotes.map((q, idx) => ({
         value: String(q.id ?? ''),
-        label: `v${Number(q.version_num ?? idx + 1)} · ${String(q.title ?? dealTitle)}`,
+        label: `v${Number(q.version_num ?? idx + 1)}: ${String(q.title ?? dealTitle)}`,
       })),
     [dealTitle, quotes],
   );
@@ -725,7 +725,7 @@ function SignerChainSection({
     () =>
       options.map((q) => ({
         value: q.id,
-        label: `v${q.version} · ${q.title}`,
+        label: `v${q.version}: ${q.title}`,
         hint: formatHumanLabel(q.status),
       })),
     [options],
@@ -801,8 +801,8 @@ function LockedSignerChain({ quote, signers, signingStarted }: { quote: QuoteOpt
               <div style={{ flex: '1 1 10rem', minWidth: 0, display: 'grid', gap: '0.125rem' }}>
                 <strong style={{ fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{signer.signer_name}</strong>
                 <span className="crm-dim" style={{ overflowWrap: 'anywhere' }}>
-                  {formatHumanLabel(signer.signer_role)} · {signer.signer_email}
-                  {signer.po_number ? ` · PO ${signer.po_number}` : ''}
+                  {formatHumanLabel(signer.signer_role)}, {signer.signer_email}
+                  {signer.po_number ? `, PO ${signer.po_number}` : ''}
                 </span>
               </div>
               <span className={`crm-pill ${SIGNER_PILL[signer.status]}`}>

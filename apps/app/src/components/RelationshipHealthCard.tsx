@@ -479,7 +479,7 @@ export function RelationshipHealthCard({
               <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
                 Last touch{' '}
                 <span className="crm-num">{formatRelativeTime(score.last_interaction_at)}</span>
-                {' · '}Updated{' '}
+                {', '}updated{' '}
                 <span className="crm-num">{formatRelativeTime(score.computed_at)}</span>
               </div>
             </div>

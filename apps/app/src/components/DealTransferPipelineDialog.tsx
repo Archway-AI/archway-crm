@@ -265,7 +265,7 @@ export function DealTransferPipelineDialog({
     () =>
       pipelines.map((p) => ({
         value: p.slug,
-        label: `${p.name} (${p.currency})${p.slug === currentPipelineSlug ? ' · Current' : ''}${p.is_default ? ' · Default' : ''}`,
+        label: `${p.name} (${p.currency})${p.slug === currentPipelineSlug ? ', current' : ''}${p.is_default ? ', default' : ''}`,
       })),
     [pipelines, currentPipelineSlug],
   );
@@ -284,10 +284,10 @@ export function DealTransferPipelineDialog({
             }`,
           );
         }
-        const gateSuffix = gateParts.length > 0 ? ` · ${gateParts.join(', ')}` : '';
+        const gateSuffix = gateParts.length > 0 ? `, ${gateParts.join(', ')}` : '';
         return {
           value: st.slug,
-          label: `${st.name} · ${formatHumanLabel(st.stage_category)} · ${Math.round(st.probability_bps / 100)}%${gateSuffix}`,
+          label: `${st.name}, ${formatHumanLabel(st.stage_category)}, ${Math.round(st.probability_bps / 100)}%${gateSuffix}`,
         };
       }),
     [selectedPipeline],
@@ -680,9 +680,7 @@ export function DealTransferPipelineDialog({
               flexShrink: 0,
             }}
           >
-            <span className="crm-dim">
-              Evaluated by <span className="crm-mono">crm-kernel</span> Stage-Gate rules
-            </span>
+            <span className="crm-dim">Checked against Stage-Gate rules</span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button
                 type="button"

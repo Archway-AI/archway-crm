@@ -17,7 +17,6 @@ import {
   RefreshCw,
   Rocket,
   ShieldCheck,
-  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
@@ -1481,7 +1480,6 @@ export function WebFormsStudioPanel() {
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div style={{ flex: '1 1 20rem', minWidth: 0 }}>
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Sparkles size={15} />
               <span>Interactive Pricing Estimator &amp; Instant 1:1 Proposal Room</span>
             </h2>
             <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
@@ -1545,7 +1543,7 @@ export function WebFormsStudioPanel() {
               Supports <span className="crm-mono">?embed=1</span> chromeless pricing page embeds and dark-social attribution.
             </span>
             <button type="submit" className="crm-btn crm-btn-primary" disabled={mintingEst}>
-              <Sparkles size={14} /> {mintingEst ? 'Minting estimator...' : 'Mint Pricing Estimator'}
+              <Plus size={14} /> {mintingEst ? 'Minting estimator...' : 'Mint Pricing Estimator'}
             </button>
           </div>
         </form>
@@ -1564,7 +1562,7 @@ export function WebFormsStudioPanel() {
           >
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-                <Sparkles size={15} /> Pricing Estimator: <span className="crm-mono">{mintedEst.slug}</span>
+                Pricing Estimator: <span className="crm-mono">{mintedEst.slug}</span>
                 {mintedEst.previewOnly && <span className="crm-pill">Preview snippet</span>}
               </div>
               <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
@@ -1620,7 +1618,7 @@ export function WebFormsStudioPanel() {
               Drop one script tag on your marketing site or SaaS app to score pricing, security, and product trial milestones in real time and queue warm follow-up drafts onto /today.
             </p>
           </div>
-          <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>DNT-Respecting · Zero Deps</span>
+          <span className="crm-pill crm-pill-agent" style={{ flexShrink: 0 }}>Respects Do Not Track, no dependencies</span>
         </div>
 
         <form onSubmit={handleMintTracker} className="crm-form-panel">
@@ -1846,7 +1844,7 @@ export function WebFormsStudioPanel() {
               <input
                 id="br-footer"
                 className="crm-input"
-                placeholder="Acme Studio · Client Deal Room & Onboarding Portal"
+                placeholder="Acme Studio client deal room and onboarding portal"
                 value={brandFooter}
                 onChange={(e) => setBrandFooter(e.target.value)}
               />
@@ -2015,8 +2013,8 @@ export function WebFormsStudioPanel() {
                     }}
                     className="crm-dim"
                   >
-                    <span>{brandFooter.trim() || `${cleanBrand} · Verified Customer Portal`}</span>
-                    <span>{brandSupportEmail.trim() ? `Need help? ${brandSupportEmail.trim()}` : 'Encrypted session · Instant sync'}</span>
+                    <span>{brandFooter.trim() || `${cleanBrand} customer portal`}</span>
+                    <span>{brandSupportEmail.trim() ? `Need help? ${brandSupportEmail.trim()}` : 'Encrypted session'}</span>
                   </div>
                 )}
               </div>
@@ -2173,7 +2171,7 @@ export function WebFormsStudioPanel() {
               <Link2 size={15} /> Active Forms &amp; Portal Tokens ({filteredPortals.length})
             </h2>
             <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-              Tokens store only SHA-256 hashes in Postgres 18 FORCE RLS. Revoking a form disables submissions immediately.
+              Only SHA-256 token hashes are stored. Revoking a form disables submissions immediately.
             </p>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
@@ -2232,7 +2230,7 @@ export function WebFormsStudioPanel() {
                       <td>
                         <div style={{ fontWeight: 600 }}>{titleText}</div>
                         <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                          {row.slug ?? row.kind} · {row.created_at ? formatRelativeTime(row.created_at) : 'recent'}
+                          {row.slug ?? row.kind}, {row.created_at ? formatRelativeTime(row.created_at) : 'recent'}
                         </div>
                       </td>
                       <td>
@@ -2242,7 +2240,7 @@ export function WebFormsStudioPanel() {
                           </span>
                           {typeof cfg.preset === 'string' && (
                             <span className="crm-pill crm-pill-agent">
-                              <Sparkles size={10} /> {formatHumanLabel(cfg.preset)}
+                              {formatHumanLabel(cfg.preset)}
                             </span>
                           )}
                           {typeof cfg.pipeline_slug === 'string' && cfg.pipeline_slug && (

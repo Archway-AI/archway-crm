@@ -43,12 +43,14 @@ import {
   Search,
   Send,
   Share2,
-  Sparkles,
   Table2,
   Tag,
   Upload,
   UserCheck,
   X,
+  Gauge,
+  Database,
+  MessageSquare,
 } from 'lucide-react';
 import type { FilterChip, FilterNode } from '@archwayai/crm-contracts';
 import {
@@ -347,7 +349,7 @@ function renderColumnIcon(objectSlug: string, key: string, fieldType?: string): 
   if (key === 'stage_slug' || key === 'lifecycle_stage' || key === 'relationship_score') {
     return <Activity {...props} />;
   }
-  if (key === 'ai_score') return <Sparkles {...props} />;
+  if (key === 'ai_score') return <Gauge {...props} />;
   if (key === 'close_date') return <Calendar {...props} />;
   if (key === 'primary_email_norm') return <Mail {...props} />;
   if (key === 'owner_id') return <UserCheck {...props} />;
@@ -1932,7 +1934,7 @@ export function DirectoryView({
     { slug: 'deal', label: 'Deals' },
     { slug: 'company', label: 'Companies' },
     { slug: 'person', label: 'People' },
-    { slug: 'lists', label: `Lists · ${lists.length}` },
+    { slug: 'lists', label: `Lists (${lists.length})` },
     ...objects
       .filter((o) => o.kind === 'custom')
       .map((o) => ({ slug: String(o.slug), label: String(o.plural_name) })),
@@ -2975,7 +2977,7 @@ export function DirectoryView({
           <button
             type="button"
             className="crm-sort-btn"
-            title={!col.locked ? 'Click to sort · Drag header to reorder' : 'Click to sort'}
+            title={!col.locked ? 'Click to sort. Drag header to reorder' : 'Click to sort'}
             onClick={() => toggleSort(col.key)}
           >
             <span className="crm-col-head-icon">
@@ -2990,7 +2992,7 @@ export function DirectoryView({
           role="separator"
           aria-orientation="vertical"
           aria-label={`Resize ${col.label} column`}
-          title="Drag to resize · Double-click to reset width"
+          title="Drag to resize. Double-click to reset width"
           data-resizing={resizingCol === col.key ? 'true' : undefined}
           onPointerDown={(e) => startResizeColumn(col.key, e)}
           onDoubleClick={(e) => {
@@ -3272,7 +3274,7 @@ export function DirectoryView({
                         <th key={col} style={{ color: 'var(--ds-info)' }}>
                           <span className="crm-col-head-icon">
                             <Tag size={13} aria-hidden="true" style={{ opacity: 0.8, flexShrink: 0 }} />
-                            <span>{col} ✦</span>
+                            <span>{col}</span>
                           </span>
                         </th>
                       ))}
@@ -3368,7 +3370,7 @@ export function DirectoryView({
                       <span className="crm-pill crm-num">{String(l.entry_count ?? 0)}</span>
                     </div>
                     <div className="crm-dim">
-                      Slug: <span className="crm-mono">{String(l.slug)}</span> · Target:{' '}
+                      Slug: <span className="crm-mono">{String(l.slug)}</span>, target:{' '}
                       <span className="crm-mono">{String(l.target_object_slug)}</span>
                     </div>
                     <div>
@@ -3555,7 +3557,7 @@ export function DirectoryView({
                     }}
                   >
                     <span className="crm-dim">
-                      Visible columns · drag headers or use arrows to reorder · double-click divider to reset width
+                      Visible columns. Drag headers or use arrows to reorder. Double-click a divider to reset width.
                     </span>
                     <button
                       type="button"
@@ -3656,7 +3658,7 @@ export function DirectoryView({
                   backgroundColor: 'var(--ds-ground)',
                 }}
               >
-                <Sparkles size={14} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
+                <Search size={14} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
                 <input
                   value={queryText}
                   onChange={(e) => setQueryText(e.target.value)}
@@ -3767,7 +3769,7 @@ export function DirectoryView({
                 {(activeSlug === 'company' || activeSlug === 'person') && (
                   <>
                     <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
-                      <Sparkles size={12} /> Enrich Selected
+                      <Database size={12} /> Enrich Selected
                     </button>
                     <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkQueueTodayDrafts()}>
                       Queue Today Drafts
@@ -4075,12 +4077,16 @@ export function DirectoryView({
                   </span>
                   {!loading && activeSlug === 'deal' && directorySummary.count > 0 && (
                     <span className="crm-pill crm-num">
-                      Sum {formatCurrencyCents(directorySummary.totalAmountCents)} · Avg {formatCurrencyCents(directorySummary.avgAmountCents)} · Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}
+                      <span>Sum {formatCurrencyCents(directorySummary.totalAmountCents)}</span>{' '}
+                    <span>Avg {formatCurrencyCents(directorySummary.avgAmountCents)}</span>{' '}
+                    <span>Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}</span>
                     </span>
                   )}
                   {!loading && activeSlug === 'company' && directorySummary.count > 0 && (
                     <span className="crm-pill crm-num">
-                      ARR {formatCurrencyCents(directorySummary.totalArrCents)} · MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo · {directorySummary.customerCount} customers
+                      <span>ARR {formatCurrencyCents(directorySummary.totalArrCents)}</span>{' '}
+                    <span>MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo</span>{' '}
+                    <span>{directorySummary.customerCount} customers</span>
                     </span>
                   )}
                 </div>
@@ -4088,15 +4094,12 @@ export function DirectoryView({
                   <span>
                     <kbd className="crm-kbd">J</kbd>/<kbd className="crm-kbd">K</kbd> navigate
                   </span>
-                  <span aria-hidden="true">·</span>
                   <span>
                     <kbd className="crm-kbd">P</kbd> preview
                   </span>
-                  <span aria-hidden="true">·</span>
                   <span>
                     <kbd className="crm-kbd">E</kbd> quick edit
                   </span>
-                  <span aria-hidden="true">·</span>
                   <span>
                     <kbd className="crm-kbd">C</kbd> new
                   </span>
@@ -4303,7 +4306,7 @@ export function DirectoryView({
                         });
                       }}
                     >
-                      <Sparkles size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
+                      <MessageSquare size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
                       <span>Ask Revenue Agent</span>
                     </button>
                   </div>
@@ -4342,12 +4345,12 @@ export function DirectoryView({
                             color: 'var(--ds-foreground)',
                           }}
                         >
-                          <Sparkles size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
+                          <Gauge size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
                           Fit &amp; Momentum
                         </span>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                           <span className="crm-pastel-tag crm-num" data-tone={previewGrade.tone} style={{ fontWeight: 600 }}>
-                            Grade {previewGrade.grade} · {previewGrade.score}/100
+                            Grade {previewGrade.grade}, {previewGrade.score}/100
                           </span>
                           <span className="crm-pastel-tag" data-tone={previewGrade.tone}>
                             {previewGrade.warmth}
@@ -4907,7 +4910,7 @@ export function DirectoryView({
                             <dt>Warmth</dt>
                             <dd className="crm-num">
                               <span className="crm-pastel-tag" data-tone={previewGrade.tone}>
-                                {Number(previewRow.relationship_score ?? previewGrade.score)}/100 · {previewGrade.warmth}
+                                {Number(previewRow.relationship_score ?? previewGrade.score)}/100, {previewGrade.warmth}
                               </span>
                             </dd>
                             <dt>Consent</dt>
@@ -4987,7 +4990,7 @@ export function DirectoryView({
                                     className="crm-pastel-tag"
                                     data-tone={previewRow.is_rotting ? 'rose' : 'slate'}
                                   >
-                                    {String(previewRow.days_in_stage)}d{previewRow.is_rotting ? ' · at risk' : ''}
+                                    {String(previewRow.days_in_stage)}d{previewRow.is_rotting ? ', at risk' : ''}
                                   </span>
                                 </dd>
                               </>
@@ -5104,12 +5107,11 @@ export function DirectoryView({
                     }}
                   >
                     <span className="crm-num">
-                      {previewIndex + 1} / {sortedRows.length} · {pId.slice(0, 8)}
+                      {previewIndex + 1} / {sortedRows.length}, <span className="crm-mono">{pId.slice(0, 8)}</span>
                     </span>
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                       <kbd className="crm-kbd">E</kbd>
                       <span>{previewEditMode ? 'cancel edit' : 'edit'}</span>
-                      <span aria-hidden="true">·</span>
                       <kbd className="crm-kbd">Esc</kbd>
                       <span>{previewEditMode ? 'back' : 'close'}</span>
                     </span>

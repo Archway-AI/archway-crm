@@ -233,7 +233,7 @@ jobs:
               { section: 'gtm_scoring_rules', key: 'gtm_scoring_rules', action: 'update', summary: 'GTM ICP scoring updated (Tier 1 >= 76, 5 key buyer paths)' },
             ],
           });
-          setNotice('Previewed dry-run diff locally. Connect live admin CRM credentials to diff against Postgres.');
+          setNotice('Previewed dry-run diff locally. Connect live admin CRM credentials to diff against your workspace.');
           return;
         }
         setErrorMsg(json?.error?.message ?? `Diff failed (${res.status}).`);

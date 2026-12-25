@@ -379,7 +379,7 @@ export function LinkRecordDialog({
             className="crm-cmd-footer"
             style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem' }}
           >
-            <span>Tenant-scoped under Postgres 18 FORCE RLS.</span>
+            <span />
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
               <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
                 Cancel

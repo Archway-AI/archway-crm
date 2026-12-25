@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Camera, Check, Clock, Copy, Download, ExternalLink, FileSpreadsheet, GitBranch, Radar, RefreshCw, Repeat, Send, ShieldCheck, Sparkles, Target, TrendingUp, Users } from 'lucide-react';
+import { BarChart3, Camera, Check, Clock, Copy, Download, ExternalLink, FileSpreadsheet, GitBranch, Radar, RefreshCw, Repeat, Send, ShieldCheck, Target, TrendingUp, Users, FileText, SlidersHorizontal, ListPlus } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { formatCurrencyCents, formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
@@ -540,7 +540,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       const wonStr = formatCurrencyCents(measures?.closed_won_revenue_cents ?? 0);
       const wtStr = formatCurrencyCents(measures?.weighted_pipeline_cents ?? 0);
       const winPct = ((measures?.win_rate_bps ?? 0) / 100).toFixed(1);
-      const headline = `${quarter} GTM Review: ${wonStr} Closed Won · ${wtStr} Weighted Pipeline · ${winPct}% Win Rate`;
+      const headline = `${quarter} GTM Review: ${wonStr} Closed Won, ${wtStr} Weighted Pipeline, ${winPct}% Win Rate`;
       const fallbackActions = [
         `Review open deals across ${stages.length} active pipeline stages and unblock any aging opportunities.`,
         `Follow up on ${funnel?.grade_a_leads ?? 0} Grade A web leads and ${funnel?.hot_intent_signals ?? 0} hot archway.js intent signals.`,
@@ -682,7 +682,6 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             style={{ minWidth: '7rem' }}
             onChange={setQuarter}
           />
-          <span className="crm-dim">Semantic Layer v3 · BigInt integer-cents rollups</span>
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
@@ -692,7 +691,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             disabled={generatingDigest}
             onClick={() => void handleGenerateDigest(false)}
           >
-            <Sparkles size={13} /> {generatingDigest ? 'Generating...' : 'Executive Brief'}
+            <FileText size={13} /> {generatingDigest ? 'Generating...' : 'Executive Brief'}
           </button>
           <button
             type="button"
@@ -735,7 +734,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             <div style={{ display: 'grid', gap: '0.1875rem', flex: '1 1 18rem', minWidth: 0 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
                 <strong style={{ fontSize: '0.9375rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <Sparkles size={15} /> Executive GTM Review &amp; Weekly Digest ({digest.quarter})
+                  Executive GTM Review &amp; Weekly Digest ({digest.quarter})
                 </strong>
                 <span className="crm-pill crm-pill-agent">Board &amp; Slack Ready</span>
               </div>
@@ -835,7 +834,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     >
                       <span style={{ fontWeight: 600 }}>{d.title}</span>
                       <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                        {formatCurrencyCents(d.amount_cents, digest.currency)} · {d.reason}
+                        {formatCurrencyCents(d.amount_cents, digest.currency)}, {d.reason}
                       </span>
                     </Link>
                   ))}
@@ -873,7 +872,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             {formatCurrencyCents(measures?.closed_won_revenue_cents ?? 0)}
           </strong>
           <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
-            {measures?.deals_won ?? 0} won · {measures?.deals_lost ?? 0} lost
+            {measures?.deals_won ?? 0} won, {measures?.deals_lost ?? 0} lost
           </span>
         </div>
 
@@ -906,7 +905,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     <span style={{ fontWeight: 500 }}>
                       {st.name}{' '}
                       <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                        ({st.deal_count} · {Math.round(st.probability_bps / 100)}%)
+                        ({st.deal_count}, {Math.round(st.probability_bps / 100)}%)
                       </span>
                     </span>
                     <span className="crm-num" style={{ fontWeight: 600 }}>
@@ -1024,7 +1023,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               {(funnel?.active_forms ?? 0) + (funnel?.active_trackers ?? 0)}
             </strong>
             <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
-              {funnel?.active_forms ?? 0} forms · {funnel?.active_trackers ?? 0} archway.js tags
+              {funnel?.active_forms ?? 0} forms, {funnel?.active_trackers ?? 0} archway.js tags
             </span>
           </div>
           <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
@@ -1215,7 +1214,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 })
               }
             >
-              <Sparkles size={12} /> Calibrate Scoring
+              <SlidersHorizontal size={12} /> Calibrate Scoring
             </button>
           </div>
         </div>
@@ -1319,7 +1318,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     </td>
                     <td className="crm-num" style={{ textAlign: 'right' }}>
                       <span style={{ color: 'var(--ds-success)' }}>{row.won_deals_count}W</span>
-                      {' · '}
+                      {', '}
                       <span className="crm-dim">{row.lost_deals_count}L</span>
                     </td>
                     <td className="crm-num" style={{ textAlign: 'right' }}>
@@ -1370,7 +1369,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
                   </div>
                   <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                    {formatCurrencyCents(item.amount_cents)} · {item.time_in_motion_days}d in motion
+                    {formatCurrencyCents(item.amount_cents)}, {item.time_in_motion_days}d in motion
                   </span>
                 </div>
                 <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--ds-ink-2)' }}>
@@ -1481,7 +1480,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               disabled={queueingRevivals}
               onClick={() => void handleQueueRevivals()}
             >
-              <Sparkles size={12} /> {queueingRevivals ? 'Queueing...' : 'Queue Revival Drafts to Today'}
+              <ListPlus size={12} /> {queueingRevivals ? 'Queueing...' : 'Queue Revival Drafts to Today'}
             </button>
           </div>
         </div>
@@ -1557,7 +1556,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
                     </div>
                     <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                      {item.timing_cue} · &ldquo;{item.reason_for_loss}&rdquo;
+                      {item.timing_cue}, &ldquo;{item.reason_for_loss}&rdquo;
                     </span>
                   </div>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
@@ -1599,7 +1598,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               disabled={queueingThreading}
               onClick={() => void handleQueueThreading()}
             >
-              <Sparkles size={12} /> {queueingThreading ? 'Queueing...' : 'Queue Multi-Thread Drafts to Today'}
+              <ListPlus size={12} /> {queueingThreading ? 'Queueing...' : 'Queue Multi-Thread Drafts to Today'}
             </button>
           </div>
         </div>
@@ -1664,7 +1663,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       {gap.company_name}
                     </Link>
                     <span className={`crm-pill ${gap.severity === 'high' ? 'crm-pill-warn' : 'crm-pill-agent'}`}>
-                      {gap.stakeholder_count} linked · {gap.severity}
+                      {gap.stakeholder_count} linked, {gap.severity}
                     </span>
                     <span className="crm-pill">{formatHumanLabel(gap.stage_slug)}</span>
                     {gap.missing_roles.map((r) => (
@@ -1737,7 +1736,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 }
               }}
             >
-              <Sparkles size={12} /> {queueingRenewals ? 'Queueing...' : 'Queue Renewal Check-ins to Today'}
+              <ListPlus size={12} /> {queueingRenewals ? 'Queueing...' : 'Queue Renewal Check-ins to Today'}
             </button>
             <button
               type="button"
@@ -1839,7 +1838,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       </span>
                     </div>
                     <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                      {item.risk_reasons.join(' · ')}
+                      {item.risk_reasons.join(', ')}
                     </span>
                   </div>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
@@ -1879,11 +1878,11 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     <span style={{ fontWeight: 600 }}>
                       {formatHumanLabel(row.channel)}{' '}
                       <span className="crm-dim crm-num" style={{ fontWeight: 400, fontSize: '0.75rem' }}>
-                        {row.deal_count} deals · {row.touch_count} touches
+                        {row.deal_count} deals, {row.touch_count} touches
                       </span>
                     </span>
                     <span className="crm-num">
-                      Won {formatCurrencyCents(row.closed_won_credit_cents)} · Open {formatCurrencyCents(row.open_pipeline_credit_cents)} ({formatCurrencyCents(total)})
+                      Won {formatCurrencyCents(row.closed_won_credit_cents)}, open {formatCurrencyCents(row.open_pipeline_credit_cents)} ({formatCurrencyCents(total)})
                     </span>
                   </div>
                   <div style={{ display: 'flex', height: '0.5rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>

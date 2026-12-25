@@ -159,7 +159,7 @@ export function CpqQuoteBuilder({
     () => [
       ...products.map((p) => ({
         value: p.sku,
-        label: `${p.sku} · ${p.name}`,
+        label: `${p.name} (${p.sku})`,
       })),
       { value: '__custom__', label: 'Custom line item...' },
     ],

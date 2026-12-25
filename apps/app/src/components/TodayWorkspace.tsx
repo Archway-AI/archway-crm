@@ -4,7 +4,6 @@ import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import {
-  AutonomyLadderBadge,
   DecisionCard,
   DeclineReasonPicker,
   ExecutiveAwarenessList,
@@ -12,7 +11,7 @@ import {
   type DeclineReasonCode,
   type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, ListOrdered, Plus, Radio, Send, Sparkles, X } from 'lucide-react';
+import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, ListOrdered, Plus, Radio, Send, X, Play, MessageSquare } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   formatBookingSlot,
@@ -276,7 +275,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
       setStatusBanner({
         tone: 'success',
-        text: `Quote v${String(quote.version_num)} sent via ${json.provider ?? 'Transactional email'}${json.ledgerReceiptId ? ` · Receipt ${json.ledgerReceiptId}` : ''}.`,
+        text: `Quote v${String(quote.version_num)} sent via ${json.provider ?? 'Transactional email'}${json.ledgerReceiptId ? `. Receipt ${json.ledgerReceiptId}` : ''}.`,
       });
     } catch {
       setErrorBanner('Could not reach Archway CRM API. Approval was not recorded.');
@@ -476,7 +475,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       setStatusBanner({
         tone: 'success',
         text: json.provider
-          ? `Reply Agent response sent via ${json.provider}${json.ledgerReceiptId ? ` · Receipt ${json.ledgerReceiptId}` : ''}.`
+          ? `Reply Agent response sent via ${json.provider}${json.ledgerReceiptId ? `. Receipt ${json.ledgerReceiptId}` : ''}.`
           : `Reply Agent proposal executed and logged on timeline.`,
       });
     } catch {
@@ -581,7 +580,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const awarenessRows: ExecutiveAwarenessRow[] = initialData.recentActivities.slice(0, 8).map((a) => ({
     id: String(a.id),
     timeLabel: formatRelativeTime(String(a.occurred_at)),
-    actorLabel: `${formatHumanLabel(String(a.actor_kind ?? 'system'))} · ${String(a.actor_id)}`,
+    actorLabel: `${formatHumanLabel(String(a.actor_kind ?? 'system'))}, ${String(a.actor_id)}`,
     summary: String(a.summary),
     inspectHref: `/records/${String(a.object_slug)}/${String(a.record_id)}`,
   }));
@@ -598,7 +597,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       : null,
   ].filter(Boolean);
   const pendingDecisionSummary =
-    pendingDecisionParts.length === 0 ? 'Inbox clear' : pendingDecisionParts.join(' · ');
+    pendingDecisionParts.length === 0 ? 'Inbox clear' : pendingDecisionParts.join(', ');
 
   return (
     <div className="crm-page">
@@ -616,7 +615,6 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
             <span>Sample workspace active. Connect your CRM backend to load live records.</span>
           </span>
-          <AutonomyLadderBadge rung="human_approved" acceptanceRatePct={96} />
         </div>
       )}
 
@@ -688,12 +686,11 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 18rem' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-              <Sparkles size={14} style={{ color: 'var(--ds-brand)' }} />
               <strong style={{ fontSize: '0.875rem' }}>Morning GTM Command</strong>
               <span className="crm-pill crm-pill-agent">Human-Approved</span>
             </div>
             <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-              Sweeps Revival Radar, Buying Committee Threading Gaps, Knowledge Dreaming drift, and Multi-Inbox Sequences in one pass.
+              Checks revivals, buying committee gaps, knowledge drift, and sequences.
             </span>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
@@ -703,7 +700,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               disabled={runningSweep}
               onClick={() => void handleRunCommandSweep()}
             >
-              <Sparkles size={12} /> {runningSweep ? 'Sweeping GTM Stack...' : 'Run Morning GTM Sweep'}
+              <Play size={12} /> {runningSweep ? 'Sweeping GTM Stack...' : 'Run Morning GTM Sweep'}
             </button>
             <Link href="/reports" className="crm-btn crm-btn-sm">Reports</Link>
             <Link href="/catalog?tab=knowledge" className="crm-btn crm-btn-sm">Knowledge</Link>
@@ -735,7 +732,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
                 <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Sequences</span>
                 <strong className="crm-num" style={{ fontSize: '1rem' }}>
-                  {sweepResult.cadence_health.active} active · {sweepResult.cadence_health.stopped_reply} replied
+                  {sweepResult.cadence_health.active} active, {sweepResult.cadence_health.stopped_reply} replied
                 </strong>
               </div>
             </div>
@@ -790,7 +787,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 pendingCaptureCount > 0 ? `${pendingCaptureCount} ${pendingCaptureCount === 1 ? 'auto-capture' : 'auto-captures'}` : null,
               ]
                 .filter(Boolean)
-                .join(' · ')}
+                .join(', ')}
             </span>
           </div>
           <button
@@ -872,7 +869,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                   })
                 }
               >
-                <Sparkles size={13} /> Ask Agent
+                <MessageSquare size={13} /> Ask Agent
               </button>
               <Link href="/pipeline" className="crm-btn crm-btn-sm">
                 Open Pipeline →
@@ -908,7 +905,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 return (
                   <div key={qid} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
                     <DecisionCard
-                      eyebrow={`Quote v${String(q.version_num)} · ${String(q.company_name ?? 'B2B Account')}`}
+                      eyebrow={`Quote v${String(q.version_num)} for ${String(q.company_name ?? 'B2B Account')}`}
                       urgencyLabel={isPendingLedger ? 'Pending approval' : 'Action Ledger gate'}
                       highRisk
                       headline={`Issue ${amount} quote to ${String(q.recipient_email ?? 'buyer')}`}
@@ -977,7 +974,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 const propPayload = (prop.payload_json as Record<string, unknown> | undefined) ?? {};
                 const aiModelTag =
                   typeof propPayload.ai_model === 'string' && propPayload.ai_model !== 'rule-engine-v1'
-                    ? ` · ${propPayload.ai_model}`
+                    ? `, ${propPayload.ai_model}`
                     : '';
                 const approvalUrl = typeof prop.approval_url === 'string' ? prop.approval_url : undefined;
                 const detailsHref = prop.deal_id
@@ -986,7 +983,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                 return (
                   <div key={pid} style={{ display: 'grid', gap: '0.625rem' }}>
                     <DecisionCard
-                      eyebrow={`Reply Agent · ${intentLabel} (${confidencePct}% conf.${aiModelTag})`}
+                      eyebrow={`Reply Agent, ${intentLabel} (${confidencePct}% conf.${aiModelTag})`}
                       urgencyLabel={isHighRisk ? 'Action Ledger gate' : 'Draft response'}
                       highRisk={isHighRisk}
                       headline={String(prop.headline)}
@@ -1154,11 +1151,11 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                             </span>
                           </div>
                           <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                            {String(deal.company_name ?? 'Account')} · {stageLabel} ·{' '}
+                            {String(deal.company_name ?? 'Account')}, {stageLabel},{' '}
                             <span className="crm-num" style={{ fontWeight: 600, color: 'var(--ds-foreground)' }}>
                               {amount}
-                            </span>{' '}
-                            · Close {formatShortDate(deal.close_date ? String(deal.close_date) : null)}
+                            </span>
+                            , close {formatShortDate(deal.close_date ? String(deal.close_date) : null)}
                           </div>
                         </div>
                         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0, maxWidth: '100%' }}>
@@ -1324,7 +1321,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                           <div style={{ minWidth: 0 }}>
                             <div style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
                               {String(b.guest_name ?? b.guest_email_norm ?? 'Guest')}
-                              {b.company_name ? ` · ${String(b.company_name)}` : ''}
+                              {b.company_name ? `, ${String(b.company_name)}` : ''}
                             </div>
                             {Boolean(b.notes) && (
                               <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
@@ -1501,7 +1498,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                           </div>
                           <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
                             Recipient: <strong style={{ color: 'var(--ds-foreground)' }}>{String(q.recipient_email ?? 'buyer')}</strong>
-                            {q.company_name ? ` · ${String(q.company_name)}` : ''} · Stage {formatHumanLabel(String(q.stage_slug ?? 'proposal'))}
+                            {q.company_name ? `, ${String(q.company_name)}` : ''}, stage {formatHumanLabel(String(q.stage_slug ?? 'proposal'))}
                           </div>
                           <div
                             style={{
@@ -1514,7 +1511,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                             }}
                           >
                             {isPendingLedger
-                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}). Approving re-checks warrant and dispatches via transactional email.`
+                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}). Approving re-checks the approval and dispatches via transactional email.`
                               : 'Proposes to Action Ledger, sends via transactional email, and writes an immutable receipt.'}
                           </div>
                           {typeof q.approval_url === 'string' && q.approval_url && (
@@ -1578,7 +1575,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
                               <span className="crm-pastel-tag" data-tone="blue">
-                                Reply Agent · {intentLabel}
+                                Reply Agent: {intentLabel}
                               </span>
                               <span className="crm-dim crm-num">{confidencePct}%</span>
                             </div>
@@ -1597,7 +1594,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                               {String(prop.person_name || prop.person_email || 'Buyer')}
                             </strong>
                             {prop.deal_title || prop.company_name
-                              ? ` · ${String(prop.deal_title ?? prop.company_name)}`
+                              ? `, ${String(prop.deal_title ?? prop.company_name)}`
                               : ''}
                           </div>
                           {Boolean(prop.rationale) && (
@@ -1688,7 +1685,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                           {String(cap.full_name ?? cap.email_norm ?? 'Captured contact')}
                         </div>
                         <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                          {[cap.job_title, cap.company_name].filter(Boolean).map(String).join(' · ')}
+                          {[cap.job_title, cap.company_name].filter(Boolean).map(String).join(', ')}
                         </div>
                       </div>
                       <span className="crm-pill crm-num">
@@ -1703,7 +1700,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             <div className="crm-batch-footer" style={{ padding: '0.75rem 1.25rem' }}>
               <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
                 {actionableReviewCount} {actionableReviewCount === 1 ? 'decision' : 'decisions'} remaining
-                {pendingCaptureCount > 0 ? ` · ${pendingCaptureCount} auto-captures` : ''}
+                {pendingCaptureCount > 0 ? `, ${pendingCaptureCount} auto-captures` : ''}
               </span>
               <button
                 type="button"

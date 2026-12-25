@@ -94,8 +94,8 @@ describe('Revenue Agent helpers', () => {
   });
 
   it('labels the record or route scope', () => {
-    assert.equal(agentScopeLabel('/records/deal/d1', 'deal', 'Northstar Q1'), 'Scoped to Deal · Northstar Q1');
-    assert.equal(agentScopeLabel('/today'), 'Workspace-wide · Today');
+    assert.equal(agentScopeLabel('/records/deal/d1', 'deal', 'Northstar Q1'), 'Scoped to Deal, Northstar Q1');
+    assert.equal(agentScopeLabel('/today'), 'Workspace-wide, Today');
   });
 
   it('dispatches the ask event with its detail', (t) => {
@@ -124,7 +124,7 @@ describe('parseAskSession', () => {
       ai_provider: 'deterministic',
       latency_ms: 12,
     });
-    assert.deepEqual(session.actions.map((a) => a.receipt), ['Queued in Autopilot · Call logged', null, null]);
+    assert.deepEqual(session.actions.map((a) => a.receipt), ['Queued in Autopilot. Call logged', null, null]);
     assert.deepEqual(session.citations, [{ href: '/records/deal/d1', label: 'Deal' }]);
     assert.equal(session.aiMeta.usedLlm, false);
     assert.equal(session.aiMeta.latencyMs, 12);
@@ -236,7 +236,7 @@ describe('server rendering', () => {
     const html = renderToStaticMarkup(
       createElement(RevenueAgentDrawer, { pathname: '/records/deal/d1', recordObjectSlug: 'deal', recordId: 'd1', recordTitle: 'Northstar Q1' }),
     );
-    assert.match(html, /Scoped to Deal · Northstar Q1/);
+    assert.match(html, /Scoped to Deal, Northstar Q1/);
     assert.match(html, /What should I do next on Northstar Q1\?/);
     assert.match(html, /Recent Questions/);
   });

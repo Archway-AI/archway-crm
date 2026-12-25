@@ -12,8 +12,8 @@ import {
   Mail,
   Radar,
   Send,
-  Sparkles,
   X,
+  Database,
 } from 'lucide-react';
 
 interface SyncReadinessPayload {
@@ -160,7 +160,7 @@ export function FirstRunSyncCard() {
     {
       id: 'enrich',
       done: readiness.checks.auto_enrich_enabled,
-      icon: <Sparkles size={14} aria-hidden />,
+      icon: <Database size={14} aria-hidden />,
       title: 'Auto-Enrich New Domains & Leads',
       detail: readiness.checks.auto_enrich_enabled
         ? 'Active on every new company and web lead'

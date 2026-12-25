@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { ArrowUp, Lightbulb, Minus, PanelRight, Send, Sparkles, X } from 'lucide-react';
+import { ArrowUp, Lightbulb, Minus, PanelRight, Send, X, MessageSquare } from 'lucide-react';
 import {
   AgentAnswer,
   asObject,
@@ -241,7 +241,7 @@ export function ContextualAskBar({
             window.requestAnimationFrame(() => inputRef.current?.focus());
           }}
         >
-          <Sparkles size={14} style={{ color: 'var(--ds-brand)' }} aria-hidden="true" />
+          <MessageSquare size={14} style={{ color: 'var(--ds-brand)' }} aria-hidden="true" />
           <span>Ask Archway</span>
           <span className="crm-kbd">⌘/</span>
         </button>
@@ -255,7 +255,7 @@ export function ContextualAskBar({
         <section className="crm-context-ask-panel" aria-live="polite">
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
             <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem', fontWeight: 600 }}>
-              <Sparkles size={14} style={{ color: 'var(--ds-brand)' }} /> Ask Archway
+              <MessageSquare size={14} style={{ color: 'var(--ds-brand)' }} /> Ask Archway
             </span>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
               <button
@@ -457,7 +457,7 @@ export function ContextualAskBar({
       )}
 
       <form className="crm-context-ask-bar" onSubmit={handleSubmit}>
-        <Sparkles size={15} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} aria-hidden="true" />
+        <MessageSquare size={15} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} aria-hidden="true" />
         <input
           ref={inputRef}
           type="text"

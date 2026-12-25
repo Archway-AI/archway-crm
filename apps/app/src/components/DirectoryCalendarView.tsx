@@ -88,7 +88,7 @@ function RecordChip({ objectSlug, row }: { objectSlug: string; row: Record<strin
       href={`/records/${objectSlug}/${String(row.id)}`}
       className="crm-cal-chip"
       data-tone={tone}
-      title={[title, amount, ...states.map((s) => formatHumanLabel(s))].filter(Boolean).join(' · ')}
+      title={[title, amount, ...states.map((s) => formatHumanLabel(s))].filter(Boolean).join(', ')}
     >
       <span className="crm-cal-chip-title">{title}</span>
       {(amount || stateLabel) && (
@@ -251,9 +251,9 @@ export function DirectoryCalendarView({
       <div className="crm-table-footer">
         <span className="crm-num">
           {loading
-            ? 'Running crm-kernel keyset scan...'
-            : `${inMonth} in ${monthLabel} · ${dated - inMonth} in other months`}
-          {!loading && undated > 0 && ` · ${undated} without a date`}
+            ? 'Loading records...'
+            : `${inMonth} in ${monthLabel}, ${dated - inMonth} in other months`}
+          {!loading && undated > 0 && `, ${undated} without a date`}
         </span>
         {truncated && (
           <span>

@@ -453,7 +453,7 @@ export function InteractiveSvgChart({
       if (g) {
         if (pivotFocus.colKey === '__total__') {
           pivotTooltip = {
-            label: `${g.label} · Row Total`,
+            label: `${g.label}, row total`,
             valueText: formatMetricValue(g.totalValue, metric, g.currency),
             recordCount: g.totalRecords,
             series: hasMultipleSeries ? g.series : undefined,
@@ -616,7 +616,7 @@ export function InteractiveSvgChart({
         metaText:
           activeIndex === 0
             ? 'Stage 1 baseline'
-            : `${stepConv}% from prev · ${overallConv}% overall`,
+            : `${stepConv}% from prev, ${overallConv}% overall`,
         series: hasMultipleSeries ? stage.series : undefined,
       };
     }
@@ -756,7 +756,7 @@ export function InteractiveSvgChart({
         ? focusedSlice.value
         : g.totalValue;
     cartesianTooltip = {
-      label: focusedSlice && hasMultipleSeries ? `${g.label} · ${focusedSlice.label}` : g.label,
+      label: focusedSlice && hasMultipleSeries ? `${g.label}, ${focusedSlice.label}` : g.label,
       valueText: formatMetricValue(displayVal, metric, g.currency),
       recordCount: focusedSlice ? focusedSlice.recordCount : g.totalRecords,
       metaText:
@@ -954,7 +954,7 @@ export function InteractiveSvgChart({
                   }}
                 >
                   <title>
-                    {`${pt.group.label}${hasMultipleSeries ? ` · ${line.label}` : ''}: ${formatMetricValue(pt.value, metric, pt.group.currency)} (${pt.recordCount} records)`}
+                    {`${pt.group.label}${hasMultipleSeries ? `, ${line.label}` : ''}: ${formatMetricValue(pt.value, metric, pt.group.currency)} (${pt.recordCount} records)`}
                   </title>
                 </circle>
               );
@@ -1079,7 +1079,7 @@ export function InteractiveSvgChart({
                       }}
                     >
                       <title>
-                        {`${g.label} · ${slice.label}: ${formatMetricValue(slice.value, metric, g.currency)} (${slice.recordCount} records)`}
+                        {`${g.label}, ${slice.label}: ${formatMetricValue(slice.value, metric, g.currency)} (${slice.recordCount} records)`}
                       </title>
                     </rect>
                   );

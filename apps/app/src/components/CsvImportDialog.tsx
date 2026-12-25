@@ -157,10 +157,10 @@ export function CsvImportDialog({
         >
           <div>
             <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>
-              CSV Bulk Import · {formatHumanLabel(objectSlug)}
+              CSV Bulk Import ({formatHumanLabel(objectSlug)})
             </h2>
             <p className="crm-muted" style={{ margin: '0.1875rem 0 0', fontSize: '0.8125rem' }}>
-              Rows are normalized and fuzzy-scored by <span className="crm-mono">crm-kernel</span> before any write.
+              Rows are normalized and checked for duplicates before anything is saved.
             </p>
           </div>
           <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">

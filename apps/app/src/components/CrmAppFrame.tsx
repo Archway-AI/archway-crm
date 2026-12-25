@@ -521,7 +521,7 @@ export function CrmAppFrame({
 
   const account: FrameAccount = useMemo(
     () => ({
-      name: accountName ?? (dataSource === 'live' ? 'Operator · Live' : 'Operator · Preview'),
+      name: accountName ?? (dataSource === 'live' ? 'Operator, Live' : 'Operator, Preview'),
       items: [
         {
           label: mode === 'light' ? 'Dark appearance' : 'Light appearance',
@@ -571,7 +571,7 @@ export function CrmAppFrame({
   const assistant: FrameAssistant = useMemo(
     () => ({
       name: 'Ask Archway',
-      context: `Viewing ${meta.title}${pendingDecisions > 0 ? ` · ${pendingDecisions} pending` : ''} · ⌘J`,
+      context: `Viewing ${meta.title}${pendingDecisions > 0 ? `, ${pendingDecisions} pending` : ''} (⌘J)`,
       open: assistantOpen,
       onOpenChange: setAssistantOpen,
       content: assistantOpen ? (

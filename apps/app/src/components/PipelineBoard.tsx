@@ -24,11 +24,11 @@ import {
   Radio,
   Settings2,
   ShieldCheck,
-  Sparkles,
   TrendingUp,
   User,
   Users,
   X,
+  MessageSquare,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { computeDealHealthScore } from '@/lib/deal-health';
@@ -1021,7 +1021,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     });
                   }}
                 >
-                  <Sparkles size={13} /> Ask Agent about slipping deals
+                  <MessageSquare size={13} /> Ask Agent about slipping deals
                 </button>
                 <div className="crm-menu-divider" role="separator" />
                 <Link
@@ -1108,7 +1108,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       disabled={requestingApproval}
                       onClick={handleRequestStageApproval}
                     >
-                      {requestingApproval ? 'Requesting warrant...' : 'Request Action Ledger approval'}
+                      {requestingApproval ? 'Requesting approval...' : 'Request Action Ledger approval'}
                     </button>
                   )
                 ) : (
@@ -1195,7 +1195,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 <span className="crm-pill crm-pill-warn crm-mono">
                   Action {feedback.approvalRequest.actionId ?? 'pending'}
                 </span>
-                <span>Warrant queued in Action Ledger. Once approved, this deal moves automatically.</span>
+                <span>Approval requested in Action Ledger. Once approved, this deal moves automatically.</span>
               </div>
             )}
             {feedback.approvalRequest?.status === 'error' && (
@@ -1274,8 +1274,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             Start your {String(initialBoard.pipeline.name)} pipeline
           </h2>
           <p className="crm-muted" style={{ margin: 0, maxWidth: '28rem' }}>
-            {columns.length} GitOps stages with integer-cents probability forecasting and Stage-Gate Blueprints are
-            configured and ready.
+            {columns.length} stages are configured and ready.
           </p>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.375rem' }}>
             <Link href="/directory/deal" className="crm-btn crm-btn-primary">
@@ -1303,7 +1302,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             const stageSlug = String(st.slug);
             const stageCategory = String(st.stage_category ?? 'open');
             const probPct = stageCategory === 'lost' ? 0 : Math.round(Number(st.probability_bps ?? 0) / 100);
-            const slaSuffix = rottingDays !== null ? ` · ${rottingDays}d SLA` : '';
+            const slaSuffix = rottingDays !== null ? `, ${rottingDays}d SLA` : '';
             const isDropTarget = dragOverStage === stageSlug && draggingDealId !== null;
             return (
               <div
@@ -1374,7 +1373,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                           style={{ fontSize: '0.625rem', padding: '0.0625rem 0.375rem', gap: '0.25rem' }}
                           title={
                             gate.requires_approval
-                              ? 'Stage requires Action Ledger approval warrant'
+                              ? 'Stage requires Action Ledger approval'
                               : 'Stage-Gate Blueprint active'
                           }
                         >
@@ -1427,7 +1426,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       {stageCategory === 'lost'
                         ? `0%${slaSuffix}`
                         : col.dealCount > 0
-                          ? `Wt ${formatCurrencyCents(col.weightedCents, initialBoard.totals.currency)} · ${probPct}%${slaSuffix}`
+                          ? `Wt ${formatCurrencyCents(col.weightedCents, initialBoard.totals.currency)}, ${probPct}%${slaSuffix}`
                           : `${probPct}%${slaSuffix}`}
                     </span>
                   </div>
@@ -1806,11 +1805,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         <span style={{ fontWeight: 600 }}>
                           {formatHumanLabel(row.channel)}{' '}
                           <span className="crm-dim crm-num" style={{ fontWeight: 400 }}>
-                            ({row.deal_count} deals · {row.touch_count} touches)
+                            ({row.deal_count} deals, {row.touch_count} touches)
                           </span>
                         </span>
                         <span className="crm-num" style={{ whiteSpace: 'nowrap' }}>
-                          Won <strong>{formatCurrencyCents(row.closed_won_credit_cents, forecast?.currency ?? 'USD')}</strong> · Pipeline{' '}
+                          Won <strong>{formatCurrencyCents(row.closed_won_credit_cents, forecast?.currency ?? 'USD')}</strong>, pipeline{' '}
                           {formatCurrencyCents(row.open_pipeline_credit_cents, forecast?.currency ?? 'USD')}
                         </span>
                       </div>
@@ -1905,7 +1904,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         data-tone="rose"
                         style={{ fontSize: '0.6875rem', padding: '0.0625rem 0.4375rem' }}
                       >
-                        Rotting · {daysInStage}d
+                        Rotting, {daysInStage}d
                       </span>
                     ) : stageCategory === 'lost' ? (
                       <span
@@ -1995,7 +1994,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       </span>
                       {isRotting ? (
                         <span className="crm-pastel-tag crm-num" data-tone="rose">
-                          Rotting · {daysInStage}d{rottingSla ? ` / ${rottingSla}d SLA` : ''}
+                          Rotting, {daysInStage}d{rottingSla ? ` / ${rottingSla}d SLA` : ''}
                         </span>
                       ) : (
                         <span className="crm-pastel-tag" data-tone="emerald">
@@ -2014,12 +2013,10 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       >
                         {avatar.monogram}
                       </span>
-                      <span>{companyName}</span>
-                      <span className="crm-dim">·</span>
+                      <span>{companyName}</span>{' '}
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                         <User size={12} aria-hidden="true" /> {ownerLabel}
-                      </span>
-                      <span className="crm-dim">·</span>
+                      </span>{' '}
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                         <Users size={12} aria-hidden="true" /> {linkedCount} {linkedCount === 1 ? 'stakeholder' : 'stakeholders'}
                       </span>
@@ -2074,7 +2071,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       {closeDate ? formatShortDate(closeDate) : 'Unset'}
                     </span>
                     <span className="crm-dim crm-num">
-                      {daysInStage}d in stage{rottingSla ? ` · ${rottingSla}d SLA` : ''}
+                      {daysInStage}d in stage{rottingSla ? `, ${rottingSla}d SLA` : ''}
                     </span>
                   </div>
                 </div>
@@ -2148,7 +2145,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                       ))}
                       {requiresApproval && (
                         <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                          Entering {targetStageName} triggers an audited Action Ledger approval warrant before advancing.
+                          Entering {targetStageName} triggers an audited Action Ledger approval before advancing.
                         </div>
                       )}
                     </div>
@@ -2168,7 +2165,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                         })
                       }
                     >
-                      <Sparkles size={13} aria-hidden="true" /> Ask Agent
+                      <MessageSquare size={13} aria-hidden="true" /> Ask Agent
                     </button>
                     {isRotting && (
                       <StaleDealRescueButton
@@ -2207,13 +2204,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               <kbd className="crm-kbd">K</kbd>
             </span>
             <span>move</span>
-          </span>
-          <span aria-hidden="true">·</span>
+          </span>{' '}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
             <kbd className="crm-kbd">Enter</kbd>
             <span>open</span>
-          </span>
-          <span aria-hidden="true">·</span>
+          </span>{' '}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
             <span className="crm-kbd-pair">
               <kbd className="crm-kbd">1</kbd>
@@ -2221,8 +2216,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               <kbd className="crm-kbd">3</kbd>
             </span>
             <span>view</span>
-          </span>
-          <span aria-hidden="true">·</span>
+          </span>{' '}
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3125rem' }}>
             <kbd className="crm-kbd">C</kbd>
             <span>new deal</span>

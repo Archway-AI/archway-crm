@@ -10,8 +10,8 @@ import {
   ExternalLink,
   FileText,
   Globe,
-  Sparkles,
   X,
+  Info,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate, recordDisplayTitle } from '@/lib/format';
 
@@ -193,7 +193,7 @@ export function deriveAccountGrade(
     const factors: ReasoningFactor[] = [
       {
         label: 'Relationship score',
-        value: `${derivedNumeric}/100 · ${warmth}`,
+        value: `${derivedNumeric}/100, ${warmth}`,
         tone,
       },
       {
@@ -218,7 +218,7 @@ export function deriveAccountGrade(
         id: 'person-domain',
         kind: emailDomain ? 'domain' : 'profile',
         label: emailDomain ? 'Email & Domain Profile' : 'Contact Profile',
-        meta: email ? `${email}${title ? ` · ${title}` : ''}` : title || 'Directory person record',
+        meta: email ? `${email}${title ? `, ${title}` : ''}` : title || 'Directory person record',
         href: emailDomain ? safeDomainHref(emailDomain) : undefined,
         external: Boolean(emailDomain && safeDomainHref(emailDomain)),
       },
@@ -236,7 +236,7 @@ export function deriveAccountGrade(
         id: 'person-ledger',
         kind: 'ledger',
         label: 'Relationship Health Ledger',
-        meta: `Score ${derivedNumeric}/100 · ${formatHumanLabel(consent)} · Owner ${ownerLabel}`,
+        meta: `Score ${derivedNumeric}/100, ${formatHumanLabel(consent)}, Owner ${ownerLabel}`,
       },
     ];
 
@@ -246,7 +246,7 @@ export function deriveAccountGrade(
       warmth,
       tone,
       pillPrimary,
-      pillLabel: `${pillPrimary} · ${warmth}`,
+      pillLabel: `${pillPrimary}, ${warmth}`,
       summary,
       factors,
       sources,
@@ -337,7 +337,7 @@ export function deriveAccountGrade(
     const factors: ReasoningFactor[] = [
       {
         label: 'Deal size & stage',
-        value: `${formattedAmount} · ${stageLabel}`,
+        value: `${formattedAmount}, ${stageLabel}`,
         tone: amountCents >= 4_000_000 ? 'emerald' : 'blue',
       },
       {
@@ -351,7 +351,7 @@ export function deriveAccountGrade(
       },
       {
         label: 'Committee & owner',
-        value: `${ownerLabel}${linkedCount > 0 ? ` · ${linkedCount} linked` : ''}`,
+        value: `${ownerLabel}${linkedCount > 0 ? `, ${linkedCount} linked` : ''}`,
         tone: linkedCount >= 2 ? 'purple' : owner ? 'blue' : 'slate',
       },
     ];
@@ -361,7 +361,7 @@ export function deriveAccountGrade(
         id: 'deal-profile',
         kind: 'profile',
         label: 'Opportunity & Account Profile',
-        meta: `${companyName || 'Direct pipeline record'} · Status ${formatHumanLabel(status)}`,
+        meta: `${companyName || 'Direct pipeline record'}, Status ${formatHumanLabel(status)}`,
       },
       {
         id: 'deal-activity',
@@ -377,7 +377,7 @@ export function deriveAccountGrade(
         id: 'deal-ledger',
         kind: 'ledger',
         label: 'Deal & Pipeline Ledger',
-        meta: `${formattedAmount}${probBps > 0 ? ` · ${Math.round(probBps / 100)}% win prob` : ''}${linkedCount > 0 ? ` · ${linkedCount} stakeholders` : ''}`,
+        meta: `${formattedAmount}${probBps > 0 ? `, ${Math.round(probBps / 100)}% win prob` : ''}${linkedCount > 0 ? `, ${linkedCount} stakeholders` : ''}`,
       },
     ];
 
@@ -387,7 +387,7 @@ export function deriveAccountGrade(
       warmth,
       tone,
       pillPrimary: grade,
-      pillLabel: `${grade} · ${warmth}`,
+      pillLabel: `${grade}, ${warmth}`,
       summary,
       factors,
       sources,
@@ -463,7 +463,7 @@ export function deriveAccountGrade(
       },
       {
         label: 'Lifecycle & vertical',
-        value: `${lifecycleLabel}${industry ? ` · ${industry}` : ''}`,
+        value: `${lifecycleLabel}${industry ? `, ${industry}` : ''}`,
         tone: lifecycle === 'customer' ? 'emerald' : lifecycle === 'churned' ? 'rose' : 'purple',
       },
       {
@@ -479,7 +479,7 @@ export function deriveAccountGrade(
         id: 'company-domain',
         kind: 'domain',
         label: 'Domain & Account Profile',
-        meta: domain ? `${domain}${industry ? ` · ${industry}` : ''}` : industry || 'Company directory profile',
+        meta: domain ? `${domain}${industry ? `, ${industry}` : ''}` : industry || 'Company directory profile',
         href: domainHref,
         external: Boolean(domainHref),
       },
@@ -497,7 +497,7 @@ export function deriveAccountGrade(
         id: 'company-ledger',
         kind: 'ledger',
         label: 'Revenue & Relationship Ledger',
-        meta: `${arrLabel} · ${lifecycleLabel} · Owner ${ownerLabel}`,
+        meta: `${arrLabel}, ${lifecycleLabel}, Owner ${ownerLabel}`,
       },
     ];
 
@@ -507,7 +507,7 @@ export function deriveAccountGrade(
       warmth,
       tone,
       pillPrimary: grade,
-      pillLabel: `${grade} · ${warmth}`,
+      pillLabel: `${grade}, ${warmth}`,
       summary,
       factors,
       sources,
@@ -576,7 +576,7 @@ export function deriveAccountGrade(
     warmth,
     tone,
     pillPrimary: grade,
-    pillLabel: `${grade} · ${warmth}`,
+    pillLabel: `${grade}, ${warmth}`,
     summary,
     factors,
     sources,
@@ -644,7 +644,7 @@ export function AiReasoningCell({
   const popoverId = useId();
 
   const displayPrimary = mode === 'score' ? String(derived.score) : mode === 'grade' ? derived.grade : derived.pillPrimary;
-  const displayLabel = `${displayPrimary} · ${derived.warmth}`;
+  const displayLabel = `${displayPrimary}, ${derived.warmth}`;
   const title = recordDisplayTitle(objectSlug ?? detectObjectKind(row, objectSlug), row);
 
   useEffect(() => {
@@ -731,7 +731,7 @@ export function AiReasoningCell({
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: '0.4375rem', minWidth: 0 }}>
                 <span className="crm-pastel-tag crm-num" data-tone={derived.tone} style={{ fontWeight: 600 }}>
-                  Grade {derived.grade} · {derived.score}
+                  Grade {derived.grade}, {derived.score}
                 </span>
                 <span
                   className="crm-dim"
@@ -945,11 +945,8 @@ export function AiReasoningCell({
           }}
         />
         <span style={{ fontWeight: 600 }}>{displayPrimary}</span>
-        <span aria-hidden="true" style={{ color: 'var(--ds-dim)' }}>
-          ·
-        </span>
         <span style={{ color: 'var(--ds-muted)' }}>{derived.warmth}</span>
-        <Sparkles size={11} aria-hidden="true" style={{ color: 'var(--ds-dim)', marginLeft: '0.0625rem' }} />
+        <Info size={11} aria-hidden="true" style={{ color: 'var(--ds-dim)', marginLeft: '0.0625rem' }} />
       </button>
       {popover}
     </>

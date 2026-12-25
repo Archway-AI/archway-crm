@@ -143,7 +143,7 @@ export function DealOutcomeDialog({
               <span>Close Outcome &amp; Return Stroke</span>
             </h2>
             <p className="crm-dim" style={{ margin: '0.1875rem 0 0', fontSize: '0.75rem' }}>
-              {dealTitle} · Feeds closed-won and closed-lost signals back into GTM scoring and Origin-Bucket ROI.
+              {dealTitle}
             </p>
           </div>
           <button type="button" className="crm-btn crm-btn-sm" aria-label="Close dialog" onClick={onClose}>

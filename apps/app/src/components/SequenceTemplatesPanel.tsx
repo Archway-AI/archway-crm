@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { ChevronDown, ChevronUp, ListOrdered, Mail, Pause, Play, Plus, RefreshCw, Sparkles, Square, StepForward, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, ListOrdered, Mail, Pause, Play, Plus, RefreshCw, Square, StepForward, Trash2, ListPlus } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 
 export interface SequenceStepDraft {
@@ -93,7 +93,7 @@ function renderInterpolatedText(template: string, emptyFallback: string): ReactN
 
 function formatWaitConnector(delayDays: number): string {
   const safe = Number.isFinite(delayDays) && delayDays >= 0 ? Math.trunc(delayDays) : 0;
-  if (safe === 0) return 'Wait 0 days · Same day';
+  if (safe === 0) return 'Wait 0 days, same day';
   return `Wait ${safe} ${safe === 1 ? 'day' : 'days'}`;
 }
 
@@ -146,7 +146,7 @@ function SequenceTimelineStepper({
                     whiteSpace: 'nowrap',
                   }}
                 >
-                  Step {idx + 1} · {title}
+                  Step {idx + 1}: {title}
                 </span>
                 <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
                   {describeDelay(Number.isFinite(step.delay_days) ? step.delay_days : 0, idx === 0)}
@@ -211,10 +211,10 @@ function RecipientPreviewCard({
           </span>
           <div style={{ display: 'grid', minWidth: 0 }}>
             <span style={{ fontSize: '0.8125rem', fontWeight: 600 }}>
-              {SAMPLE_RECIPIENT.full_name} · {SAMPLE_RECIPIENT.company}
+              {SAMPLE_RECIPIENT.full_name}, {SAMPLE_RECIPIENT.company}
             </span>
             <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
-              {SAMPLE_RECIPIENT.title} · {SAMPLE_RECIPIENT.email}
+              {SAMPLE_RECIPIENT.title}, {SAMPLE_RECIPIENT.email}
             </span>
           </div>
         </div>
@@ -247,7 +247,7 @@ function RecipientPreviewCard({
 
       <div style={{ padding: '0.875rem', display: 'grid', gap: '0.625rem', minWidth: 0 }}>
         <div style={{ display: 'grid', gap: '0.1875rem', paddingBottom: '0.625rem', borderBottom: '1px solid var(--ds-line)' }}>
-          <span className="crm-kpi-label">Subject · Step {stepNumber}</span>
+          <span className="crm-kpi-label">Step {stepNumber} subject</span>
           <div style={{ fontSize: '0.875rem', fontWeight: 600, overflowWrap: 'anywhere' }}>
             {renderInterpolatedText(subjectText, 'Enter a subject line to preview...')}
           </div>
@@ -647,7 +647,7 @@ function ActiveCadenceRotationPanel({
         <div style={ROW}>
           {activeMailboxes.slice(0, 6).map((mb) => (
             <span key={mb.id} className="crm-pill crm-num" style={{ fontSize: '0.75rem' }}>
-              {mb.email_address} · {Number(mb.sent_today ?? 0)}/{Number(mb.daily_send_cap ?? 100)}
+              {mb.email_address}, {Number(mb.sent_today ?? 0)}/{Number(mb.daily_send_cap ?? 100)}
             </span>
           ))}
         </div>
@@ -685,15 +685,15 @@ function ActiveCadenceRotationPanel({
               run.status === 'stopped_reply'
                 ? 'Auto-Paused on Reply'
                 : run.status === 'stopped_deal_closed'
-                  ? 'Stopped · Deal Closed'
+                  ? 'Stopped, deal closed'
                   : run.status === 'stopped_consent'
-                    ? 'Stopped · Opt-Out'
+                    ? 'Stopped, opt-out'
                     : run.status === 'paused' && reasonLower.includes('existing customer')
-                      ? 'Paused · Existing Customer'
+                      ? 'Paused, existing customer'
                       : run.status === 'paused' && reasonLower.includes('support escalation')
-                        ? 'Paused · Support Escalation'
+                        ? 'Paused, support escalation'
                         : run.status === 'paused' && reasonLower.includes('outbound interlock')
-                          ? 'Paused · Outbound Interlock'
+                          ? 'Paused, outbound interlock'
                           : formatHumanLabel(run.status);
 
             return (
@@ -719,8 +719,8 @@ function ActiveCadenceRotationPanel({
                   </div>
                   <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
                     Step {Math.min(curStep, Math.max(1, stepCount))} of {Math.max(1, stepCount)}
-                    {senderEmail ? ` · via ${senderEmail}` : ''}
-                    {reason ? ` · ${reason}` : ''}
+                    {senderEmail ? `, via ${senderEmail}` : ''}
+                    {reason ? `, ${reason}` : ''}
                   </span>
                 </div>
                 <div style={ROW}>
@@ -1177,7 +1177,7 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
     >
       <div style={{ ...ROW, gap: '0.375rem' }}>
         <button type="button" className="crm-btn crm-btn-sm" disabled={saving} onClick={loadPreset}>
-          <Sparkles size={12} /> Load 3-Step B2B Follow-Up Preset
+          <ListPlus size={12} /> Load 3-Step B2B Follow-Up Preset
         </button>
         {VERTICAL_SEQUENCE_PRESETS.map((preset) => (
           <button
@@ -1187,7 +1187,7 @@ function SequenceBuilder({ existingSlugs, onSaved }: { existingSlugs: string[]; 
             disabled={saving}
             onClick={() => loadVerticalPreset(preset)}
           >
-            <Sparkles size={12} /> {preset.label}
+            <ListPlus size={12} /> {preset.label}
           </button>
         ))}
       </div>
