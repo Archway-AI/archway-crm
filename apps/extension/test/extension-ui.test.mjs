@@ -156,6 +156,7 @@ describe('popup company domain on a plain web page', () => {
     assert.equal(popup.$('company-domain').value, '');
     assert.equal(popup.shown('company-host-offer'), true);
     assert.equal(popup.$('use-host-btn').textContent, 'Use directory.example');
+    popup.$('company-name').value = 'Alpha Foods';
     await save(popup);
     assert.equal(popup.saves()[0].company.domain, undefined);
     assert.match(popup.$('submit-status').textContent, /No domain was stored\./);
@@ -170,6 +171,53 @@ describe('popup company domain on a plain web page', () => {
     assert.equal(popup.saves()[0].company.domain, 'acme.com');
     assert.doesNotMatch(popup.$('submit-status').textContent, /No domain was stored/);
   });
+
+  const COMPANY_FIELDS = ['company-name', 'company-domain', 'company-industry', 'company-linkedin'];
+  const filled = (popup) => COMPANY_FIELDS.map((id) => popup.$(id).value);
+  const PERSON = { 'person-full-name': 'Maya Patel', 'person-email': 'maya@acme.example' };
+
+  it('fills no company field from the page and keeps the page title in the note', async () => {
+    const popup = await open('popup', { url: 'https://www.acme.example/team', title: 'Team - Acme Robotics' });
+
+    assert.deepEqual(filled(popup), ['', '', '', '']);
+    Object.entries(PERSON).forEach(([id, value]) => (popup.$(id).value = value));
+    await save(popup);
+    assert.equal(popup.saves()[0].company, undefined);
+    assert.equal(popup.saves()[0].note, 'Team - Acme Robotics');
+    assert.doesNotMatch(popup.$('submit-status').textContent, /domain/);
+  });
+
+  it('saves nothing when the person neither took the offer nor typed', async () => {
+    const popup = await open('popup', ALPHA);
+
+    await save(popup);
+    assert.deepEqual(popup.saves(), []);
+    assert.match(popup.$('submit-status').textContent, /Nothing to clip yet/);
+  });
+
+  it('names the company from the host when the person takes it, unless a name is typed', async () => {
+    const tab = { url: 'https://www.acme.com/about', title: 'About us' };
+    const empty = await open('popup', tab);
+    await empty.click('use-host-btn');
+    assert.equal(empty.$('company-name').value, 'Acme');
+
+    const typed = await open('popup', tab);
+    typed.$('company-name').value = 'Acme Robotics';
+    await typed.click('use-host-btn');
+    assert.equal(typed.$('company-name').value, 'Acme Robotics');
+  });
+
+  for (const field of ['company-industry', 'company-linkedin']) {
+    it(`does not drop a typed ${field} that has no company to go with`, async () => {
+      const popup = await open('popup', ALPHA);
+
+      Object.entries(PERSON).forEach(([id, value]) => (popup.$(id).value = value));
+      popup.$(field).value = field === 'company-industry' ? 'Food' : 'https://www.linkedin.com/company/alpha';
+      await save(popup);
+      assert.deepEqual(popup.saves(), []);
+      assert.match(popup.$('submit-status').textContent, /^Nothing was saved Enter the company name or domain/);
+    });
+  }
 
   it('offers the host of the page in front after a re-scan', async () => {
     const popup = await open('popup', ALPHA);
@@ -199,6 +247,12 @@ describe('popup company domain on a plain web page', () => {
     assert.match(popup.$('duplicate-banner').textContent, /Possible match for directory\.example\. It may be another company\./);
     await popup.click('use-host-btn');
     assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
+
+  it('searches the host when the form holds nothing to search', async () => {
+    const popup = await open('popup', ALPHA);
+
+    assert.deepEqual(popup.calls.map((call) => call.args.query), ['directory.example']);
   });
 
   it('searches a name the person typed instead of the host', async () => {

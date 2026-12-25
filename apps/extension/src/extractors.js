@@ -133,7 +133,7 @@ export function humanizeSlug(slug) {
     .join(' ');
 }
 
-function domainToCompanyName(domain) {
+export function domainToCompanyName(domain) {
   const normalized = normalizeDomain(domain);
   if (!normalized) return undefined;
   const labels = normalized.split('.');

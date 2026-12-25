@@ -5,6 +5,7 @@
 import {
   buildClipperPayload,
   detectPageContext,
+  domainToCompanyName,
   normalizeDomain,
   normalizeEmail,
   pageHost,
@@ -30,7 +31,6 @@ const state = {
   sourceUrl: '',
   sourceKind: 'webpage',
   pageHost: undefined,
-  prefilledName: '',
   activeWindowId: undefined,
   lookupTimer: null,
   lookupSeq: 0,
@@ -127,13 +127,14 @@ function populateForm(context) {
   $('person-title').value = context?.person?.title || '';
   $('person-linkedin').value = context?.person?.linkedin_url || '';
 
-  $('company-name').value = context?.company?.name || '';
-  $('company-domain').value = context?.company?.domain || '';
-  $('company-industry').value = context?.company?.industry || '';
-  $('company-linkedin').value = context?.company?.linkedin_url || '';
+  // A plain web page proves nothing about a company, so its fields wait for the person.
+  const company = state.sourceKind === 'webpage' ? undefined : context?.company;
+  $('company-name').value = company?.name || '';
+  $('company-domain').value = company?.domain || '';
+  $('company-industry').value = company?.industry || '';
+  $('company-linkedin').value = company?.linkedin_url || '';
 
   $('clip-note').value = context?.note || '';
-  state.prefilledName = nameOnForm();
 }
 
 function nameOnForm() {
@@ -219,9 +220,9 @@ async function runDuplicateLookup() {
   const domain = $('company-domain').value.trim();
   const query = nameOnForm();
   // The page host is only searched for. It is not stored unless the person takes it.
-  const host = email || domain || query !== state.prefilledName ? undefined : state.pageHost;
+  const host = email || domain || query ? undefined : state.pageHost;
 
-  if (!email && !domain && !query) {
+  if (!email && !domain && !query && !host) {
     setBanner(banner, '', 'Duplicate check', 'Enter a person name, email, or company domain to check for matches.');
     return;
   }
@@ -277,6 +278,10 @@ function rejectedInput() {
   const domain = $('company-domain').value.trim();
   if (domain && !normalizeDomain(domain)) {
     return `Domain "${domain}" is not accepted. Enter the company's own website, like acme.com, or leave it empty.`;
+  }
+  const unnamed = !$('company-name').value.trim() && !domain;
+  if (unnamed && ($('company-industry').value.trim() || $('company-linkedin').value.trim())) {
+    return 'Enter the company name or domain, or clear its industry and LinkedIn URL.';
   }
   return null;
 }
@@ -338,6 +343,7 @@ function bindEvents() {
 
   $('use-host-btn').addEventListener('click', () => {
     $('company-domain').value = state.pageHost;
+    if (!$('company-name').value.trim()) $('company-name').value = domainToCompanyName(state.pageHost);
     scheduleDuplicateLookup(0);
   });
 
