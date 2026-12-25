@@ -7,9 +7,12 @@
       body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 14px; width: 320px; background: #fafaf9; color: #1c1917; font-size: 13px; }
       h1 { font-size: 15px; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; }
       label { display: grid; gap: 3px; margin-bottom: 8px; font-size: 11px; color: #57534e; }
-      input, select { padding: 7px 9px; border: 1px solid #d6d3d1; border-radius: 6px; font-size: 13px; background: #fff; color: #1c1917; }
+      textarea { font-family: inherit; resize: vertical; }
+      input, select, textarea { padding: 7px 9px; border: 1px solid #d6d3d1; border-radius: 6px; font-size: 13px; background: #fff; color: #1c1917; }
       button { width: 100%; padding: 8px 12px; border: 0; border-radius: 6px; background: #0f766e; color: #fff; font-weight: 600; cursor: pointer; font-size: 13px; }
       button:disabled { opacity: 0.55; cursor: not-allowed; }
+      .offer { margin: -4px 0 8px; font-size: 11px; color: #57534e; }
+      .offer button { width: auto; max-width: 100%; padding: 3px 8px; margin-right: 6px; font-size: 11px; overflow-wrap: anywhere; }
       .row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
       #status { margin-top: 8px; font-size: 12px; min-height: 16px; }
       details { margin-bottom: 10px; border: 1px solid #e7e5e4; border-radius: 6px; padding: 6px 8px; background: #fff; }
@@ -22,8 +25,9 @@
       <summary>Connection Settings</summary>
       <div style="margin-top:8px">
         <label>CRM API URL<input id="apiUrl" value="https://api.crm.archwayai.com" /></label>
-        <label>Scoped API Key / Token<input id="apiToken" type="password" placeholder="acrm_ag.<org>.<hex> or Bearer token" /></label>
+        <label>Agent Key<input id="apiToken" type="password" placeholder="acrm_ag.<org>.<hex>" /></label>
         <label>Org ID (optional)<input id="orgId" placeholder="org_archwayai" /></label>
+        <p style="margin:0;font-size:11px;color:#57534e">Use an agent key from Governance that names only <code>crm_clip_upsert</code>. Shadow mode cannot save.</p>
       </div>
     </details>
     <form id="clipForm">
@@ -35,17 +39,21 @@
       </label>
       <div id="personFields">
         <div class="row">
-          <label>First Name<input id="firstName" placeholder="Maya" /></label>
-          <label>Last Name<input id="lastName" placeholder="Chen" /></label>
+          <label>First Name<input id="firstName" placeholder="Maya" maxlength="120" /></label>
+          <label>Last Name<input id="lastName" placeholder="Chen" maxlength="120" /></label>
         </div>
-        <label>Work Email<input id="email" type="email" placeholder="maya@company.com" /></label>
-        <label>Title<input id="title" placeholder="VP of Buying" /></label>
+        <label>Work Email<input id="email" type="email" placeholder="maya@company.com" maxlength="240" /></label>
+        <label>Title<input id="title" placeholder="VP of Buying" maxlength="200" /></label>
       </div>
       <div id="companyFields" style="display:none">
-        <label>Company Name<input id="companyName" placeholder="Northstar Roasters" /></label>
-        <label>Domain<input id="domain" placeholder="northstarroasters.com" /></label>
-        <label>Industry<input id="industry" placeholder="Specialty Beverage" /></label>
+        <label>Company Name<input id="companyName" placeholder="Northstar Roasters" maxlength="200" /></label>
+        <label>Domain<input id="domain" placeholder="northstarroasters.com" maxlength="200" /></label>
+        <div id="hostOffer" class="offer" hidden>
+          <button type="button" id="useHost"></button><span>Only if this is the company's own website.</span>
+        </div>
+        <label>Industry<input id="industry" placeholder="Specialty Beverage" maxlength="120" /></label>
       </div>
+      <label>Note (optional)<textarea id="note" rows="3" maxlength="4000" placeholder="Why this record matters"></textarea></label>
       <button type="submit" id="submitBtn">Save to Archway CRM</button>
     </form>
     <div id="status"></div>

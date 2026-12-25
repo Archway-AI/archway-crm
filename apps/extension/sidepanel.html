@@ -35,14 +35,15 @@
             <input id="sp-cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
           </label>
           <label class="field field-full">
-            <span class="field-label">Bearer Token</span>
-            <input id="sp-cfg-bearer-token" type="password" class="input" placeholder="Paste API or console token" autocomplete="off" />
+            <span class="field-label">Agent Key</span>
+            <input id="sp-cfg-bearer-token" type="password" class="input" placeholder="acrm_ag.…" autocomplete="off" />
           </label>
           <label class="field field-full">
             <span class="field-label">Org ID (optional)</span>
             <input id="sp-cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
           </label>
         </div>
+        <p class="empty-copy">Use an agent key from Governance. Saving needs only <code>crm_clip_upsert</code>. Add <code>crm_hybrid_search</code> for lookups, <code>crm_log_activity</code> for sidebar notes and <code>crm_ask_revenue_agent</code> for Ask.</p>
         <div class="row-between">
           <span id="sp-settings-status" class="empty-copy"></span>
           <button id="sp-save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
@@ -105,6 +106,8 @@
           <ul id="sp-timeline-list" class="list-stack"></ul>
         </div>
 
+        <div id="sp-clip-status" class="status-banner hidden" role="status" aria-live="polite"></div>
+
         <div id="sp-unmatched-actions" class="hidden">
           <div id="sp-bucket-group" class="chip-row" role="group" aria-label="LinkedIn audience capture bucket" style="margin-bottom:8px;">
             <button type="button" class="chip-btn" data-bucket="linkedin_profile_viewer" aria-pressed="true">Profile Viewer</button>
@@ -112,8 +115,15 @@
             <button type="button" class="chip-btn" data-bucket="linkedin_connection" aria-pressed="false">New Connection</button>
             <button type="button" class="chip-btn" data-bucket="linkedin_dm" aria-pressed="false">Inbound DM</button>
           </div>
+          <div id="sp-host-offer" class="row-gap hidden">
+            <label class="row-gap">
+              <input id="sp-use-host" type="checkbox" />
+              <span id="sp-use-host-label"></span>
+            </label>
+            <span class="empty-copy">Only if this is the company's own website.</span>
+          </div>
           <button id="sp-quick-clip-btn" type="button" class="btn btn-primary btn-block">
-            Save &amp; Route Current Page to Archway CRM
+            Save Current Page to Archway CRM
           </button>
         </div>
       </section>

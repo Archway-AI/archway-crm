@@ -250,6 +250,7 @@ import {
 } from '@archwayai/crm-workers';
 import { computePipelineWaterfall } from '@archwayai/crm-semantic-layer';
 import { ConnectionsEventEmitter, type EventEmitterPort } from './events.js';
+import { storeClip } from './clipper.js';
 import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import {
@@ -1792,30 +1793,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       return { scores: await v24.listRelationshipScores(ctx, { object_slug: input.object_slug, limit: input.limit ?? 100 }) };
     },
     recomputeRelationships: async (ctx: ActorContext) => recomputeOrgRelationshipScores(cfg.repo.pool, v24, ctx),
-    clipUpsert: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['clipUpsert']>>[1]) => {
-      let company: Record<string, unknown> | null = null;
-      let person: Record<string, unknown> | null = null;
-      if (input.company) {
-        const domain = input.company.domain?.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
-        company = domain && domain.includes('.')
-          ? (await cfg.repo.upsertByUniqueField(ctx, 'company', 'domain_norm', domain, { name: input.company.name, domain })).record
-          : await cfg.repo.createRecord(ctx, 'company', { name: input.company.name });
-      }
-      if (input.person) {
-        const email = input.person.email?.trim().toLowerCase();
-        const parts = (input.person.full_name ?? '').trim().split(/\s+/).filter(Boolean);
-        const fields = {
-          first_name: input.person.first_name ?? parts[0] ?? 'Contact',
-          last_name: input.person.last_name ?? parts.slice(1).join(' '),
-          ...(input.person.title ? { title: input.person.title } : {}),
-          ...(company?.id ? { company_id: String(company.id) } : {}),
-        };
-        person = email
-          ? (await cfg.repo.upsertByUniqueField(ctx, 'person', 'primary_email_norm', email, { ...fields, primary_email: email })).record
-          : await cfg.repo.createRecord(ctx, 'person', fields);
-      }
-      return { company, person };
-    },
+    clipUpsert: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['clipUpsert']>>[1]) => ({
+      ...(await storeClip(cfg.repo, ctx, input)),
+      // Enrichment can call paid providers, so it stays with its own tool.
+      enrichment: { ran: false, message: 'Enrichment did not run. Use crm_enrich_record to enrich a record.' },
+    }),
     manageTerritories: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['manageTerritories']>>[1]) => {
       if (input.action === 'list') return { rules: await v24.listTerritoryRules(ctx, input.object_slug) };
       if (input.action === 'upsert') return { rule: await v24.upsertTerritoryRule(ctx, input.rule) };

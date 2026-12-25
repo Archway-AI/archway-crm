@@ -101,8 +101,8 @@ const CLIPPER_SURFACES = [
   {
     id: 'linkedin_company',
     title: 'LinkedIn Company',
-    badge: 'Company + Enrich',
-    summary: 'Captures account name, website domain, industry, and triggers the Always-On Enrichment waterfall.',
+    badge: 'Company',
+    summary: 'Captures the account name and LinkedIn URL. Add the domain and industry before you save.',
   },
   {
     id: 'gmail_thread',
@@ -114,7 +114,7 @@ const CLIPPER_SURFACES = [
     id: 'webpage',
     title: 'Any Webpage',
     badge: 'Universal Clip',
-    summary: 'Clips page metadata, normalized business domain, and operator notes from any HTTPS site.',
+    summary: 'Clips the page title and address. The company domain is stored only when you choose it.',
   },
 ] as const;
 
@@ -1941,17 +1941,25 @@ export function EnterpriseAdminPanel({
                   {cleanApiBase}
                 </code>
                 <span className="crm-dim crm-mono" style={{ overflowWrap: 'anywhere' }}>
-                  Upsert endpoint: POST {cleanApiBase}/v1/clipper/upsert
+                  Saves go to: POST {cleanApiBase}/v1/mcp
                 </span>
               </div>
 
               <div style={ROW}>
-                <span className="crm-kpi-label">Required Scopes &amp; Permissions</span>
+                <span className="crm-kpi-label">Agent Key Tools &amp; Permissions</span>
                 <div style={WRAP_ROW}>
-                  <span className="crm-pill crm-mono">records:read</span>
-                  <span className="crm-pill crm-mono">records:write</span>
-                  <span className="crm-pill crm-mono">activities:write</span>
-                  <span className="crm-pill crm-mono">enrichment:run</span>
+                  <span className="crm-pill crm-mono">crm_clip_upsert</span>
+                  <span className="crm-pill crm-mono">crm_hybrid_search</span>
+                  <span className="crm-pill crm-mono">crm_log_activity</span>
+                </div>
+                <div className="crm-dim">
+                  Saving a clip and its note needs only <code className="crm-mono">crm_clip_upsert</code>. The other two
+                  cover lookups and sidebar notes. Add <code className="crm-mono">crm_ask_revenue_agent</code> only for the
+                  sidebar Ask box.
+                </div>
+                <div className="crm-dim">
+                  A repeat clip of a known company or person keeps the stored name. It fills in a missing first or last name only
+                  when the other one matches.
                 </div>
                 <div className="crm-dim">
                   Manifest V3 browser permissions: <code className="crm-mono">activeTab</code>,{' '}
@@ -1978,7 +1986,7 @@ export function EnterpriseAdminPanel({
                   <code className="crm-mono">apps/extension/dist</code> folder.
                 </li>
                 <li>
-                  Pin <strong>Archway CRM Clipper</strong>, enter the Target API URL above and your scoped workspace token, and test on any LinkedIn or Gmail tab.
+                  Pin <strong>Archway CRM Clipper</strong>, enter the Target API URL above and an agent key that names the tools above, and test on any LinkedIn or Gmail tab.
                 </li>
               </ol>
             </div>

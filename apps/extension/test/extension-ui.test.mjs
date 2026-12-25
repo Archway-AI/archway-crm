@@ -1,0 +1,502 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+import * as extractors from '../src/extractors.js';
+import * as apiClient from '../src/api-client.js';
+
+const source = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+
+function element(tag = '') {
+  const listeners = {};
+  const classes = new Set(tag.match(/\sclass="([^"]*)"/)?.[1].split(/\s+/));
+  let text = '';
+  return {
+    value: '',
+    checked: false,
+    disabled: false,
+    children: [],
+    classList: {
+      add: (...names) => names.forEach((name) => classes.add(name)),
+      remove: (...names) => names.forEach((name) => classes.delete(name)),
+      contains: (name) => classes.has(name),
+      toggle(name, on = !classes.has(name)) {
+        if (on) classes.add(name);
+        else classes.delete(name);
+        return on;
+      },
+    },
+    get textContent() {
+      return [text, ...this.children.map((child) => child.textContent)].filter(Boolean).join(' ');
+    },
+    set textContent(value) {
+      text = String(value);
+      this.children.length = 0;
+    },
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    },
+    setAttribute() {},
+    getAttribute: () => null,
+    focus() {},
+    addEventListener: (type, fn) => (listeners[type] ??= []).push(fn),
+    dispatch: (type) => Promise.all((listeners[type] ?? []).map((fn) => fn({ preventDefault() {} }))),
+  };
+}
+
+/** Lets the page finish the requests and zero-delay timers it started. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+function reply(value, status = 200) {
+  return {
+    ok: status < 300,
+    status,
+    headers: { get: () => 'application/json' },
+    json: async () => value,
+  };
+}
+
+/**
+ * A CRM that stores what it is sent. `hits` answers a search by its query. `hold`
+ * may delay a reply: it gets the search query, the record id or 'save'.
+ */
+function crm(hits, calls, hold) {
+  return async (url, init) => {
+    const rpc = init.body ? JSON.parse(init.body) : null;
+    if (!rpc) {
+      const id = url.match(/records\/([^/]+)\/360/)?.[1];
+      if (id) await hold(id);
+      return id ? reply({ record: { name: `Record ${id}` }, activities: [], tasks: [] }) : reply({}, 404);
+    }
+    const { name, arguments: args } = rpc.params;
+    calls.push({ name, args });
+    await hold(name === 'crm_clip_upsert' ? 'save' : args.query);
+    const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
+    const value = name === 'crm_hybrid_search'
+      ? { hits: hits(args.query) }
+      : {
+          company: args.company && {
+            id: 'saved-company',
+            name: args.company.name,
+            domain_norm: args.company.domain ?? null,
+            industry: args.company.industry,
+            custom_fields,
+          },
+          person: args.person && { id: 'saved-person', ...args.person, custom_fields },
+          note: args.note ? { id: 'saved-note' } : null,
+        };
+    return reply({ jsonrpc: '2.0', id: 1, result: { structuredContent: value } });
+  };
+}
+
+/** Runs one extension page script against its own markup and a stubbed `chrome`. */
+async function open(page, { url, title = '', hits = () => [], hold = () => {} }) {
+  const elements = new Map(
+    [...source(`${page}.html`).matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
+  );
+  const $ = (id) => elements.get(id) ?? null;
+  const calls = [];
+  const browser = { tab: url ? { url, title, windowId: 1 } : undefined, onMessage: () => {} };
+  const fetch = crm(hits, calls, hold);
+  class Client extends apiClient.ArchwayCrmExtensionClient {
+    constructor(options) {
+      super({ ...options, fetch });
+    }
+  }
+  const config = { baseUrl: 'https://crm.example.com', bearerToken: 'fake_test_key' };
+  vm.runInNewContext(source(`${page}.js`).replace(/^import [^;]+;$/gm, ''), {
+    ...extractors,
+    ...apiClient,
+    ArchwayCrmExtensionClient: Client,
+    URL,
+    setTimeout,
+    clearTimeout,
+    document: { getElementById: $, querySelectorAll: () => [], createElement: () => element() },
+    chrome: {
+      storage: { local: { get: async () => ({ archwayCrmConfig: config }), set: async () => {} } },
+      tabs: { query: async () => (browser.tab ? [browser.tab] : []) },
+      runtime: {
+        onMessage: { addListener: (fn) => (browser.onMessage = fn) },
+        sendMessage: async () => {},
+      },
+    },
+  });
+  await settle();
+  const saves = () => calls.filter((call) => call.name === 'crm_clip_upsert').map((call) => call.args);
+  const click = async (id, type = 'click') => {
+    await $(id).dispatch(type);
+    await settle();
+  };
+  const goTo = async (next, nextTitle = '') => {
+    browser.tab = { url: next, title: nextTitle, windowId: 1 };
+    browser.onMessage({ type: 'ARCHWAY_TAB_CHANGED' });
+    await settle();
+  };
+  return { $, calls, saves, click, goTo, browser, shown: (id) => !$(id).classList.contains('hidden') };
+}
+
+/** Delays the reply for `key` until the test lets it go or fails it. */
+function gate(key) {
+  const held = {};
+  const reply = new Promise((resolve, reject) => Object.assign(held, { release: resolve, fail: reject }));
+  held.hold = (asked) => (asked === key ? reply : undefined);
+  return held;
+}
+
+const ALPHA = { url: 'https://directory.example/organization/alpha', title: 'Alpha Foods - Directory' };
+
+describe('popup company domain on a plain web page', () => {
+  const save = (popup) => popup.click('clipper-form', 'submit');
+
+  it('offers the page host and stores no domain unless the person takes it', async () => {
+    const popup = await open('popup', ALPHA);
+
+    assert.equal(popup.$('company-domain').value, '');
+    assert.equal(popup.shown('company-host-offer'), true);
+    assert.equal(popup.$('use-host-btn').textContent, 'Use directory.example');
+    popup.$('company-name').value = 'Alpha Foods';
+    await save(popup);
+    assert.equal(popup.saves()[0].company.domain, undefined);
+    assert.match(popup.$('submit-status').textContent, /No domain was stored\./);
+  });
+
+  it('sends the host as the domain once the person takes it', async () => {
+    const popup = await open('popup', { url: 'https://www.acme.com/about', title: 'Acme' });
+
+    await popup.click('use-host-btn');
+    assert.equal(popup.$('company-domain').value, 'acme.com');
+    await save(popup);
+    assert.equal(popup.saves()[0].company.domain, 'acme.com');
+    assert.doesNotMatch(popup.$('submit-status').textContent, /No domain was stored/);
+  });
+
+  const COMPANY_FIELDS = ['company-name', 'company-domain', 'company-industry', 'company-linkedin'];
+  const filled = (popup) => COMPANY_FIELDS.map((id) => popup.$(id).value);
+  const PERSON = { 'person-full-name': 'Maya Patel', 'person-email': 'maya@acme.example' };
+
+  it('fills no company field from the page and keeps the page title in the note', async () => {
+    const popup = await open('popup', { url: 'https://www.acme.example/team', title: 'Team - Acme Robotics' });
+
+    assert.deepEqual(filled(popup), ['', '', '', '']);
+    Object.entries(PERSON).forEach(([id, value]) => (popup.$(id).value = value));
+    await save(popup);
+    assert.equal(popup.saves()[0].company, undefined);
+    assert.equal(popup.saves()[0].note, 'Team - Acme Robotics');
+    assert.doesNotMatch(popup.$('submit-status').textContent, /domain/);
+  });
+
+  it('saves nothing when the person neither took the offer nor typed', async () => {
+    const popup = await open('popup', ALPHA);
+
+    await save(popup);
+    assert.deepEqual(popup.saves(), []);
+    assert.match(popup.$('submit-status').textContent, /Nothing to clip yet/);
+  });
+
+  it('names the company from the host when the person takes it, unless a name is typed', async () => {
+    const tab = { url: 'https://www.acme.com/about', title: 'About us' };
+    const empty = await open('popup', tab);
+    await empty.click('use-host-btn');
+    assert.equal(empty.$('company-name').value, 'Acme');
+
+    const typed = await open('popup', tab);
+    typed.$('company-name').value = 'Acme Robotics';
+    await typed.click('use-host-btn');
+    assert.equal(typed.$('company-name').value, 'Acme Robotics');
+  });
+
+  for (const field of ['company-industry', 'company-linkedin']) {
+    it(`does not drop a typed ${field} that has no company to go with`, async () => {
+      const popup = await open('popup', ALPHA);
+
+      Object.entries(PERSON).forEach(([id, value]) => (popup.$(id).value = value));
+      popup.$(field).value = field === 'company-industry' ? 'Food' : 'https://www.linkedin.com/company/alpha';
+      await save(popup);
+      assert.deepEqual(popup.saves(), []);
+      assert.match(popup.$('submit-status').textContent, /^Nothing was saved Enter the company name or domain/);
+    });
+  }
+
+  it('fills no company field on a shared host', async () => {
+    const popup = await open('popup', { url: 'https://www.youtube.com/@delta', title: 'Delta Dairy - YouTube' });
+
+    assert.deepEqual(filled(popup), ['', '', '', '']);
+  });
+
+  it('empties the company fields when a re-scan finds a plain web page', async () => {
+    const popup = await open('popup', { url: 'https://www.linkedin.com/company/acme', title: 'Acme | LinkedIn' });
+    assert.equal(popup.$('company-name').value, 'Acme');
+
+    popup.browser.tab = { ...ALPHA, windowId: 1 };
+    await popup.click('refresh-detect-btn');
+    assert.deepEqual(filled(popup), ['', '', '', '']);
+  });
+
+  it('offers the host of the page in front after a re-scan', async () => {
+    const popup = await open('popup', ALPHA);
+
+    popup.browser.tab = { url: 'https://acme.com/', title: 'Acme', windowId: 1 };
+    await popup.click('refresh-detect-btn');
+    await popup.click('use-host-btn');
+    assert.equal(popup.$('company-domain').value, 'acme.com');
+  });
+
+  for (const [name, tab] of [
+    ['a LinkedIn page', { url: 'https://uk.linkedin.com/company/acme', title: 'Acme | LinkedIn' }],
+    ['a shared host', { url: 'https://github.com/acme', title: 'Acme' }],
+    ['no web page', {}],
+  ]) {
+    it(`offers no host on ${name}`, async () => {
+      const popup = await open('popup', tab);
+      assert.equal(popup.shown('company-host-offer'), false);
+    });
+  }
+
+  it('calls a match on the host only possible until the person takes the host', async () => {
+    const hits = () => [{ object_slug: 'company', record_id: 'other', title: 'Beta Banking' }];
+    const popup = await open('popup', { ...ALPHA, hits });
+
+    assert.equal(popup.calls[0].args.query, 'directory.example');
+    assert.match(popup.$('duplicate-banner').textContent, /Possible match for directory\.example\. It may be another company\./);
+    await popup.click('use-host-btn');
+    assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
+
+  it('searches the host when the form holds nothing to search', async () => {
+    const popup = await open('popup', ALPHA);
+
+    assert.deepEqual(popup.calls.map((call) => call.args.query), ['directory.example']);
+  });
+
+  it('searches a name the person typed instead of the host', async () => {
+    const popup = await open('popup', ALPHA);
+
+    popup.$('company-name').value = 'Alpha Foods';
+    await popup.$('company-name').dispatch('input');
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(popup.calls.at(-1).args.query, 'Alpha Foods');
+  });
+
+  for (const [name, end] of [['finds a record', 'release'], ['fails', 'fail']]) {
+    it(`ignores a lookup that ${name} after a newer one answered`, async () => {
+      const late = gate('directory.example');
+      const hits = (query) => (query === 'directory.example' ? [{ object_slug: 'company', title: 'Beta Banking' }] : []);
+      const popup = await open('popup', { ...ALPHA, hits, hold: late.hold });
+
+      popup.$('company-name').value = 'Alpha Foods';
+      await popup.$('company-name').dispatch('input');
+      await new Promise((resolve) => setTimeout(resolve, 450));
+      late[end](new Error('offline'));
+      await settle();
+      assert.match(popup.$('duplicate-banner').textContent, /^No duplicate found/);
+    });
+  }
+
+  it('does not put a match by a typed email down to the host', async () => {
+    const hits = () => [{ object_slug: 'person', record_id: 'other', title: 'Sam' }];
+    const popup = await open('popup', { ...ALPHA, hits });
+
+    popup.$('person-email').value = 'sam@beta.example';
+    await popup.$('person-email').dispatch('input');
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(popup.calls.at(-1).args.query, 'sam@beta.example');
+    assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
+});
+
+describe('popup typed domain and email', () => {
+  for (const [field, value, message] of [
+    ['company-domain', 'acme', 'Domain "acme" is not accepted'],
+    ['company-domain', 'gmail.com', 'Domain "gmail.com" is not accepted'],
+    ['person-email', 'maya@acme', 'Email "maya@acme" is not valid'],
+  ]) {
+    it(`says so and saves nothing for ${value}`, async () => {
+      const popup = await open('popup', ALPHA);
+
+      popup.$(field).value = value;
+      await popup.click('clipper-form', 'submit');
+      assert.deepEqual(popup.saves(), []);
+      assert.ok(popup.$('submit-status').textContent.startsWith(`Nothing was saved ${message}`));
+    });
+  }
+});
+
+describe('sidebar save of a plain web page', () => {
+  const host = () => [{ object_slug: 'company', record_id: 'other' }];
+
+  async function take(sidebar) {
+    sidebar.$('sp-use-host').checked = true;
+    await sidebar.click('sp-quick-clip-btn');
+  }
+
+  it('offers the page host unchecked and stores no domain unless it is checked', async () => {
+    const sidebar = await open('sidepanel', ALPHA);
+
+    assert.equal(sidebar.shown('sp-host-offer'), true);
+    assert.equal(sidebar.$('sp-use-host-label').textContent, 'Use directory.example');
+    assert.equal(sidebar.$('sp-use-host').checked, false);
+    await sidebar.click('sp-quick-clip-btn');
+    assert.equal(sidebar.saves()[0].company.domain, undefined);
+    assert.match(sidebar.$('sp-clip-status').textContent, /No domain was stored\./);
+  });
+
+  it('takes the domain and the company name from the host when it is checked', async () => {
+    const sidebar = await open('sidepanel', { url: 'https://www.acme.com/team', title: 'Team - Acme Robotics' });
+
+    await take(sidebar);
+    assert.equal(sidebar.saves()[0].company.domain, 'acme.com');
+    assert.equal(sidebar.saves()[0].company.name, 'Acme');
+  });
+
+  it('forgets the choice when the tab changes', async () => {
+    const sidebar = await open('sidepanel', ALPHA);
+
+    sidebar.$('sp-use-host').checked = true;
+    await sidebar.goTo('https://acme.com/', 'Acme');
+    assert.equal(sidebar.$('sp-use-host').checked, false);
+    assert.equal(sidebar.$('sp-use-host-label').textContent, 'Use acme.com');
+  });
+
+  it('names the company from the page title, so two pages of one site differ', async () => {
+    const names = [];
+    for (const title of ['Directory | Alpha Foods', 'Directory | Beta Banking']) {
+      const sidebar = await open('sidepanel', { ...ALPHA, title });
+      await sidebar.click('sp-quick-clip-btn');
+      names.push(sidebar.saves()[0].company.name);
+    }
+    assert.deepEqual(names, ['Directory | Alpha Foods', 'Directory | Beta Banking']);
+  });
+
+  it('names the company from the host when the page has no title', async () => {
+    const sidebar = await open('sidepanel', { url: 'https://www.acme.com/about' });
+
+    await sidebar.click('sp-quick-clip-btn');
+    assert.equal(sidebar.saves()[0].company.name, 'Acme');
+  });
+
+  it('sends a company only, never a person, whether or not the host is taken', async () => {
+    const tab = { url: 'https://www.acme.com/people/maya?email=maya@acme.com', title: 'Maya Patel <maya@acme.com>' };
+    for (const checked of [false, true]) {
+      const sidebar = await open('sidepanel', tab);
+      sidebar.$('sp-use-host').checked = checked;
+      await sidebar.click('sp-quick-clip-btn');
+      assert.equal(sidebar.saves()[0].person, undefined);
+      assert.equal(sidebar.saves()[0].company.domain, checked ? 'acme.com' : undefined);
+    }
+  });
+
+  it('offers no host on a LinkedIn page', async () => {
+    const sidebar = await open('sidepanel', { url: 'https://uk.linkedin.com/company/acme', title: 'Acme | LinkedIn' });
+
+    assert.equal(sidebar.shown('sp-host-offer'), false);
+  });
+
+  it('labels a record found by the host as a possible match and still offers the save', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+
+    assert.equal(sidebar.shown('sp-record-body'), true);
+    assert.match(sidebar.$('sp-record-status').textContent, /Possible match for directory\.example.*another company/);
+    assert.equal(sidebar.shown('sp-record-status'), true);
+    assert.equal(sidebar.shown('sp-unmatched-actions'), true);
+    assert.match(sidebar.$('sp-note-target').textContent, /\(possible match\)$/);
+  });
+
+  it('does not search by the title of a page on a shared host', async () => {
+    for (const tab of [
+      { url: 'https://www.youtube.com/@delta', title: 'Delta Dairy - YouTube' },
+      { url: 'https://www.linkedin.com/feed/', title: 'Feed | LinkedIn' },
+    ]) {
+      const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+      await sidebar.goTo(tab.url, tab.title);
+
+      assert.deepEqual(sidebar.calls.map((call) => call.args.query), ['directory.example']);
+      assert.equal(sidebar.shown('sp-record-body'), false);
+      assert.equal(sidebar.$('sp-lookup-input').value, '');
+      assert.match(sidebar.$('sp-record-status').textContent, /^No automatic lookup here/);
+      assert.equal(sidebar.shown('sp-unmatched-actions'), true);
+      assert.equal(sidebar.$('sp-note-target').textContent, 'No record selected');
+    }
+  });
+
+  it('does not label a record found by a name the person looked up', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+
+    sidebar.$('sp-lookup-input').value = 'Beta Banking';
+    await sidebar.click('sp-lookup-form', 'submit');
+    assert.equal(sidebar.shown('sp-record-status'), false);
+    assert.equal(sidebar.shown('sp-unmatched-actions'), false);
+    assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
+  });
+
+  it('keeps showing the page in front when the tab changes during a save', async () => {
+    const save = gate('save');
+    const sidebar = await open('sidepanel', { ...ALPHA, hold: save.hold });
+
+    await sidebar.click('sp-quick-clip-btn');
+    await sidebar.goTo('https://acme.com/', 'Acme');
+    save.release();
+    await settle();
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.match(sidebar.$('sp-clip-status').textContent, /Saved to Archway CRM/);
+  });
+
+  const ACME = 'https://acme.com/';
+  const acmeRecord = (query) => (query === 'acme.com' ? [{ object_slug: 'company', record_id: 'acme' }] : []);
+
+  for (const [name, end] of [['finds nothing', 'release'], ['fails', 'fail']]) {
+    it(`ignores a late lookup for the page before that ${name}`, async () => {
+      const late = gate('directory.example');
+      const sidebar = await open('sidepanel', { ...ALPHA, hits: acmeRecord, hold: late.hold });
+
+      await sidebar.goTo(ACME, 'Acme');
+      late[end](new Error('offline'));
+      await settle();
+      assert.equal(sidebar.shown('sp-record-body'), true);
+      assert.equal(sidebar.$('sp-record-name').textContent, 'Record acme');
+    });
+  }
+
+  it('keeps the saved record when a lookup started before the save answers after it', async () => {
+    const late = gate('directory.example');
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host, hold: late.hold });
+
+    await sidebar.click('sp-quick-clip-btn');
+    late.release();
+    await settle();
+    assert.equal(sidebar.$('sp-record-name').textContent, 'Record saved-company');
+    assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
+  });
+
+  it('ignores a record that arrives after the tab changed', async () => {
+    const late = gate('other');
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: (query) => (query === 'acme.com' ? [] : host()), hold: late.hold });
+
+    await sidebar.goTo(ACME, 'Acme');
+    late.release();
+    await settle();
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.equal(sidebar.$('sp-note-target').textContent, 'No record selected');
+  });
+
+  it('ignores the saved record when it arrives after the tab changed', async () => {
+    const late = gate('saved-company');
+    const sidebar = await open('sidepanel', { ...ALPHA, hold: late.hold });
+
+    await sidebar.click('sp-quick-clip-btn');
+    await sidebar.goTo(ACME, 'Acme');
+    late.release();
+    await settle();
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.equal(sidebar.$('sp-note-target').textContent, 'No record selected');
+  });
+
+  it('shows the record it saved, not another one found by the host', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+
+    await sidebar.click('sp-quick-clip-btn');
+    assert.equal(sidebar.$('sp-record-name').textContent, 'Record saved-company');
+    assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
+  });
+});

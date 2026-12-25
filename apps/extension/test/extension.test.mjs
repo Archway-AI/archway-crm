@@ -11,11 +11,14 @@ import {
   extractLinkedInCompany,
   extractLinkedInPerson,
   extractWebpageMetadata,
+  normalizeDomain,
+  pageHost,
 } from '../src/extractors.js';
 import {
   ArchwayApiError,
   ArchwayCrmExtensionClient,
   DEFAULT_BASE_URL,
+  describeClipResult,
 } from '../src/api-client.js';
 import { buildExtension, validateDistBundle } from '../scripts/build.mjs';
 
@@ -168,7 +171,7 @@ describe('Browser Clipper DOM extractors', () => {
     const result = extractLinkedInPerson(doc, url);
     assertMatchesClipperSchema(result);
     assert.equal(result.source_kind, 'linkedin_person');
-    assert.equal(result.auto_enrich, true);
+    assert.equal(result.auto_enrich, false);
     assert.deepEqual(result.person, {
       first_name: 'Maya',
       last_name: 'Patel',
@@ -331,7 +334,6 @@ describe('Browser Clipper DOM extractors', () => {
     assert.equal(result.source_kind, 'webpage');
     assert.deepEqual(result.company, {
       name: 'Kestrel Data',
-      domain: 'kestrel-data.io',
       industry: 'Data Infrastructure',
       linkedin_url: 'https://www.linkedin.com/company/kestrel-data',
     });
@@ -344,6 +346,41 @@ describe('Browser Clipper DOM extractors', () => {
       linkedin_url: 'https://www.linkedin.com/in/priya-nair',
     });
     assert.match(result.note, /Zero-copy analytical pipelines/);
+  });
+
+  it('offers the host of the page, not a word after an "@" in its address', () => {
+    for (const [url, host] of [
+      ['https://x.example/?u=bob@acme.com', 'x.example'],
+      ['https://tiktok.com/@acme.co', 'tiktok.com'],
+      ['https://www.x.example/#owner@acme.com', 'x.example'],
+    ]) {
+      assert.equal(pageHost(detectPageContext(makeFakeDoc({ url }), url)), host, url);
+    }
+  });
+
+  it('normalizeDomain reads a typed address, an email or a URL', () => {
+    for (const [typed, domain] of [
+      ['bob@acme.com', 'acme.com'],
+      ['mailto:bob@acme.com', 'acme.com'],
+      ['tiktok.com/@acme.co', 'tiktok.com'],
+      ['acme.com:8443/?u=bob@other.com', 'acme.com'],
+      ['https://www.acme.com/@other.com', 'acme.com'],
+    ]) {
+      assert.equal(normalizeDomain(typed), domain, typed);
+    }
+  });
+
+  it('a plain web page never sets the company domain, from its address or from an email on it', () => {
+    const url = 'https://directory.example/organization/alpha';
+    const doc = makeFakeDoc({
+      title: 'Alpha Foods - Directory',
+      url,
+      multiSelectors: { 'a[href^="mailto:"]': [makeFakeElement({ attrs: { href: 'mailto:sam@beta-banking.example' } })] },
+    });
+
+    const result = detectPageContext(doc, url);
+    assert.equal(result.company.domain, undefined);
+    assert.equal(result.person.email, 'sam@beta-banking.example');
   });
 
   it('detectPageContext routes each URL family to the right extractor and sanitizes edited payloads', () => {
@@ -390,179 +427,294 @@ describe('Browser Clipper DOM extractors', () => {
   });
 });
 
-describe('ArchwayCrmExtensionClient', () => {
-  it('sends auth, org, channel, and idempotency headers and calls clipper endpoints correctly', async () => {
-    const calls = [];
-    const client = new ArchwayCrmExtensionClient({
-      baseUrl: 'https://crm.example.com///',
-      bearerToken: 'tok_live_123',
-      orgId: 'org_acme',
-      fetch: async (url, init) => {
-        calls.push({ url, init });
-        if (url.includes('/v1/clipper/lookup')) {
-          return mockResponse({
-            json: {
-              ok: true,
-              found: true,
-              person: { object_slug: 'person', record_id: '00000000-0000-4000-8000-000000000011', full_name: 'Maya Patel' },
-              company: null,
-              matches: [{ object_slug: 'person', record_id: '00000000-0000-4000-8000-000000000011' }],
-            },
-          });
-        }
-        if (url.endsWith('/v1/clipper/upsert')) {
-          return mockResponse({ status: 201, json: { ok: true, person_id: '00000000-0000-4000-8000-000000000011', enriched: true } });
-        }
-        if (url.endsWith('/v1/agent/ask')) {
-          return mockResponse({ json: { ok: true, answer_markdown: 'Deal is in Security Review.', proposed_actions: [] } });
-        }
-        if (url.endsWith('/v1/activities')) {
-          return mockResponse({ status: 201, json: { ok: true, activity: { id: 'act_1' } } });
-        }
-        throw new Error(`Unexpected URL: ${url}`);
-      },
+const ID = {
+  person: '00000000-0000-4000-8000-000000000011',
+  company: '00000000-0000-4000-8000-000000000022',
+};
+
+function toolValue(value) {
+  return mockResponse({
+    json: {
+      jsonrpc: '2.0',
+      id: 1,
+      result: { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value },
+    },
+  });
+}
+
+function toolRefusal(code, message = 'refused') {
+  return mockResponse({
+    json: {
+      jsonrpc: '2.0',
+      id: 1,
+      result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ code, message }) }] },
+    },
+  });
+}
+
+function mcpClient(tools, { calls = [], ...options } = {}) {
+  const client = new ArchwayCrmExtensionClient({
+    baseUrl: 'https://crm.example.com///',
+    bearerToken: 'fake_test_key',
+    orgId: 'org_acme',
+    ...options,
+    fetch: async (url, init) => {
+      const rpc = init.body ? JSON.parse(init.body) : null;
+      calls.push({ url, init, rpc, tool: rpc?.params?.name, args: rpc?.params?.arguments });
+      const reply = tools[rpc?.params?.name];
+      if (!reply) throw new Error(`Unexpected request: ${url} ${rpc?.params?.name}`);
+      return reply(rpc.params.arguments);
+    },
+  });
+  return { client, calls };
+}
+
+const FULL_CLIP = {
+  source_url: 'https://www.linkedin.com/in/maya-patel',
+  source_kind: 'linkedin_person',
+  person: {
+    first_name: 'Maya',
+    last_name: 'Patel',
+    full_name: 'Maya Patel',
+    email: 'maya@acmerobotics.io',
+    title: 'VP of Engineering',
+    linkedin_url: 'https://www.linkedin.com/in/maya-patel',
+  },
+  company: {
+    name: 'Acme Robotics',
+    domain: 'acmerobotics.io',
+    industry: 'Robotics',
+    linkedin_url: 'https://www.linkedin.com/company/acme-robotics',
+  },
+  note: 'Met at the Austin summit.',
+  auto_enrich: false,
+};
+
+/** What a server that stores only the core columns returns. */
+const bareRecords = () =>
+  toolValue({
+    company: { id: ID.company, name: 'Acme Robotics', domain_norm: 'acmerobotics.io', industry: null, custom_fields: {} },
+    person: { id: ID.person, first_name: 'Maya', last_name: 'Patel', custom_fields: {} },
+  });
+const loggedActivity = () => toolValue({ activity: { id: 'act_1' } });
+const storedClip = (args, { companyName, personName } = {}) => {
+  const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
+  const [first_name, last_name] = personName ?? [args.person?.first_name, args.person?.last_name];
+  return toolValue({
+    company: args.company && {
+      id: ID.company,
+      name: companyName ?? args.company.name,
+      domain_norm: args.company.domain,
+      industry: args.company.industry,
+      custom_fields: { ...custom_fields, linkedin_url: args.company.linkedin_url },
+    },
+    person: args.person && {
+      id: ID.person,
+      first_name,
+      last_name,
+      custom_fields: { ...custom_fields, linkedin_url: args.person.linkedin_url },
+    },
+    note: args.note ? { id: 'act_1' } : null,
+  });
+};
+
+describe('ArchwayCrmExtensionClient saving', () => {
+  it('sends every clip field, the note included, in one crm_clip_upsert call', async () => {
+    const { client, calls } = mcpClient({ crm_clip_upsert: storedClip });
+
+    await client.upsertClip(FULL_CLIP);
+
+    assert.deepEqual(calls.map((c) => c.tool), ['crm_clip_upsert']);
+    const [call] = calls;
+    assert.equal(call.url, 'https://crm.example.com/v1/mcp');
+    assert.equal(call.init.method, 'POST');
+    assert.equal(call.rpc.method, 'tools/call');
+    assert.equal(call.init.headers.Authorization, 'Bearer fake_test_key');
+    assert.equal(call.init.headers['x-archway-org-id'], 'org_acme');
+    assert.equal('Idempotency-Key' in call.init.headers, false);
+    assert.deepEqual(call.args, FULL_CLIP);
+  });
+
+  it('never asks for enrichment, which is started in the CRM', async () => {
+    const { client, calls } = mcpClient({ crm_clip_upsert: storedClip });
+
+    for (const auto_enrich of [true, undefined]) await client.upsertClip({ ...FULL_CLIP, auto_enrich });
+
+    assert.deepEqual(calls.map((c) => c.args.auto_enrich), [false, false]);
+  });
+
+  it('names what an older server did not store, the note included, and sends nothing else', async () => {
+    const { client, calls } = mcpClient({ crm_clip_upsert: bareRecords, crm_log_activity: loggedActivity });
+
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
+
+    assert.equal(outcome.complete, false);
+    for (const part of ['company industry', 'company LinkedIn URL', 'contact LinkedIn URL', 'page address', 'source type', 'note']) {
+      assert.match(outcome.detail, new RegExp(`Not stored:.*${part}`));
+    }
+    assert.deepEqual(calls.map((c) => c.tool), ['crm_clip_upsert']);
+  });
+
+  it('reports a full save when the server stored every field and the note', async () => {
+    const { client } = mcpClient({ crm_clip_upsert: storedClip });
+
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
+
+    assert.equal(outcome.complete, true);
+    assert.equal(outcome.title, 'Saved to Archway CRM');
+    assert.doesNotMatch(outcome.detail, /Not stored|kept/);
+  });
+
+  it('says which names the CRM kept', async () => {
+    const { client } = mcpClient({
+      crm_clip_upsert: (args) => storedClip(args, { companyName: 'Acme Inc', personName: ['Maya', 'Shah'] }),
     });
 
-    assert.equal(client.baseUrl, 'https://crm.example.com');
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
 
-    const dup = await client.lookupDuplicate({ email: 'Maya@AcmeRobotics.io', domain: 'acmerobotics.io', query: 'Maya' });
-    assert.equal(dup.found, true);
-    assert.equal(dup.person.full_name, 'Maya Patel');
-    assert.equal(calls[0].init.method, 'GET');
-    assert.equal(calls[0].url, 'https://crm.example.com/v1/clipper/lookup?email=maya%40acmerobotics.io&domain=acmerobotics.io&q=Maya');
-    assert.equal(calls[0].init.headers.Authorization, 'Bearer tok_live_123');
-    assert.equal(calls[0].init.headers['x-archway-org-id'], 'org_acme');
-    assert.equal(calls[0].init.headers['x-archway-channel'], 'browser_extension');
+    assert.match(outcome.detail, /kept the name it had: Acme Inc, Maya Shah\./);
+  });
 
-    const clipped = await client.upsertClip(
-      {
-        source_url: 'https://www.linkedin.com/in/maya-patel',
-        source_kind: 'linkedin_person',
-        person: { full_name: 'Maya Patel', email: 'maya@acmerobotics.io' },
-        auto_enrich: true,
-      },
-      { idempotencyKey: 'clip_idem_01' },
-    );
-    assert.equal(clipped.ok, true);
-    assert.equal(calls[1].init.method, 'POST');
-    assert.equal(calls[1].init.headers['Idempotency-Key'], 'clip_idem_01');
-    assert.equal(calls[1].init.headers['Content-Type'], 'application/json');
-    const clipBody = JSON.parse(calls[1].init.body);
-    assertMatchesClipperSchema(clipBody);
+  it('does not call a name kept when only its capitals differ', async () => {
+    const { client } = mcpClient({
+      crm_clip_upsert: (args) =>
+        storedClip(args, { personName: [args.person.first_name.toUpperCase(), args.person.last_name.toUpperCase()] }),
+    });
 
-    const askRes = await client.askQuick('What is the latest deal status?', {
+    const outcome = describeClipResult(await client.upsertClip(FULL_CLIP));
+
+    assert.doesNotMatch(outcome.detail, /kept/);
+  });
+
+  it('warns of a partial save when a company with a note fails', async () => {
+    const { client } = mcpClient({ crm_clip_upsert: () => toolRefusal('TOOL_ERROR', 'database unavailable') });
+    const { person, ...companyOnly } = FULL_CLIP;
+
+    await assert.rejects(() => client.upsertClip(companyOnly), /Part of this may have been saved.*database unavailable/s);
+  });
+
+  it('says in plain words that a clip the server does not accept saved nothing', async () => {
+    const issues = [{ code: 'too_big', message: 'String must contain at most 200 character(s)', path: ['company', 'name'] }];
+    const { client } = mcpClient({
+      crm_clip_upsert: () => toolRefusal('TOOL_ERROR', JSON.stringify(issues, null, 2)),
+    });
+
+    await assert.rejects(() => client.upsertClip(FULL_CLIP), {
+      code: 'INVALID_REQUEST',
+      message: 'Nothing was saved. The CRM did not accept company name (String must contain at most 200 character(s)).',
+    });
+  });
+
+  it('writes a refused field name as words', async () => {
+    const issues = [{ message: 'Invalid url', path: ['person', 'linkedin_url'] }];
+    const { client } = mcpClient({ crm_clip_upsert: () => toolRefusal('TOOL_ERROR', JSON.stringify(issues)) });
+
+    await assert.rejects(() => client.upsertClip(FULL_CLIP), /did not accept person linkedin url \(Invalid url\)/);
+  });
+
+  it('says "no domain" only of a company it sent', async () => {
+    const { client } = mcpClient({ crm_clip_upsert: storedClip });
+    const { company, ...personOnly } = FULL_CLIP;
+
+    assert.doesNotMatch(describeClipResult(await client.upsertClip(personOnly)).detail, /domain/);
+  });
+
+  for (const [name, reply, code, message] of [
+    ['a key that does not name the tool', () => toolRefusal('TOOL_NOT_ALLOWED'), 'TOOL_NOT_ALLOWED', /does not name crm_clip_upsert.*Nothing was saved/s],
+    ['a key in shadow mode', () => toolRefusal('SHADOW_MODE_ONLY'), 'SHADOW_MODE_ONLY', /shadow mode.*Nothing was saved/s],
+    ['a JSON-RPC error', () => mockResponse({ json: { jsonrpc: '2.0', id: 1, error: { code: -32601, message: 'Method not found' } } }), 'MCP_ERROR', /Method not found/],
+    ['a tool error', () => toolRefusal('TOOL_ERROR', 'database unavailable'), 'TOOL_ERROR', /may have been saved.*database unavailable/s],
+    ['a reply with no records', () => toolValue({ company: null, person: null }), 'BAD_RESPONSE', /may have been saved/],
+    ['a reply that is not MCP', () => mockResponse({ json: { ok: true } }), 'BAD_RESPONSE', /may have been saved/],
+    ['a server failure', () => mockResponse({ status: 502, json: null }), 'HTTP_502', /may have been saved/],
+    ['a lost connection', () => { throw new TypeError('fetch failed'); }, 'NETWORK_ERROR', /may have been saved/],
+    ['a paused key', () => mockResponse({ status: 403, json: { ok: false, error: { code: 'AGENT_PAUSED', message: 'Agent is paused' } } }), 'AGENT_PAUSED', /^Agent is paused$/],
+  ]) {
+    it(`throws after one attempt on ${name}`, async () => {
+      const { client, calls } = mcpClient({ crm_clip_upsert: reply });
+
+      await assert.rejects(
+        () => client.upsertClip(FULL_CLIP),
+        (err) => {
+          assert.ok(err instanceof ArchwayApiError);
+          assert.equal(err.code, code);
+          assert.match(err.message, message);
+          return true;
+        },
+      );
+      assert.equal(calls.length, 1);
+    });
+  }
+
+  it('sends nothing when the clip has neither a person nor a company', async () => {
+    const { client, calls } = mcpClient({});
+
+    await assert.rejects(() => client.upsertClip({ source_url: 'https://example.com/' }), /Nothing to save/);
+    assert.equal(calls.length, 0);
+  });
+});
+
+describe('ArchwayCrmExtensionClient lookup, ask, and notes', () => {
+  it('looks up with crm_hybrid_search and reads the hits', async () => {
+    const { client, calls } = mcpClient({
+      crm_hybrid_search: () =>
+        toolValue({ hits: [{ object_slug: 'company', record_id: ID.company, title: 'Northstar AI' }] }),
+    });
+
+    assert.equal((await client.lookupDuplicate({})).found, false);
+    assert.equal(calls.length, 0);
+
+    const found = await client.lookupDuplicate({ domain: 'Northstar.ai' });
+    assert.equal(found.found, true);
+    assert.equal(found.company.title, 'Northstar AI');
+    assert.equal(found.person, null);
+    assert.deepEqual(calls[0].args, { query: 'northstar.ai', object_slugs: ['person', 'company'], limit: 10 });
+  });
+
+  it('asks with crm_ask_revenue_agent and logs notes with crm_log_activity', async () => {
+    const { client, calls } = mcpClient({
+      crm_ask_revenue_agent: () => toolValue({ answer_markdown: 'Deal is in Security Review.' }),
+      crm_log_activity: loggedActivity,
+    });
+
+    const answer = await client.askQuick('What is the latest deal status?', {
       record_object_slug: 'person',
-      record_id: '00000000-0000-4000-8000-000000000011',
+      record_id: ID.person,
     });
-    assert.equal(askRes.answer_markdown, 'Deal is in Security Review.');
-    const askBody = JSON.parse(calls[2].init.body);
-    assert.deepEqual(askBody, {
+    assert.equal(answer.answer_markdown, 'Deal is in Security Review.');
+    assert.deepEqual(calls[0].args, {
       question: 'What is the latest deal status?',
       route_context: 'browser_extension_sidepanel',
       record_object_slug: 'person',
-      record_id: '00000000-0000-4000-8000-000000000011',
-      enable_tools: true,
-      stream: false,
+      record_id: ID.person,
     });
 
-    const noteRes = await client.logNote(
-      'person',
-      '00000000-0000-4000-8000-000000000011',
-      'Confirmed security questionnaire sign-off',
-      'Target signature date is Tuesday.',
-    );
-    assert.equal(noteRes.activity.id, 'act_1');
-    const noteBody = JSON.parse(calls[3].init.body);
-    assert.deepEqual(noteBody, {
+    const logged = await client.logNote('person', ID.person, 'Signed off', 'Target date is Tuesday.');
+    assert.equal(logged.activity.id, 'act_1');
+    assert.deepEqual(calls[1].args, {
       object_slug: 'person',
-      record_id: '00000000-0000-4000-8000-000000000011',
+      record_id: ID.person,
       kind: 'note',
-      summary: 'Confirmed security questionnaire sign-off',
-      body_text: 'Target signature date is Tuesday.',
+      summary: 'Signed off',
+      body_text: 'Target date is Tuesday.',
       visibility_level: 'workspace',
     });
   });
 
-  it('short-circuits empty duplicate lookup and falls back to /v1/search/hybrid when /v1/clipper/lookup returns 404', async () => {
-    const urls = [];
-    const client = new ArchwayCrmExtensionClient({
-      baseUrl: DEFAULT_BASE_URL,
-      bearerToken: 'tok_test',
-      fetch: async (url) => {
-        urls.push(url);
-        if (url.includes('/v1/clipper/lookup')) {
-          return mockResponse({ status: 404, json: { ok: false, error: { code: 'NOT_FOUND', message: 'Not found' } } });
-        }
-        return mockResponse({
-          json: {
-            ok: true,
-            hits: [
-              { object_slug: 'company', record_id: '00000000-0000-4000-8000-000000000022', title: 'Northstar AI', domain_norm: 'northstar.ai' },
-            ],
-          },
-        });
-      },
-    });
-
-    const emptyRes = await client.lookupDuplicate({});
-    assert.equal(emptyRes.found, false);
-    assert.equal(urls.length, 0);
-
-    const fallbackRes = await client.lookupDuplicate({ domain: 'northstar.ai' });
-    assert.equal(fallbackRes.found, true);
-    assert.equal(fallbackRes.company.title, 'Northstar AI');
-    assert.equal(urls.length, 2);
-    assert.match(urls[0], /\/v1\/clipper\/lookup\?domain=northstar\.ai$/);
-    assert.match(urls[1], /\/v1\/search\/hybrid$/);
-  });
-
-  it('throws structured ArchwayApiError on HTTP failures and network errors', async () => {
-    const unauthorizedClient = new ArchwayCrmExtensionClient({
-      baseUrl: DEFAULT_BASE_URL,
-      bearerToken: 'bad_token',
-      fetch: async () =>
-        mockResponse({
-          status: 401,
-          statusText: 'Unauthorized',
-          json: { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid Bearer token' } },
-        }),
-    });
+  it('keeps HTTP errors, network errors, and missing relationship scores apart', async () => {
+    const answering = (reply) =>
+      new ArchwayCrmExtensionClient({ baseUrl: DEFAULT_BASE_URL, bearerToken: 'fake_test_key', fetch: async () => reply() });
+    const error = (status, code) => mockResponse({ status, json: { ok: false, error: { code, message: code } } });
 
     await assert.rejects(
-      () => unauthorizedClient.lookupDuplicate({ email: 'maya@acmerobotics.io' }),
-      (err) => {
-        assert.ok(err instanceof ArchwayApiError);
-        assert.equal(err.status, 401);
-        assert.equal(err.code, 'UNAUTHORIZED');
-        assert.match(err.message, /Invalid Bearer token/);
-        return true;
-      },
+      () => answering(() => error(401, 'UNAUTHORIZED')).lookupDuplicate({ email: 'maya@acmerobotics.io' }),
+      { code: 'UNAUTHORIZED', status: 401 },
     );
-
-    const offlineClient = new ArchwayCrmExtensionClient({
-      baseUrl: DEFAULT_BASE_URL,
-      bearerToken: 'tok_123',
-      fetch: async () => {
-        throw new TypeError('fetch failed');
-      },
-    });
-
     await assert.rejects(
-      () => offlineClient.askQuick('Hello?'),
-      (err) => {
-        assert.ok(err instanceof ArchwayApiError);
-        assert.equal(err.status, 0);
-        assert.equal(err.code, 'NETWORK_ERROR');
-        return true;
-      },
+      () => answering(() => { throw new TypeError('fetch failed'); }).askQuick('Hello?'),
+      { code: 'NETWORK_ERROR', status: 0 },
     );
-
-    const rel404Client = new ArchwayCrmExtensionClient({
-      baseUrl: DEFAULT_BASE_URL,
-      bearerToken: 'tok_123',
-      fetch: async () => mockResponse({ status: 404, json: { ok: false, error: { code: 'NOT_FOUND', message: 'Missing' } } }),
-    });
-    assert.equal(await rel404Client.getRelationshipScore('person', '00000000-0000-4000-8000-000000000011'), null);
+    assert.equal(await answering(() => error(404, 'NOT_FOUND')).getRelationshipScore('person', ID.person), null);
   });
 
   it('supports 4-audience LinkedIn origin_bucket selection and captureToRouter() (Wave Q)', async () => {

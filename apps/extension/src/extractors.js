@@ -135,17 +135,15 @@ export function normalizeDomain(raw, { allowGeneric = false } = {}) {
   if (typeof raw !== 'string') return undefined;
   let candidate = raw.trim().toLowerCase();
   if (!candidate) return undefined;
-  if (candidate.includes('@')) {
-    candidate = candidate.split('@').pop() ?? '';
-  }
-  if (/^https?:\/\//i.test(candidate)) {
+  if (/^https?:\/\//.test(candidate)) {
     try {
-      candidate = new URL(candidate).hostname.toLowerCase();
+      candidate = new URL(candidate).hostname;
     } catch {
       return undefined;
     }
   } else {
-    candidate = candidate.split(/[/?#]/)[0].split(':')[0];
+    // An "@" after the host is part of the address, not an email.
+    candidate = candidate.split(/[/?#]/)[0].split('@').pop().split(':')[0];
   }
   candidate = candidate.replace(/^www\./, '').replace(/\.+$/, '');
   if (!candidate || candidate.length > 200 || !candidate.includes('.')) return undefined;
@@ -171,7 +169,7 @@ export function humanizeSlug(slug) {
     .join(' ');
 }
 
-function domainToCompanyName(domain) {
+export function domainToCompanyName(domain) {
   const normalized = normalizeDomain(domain);
   if (!normalized) return undefined;
   const labels = normalized.split('.');
@@ -415,7 +413,6 @@ export function buildClipperPayload(input) {
   const person = sanitizePerson(input?.person);
   const company = sanitizeCompany(input?.company);
   const note = cleanText(input?.note, 4000);
-  const auto_enrich = typeof input?.auto_enrich === 'boolean' ? input.auto_enrich : true;
 
   const payload = {
     source_url,
@@ -425,8 +422,17 @@ export function buildClipperPayload(input) {
   if (person) payload.person = person;
   if (company) payload.company = company;
   if (note) payload.note = note;
-  payload.auto_enrich = auto_enrich;
+  // Sent because the contract defaults to true. Enrichment is started in the CRM.
+  payload.auto_enrich = false;
   return payload;
+}
+
+/**
+ * The host a person may choose as the company domain of a plain web page. A page
+ * address does not prove that the site belongs to the company.
+ */
+export function pageHost(context) {
+  return context?.source_kind === 'webpage' ? normalizeDomain(context.source_url) : undefined;
 }
 
 export function extractLinkedInPerson(doc, url) {
@@ -518,7 +524,6 @@ export function extractLinkedInPerson(doc, url) {
     person,
     company,
     note: aboutSnippet,
-    auto_enrich: true,
   });
 }
 
@@ -606,7 +611,6 @@ export function extractLinkedInCompany(doc, url) {
     source_kind: 'linkedin_company',
     company,
     note,
-    auto_enrich: true,
   });
 }
 
@@ -707,39 +711,30 @@ export function extractGmailThread(doc, url) {
     person,
     company,
     note,
-    auto_enrich: true,
   });
 }
 
 export function extractWebpageMetadata(doc, url) {
   const effectiveUrl = normalizeUrl(url ?? doc?.location?.href ?? doc?.URL, 1000) ?? 'https://example.com/';
-  const domain = normalizeDomain(effectiveUrl);
+  const host = normalizeDomain(effectiveUrl);
 
   const jsonLdNodes = parseJsonLdNodes(doc);
   const orgNode = jsonLdNodes.find((n) => hasJsonLdType(n, ['Organization', 'Corporation', 'LocalBusiness', 'Company']));
   const personNode = jsonLdNodes.find((n) => hasJsonLdType(n, ['Person']));
 
-  const ogSiteName = readMeta(doc, [
-    'meta[property="og:site_name"]',
-    'meta[name="application-name"]',
-  ], 200);
-
   const ogTitle = readMeta(doc, ['meta[property="og:title"]', 'meta[name="twitter:title"]'], 240);
   const rawTitle = cleanText(doc?.title, 240) ?? ogTitle;
-  const titleBrand = rawTitle
-    ? cleanText(rawTitle.split(/\s*[|–—]\s*/)[0].split(/\s+-\s+/)[0], 200)
-    : undefined;
 
   const companyLinkedinEl = safeQuerySelector(doc, 'a[href*="linkedin.com/company/"]');
   const companyLinkedinUrl =
     findLinkedInInSameAs(orgNode?.sameAs, 'company') ??
     canonicalLinkedInUrl(resolveRelativeUrl(readAttr(companyLinkedinEl, 'href'), effectiveUrl), 'company');
 
+  // The whole title: a part of it, or the host, is often the same on every page of a site.
   const companyName =
     cleanText(typeof orgNode?.name === 'string' ? orgNode.name : undefined, 200) ??
-    ogSiteName ??
-    (domain ? domainToCompanyName(domain) : undefined) ??
-    titleBrand;
+    cleanText(rawTitle, 200) ??
+    (host ? domainToCompanyName(host) : undefined);
 
   const companyIndustry =
     cleanText(typeof orgNode?.industry === 'string' ? orgNode.industry : undefined, 120) ??
@@ -769,7 +764,6 @@ export function extractWebpageMetadata(doc, url) {
 
   const company = sanitizeCompany({
     name: companyName,
-    domain: domain ?? (pageEmail ? normalizeDomain(pageEmail) : undefined),
     industry: companyIndustry,
     linkedin_url: companyLinkedinUrl,
   });
@@ -791,7 +785,6 @@ export function extractWebpageMetadata(doc, url) {
     person,
     company,
     note,
-    auto_enrich: true,
   });
 }
 

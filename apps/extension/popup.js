@@ -2,8 +2,17 @@
  * Quick Clipper popup controller for Archway CRM Manifest V3 extension.
  */
 
-import { buildClipperPayload, defaultOriginBucketForSourceKind, detectPageContext, splitPersonName } from './src/extractors.js';
-import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL } from './src/api-client.js';
+import {
+  buildClipperPayload,
+  defaultOriginBucketForSourceKind,
+  detectPageContext,
+  domainToCompanyName,
+  normalizeDomain,
+  normalizeEmail,
+  pageHost,
+  splitPersonName,
+} from './src/extractors.js';
+import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
 
@@ -23,6 +32,7 @@ const state = {
   sourceUrl: '',
   sourceKind: 'webpage',
   originBucket: 'website_intent',
+  pageHost: undefined,
   activeWindowId: undefined,
   lookupTimer: null,
   lookupSeq: 0,
@@ -101,11 +111,17 @@ async function saveSettings() {
   scheduleDuplicateLookup(0);
 }
 
+function offerHost(host) {
+  state.pageHost = host;
+  $('company-host-offer').classList.toggle('hidden', !host);
+  $('use-host-btn').textContent = host ? `Use ${host}` : '';
+}
+
 function setSelectedOriginBucket(bucket) {
   state.originBucket = bucket || defaultOriginBucketForSourceKind(state.sourceKind);
   const group = $('origin-bucket-group');
   if (!group) return;
-  for (const btn of group.querySelectorAll('button[data-bucket]')) {
+  for (const btn of group.querySelectorAll?.('button[data-bucket]') ?? []) {
     const active = btn.getAttribute('data-bucket') === state.originBucket;
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
@@ -124,13 +140,18 @@ function populateForm(context) {
   $('person-title').value = context?.person?.title || '';
   $('person-linkedin').value = context?.person?.linkedin_url || '';
 
-  $('company-name').value = context?.company?.name || '';
-  $('company-domain').value = context?.company?.domain || '';
-  $('company-industry').value = context?.company?.industry || '';
-  $('company-linkedin').value = context?.company?.linkedin_url || '';
+  // A plain web page proves nothing about a company, so its fields wait for the person.
+  const company = state.sourceKind === 'webpage' ? undefined : context?.company;
+  $('company-name').value = company?.name || '';
+  $('company-domain').value = company?.domain || '';
+  $('company-industry').value = company?.industry || '';
+  $('company-linkedin').value = company?.linkedin_url || '';
 
   $('clip-note').value = context?.note || '';
-  $('auto-enrich').checked = context?.auto_enrich !== false;
+}
+
+function nameOnForm() {
+  return $('person-full-name').value.trim() || $('company-name').value.trim();
 }
 
 function collectPayloadFromForm() {
@@ -155,7 +176,6 @@ function collectPayloadFromForm() {
       linkedin_url: $('company-linkedin').value.trim(),
     },
     note: $('clip-note').value.trim(),
-    auto_enrich: $('auto-enrich').checked,
   });
 }
 
@@ -176,12 +196,12 @@ async function detectActiveTab() {
       detected = detectPageContext(virtualDoc, tab.url);
     }
   }
+  offerHost(pageHost(detected));
 
   if (!detected) {
     detected = buildClipperPayload({
       source_url: 'https://app.crm.archwayai.com/',
       source_kind: 'webpage',
-      auto_enrich: true,
     });
   }
 
@@ -205,26 +225,28 @@ async function runDuplicateLookup() {
       banner,
       'is-warn',
       'Not connected to Archway CRM',
-      'Open Settings to configure your API URL and bearer token.',
+      'Open Settings to add your API URL and agent key.',
     );
     return;
   }
 
   const email = $('person-email').value.trim();
   const domain = $('company-domain').value.trim();
-  const query = $('person-full-name').value.trim() || $('company-name').value.trim();
+  const query = nameOnForm();
+  // The page host is only searched for. It is not stored unless the person takes it.
+  const host = email || domain || query ? undefined : state.pageHost;
 
-  if (!email && !domain && !query) {
+  if (!email && !domain && !query && !host) {
     setBanner(banner, '', 'Duplicate check', 'Enter a person name, email, or company domain to check for matches.');
     return;
   }
 
   const seq = ++state.lookupSeq;
-  setBanner(banner, '', 'Checking duplicates…', `Looking up ${email || domain || query}`);
+  setBanner(banner, '', 'Checking duplicates…', `Looking up ${email || domain || host || query}`);
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const result = await client.lookupDuplicate({ email, domain, query });
+    const result = await client.lookupDuplicate({ email, domain: domain || host, query });
     if (seq !== state.lookupSeq) return;
 
     if (result.found) {
@@ -241,7 +263,9 @@ async function runDuplicateLookup() {
       setBanner(
         banner,
         'is-warn',
-        'Existing CRM record found — will update & enrich',
+        host
+          ? `Possible match for ${host}. It may be another company.`
+          : 'Possible existing record. A matching email or domain is updated.',
         labels.join(' • '),
       );
     } else {
@@ -249,7 +273,7 @@ async function runDuplicateLookup() {
         banner,
         'is-success',
         'No duplicate found',
-        'Ready to create and enrich in Archway CRM.',
+        'Ready to save to Archway CRM.',
       );
     }
   } catch (err) {
@@ -261,15 +285,36 @@ async function runDuplicateLookup() {
   }
 }
 
+/** The payload builder drops what it cannot use, so a typed value is checked first. */
+function rejectedInput() {
+  const email = $('person-email').value.trim();
+  if (email && !normalizeEmail(email)) return `Email "${email}" is not valid. Correct it or leave it empty.`;
+  const domain = $('company-domain').value.trim();
+  if (domain && !normalizeDomain(domain)) {
+    return `Domain "${domain}" is not accepted. Enter the company's own website, like acme.com, or leave it empty.`;
+  }
+  const unnamed = !$('company-name').value.trim() && !domain;
+  if (unnamed && ($('company-industry').value.trim() || $('company-linkedin').value.trim())) {
+    return 'Enter the company name or domain, or clear its industry and LinkedIn URL.';
+  }
+  return null;
+}
+
 async function handleClipSubmit(event) {
   event.preventDefault();
   const submitBanner = $('submit-status');
   const submitBtn = $('save-clip-btn');
 
   if (!state.config.bearerToken) {
-    setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your bearer token in Settings before saving.');
+    setBanner(submitBanner, 'is-warn', 'Connection required', 'Add your agent key in Settings before saving.');
     $('settings-panel').classList.remove('hidden');
     $('settings-toggle-btn').setAttribute('aria-expanded', 'true');
+    return;
+  }
+
+  const rejected = rejectedInput();
+  if (rejected) {
+    setBanner(submitBanner, 'is-error', 'Nothing was saved', rejected);
     return;
   }
 
@@ -280,26 +325,13 @@ async function handleClipSubmit(event) {
   }
 
   submitBtn.disabled = true;
-  submitBtn.textContent = 'Saving & Enriching…';
+  submitBtn.textContent = 'Saving…';
   submitBanner.classList.add('hidden');
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const res = await client.upsertClip(payload);
-    const createdParts = [];
-    if (res?.person?.id || res?.person_id) createdParts.push(`Person ${res.person?.id ?? res.person_id}`);
-    if (res?.company?.id || res?.company_id) createdParts.push(`Company ${res.company?.id ?? res.company_id}`);
-    const lanePart = res?.router?.motion_lane
-      ? `Lane ${res.router.motion_lane} (${res.router.total_score ?? 0}/100${res.router.promoted ? ', PROMOTED' : ''})`
-      : '';
-    const originPart = res?.origin_bucket
-      ? `Origin: ${res.origin_bucket}${res.origin_locked ? ' (locked)' : ''}`
-      : '';
-    const summaryBits = [...createdParts, lanePart, originPart].filter(Boolean);
-    const detail = summaryBits.length > 0
-      ? `${summaryBits.join(' • ')}${payload.auto_enrich ? ' (enrichment queued)' : ''}`
-      : 'Saved to Archway CRM.';
-    setBanner(submitBanner, 'is-success', 'Routed to Archway CRM', detail);
+    const outcome = describeClipResult(await client.upsertClip(payload));
+    setBanner(submitBanner, outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
     scheduleDuplicateLookup(150);
   } catch (err) {
     const detail = err instanceof ArchwayApiError
@@ -308,7 +340,7 @@ async function handleClipSubmit(event) {
     setBanner(submitBanner, 'is-error', 'Save failed', detail);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Save & Enrich to Archway CRM';
+    submitBtn.textContent = 'Save to Archway CRM';
   }
 }
 
@@ -321,6 +353,12 @@ function bindEvents() {
 
   $('save-settings-btn').addEventListener('click', () => {
     saveSettings();
+  });
+
+  $('use-host-btn').addEventListener('click', () => {
+    $('company-domain').value = state.pageHost;
+    if (!$('company-name').value.trim()) $('company-name').value = domainToCompanyName(state.pageHost);
+    scheduleDuplicateLookup(0);
   });
 
   $('refresh-detect-btn').addEventListener('click', () => {
