@@ -66,6 +66,108 @@ export class CrmDomainError extends Error {
   }
 }
 
+const RECOGNIZED_ORIGIN_BUCKETS = new Set([
+  'linkedin_profile_viewer',
+  'linkedin_post_engager',
+  'linkedin_connection',
+  'linkedin_dm',
+  'linkedin_company_page',
+  'website_intent',
+  'website_form',
+  'pricing_estimator',
+  'mcp_install',
+  'cold_outbound',
+  'gmail_thread',
+  'referral',
+  'other',
+]);
+
+const RECOGNIZED_ORIGIN_BUCKETS_SQL = `ARRAY[${[...RECOGNIZED_ORIGIN_BUCKETS].map((b) => `'${b}'`).join(', ')}]`;
+
+function asPlainJsonObject(val: unknown): Record<string, unknown> {
+  return val && typeof val === 'object' && !Array.isArray(val) ? { ...(val as Record<string, unknown>) } : {};
+}
+
+function preserveImmutableOriginInCustomFields(
+  existingCfRaw: unknown,
+  nextCfRaw: unknown,
+): Record<string, unknown> {
+  const existingCf = asPlainJsonObject(existingCfRaw);
+  const nextCf = asPlainJsonObject(nextCfRaw);
+  const existingOriginRaw =
+    typeof existingCf.origin_bucket === 'string' ? existingCf.origin_bucket.trim().toLowerCase() : '';
+  if (!existingOriginRaw || !RECOGNIZED_ORIGIN_BUCKETS.has(existingOriginRaw)) {
+    return nextCf;
+  }
+  const preserved: Record<string, unknown> = {
+    ...nextCf,
+    origin_bucket: existingOriginRaw,
+  };
+  if (typeof existingCf.origin_captured_at === 'string' && existingCf.origin_captured_at.trim()) {
+    preserved.origin_captured_at = existingCf.origin_captured_at.trim();
+  }
+  if (typeof existingCf.first_seen_at === 'string' && existingCf.first_seen_at.trim()) {
+    preserved.first_seen_at = existingCf.first_seen_at.trim();
+  }
+  if (!('capture_history' in nextCf) && Array.isArray(existingCf.capture_history)) {
+    preserved.capture_history = existingCf.capture_history;
+  }
+  if (!('capture_event_count' in nextCf) && typeof existingCf.capture_event_count === 'number') {
+    preserved.capture_event_count = existingCf.capture_event_count;
+  }
+  if (!('distinct_bucket_count' in nextCf) && typeof existingCf.distinct_bucket_count === 'number') {
+    preserved.distinct_bucket_count = existingCf.distinct_bucket_count;
+  }
+  return preserved;
+}
+
+function buildImmutableCustomFieldsUpdateSql(paramRef: string): string {
+  return `CASE
+    WHEN ${paramRef}::jsonb IS NULL THEN custom_fields
+    ELSE (
+      ${paramRef}::jsonb
+      || CASE
+           WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'origin_bucket') = 'string'
+            AND lower(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_bucket')) = ANY (${RECOGNIZED_ORIGIN_BUCKETS_SQL})
+           THEN jsonb_strip_nulls(jsonb_build_object(
+             'origin_bucket', to_jsonb(lower(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_bucket'))),
+             'origin_captured_at', CASE
+               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'origin_captured_at') = 'string'
+                AND btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_captured_at') <> ''
+               THEN to_jsonb(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'origin_captured_at'))
+               ELSE NULL
+             END,
+             'first_seen_at', CASE
+               WHEN jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'first_seen_at') = 'string'
+                AND btrim(COALESCE(custom_fields, '{}'::jsonb)->>'first_seen_at') <> ''
+               THEN to_jsonb(btrim(COALESCE(custom_fields, '{}'::jsonb)->>'first_seen_at'))
+               ELSE NULL
+             END,
+             'capture_history', CASE
+               WHEN NOT (${paramRef}::jsonb ? 'capture_history')
+                AND jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_history') = 'array'
+               THEN COALESCE(custom_fields, '{}'::jsonb)->'capture_history'
+               ELSE NULL
+             END,
+             'capture_event_count', CASE
+               WHEN NOT (${paramRef}::jsonb ? 'capture_event_count')
+                AND jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count') = 'number'
+               THEN COALESCE(custom_fields, '{}'::jsonb)->'capture_event_count'
+               ELSE NULL
+             END,
+             'distinct_bucket_count', CASE
+               WHEN NOT (${paramRef}::jsonb ? 'distinct_bucket_count')
+                AND jsonb_typeof(COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count') = 'number'
+               THEN COALESCE(custom_fields, '{}'::jsonb)->'distinct_bucket_count'
+               ELSE NULL
+             END
+           ))
+           ELSE '{}'::jsonb
+         END
+    )
+  END`;
+}
+
 function normalizeDomain(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   let s = raw.trim().toLowerCase();
@@ -806,18 +908,20 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
     preloadedMeta?: LoadedObjectMeta,
+    opts?: { forNoKeyUpdate?: boolean },
   ): Promise<{ record: Record<string, unknown>; redirectedFrom: string | null }> {
     const meta = preloadedMeta ?? (await loadObjectMeta(client, objectSlug, ctx.orgId));
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
 
+    const lockClause = opts?.forNoKeyUpdate ? ' FOR NO KEY UPDATE' : '';
     const fetchRow = (id: string) =>
       meta.kind === 'custom'
         ? client.query<Record<string, unknown>>(
-            `SELECT * FROM public.crm_custom_records WHERE object_id = $1 AND id = $2 AND archived_at IS NULL`,
+            `SELECT * FROM public.crm_custom_records WHERE object_id = $1 AND id = $2 AND archived_at IS NULL${lockClause}`,
             [meta.objectId, id],
           )
         : client.query<Record<string, unknown>>(
-            `SELECT * FROM public.${meta.storageTable} WHERE id = $1`,
+            `SELECT * FROM public.${meta.storageTable} WHERE id = $1${lockClause}`,
             [id],
           );
 
@@ -1173,8 +1277,16 @@ export class CrmRepository {
 
     if (canFastUpdate) {
       const id = String(existing.id);
+      const hasCustomFieldsPatch = patch.custom_fields !== undefined;
       if (objectSlug === 'deal') {
-        const merged: Record<string, unknown> = hydrateNumericCols({ ...existing, ...patch });
+        const nextCustomFields = hasCustomFieldsPatch
+          ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+          : existing.custom_fields;
+        const merged: Record<string, unknown> = hydrateNumericCols({
+          ...existing,
+          ...patch,
+          custom_fields: nextCustomFields,
+        });
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
           this.pool,
@@ -1185,7 +1297,7 @@ export class CrmRepository {
                amount_cents = $6, currency = $7, probability_bps = $8, close_date = $9,
                loss_reason_code = $10, company_id = $11, primary_person_id = $12,
                owner_id = $13, team_id = $14, visibility_scope = $15,
-               custom_fields = $16::jsonb, updated_at = now()
+               custom_fields = ${buildImmutableCustomFieldsUpdateSql('$16')}, updated_at = now()
              WHERE id = $1
              RETURNING *
            ),
@@ -1212,7 +1324,7 @@ export class CrmRepository {
             merged.owner_id ?? null,
             merged.team_id ?? null,
             String(merged.visibility_scope ?? 'org'),
-            JSON.stringify(merged.custom_fields ?? {}),
+            hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
             ctx.orgId,
             ctx.sourceKind,
             ctx.actorKind,
@@ -1229,7 +1341,15 @@ export class CrmRepository {
           patch.domain_norm !== undefined || patch.domain !== undefined
             ? normalizeDomain(patch.domain_norm ?? patch.domain)
             : existing.domain_norm;
-        const merged: Record<string, unknown> = { ...existing, ...patch, domain_norm: domainNorm };
+        const nextCustomFields = hasCustomFieldsPatch
+          ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+          : existing.custom_fields;
+        const merged: Record<string, unknown> = {
+          ...existing,
+          ...patch,
+          domain_norm: domainNorm,
+          custom_fields: nextCustomFields,
+        };
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
           this.pool,
@@ -1238,7 +1358,7 @@ export class CrmRepository {
              UPDATE public.crm_companies SET
                name = $2, domain_norm = $3, industry = $4, arr_cents = $5,
                owner_id = $6, team_id = $7, visibility_scope = $8, lifecycle_stage = $9,
-               custom_fields = $10::jsonb, currency = $11, updated_at = now()
+               custom_fields = ${buildImmutableCustomFieldsUpdateSql('$10')}, currency = $11, updated_at = now()
              WHERE id = $1 RETURNING *
            ),
            aud AS (
@@ -1258,7 +1378,7 @@ export class CrmRepository {
             merged.team_id ?? null,
             String(merged.visibility_scope ?? 'org'),
             String(merged.lifecycle_stage ?? 'prospect'),
-            JSON.stringify(merged.custom_fields ?? {}),
+            hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
             String(merged.currency ?? 'USD'),
             ctx.orgId,
             ctx.sourceKind,
@@ -1276,7 +1396,15 @@ export class CrmRepository {
           patch.primary_email_norm !== undefined || patch.email !== undefined
             ? normalizeEmail(patch.primary_email_norm ?? patch.email)
             : existing.primary_email_norm;
-        const merged: Record<string, unknown> = { ...existing, ...patch, primary_email_norm: emailNorm };
+        const nextCustomFields = hasCustomFieldsPatch
+          ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+          : existing.custom_fields;
+        const merged: Record<string, unknown> = {
+          ...existing,
+          ...patch,
+          primary_email_norm: emailNorm,
+          custom_fields: nextCustomFields,
+        };
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
           this.pool,
@@ -1285,7 +1413,7 @@ export class CrmRepository {
              UPDATE public.crm_people SET
                first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
                company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
-               relationship_score = $10, custom_fields = $11::jsonb, consent_state = $12, updated_at = now()
+               relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
              WHERE id = $1 RETURNING *
            ),
            aud AS (
@@ -1306,7 +1434,7 @@ export class CrmRepository {
             merged.team_id ?? null,
             String(merged.visibility_scope ?? 'org'),
             Number(merged.relationship_score ?? 0),
-            JSON.stringify(merged.custom_fields ?? {}),
+            hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
             String(merged.consent_state ?? 'unknown'),
             ctx.orgId,
             ctx.sourceKind,
@@ -1325,6 +1453,31 @@ export class CrmRepository {
     });
   }
 
+  /**
+   * Acquires a row-level `FOR NO KEY UPDATE` lock on the target record inside an
+   * org-scoped transaction, computes the patch from the locked current row, and
+   * persists the update atomically. Used by GTM/attribution writers so concurrent
+   * captures and generic updates never overwrite first-touch origin or history.
+   */
+  async updateRecordWithLock(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    revise: (stored: Record<string, unknown>) => Record<string, unknown>,
+    opts: { hasApprovalWarrant?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId, undefined, {
+        forNoKeyUpdate: true,
+      });
+      const patch = revise(stored);
+      return this.updateRecordTx(client, ctx, objectSlug, String(stored.id), patch, {
+        ...opts,
+        preloadedExisting: stored,
+      });
+    });
+  }
+
   private async updateRecordTx(
     client: PoolClient,
     ctx: ActorContext,
@@ -1337,11 +1490,20 @@ export class CrmRepository {
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
 
     const existing =
-      opts.preloadedExisting ?? (await this.getRecordTx(client, ctx, objectSlug, recordId, meta)).record;
+      opts.preloadedExisting ??
+      (await this.getRecordTx(client, ctx, objectSlug, recordId, meta, { forNoKeyUpdate: true })).record;
     const id = String(existing.id);
+    const hasCustomFieldsPatch = patch.custom_fields !== undefined;
 
     if (objectSlug === 'deal') {
-      const merged: Record<string, unknown> = hydrateNumericCols({ ...existing, ...patch });
+      const nextCustomFields = hasCustomFieldsPatch
+        ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+        : existing.custom_fields;
+      const merged: Record<string, unknown> = hydrateNumericCols({
+        ...existing,
+        ...patch,
+        custom_fields: nextCustomFields,
+      });
       const stageChanged =
         (patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
         (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug);
@@ -1395,7 +1557,7 @@ export class CrmRepository {
            team_id = $14,
            visibility_scope = $15,
            stage_entered_at = CASE WHEN $16::boolean THEN now() ELSE stage_entered_at END,
-           custom_fields = $17::jsonb,
+           custom_fields = ${buildImmutableCustomFieldsUpdateSql('$17')},
            updated_at = now()
          WHERE id = $1
          RETURNING *`,
@@ -1416,7 +1578,7 @@ export class CrmRepository {
           merged.team_id ?? null,
           String(merged.visibility_scope ?? 'org'),
           stageChanged,
-          JSON.stringify(merged.custom_fields ?? {}),
+          hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
         ],
       );
       const updated = res.rows[0]!;
@@ -1436,13 +1598,21 @@ export class CrmRepository {
         patch.domain_norm !== undefined || patch.domain !== undefined
           ? normalizeDomain(patch.domain_norm ?? patch.domain)
           : existing.domain_norm;
-      const merged: Record<string, unknown> = { ...existing, ...patch, domain_norm: domainNorm };
+      const nextCustomFields = hasCustomFieldsPatch
+        ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+        : existing.custom_fields;
+      const merged: Record<string, unknown> = {
+        ...existing,
+        ...patch,
+        domain_norm: domainNorm,
+        custom_fields: nextCustomFields,
+      };
       await enforceValidationAndStageGate(client, meta, merged, { recordId: id });
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_companies SET
            name = $2, domain_norm = $3, industry = $4, arr_cents = $5,
            owner_id = $6, team_id = $7, visibility_scope = $8, lifecycle_stage = $9,
-           custom_fields = $10::jsonb, currency = $11, updated_at = now()
+           custom_fields = ${buildImmutableCustomFieldsUpdateSql('$10')}, currency = $11, updated_at = now()
          WHERE id = $1 RETURNING *`,
         [
           id,
@@ -1454,7 +1624,7 @@ export class CrmRepository {
           merged.team_id ?? null,
           String(merged.visibility_scope ?? 'org'),
           String(merged.lifecycle_stage ?? 'prospect'),
-          JSON.stringify(merged.custom_fields ?? {}),
+          hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
           String(merged.currency ?? 'USD'),
         ],
       );
@@ -1468,13 +1638,21 @@ export class CrmRepository {
         patch.primary_email_norm !== undefined || patch.email !== undefined
           ? normalizeEmail(patch.primary_email_norm ?? patch.email)
           : existing.primary_email_norm;
-      const merged: Record<string, unknown> = { ...existing, ...patch, primary_email_norm: emailNorm };
+      const nextCustomFields = hasCustomFieldsPatch
+        ? preserveImmutableOriginInCustomFields(existing.custom_fields, patch.custom_fields)
+        : existing.custom_fields;
+      const merged: Record<string, unknown> = {
+        ...existing,
+        ...patch,
+        primary_email_norm: emailNorm,
+        custom_fields: nextCustomFields,
+      };
       await enforceValidationAndStageGate(client, meta, merged, { recordId: id });
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_people SET
            first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
            company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
-           relationship_score = $10, custom_fields = $11::jsonb, consent_state = $12, updated_at = now()
+           relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
          WHERE id = $1 RETURNING *`,
         [
           id,
@@ -1487,7 +1665,7 @@ export class CrmRepository {
           merged.team_id ?? null,
           String(merged.visibility_scope ?? 'org'),
           Number(merged.relationship_score ?? 0),
-          JSON.stringify(merged.custom_fields ?? {}),
+          hasCustomFieldsPatch ? JSON.stringify(nextCustomFields) : null,
           String(merged.consent_state ?? 'unknown'),
         ],
       );

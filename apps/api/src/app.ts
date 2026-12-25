@@ -283,6 +283,7 @@ import {
   GTM_ORIGIN_BUCKET_CATALOG,
   mergeImmutableOriginBucket,
   normalizeOriginBucket,
+  type GtmOriginBucket,
 } from './gtm-router.js';
 import {
   computeEstimatorTotals,
@@ -652,6 +653,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
       await events.emit(orgId, eventName, props);
     },
   };
+  const isAgentActor = (actor: ActorContext): boolean =>
+    actor.actorKind === 'agent' || Boolean(actor.agentPrincipal);
+
+  const serializeMailboxForActor = (
+    actor: ActorContext,
+    mailbox: Record<string, unknown>,
+  ): Record<string, unknown> => {
+    const { bcc_address: _omitBcc, inbound_address: _omitInbound, ...safeMailbox } = mailbox;
+    if (isAgentActor(actor)) {
+      return safeMailbox;
+    }
+    return {
+      ...safeMailbox,
+      bcc_address: buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret),
+    };
+  };
+
+  const updateRecordLocked = (
+    actor: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    revise: (stored: Record<string, unknown>) => Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    if (typeof cfg.repo.updateRecordWithLock === 'function') {
+      return cfg.repo.updateRecordWithLock(actor, objectSlug, recordId, revise);
+    }
+    return cfg.repo.getRecord(actor, objectSlug, recordId).then(({ record }) =>
+      cfg.repo.updateRecord(actor, objectSlug, recordId, revise(record)),
+    );
+  };
+
   const buildIntegrationsSnapshot = async (actor: ActorContext) => {
     const [bindings, mailboxes, calendars] = await Promise.all([
       oauthBroker.listBindings(actor),
@@ -669,10 +701,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
       portals_base_url: portalsBaseUrl,
       bindings,
-      mailboxes: mailboxes.map((m) => ({
-        ...m,
-        bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
-      })),
+      mailboxes: mailboxes.map((m) => serializeMailboxForActor(actor, m)),
       calendars,
     };
   };
@@ -2704,6 +2733,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
         p.startsWith('/v1/webhooks') ||
         p.startsWith('/v1/agents/principals') ||
         p === '/v1/agents/kill-switch' ||
+        p === '/v1/governance/bootstrap' ||
+        p.startsWith('/v1/governance/bootstrap/') ||
         p.startsWith('/v1/admin') ||
         p.startsWith('/v1/scim/') ||
         p === '/v1/config' ||
@@ -2714,7 +2745,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             ok: false,
             error: {
               code: 'AGENT_ADMIN_FORBIDDEN',
-              message: 'Agent principals cannot manage webhooks, agent keys, kill switch, or org admin settings',
+              message: 'Agent principals cannot manage webhooks, agent keys, kill switch, governance bootstrap, or org admin settings',
             },
           },
           403,
@@ -2722,17 +2753,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
 
       const isReadOnlyPost =
-        p === '/v1/mcp' ||
-        p === '/v1/agents/simulate' ||
-        p === '/v1/agent-proposals' ||
-        p === '/v1/agents/leases' ||
-        p === '/v1/agents/leases/release' ||
-        p === '/v1/agents/runs' ||
-        p === '/v1/search/hybrid' ||
-        p === '/v1/nl-filter' ||
-        p === '/v1/quotes/price-preview' ||
-        // Exact routes: a caller chooses the last segment of many mutation paths.
-        (c.req.method === 'POST' && (p === '/v1/analytics/query' || /^\/v1\/objects\/[^/]+\/query$/.test(p)));
+        c.req.method === 'POST' &&
+        (p === '/v1/mcp' ||
+          p === '/v1/agents/simulate' ||
+          p === '/v1/search/hybrid' ||
+          p === '/v1/nl-filter' ||
+          p === '/v1/quotes/price-preview' ||
+          // Exact routes: a caller chooses the last segment of many mutation paths.
+          p === '/v1/analytics/query' ||
+          /^\/v1\/objects\/[^/]+\/query$/.test(p));
 
       if (actor.agentPrincipal.autonomyRung === 'shadow_mode' && isMutationMethod && !isReadOnlyPost) {
         return c.json(
@@ -2740,7 +2769,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             ok: false,
             error: {
               code: 'SHADOW_MODE_ONLY',
-              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate or /v1/agent-proposals. A higher autonomy_rung opens writes through /v1/mcp only, not REST`,
+              message: `Agent '${actor.agentPrincipal.slug}' is in shadow_mode; use /v1/agents/simulate or /v1/mcp with explicitly granted tools (such as crm_queue_proposal). Writes require /v1/mcp, not REST`,
               remediation: buildErrorRemediation('SHADOW_MODE_ONLY'),
             },
           },
@@ -4145,10 +4174,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const mailboxes = await phase2.listMailboxes(actor);
     return c.json({
       ok: true,
-      mailboxes: mailboxes.map((m) => ({
-        ...m,
-        bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
-      })),
+      mailboxes: mailboxes.map((m) => serializeMailboxForActor(actor, m)),
     });
   });
 
@@ -4158,8 +4184,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await phase4.assertMailboxQuotaAvailable(actor.orgId);
     const parsed = createMailboxRequestSchema.parse(await c.req.json());
     const mailbox = await phase2.createMailbox(actor, parsed);
-    const bccAddress = buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
-    return c.json({ ok: true, mailbox, bcc_address: bccAddress }, 201);
+    const bccAddress = isAgentActor(actor)
+      ? undefined
+      : buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
+    return c.json({ ok: true, mailbox, ...(bccAddress ? { bcc_address: bccAddress } : {}) }, 201);
   });
 
   app.post('/v1/mailboxes/imap', async (c) => {
@@ -4219,7 +4247,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       privacy_tier: privacyTier,
       daily_send_cap: dailySendCap,
     });
-    const bccAddress = buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
+    const bccAddress = isAgentActor(actor)
+      ? undefined
+      : buildSignedBccAddress(actor.orgId, String(mailbox.id), cfg.replyToDomain, cfg.replySigningSecret);
 
     let calendar: Record<string, unknown> | null = null;
     if (creds.caldavUrl) {
@@ -4237,7 +4267,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         sealed: true,
         binding_ref: binding.binding_ref,
         mailbox,
-        bcc_address: bccAddress,
+        ...(bccAddress ? { bcc_address: bccAddress } : {}),
         calendar,
       },
       201,
@@ -5836,26 +5866,28 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     // Lock immutable first-touch origin_bucket ('website_form') without overwriting prior origins
     {
-      const personCf = (routed.person.custom_fields as Record<string, unknown> | undefined) ?? {};
-      const mergedPerson = mergeImmutableOriginBucket(personCf, 'website_form', {
-        eventType: 'form_submitted',
-        signalScore: 72,
-        sourceUrl: parsed.page_url ?? undefined,
-        extraFields: { web_form_slug: formSlug },
-      });
-      await cfg.repo
-        .updateRecord(routeCtx, 'person', String(routed.person.id), { custom_fields: mergedPerson.custom_fields })
-        .catch(() => null);
-      if (routed.deal?.id) {
-        const dealCf = (routed.deal.custom_fields as Record<string, unknown> | undefined) ?? {};
-        const mergedDeal = mergeImmutableOriginBucket(dealCf, mergedPerson.origin_bucket, {
+      let personOriginBucket: GtmOriginBucket = 'website_form';
+      await updateRecordLocked(routeCtx, 'person', String(routed.person.id), (stored) => {
+        const personCf = (stored.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedPerson = mergeImmutableOriginBucket(personCf, 'website_form', {
           eventType: 'form_submitted',
           signalScore: 72,
+          sourceUrl: parsed.page_url ?? undefined,
           extraFields: { web_form_slug: formSlug },
         });
-        await cfg.repo
-          .updateRecord(routeCtx, 'deal', String(routed.deal.id), { custom_fields: mergedDeal.custom_fields })
-          .catch(() => null);
+        personOriginBucket = mergedPerson.origin_bucket;
+        return { custom_fields: mergedPerson.custom_fields };
+      }).catch(() => null);
+      if (routed.deal?.id) {
+        await updateRecordLocked(routeCtx, 'deal', String(routed.deal.id), (stored) => {
+          const dealCf = (stored.custom_fields as Record<string, unknown> | undefined) ?? {};
+          const mergedDeal = mergeImmutableOriginBucket(dealCf, personOriginBucket, {
+            eventType: 'form_submitted',
+            signalScore: 72,
+            extraFields: { web_form_slug: formSlug },
+          });
+          return { custom_fields: mergedDeal.custom_fields };
+        }).catch(() => null);
       }
     }
 
@@ -6436,30 +6468,30 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     let highIntentRecorded = false;
     if (target.person?.id) {
-      const pCf = (target.person.custom_fields as Record<string, unknown> | undefined) ?? {};
-      const merged = mergeImmutableOriginBucket(pCf, 'website_intent', {
-        eventType: 'archway_js_signal',
-        signalScore: signal.score,
-        sourceUrl: batch[0]?.page_url ?? undefined,
-        extraFields: {
-          tracker_slug: portal.slug ?? 'site',
-          gtm_tier: signal.gtmTier,
-          gtm_motion_lane: signal.gtmTier === 'tier_1' ? 'HIGH' : signal.gtmTier === 'tier_2' ? 'MID' : 'LOW',
-          gtm_score: signal.score,
-        },
-      });
-      const promoted =
-        merged.previous_motion_lane !== null &&
-        ((merged.previous_motion_lane === 'LOW' && (signal.gtmTier === 'tier_2' || signal.gtmTier === 'tier_1')) ||
-          (merged.previous_motion_lane === 'MID' && signal.gtmTier === 'tier_1'));
-      await cfg.repo
-        .updateRecord(routeCtx, 'person', String(target.person.id), {
+      await updateRecordLocked(routeCtx, 'person', String(target.person.id), (stored) => {
+        const pCf = (stored.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const merged = mergeImmutableOriginBucket(pCf, 'website_intent', {
+          eventType: 'archway_js_signal',
+          signalScore: signal.score,
+          sourceUrl: batch[0]?.page_url ?? undefined,
+          extraFields: {
+            tracker_slug: portal.slug ?? 'site',
+            gtm_tier: signal.gtmTier,
+            gtm_motion_lane: signal.gtmTier === 'tier_1' ? 'HIGH' : signal.gtmTier === 'tier_2' ? 'MID' : 'LOW',
+            gtm_score: signal.score,
+          },
+        });
+        const promoted =
+          merged.previous_motion_lane !== null &&
+          ((merged.previous_motion_lane === 'LOW' && (signal.gtmTier === 'tier_2' || signal.gtmTier === 'tier_1')) ||
+            (merged.previous_motion_lane === 'MID' && signal.gtmTier === 'tier_1'));
+        return {
           custom_fields: {
             ...merged.custom_fields,
             ...(promoted ? { gtm_promoted: true } : {}),
           },
-        })
-        .catch(() => null);
+        };
+      }).catch(() => null);
     }
     if (matchedRecordId && matchedObjectSlug && (signal.tier === 'hot' || signal.tier === 'warm')) {
       await cfg.repo
@@ -6717,28 +6749,30 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     // Lock immutable first-touch origin_bucket ('pricing_estimator') without overwriting prior origins
     {
-      const personCf = (routed.person.custom_fields as Record<string, unknown> | undefined) ?? {};
-      const mergedPerson = mergeImmutableOriginBucket(personCf, 'pricing_estimator', {
-        eventType: 'pricing_estimator_submitted',
-        signalScore: 86,
-        extraFields: {
-          estimator_slug: formSlug,
-          gtm_motion_lane: 'HIGH',
-        },
-      });
-      await cfg.repo
-        .updateRecord(routeCtx, 'person', String(routed.person.id), { custom_fields: mergedPerson.custom_fields })
-        .catch(() => null);
-      if (routed.deal?.id) {
-        const dealCf = (routed.deal.custom_fields as Record<string, unknown> | undefined) ?? {};
-        const mergedDeal = mergeImmutableOriginBucket(dealCf, mergedPerson.origin_bucket, {
+      let personOriginBucket: GtmOriginBucket = 'pricing_estimator';
+      await updateRecordLocked(routeCtx, 'person', String(routed.person.id), (stored) => {
+        const personCf = (stored.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedPerson = mergeImmutableOriginBucket(personCf, 'pricing_estimator', {
           eventType: 'pricing_estimator_submitted',
           signalScore: 86,
-          extraFields: { estimator_slug: formSlug },
+          extraFields: {
+            estimator_slug: formSlug,
+            gtm_motion_lane: 'HIGH',
+          },
         });
-        await cfg.repo
-          .updateRecord(routeCtx, 'deal', String(routed.deal.id), { custom_fields: mergedDeal.custom_fields })
-          .catch(() => null);
+        personOriginBucket = mergedPerson.origin_bucket;
+        return { custom_fields: mergedPerson.custom_fields };
+      }).catch(() => null);
+      if (routed.deal?.id) {
+        await updateRecordLocked(routeCtx, 'deal', String(routed.deal.id), (stored) => {
+          const dealCf = (stored.custom_fields as Record<string, unknown> | undefined) ?? {};
+          const mergedDeal = mergeImmutableOriginBucket(dealCf, personOriginBucket, {
+            eventType: 'pricing_estimator_submitted',
+            signalScore: 86,
+            extraFields: { estimator_slug: formSlug },
+          });
+          return { custom_fields: mergedDeal.custom_fields };
+        }).catch(() => null);
       }
     }
 
@@ -7015,6 +7049,82 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     let companyRecord: Record<string, unknown> | null = null;
     let personRecord: Record<string, unknown> | null = null;
+    let mergedOrigin!: ReturnType<typeof mergeImmutableOriginBucket>;
+    let decision!: ReturnType<typeof computeGtmRouterDecision>;
+
+    const buildRoutedCustomFields = (
+      existingCfRaw: Record<string, unknown> | undefined,
+      context: {
+        email?: string | null;
+        title?: string | null;
+        industry?: string | null;
+        companyName?: string | null;
+        firstName?: string | null;
+        extraFields?: Record<string, unknown>;
+      },
+    ): Record<string, unknown> => {
+      const existingCf = existingCfRaw ?? {};
+      const priorScore = typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : null;
+      const merged = mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
+        eventType: parsed.event_type,
+        sourceUrl: parsed.source_url,
+        nowIso,
+        extraFields: context.extraFields,
+      });
+      const routed = computeGtmRouterDecision({
+        originBucket: merged.origin_bucket,
+        latestBucket: parsed.origin_bucket,
+        email: context.email ?? null,
+        title: context.title ?? null,
+        industry: context.industry ?? null,
+        companyName: context.companyName ?? null,
+        firstName: context.firstName ?? null,
+        estimatedBudgetCents: parsed.estimated_budget_cents ?? null,
+        distinctBucketCount: merged.distinct_bucket_count,
+        captureEventCount: merged.capture_event_count,
+        previousMotionLane: merged.previous_motion_lane,
+        priorScore,
+        note: parsed.note ?? null,
+        scoringRules: scoringPolicy,
+      });
+      const historyArr = Array.isArray(merged.custom_fields.capture_history)
+        ? [...(merged.custom_fields.capture_history as Array<Record<string, unknown>>)]
+        : [];
+      if (historyArr.length > 0) {
+        historyArr[historyArr.length - 1] = {
+          ...historyArr[historyArr.length - 1],
+          signal_score: routed.total_score,
+        };
+      }
+      mergedOrigin = merged;
+      decision = routed;
+      return {
+        ...merged.custom_fields,
+        capture_history: historyArr,
+        gtm_score: routed.total_score,
+        gtm_fit_score: routed.fit_score,
+        gtm_intent_score: routed.intent_score,
+        gtm_motion_lane: routed.motion_lane,
+        ...(routed.previous_motion_lane ? { gtm_previous_motion_lane: routed.previous_motion_lane } : {}),
+        gtm_promoted: Boolean(existingCf.gtm_promoted) || routed.promoted,
+        gtm_tier: routed.motion_lane === 'HIGH' ? 'tier_1' : routed.motion_lane === 'MID' ? 'tier_2' : 'tier_3',
+      };
+    };
+
+    const upsertLockedWithRetry = async (
+      objectSlug: 'company' | 'person',
+      uniqueField: string,
+      value: string,
+      data: Record<string, unknown>,
+      revise: (stored: Record<string, unknown>, patch: Record<string, unknown>) => Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const run = () => cfg.repo.upsertByUniqueField(actor, objectSlug, uniqueField, value, data, revise);
+      const { record } = await run().catch((err: { code?: string }) => {
+        if (err.code !== '23505') throw err;
+        return run();
+      });
+      return record;
+    };
 
     if (parsed.company) {
       const domain = parsed.company.domain
@@ -7023,33 +7133,44 @@ export function createCrmApp(cfg: CrmApiConfig) {
         .replace(/^https?:\/\//, '')
         .replace(/^www\./, '')
         .split('/')[0];
-      if (domain && domain.includes('.')) {
-        const upserted = await cfg.repo.upsertByUniqueField(actor, 'company', 'domain_norm', domain, {
-          name: parsed.company.name,
-          domain,
-          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
-        });
-        companyRecord = upserted.record;
-      } else {
-        companyRecord = await cfg.repo.createRecord(actor, 'company', {
-          name: parsed.company.name,
-          ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
-        });
-      }
-      if (companyRecord?.id) {
-        const existingCompCf = (companyRecord.custom_fields as Record<string, unknown> | undefined) ?? {};
-        const mergedComp = mergeImmutableOriginBucket(existingCompCf, parsed.origin_bucket, {
+      const companyExtraFields: Record<string, unknown> = {
+        ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
+        ...(parsed.heard_about_us?.trim() && !parsed.person ? { heard_about_us: parsed.heard_about_us.trim() } : {}),
+        ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
+      };
+      const buildCompanyCf = (existingCf: Record<string, unknown> | undefined) => {
+        if (!parsed.person) {
+          return buildRoutedCustomFields(existingCf, {
+            industry: parsed.company!.industry ?? null,
+            companyName: parsed.company!.name,
+            extraFields: companyExtraFields,
+          });
+        }
+        return mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
           eventType: parsed.event_type,
           sourceUrl: parsed.source_url,
           nowIso,
-          extraFields: {
-            ...(parsed.company.linkedin_url ? { linkedin_url: parsed.company.linkedin_url } : {}),
-            ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
-          },
-        });
-        companyRecord = await cfg.repo.updateRecord(actor, 'company', String(companyRecord.id), {
-          custom_fields: mergedComp.custom_fields,
-        });
+          extraFields: companyExtraFields,
+        }).custom_fields;
+      };
+      const companyFields: Record<string, unknown> = {
+        name: parsed.company.name,
+        ...(parsed.company.industry ? { industry: parsed.company.industry } : {}),
+        custom_fields: buildCompanyCf(undefined),
+      };
+      if (domain && domain.includes('.')) {
+        companyRecord = await upsertLockedWithRetry(
+          'company',
+          'domain_norm',
+          domain,
+          { ...companyFields, domain },
+          (stored, patch) => ({
+            ...patch,
+            custom_fields: buildCompanyCf(stored.custom_fields as Record<string, unknown> | undefined),
+          }),
+        );
+      } else {
+        companyRecord = await cfg.repo.createRecord(actor, 'company', companyFields);
       }
     }
 
@@ -7059,18 +7180,44 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const firstName = parsed.person.first_name?.trim() || nameParts[0] || 'Contact';
       const lastName = parsed.person.last_name?.trim() || nameParts.slice(1).join(' ') || '';
       const email = parsed.person.email?.trim().toLowerCase();
+      const personExtraFields: Record<string, unknown> = {
+        ...(parsed.person.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
+        ...(parsed.heard_about_us?.trim() ? { heard_about_us: parsed.heard_about_us.trim() } : {}),
+        ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
+      };
+      const buildPersonCf = (stored: Record<string, unknown> | null) =>
+        buildRoutedCustomFields((stored?.custom_fields as Record<string, unknown> | undefined) ?? undefined, {
+          email:
+            parsed.person?.email ??
+            (stored?.primary_email_norm
+              ? String(stored.primary_email_norm)
+              : stored?.primary_email
+                ? String(stored.primary_email)
+                : null),
+          title: parsed.person?.title ?? (stored?.title ? String(stored.title) : null),
+          industry: parsed.company?.industry ?? (companyRecord?.industry ? String(companyRecord.industry) : null),
+          companyName: parsed.company?.name ?? (companyRecord?.name ? String(companyRecord.name) : null),
+          firstName: parsed.person?.first_name ?? (stored?.first_name ? String(stored.first_name) : firstName),
+          extraFields: personExtraFields,
+        });
       const baseFields: Record<string, unknown> = {
         first_name: firstName,
         last_name: lastName,
         ...(parsed.person.title ? { title: parsed.person.title } : {}),
         ...(companyRecord?.id ? { company_id: String(companyRecord.id) } : {}),
+        custom_fields: buildPersonCf(null),
       };
       if (email) {
-        const upserted = await cfg.repo.upsertByUniqueField(actor, 'person', 'primary_email_norm', email, {
-          ...baseFields,
-          primary_email: email,
-        });
-        personRecord = upserted.record;
+        personRecord = await upsertLockedWithRetry(
+          'person',
+          'primary_email_norm',
+          email,
+          { ...baseFields, primary_email: email },
+          (stored, patch) => ({
+            ...patch,
+            custom_fields: buildPersonCf(stored),
+          }),
+        );
       } else {
         personRecord = await cfg.repo.createRecord(actor, 'person', baseFields);
       }
@@ -7079,68 +7226,6 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const primaryRecord = personRecord ?? companyRecord;
     const primarySlug = personRecord ? 'person' : 'company';
     const primaryId = String(primaryRecord!.id);
-    const existingCf = (primaryRecord!.custom_fields as Record<string, unknown> | undefined) ?? {};
-    const priorScore = typeof existingCf.gtm_score === 'number' ? existingCf.gtm_score : null;
-
-    const mergedOrigin = mergeImmutableOriginBucket(existingCf, parsed.origin_bucket, {
-      eventType: parsed.event_type,
-      sourceUrl: parsed.source_url,
-      nowIso,
-      extraFields: {
-        ...(parsed.person?.linkedin_url ? { linkedin_url: parsed.person.linkedin_url } : {}),
-        ...(parsed.heard_about_us?.trim() ? { heard_about_us: parsed.heard_about_us.trim() } : {}),
-        ...(parsed.source_url ? { source_url: parsed.source_url } : {}),
-      },
-    });
-
-    const decision = computeGtmRouterDecision({
-      originBucket: mergedOrigin.origin_bucket,
-      latestBucket: parsed.origin_bucket,
-      email: parsed.person?.email ?? (personRecord?.primary_email ? String(personRecord.primary_email) : null),
-      title: parsed.person?.title ?? (personRecord?.title ? String(personRecord.title) : null),
-      industry: parsed.company?.industry ?? (companyRecord?.industry ? String(companyRecord.industry) : null),
-      companyName: parsed.company?.name ?? (companyRecord?.name ? String(companyRecord.name) : null),
-      firstName: parsed.person?.first_name ?? (personRecord?.first_name ? String(personRecord.first_name) : null),
-      estimatedBudgetCents: parsed.estimated_budget_cents ?? null,
-      distinctBucketCount: mergedOrigin.distinct_bucket_count,
-      captureEventCount: mergedOrigin.capture_event_count,
-      previousMotionLane: mergedOrigin.previous_motion_lane,
-      priorScore,
-      note: parsed.note ?? null,
-      scoringRules: scoringPolicy,
-    });
-
-    // Stamp latest decision & score onto the record's custom_fields + capture history tail
-    const historyArr = Array.isArray(mergedOrigin.custom_fields.capture_history)
-      ? [...(mergedOrigin.custom_fields.capture_history as Array<Record<string, unknown>>)]
-      : [];
-    if (historyArr.length > 0) {
-      historyArr[historyArr.length - 1] = {
-        ...historyArr[historyArr.length - 1],
-        signal_score: decision.total_score,
-      };
-    }
-
-    const updatedCustomFields: Record<string, unknown> = {
-      ...mergedOrigin.custom_fields,
-      capture_history: historyArr,
-      gtm_score: decision.total_score,
-      gtm_fit_score: decision.fit_score,
-      gtm_intent_score: decision.intent_score,
-      gtm_motion_lane: decision.motion_lane,
-      ...(decision.previous_motion_lane ? { gtm_previous_motion_lane: decision.previous_motion_lane } : {}),
-      gtm_promoted: Boolean(existingCf.gtm_promoted) || decision.promoted,
-      gtm_tier: decision.motion_lane === 'HIGH' ? 'tier_1' : decision.motion_lane === 'MID' ? 'tier_2' : 'tier_3',
-    };
-
-    const updatedPrimary = await cfg.repo.updateRecord(actor, primarySlug, primaryId, {
-      custom_fields: updatedCustomFields,
-    });
-    if (primarySlug === 'person') {
-      personRecord = updatedPrimary;
-    } else {
-      companyRecord = updatedPrimary;
-    }
 
     await cfg.repo
       .createActivity(actor, {
@@ -7271,38 +7356,42 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const winReason = parsed.win_reason?.trim() || null;
     const competitor = parsed.competitor?.trim() || null;
 
-    const nextCustomFields: Record<string, unknown> = {
-      ...dealCf,
-      origin_bucket: resolvedOrigin,
-      origin_captured_at:
-        (typeof dealCf.origin_captured_at === 'string' && dealCf.origin_captured_at) ||
-        (typeof personCf.origin_captured_at === 'string' && personCf.origin_captured_at) ||
-        firstSeenIso ||
-        closedAtIso,
-      deal_outcome: parsed.deal_outcome,
-      ...(reasonForLoss ? { reason_for_loss: reasonForLoss } : {}),
-      ...(winReason ? { win_reason: winReason } : {}),
-      ...(competitor ? { competitor } : {}),
-      time_in_motion_days: timeInMotionDays,
-      outcome_recorded_at: closedAtIso,
-      outcome_recorded_by: actor.actorId,
-    };
-
-    const updatedDeal = await cfg.repo.updateRecord(actor, 'deal', dealId, {
-      custom_fields: nextCustomFields,
+    const updatedDeal = await updateRecordLocked(actor, 'deal', dealId, (storedDeal) => {
+      const currentDealCf = (storedDeal.custom_fields as Record<string, unknown> | undefined) ?? {};
+      const lockedDealOrigin =
+        typeof currentDealCf.origin_bucket === 'string' && currentDealCf.origin_bucket.trim()
+          ? normalizeOriginBucket(currentDealCf.origin_bucket)
+          : resolvedOrigin;
+      return {
+        custom_fields: {
+          ...currentDealCf,
+          origin_bucket: lockedDealOrigin,
+          origin_captured_at:
+            (typeof currentDealCf.origin_captured_at === 'string' && currentDealCf.origin_captured_at) ||
+            (typeof personCf.origin_captured_at === 'string' && personCf.origin_captured_at) ||
+            firstSeenIso ||
+            closedAtIso,
+          deal_outcome: parsed.deal_outcome,
+          ...(reasonForLoss ? { reason_for_loss: reasonForLoss } : {}),
+          ...(winReason ? { win_reason: winReason } : {}),
+          ...(competitor ? { competitor } : {}),
+          time_in_motion_days: timeInMotionDays,
+          outcome_recorded_at: closedAtIso,
+          outcome_recorded_by: actor.actorId,
+        },
+      };
     });
 
     // Lock origin onto primary person if not yet locked so attribution stays consistent
     if (linkedPerson?.record?.id && !personCf.origin_bucket && resolvedOrigin !== 'other') {
-      const mergedPerson = mergeImmutableOriginBucket(personCf, resolvedOrigin, {
-        eventType: `deal_${parsed.deal_outcome}`,
-        nowIso: closedAtIso,
-      });
-      await cfg.repo
-        .updateRecord(actor, 'person', String(linkedPerson.record.id), {
-          custom_fields: mergedPerson.custom_fields,
-        })
-        .catch(() => null);
+      await updateRecordLocked(actor, 'person', String(linkedPerson.record.id), (storedPerson) => {
+        const currentPersonCf = (storedPerson.custom_fields as Record<string, unknown> | undefined) ?? {};
+        const mergedPerson = mergeImmutableOriginBucket(currentPersonCf, resolvedOrigin, {
+          eventType: `deal_${parsed.deal_outcome}`,
+          nowIso: closedAtIso,
+        });
+        return { custom_fields: mergedPerson.custom_fields };
+      }).catch(() => null);
     }
 
     const summaryText =
@@ -10242,6 +10331,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/governance/bootstrap', async (c) => {
     const actor = c.get('actor');
+    if (isAgentActor(actor)) {
+      throw new CrmDomainError(
+        403,
+        'AGENT_ADMIN_FORBIDDEN',
+        'Agent principals cannot access org governance bootstrap metadata',
+      );
+    }
     const origin = resolveOrigin(c.req.url, c.req.raw.headers);
     const [
       core,
@@ -10270,10 +10366,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           },
           portals_base_url: portalsBaseUrl,
           bindings: core.bindings,
-          mailboxes: core.mailboxes.map((m) => ({
-            ...m,
-            bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
-          })),
+          mailboxes: core.mailboxes.map((m) => serializeMailboxForActor(actor, m)),
           calendars: core.calendars,
         }
       : null;
@@ -10309,10 +10402,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       canReadPeople ? cfg.repo.queryRecords(actor, 'person', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
       canReadDeals ? cfg.repo.queryRecords(actor, 'deal', { limit: 40 }).catch(() => ({ rows: [] })) : Promise.resolve({ rows: [] }),
     ]);
-    const mailboxes = (support?.mailboxes ?? []).map((m) => ({
-      ...m,
-      bcc_address: buildSignedBccAddress(actor.orgId, String(m.id), cfg.replyToDomain, cfg.replySigningSecret),
-    }));
+    const mailboxes = (support?.mailboxes ?? []).map((m) => serializeMailboxForActor(actor, m));
     const integrations = support
       ? {
           ok: true,

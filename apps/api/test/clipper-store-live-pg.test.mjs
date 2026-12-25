@@ -481,6 +481,86 @@ describe('clip storage, live Postgres 18 with forced row security', () => {
     assert.ok(res.body.result.structuredContent.note.id, JSON.stringify(res.body));
     assert.equal((await stored(org)).notes.length, 1);
   });
+
+  it('preserves immutable first-touch origin_bucket and origin_captured_at across GTM capture and generic PATCH updates (P2-06)', async () => {
+    const org = newOrg();
+    const initial = await CALLERS.REST(org, {
+      ...FULL,
+      origin_bucket: 'linkedin_dm',
+      note: undefined,
+    });
+    const personId = initial.person.id;
+    const originalCapturedAt = initial.person.custom_fields.origin_captured_at;
+    assert.equal(initial.person.custom_fields.origin_bucket, 'linkedin_dm');
+    assert.ok(typeof originalCapturedAt === 'string' && originalCapturedAt.length > 0);
+
+    // 1. Concurrent /v1/gtm/capture behind a held row lock preserves origin_bucket, origin_captured_at, and history.
+    await clipBehind(
+      "UPDATE public.crm_people SET custom_fields = custom_fields || '{\"tier\":\"vip\"}'::jsonb WHERE org_id = $1",
+      [org],
+      async () => {
+        const cap = await send(org, '/v1/gtm/capture', {
+          origin_bucket: 'pricing_estimator',
+          event_type: 'pricing_submitted',
+          company: { name: 'Acme Robotics', domain: 'acme.example' },
+          person: { full_name: 'Maya Patel', email: 'maya@acme.example', title: 'VP Engineering' },
+        });
+        assert.equal(cap.status, 201, JSON.stringify(cap.body));
+        assert.equal(cap.body.origin_bucket, 'linkedin_dm');
+        assert.equal(cap.body.origin_captured_at, originalCapturedAt);
+        assert.equal(cap.body.capture_event_count, 2);
+      },
+    );
+
+    const afterGtm = (await stored(org)).people[0].custom_fields;
+    assert.equal(afterGtm.origin_bucket, 'linkedin_dm');
+    assert.equal(afterGtm.origin_captured_at, originalCapturedAt);
+    assert.equal(afterGtm.tier, 'vip');
+    assert.equal(afterGtm.capture_event_count, 2);
+    assert.ok(Array.isArray(afterGtm.capture_history) && afterGtm.capture_history.length === 2);
+
+    // 2. Generic PATCH without custom_fields preserves all attribution fields, even when racing a concurrent write.
+    await clipBehind(
+      "UPDATE public.crm_people SET custom_fields = custom_fields || '{\"segment\":\"enterprise\"}'::jsonb WHERE org_id = $1",
+      [org],
+      async () => {
+        const res = await app.request(`/v1/objects/person/records/${personId}`, {
+          method: 'PATCH',
+          headers: { authorization: `Bearer ${TOKEN}`, 'x-archway-org-id': org, 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'SVP Engineering' }),
+        });
+        assert.equal(res.status, 200);
+      },
+    );
+
+    const afterNonCfPatch = (await stored(org)).people[0];
+    assert.equal(afterNonCfPatch.title, 'SVP Engineering');
+    assert.equal(afterNonCfPatch.custom_fields.origin_bucket, 'linkedin_dm');
+    assert.equal(afterNonCfPatch.custom_fields.origin_captured_at, originalCapturedAt);
+    assert.equal(afterNonCfPatch.custom_fields.segment, 'enterprise');
+    assert.equal(afterNonCfPatch.custom_fields.capture_event_count, 2);
+
+    // 3. Generic PATCH supplying custom_fields (including an attempt to overwrite origin_bucket / origin_captured_at)
+    //    cannot erase or mutate existing locked first-touch attribution or omitted capture history.
+    const cfPatchRes = await app.request(`/v1/objects/person/records/${personId}`, {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${TOKEN}`, 'x-archway-org-id': org, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        custom_fields: {
+          origin_bucket: 'cold_outbound',
+          origin_captured_at: '2000-01-01T00:00:00.000Z',
+          custom_note: 'manual-edit',
+        },
+      }),
+    });
+    assert.equal(cfPatchRes.status, 200);
+    const cfPatchedBody = await cfPatchRes.json();
+    assert.equal(cfPatchedBody.record.custom_fields.origin_bucket, 'linkedin_dm');
+    assert.equal(cfPatchedBody.record.custom_fields.origin_captured_at, originalCapturedAt);
+    assert.equal(cfPatchedBody.record.custom_fields.custom_note, 'manual-edit');
+    assert.equal(cfPatchedBody.record.custom_fields.capture_event_count, 2);
+    assert.ok(Array.isArray(cfPatchedBody.record.custom_fields.capture_history) && cfPatchedBody.record.custom_fields.capture_history.length === 2);
+  });
 });
 
 describe('a clip write that fails', () => {

@@ -31,11 +31,7 @@ const STAR_ACTOR = {
 
 // The only non-GET /v1 routes that the agent gate in app.ts does not refuse.
 const OPEN_TO_AGENT_KEYS = [
-  // Exempt for agents.
-  'POST /v1/agent-proposals',
-  'POST /v1/agents/leases',
-  'POST /v1/agents/leases/release',
-  'POST /v1/agents/runs',
+  // Exempt read/simulation/MCP dispatch routes for agents.
   'POST /v1/agents/simulate',
   'POST /v1/analytics/query',
   'POST /v1/mcp',
@@ -239,20 +235,239 @@ describe('agent principals are default-deny over REST and MCP', { skip: !ADMIN_U
     assert.deepEqual([...open].sort(), [...OPEN_TO_AGENT_KEYS].sort());
   });
 
-  it('still serves reads and the read and proposal routes to an agent with no tools', async () => {
-    const key = (await mint('reader')).body.api_key;
-    assert.equal((await send(key, 'GET', '/v1/today')).status, 200);
-    assert.equal((await send(key, 'POST', '/v1/objects/company/query', {})).status, 200);
-    const analytics = await send(key, 'POST', '/v1/analytics/query', { object_slug: 'deal', metric: 'count' });
-    assert.equal(analytics.status, 200);
+  it('serves read routes but refuses empty-allowlist persistent writes on REST and MCP with zero DB mutations', async () => {
     const company = await send(TOKEN, 'POST', '/v1/objects/company/records', { name: 'Northstar' });
-    const proposal = await send(key, 'POST', '/v1/agent-proposals', {
-      kind: 'reply_response',
+    assert.equal(company.status, 201);
+    const companyId = company.body.record.id;
+
+    // Seed an existing human lease so release attempts target a real active lease.
+    const humanLease = await send(TOKEN, 'POST', '/v1/agents/leases', {
       object_slug: 'company',
-      record_id: company.body.record.id,
-      headline: 'Reply to the buyer',
-      rationale: 'The buyer asked for terms.',
+      record_id: companyId,
+      purpose: 'human_review',
     });
-    assert.equal(proposal.status, 201, JSON.stringify(proposal.body));
+    assert.equal(humanLease.status, 201);
+    const leaseToken = humanLease.body.lease.lease_token;
+
+    const countRows = async () => {
+      const [p, l, r] = await Promise.all([
+        adminPool.query('SELECT count(*)::int AS n FROM public.crm_agent_proposals WHERE org_id = $1', [ORG]),
+        adminPool.query('SELECT count(*)::int AS n FROM public.crm_agent_leases WHERE org_id = $1 AND expires_at > now()', [ORG]),
+        adminPool.query('SELECT count(*)::int AS n FROM public.crm_agent_runs WHERE org_id = $1', [ORG]),
+      ]);
+      return { proposals: p.rows[0].n, leases: l.rows[0].n, runs: r.rows[0].n };
+    };
+    const beforeCounts = await countRows();
+
+    const emptyCases = [
+      ['reader_human_approved', { role: 'admin', autonomy_rung: 'human_approved' }, 'AGENT_SCOPED_TO_MCP'],
+      ['reader_bounded_admin', { role: 'admin', autonomy_rung: 'bounded_autonomous' }, 'AGENT_SCOPED_TO_MCP'],
+      ['reader_shadow_admin', { role: 'admin', autonomy_rung: 'shadow_mode' }, 'SHADOW_MODE_ONLY'],
+    ];
+
+    for (const [slug, extra, expectedCode] of emptyCases) {
+      const key = (await mint(slug, extra)).body.api_key;
+      assert.equal((await send(key, 'GET', '/v1/today')).status, 200);
+      assert.equal((await send(key, 'POST', '/v1/objects/company/query', {})).status, 200);
+      assert.equal((await send(key, 'POST', '/v1/analytics/query', { object_slug: 'deal', metric: 'count' })).status, 200);
+
+      const restAttempts = [
+        ['POST', '/v1/agent-proposals', { kind: 'reply_response', object_slug: 'company', record_id: companyId, headline: 'Reply', rationale: 'No tools.' }],
+        ['POST', '/v1/agents/leases', { object_slug: 'company', record_id: companyId, purpose: 'hijack' }],
+        ['POST', '/v1/agents/leases/release', { object_slug: 'company', record_id: companyId, lease_token: leaseToken }],
+        ['POST', '/v1/agents/runs', { run_kind: 'handoff', object_slug: 'company', record_id: companyId, summary: 'Unauthorized run' }],
+      ];
+      for (const [method, path, body] of restAttempts) {
+        const res = await send(key, method, path, body);
+        assert.equal(res.status, 403, `${slug} ${method} ${path} -> ${res.status}`);
+        assert.equal(res.body.error.code, expectedCode, `${slug} ${method} ${path}`);
+      }
+
+      const mcpAttempts = [
+        ['crm_queue_proposal', { kind: 'reply_response', object_slug: 'company', record_id: companyId, headline: 'Reply', rationale: 'No tools.' }],
+        ['crm_claim_record', { object_slug: 'company', record_id: companyId, purpose: 'hijack' }],
+        ['crm_release_record', { object_slug: 'company', record_id: companyId, lease_token: leaseToken }],
+        ['crm_log_handoff', { run_kind: 'handoff', object_slug: 'company', record_id: companyId, summary: 'Unauthorized run' }],
+      ];
+      for (const [toolName, args] of mcpAttempts) {
+        const res = await mcp(key, 'tools/call', { name: toolName, arguments: args });
+        assert.equal(res.result.isError, true, `${slug} MCP ${toolName}`);
+        assert.match(res.result.content[0].text, /TOOL_NOT_ALLOWED|not permitted/);
+      }
+    }
+
+    assert.deepEqual(await countRows(), beforeCounts, 'empty-allowlist agent must cause zero DB mutations');
+
+    // Release human lease via REST (human operator flow remains intact)
+    const humanRelease = await send(TOKEN, 'POST', '/v1/agents/leases/release', {
+      object_slug: 'company',
+      record_id: companyId,
+      lease_token: leaseToken,
+    });
+    assert.equal(humanRelease.status, 200);
+    assert.equal(humanRelease.body.released, true);
+
+    // An agent explicitly granted those exact 4 tools succeeds through /v1/mcp (even in shadow_mode),
+    // while REST still refuses it with 403.
+    const grantedKey = (
+      await mint('shadow_coordinator', {
+        role: 'rep',
+        autonomy_rung: 'shadow_mode',
+        allowed_tools: ['crm_queue_proposal', 'crm_claim_record', 'crm_release_record', 'crm_log_handoff'],
+      })
+    ).body.api_key;
+    assert.equal(
+      (await send(grantedKey, 'POST', '/v1/agent-proposals', {
+        kind: 'reply_response',
+        object_slug: 'company',
+        record_id: companyId,
+        headline: 'REST should still fail',
+        rationale: 'Must use MCP.',
+      })).status,
+      403,
+    );
+    const mcpProp = await mcp(grantedKey, 'tools/call', {
+      name: 'crm_queue_proposal',
+      arguments: { kind: 'reply_response', object_slug: 'company', record_id: companyId, headline: 'Via MCP', rationale: 'Explicitly allowed.' },
+    });
+    assert.equal(Boolean(mcpProp.result.isError), false, JSON.stringify(mcpProp));
+    const mcpClaim = await mcp(grantedKey, 'tools/call', {
+      name: 'crm_claim_record',
+      arguments: { object_slug: 'company', record_id: companyId, purpose: 'draft_review' },
+    });
+    assert.equal(Boolean(mcpClaim.result.isError), false, JSON.stringify(mcpClaim));
+    const mcpRun = await mcp(grantedKey, 'tools/call', {
+      name: 'crm_log_handoff',
+      arguments: { run_kind: 'handoff', object_slug: 'company', record_id: companyId, summary: 'Queued draft via MCP' },
+    });
+    assert.equal(Boolean(mcpRun.result.isError), false, JSON.stringify(mcpRun));
+    const mcpRelease = await mcp(grantedKey, 'tools/call', {
+      name: 'crm_release_record',
+      arguments: { object_slug: 'company', record_id: companyId, lease_token: mcpClaim.result.structuredContent.lease.lease_token },
+    });
+    assert.equal(Boolean(mcpRelease.result.isError), false, JSON.stringify(mcpRelease));
+    assert.equal(mcpRelease.result.structuredContent.released, true);
+  });
+
+  it('redacts signed BCC ingestion addresses from agent reads and blocks governance bootstrap (P1-03 + P2-08)', async () => {
+    const mboxRes = await send(TOKEN, 'POST', '/v1/mailboxes', {
+      email_address: 'rep-bcc@northstar.example',
+      provider: 'bcc',
+      privacy_tier: 'full_content',
+    });
+    assert.equal(mboxRes.status, 201, JSON.stringify(mboxRes.body));
+    const signedBcc = mboxRes.body.bcc_address;
+    assert.match(signedBcc, /^bcc\+/);
+
+    const whRes = await send(TOKEN, 'POST', '/v1/webhooks', {
+      name: 'Secret Partner Hook',
+      target_url: 'https://hooks.secret-partner.example/crm',
+      event_types: ['crm_*'],
+    });
+    assert.equal(whRes.status, 201, JSON.stringify(whRes.body));
+
+    // Human operator still receives signed BCC addresses and full governance bootstrap.
+    for (const path of ['/v1/mailboxes', '/v1/integrations/status', '/v1/inbox/bootstrap', '/v1/governance/bootstrap']) {
+      const humanRes = await send(TOKEN, 'GET', path);
+      assert.equal(humanRes.status, 200, `human GET ${path}`);
+      assert.ok(JSON.stringify(humanRes.body).includes(signedBcc), `human GET ${path} should retain bcc_address`);
+    }
+    const humanGov = await send(TOKEN, 'GET', '/v1/governance/bootstrap');
+    assert.ok(humanGov.body.principals.length >= 1);
+    assert.ok(humanGov.body.subscriptions.some((s) => s.target_url === 'https://hooks.secret-partner.example/crm'));
+
+    const emptyKey = (await mint('no_secrets_empty', { role: 'admin', autonomy_rung: 'bounded_autonomous' })).body.api_key;
+    for (const [label, bearer] of [['empty', emptyKey], ['every_tool', everyTool.api_key]]) {
+      // Governance bootstrap must be blocked with 403 AGENT_ADMIN_FORBIDDEN and leak zero metadata/secrets.
+      const govRes = await send(bearer, 'GET', '/v1/governance/bootstrap');
+      assert.equal(govRes.status, 403, `${label} GET /v1/governance/bootstrap`);
+      assert.equal(govRes.body.error.code, 'AGENT_ADMIN_FORBIDDEN');
+      const govText = JSON.stringify(govRes.body);
+      assert.equal(govText.includes(signedBcc), false);
+      assert.equal(govText.includes('hooks.secret-partner.example'), false);
+      assert.equal(govText.includes('every_tool'), false);
+
+      // All agent-readable mailbox / integration / inbox bootstrap endpoints must omit signed BCC addresses.
+      for (const path of ['/v1/mailboxes', '/v1/integrations/status', '/v1/inbox/bootstrap']) {
+        const res = await send(bearer, 'GET', path);
+        assert.equal(res.status, 200, `${label} GET ${path}`);
+        const text = JSON.stringify(res.body);
+        assert.equal(text.includes(signedBcc), false, `${label} GET ${path} leaked signed BCC address`);
+        assert.equal(text.includes('bcc+'), false, `${label} GET ${path} leaked bcc+ address`);
+        assert.equal(text.includes('bcc_address'), false, `${label} GET ${path} exposed bcc_address key`);
+        assert.equal(text.includes('inbound_address'), false, `${label} GET ${path} exposed inbound_address key`);
+      }
+    }
+
+    // MCP crm_list_integrations must also omit signed BCC addresses for agent principals.
+    const mcpInt = await mcp(everyTool.api_key, 'tools/call', { name: 'crm_list_integrations', arguments: {} });
+    assert.equal(Boolean(mcpInt.result.isError), false, JSON.stringify(mcpInt));
+    const mcpIntText = JSON.stringify(mcpInt.result);
+    assert.equal(mcpIntText.includes(signedBcc), false, 'MCP crm_list_integrations leaked signed BCC address');
+    assert.equal(mcpIntText.includes('bcc+'), false, 'MCP crm_list_integrations leaked bcc+ address');
+    assert.equal(mcpIntText.includes('bcc_address'), false, 'MCP crm_list_integrations exposed bcc_address key');
+  });
+
+  it('enforces revocation, pause, and kill switch immediately across independent replica pools (P1-04)', async () => {
+    const url = new URL(ADMIN_URL);
+    url.pathname = `/${scratch}`;
+    url.username = scratch;
+    url.password = appPassword;
+    const replicaPoolB = createCrmPool(url.toString());
+    const replicaAppB = createCrmApp({
+      repo: new CrmRepository(replicaPoolB),
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'default_deny_test_secret_32_bytes_min',
+      portalsBaseUrl: 'https://portals.archway.example',
+      auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+    }).app;
+    const sendB = async (bearer, method, path, body) => {
+      const res = await replicaAppB.fetch(
+        new Request(`http://local${path}`, {
+          method,
+          headers: { authorization: `Bearer ${bearer}`, 'x-archway-org-id': ORG, 'content-type': 'application/json' },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+      );
+      return { status: res.status, body: await res.json().catch(() => null) };
+    };
+
+    try {
+      const minted = (await mint('replica_test_agent', { allowed_tools: ['crm_get_forecast'] })).body;
+
+      // 1. Warm authentication on Replica A.
+      const warm = await mcp(minted.api_key, 'tools/call', { name: 'crm_get_forecast', arguments: {} });
+      assert.equal(Boolean(warm.result.isError), false);
+
+      // 2. Revoke allowed_tools on Replica B -> immediate refusal on Replica A.
+      const revoked = await sendB(TOKEN, 'PATCH', `/v1/agents/principals/${minted.principal.id}`, { allowed_tools: [] });
+      assert.equal(revoked.status, 200);
+      const afterRevoke = await mcp(minted.api_key, 'tools/call', { name: 'crm_get_forecast', arguments: {} });
+      assert.equal(afterRevoke.result.isError, true);
+      assert.match(afterRevoke.result.content[0].text, /not permitted/);
+
+      // 3. Pause on Replica B -> immediate 403 AGENT_PAUSED on Replica A.
+      const paused = await sendB(TOKEN, 'PATCH', `/v1/agents/principals/${minted.principal.id}`, { status: 'paused' });
+      assert.equal(paused.status, 200);
+      const afterPause = await send(minted.api_key, 'GET', '/v1/today');
+      assert.equal(afterPause.status, 403);
+      assert.equal(afterPause.body.error.code, 'AGENT_PAUSED');
+
+      // 4. Reactivate on Replica B -> Replica A immediately accepts reads again.
+      const reactivated = await sendB(TOKEN, 'PATCH', `/v1/agents/principals/${minted.principal.id}`, { status: 'active' });
+      assert.equal(reactivated.status, 200);
+      assert.equal((await send(minted.api_key, 'GET', '/v1/today')).status, 200);
+
+      // 5. Trigger kill switch on Replica B -> immediate 403 AGENT_KILLED on Replica A.
+      const killed = await sendB(TOKEN, 'POST', '/v1/agents/kill-switch', { reason: 'Cross-replica emergency stop' });
+      assert.equal(killed.status, 200);
+      const afterKill = await send(minted.api_key, 'GET', '/v1/today');
+      assert.equal(afterKill.status, 403);
+      assert.equal(afterKill.body.error.code, 'AGENT_KILLED');
+    } finally {
+      await replicaPoolB.end();
+    }
   });
 });
