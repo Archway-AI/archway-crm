@@ -1157,54 +1157,45 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(waveUExecDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
     assert.match(waveUExecDigest.json.digest.markdown, /GTM Command Center/);
 
-    // 5k. Wave V: Capture Idempotency, Consumer-Domain Hygiene & Execution-Time Commercial Eligibility Interlock
+    // 5k. Wave V: Capture Idempotency (HTTP + Durable Postgres submission_id), Consumer-Domain Hygiene & Execution-Time Commercial Eligibility Interlock
     const idemKey = 'wave-v-capture-idem-001';
-    const idemFirst = await api(
-      'POST',
-      '/v1/gtm/capture',
-      {
-        origin_bucket: 'pricing_estimator',
-        event_type: 'completed_pricing_calculator',
-        person: {
-          first_name: 'Devon',
-          last_name: 'Idem',
-          email: 'devon.idem@gmail.com',
-          title: 'Head of Ops',
-        },
-        company: {
-          name: 'Devon Consulting',
-          domain: 'gmail.com',
-        },
-        auto_enrich: false,
+    const subId = 'wave-v-capture-sub-001';
+    const capturePayload = {
+      origin_bucket: 'pricing_estimator',
+      event_type: 'completed_pricing_calculator',
+      submission_id: subId,
+      person: {
+        first_name: 'Devon',
+        last_name: 'Idem',
+        email: 'devon.idem@gmail.com',
+        title: 'Head of Ops',
       },
-      { headers: { 'idempotency-key': idemKey } },
-    );
+      company: {
+        name: 'Devon Consulting',
+        domain: 'gmail.com',
+      },
+      auto_enrich: false,
+    };
+    const idemFirst = await api('POST', '/v1/gtm/capture', capturePayload, {
+      headers: { 'idempotency-key': idemKey },
+    });
     assert.equal(idemFirst.status, 201, `Expected 201 on first idempotent capture: ${JSON.stringify(idemFirst.json)}`);
     assert.equal(idemFirst.json.deduplicated, false);
     assert.equal(idemFirst.json.company.domain_norm, null, 'Consumer domain gmail.com must not be stored as company domain_norm');
     const firstCaptureCount = idemFirst.json.capture_event_count;
 
-    const idemRetry = await api(
-      'POST',
-      '/v1/gtm/capture',
-      {
-        origin_bucket: 'pricing_estimator',
-        event_type: 'completed_pricing_calculator',
-        person: {
-          first_name: 'Devon',
-          last_name: 'Idem',
-          email: 'devon.idem@gmail.com',
-          title: 'Head of Ops',
-        },
-        company: {
-          name: 'Devon Consulting',
-          domain: 'gmail.com',
-        },
-        auto_enrich: false,
-      },
-      { headers: { 'idempotency-key': idemKey } },
-    );
-    assert.equal(idemRetry.status, 200, `Expected 200 deduplicated replay: ${JSON.stringify(idemRetry.json)}`);
+    // Layer 1: same Idempotency-Key header replays cached response without side effects
+    const idemHeaderReplay = await api('POST', '/v1/gtm/capture', capturePayload, {
+      headers: { 'idempotency-key': idemKey },
+    });
+    assert.equal(idemHeaderReplay.status, 201);
+    assert.equal(idemHeaderReplay.json.capture_event_count, firstCaptureCount);
+
+    // Layer 2: fresh transport key (simulating cross-replica / post-restart retry) deduplicates durably via Postgres submission_id
+    const idemRetry = await api('POST', '/v1/gtm/capture', capturePayload, {
+      headers: { 'idempotency-key': 'wave-v-capture-idem-002' },
+    });
+    assert.equal(idemRetry.status, 200, `Expected 200 durable submission_id replay: ${JSON.stringify(idemRetry.json)}`);
     assert.equal(idemRetry.json.deduplicated, true);
     assert.equal(idemRetry.json.notification_status, 'skipped');
     assert.equal(idemRetry.json.capture_event_count, firstCaptureCount);

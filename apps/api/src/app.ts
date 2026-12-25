@@ -7048,8 +7048,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
     }
     const submissionId =
+      (parsed.submission_id?.trim() ? parsed.submission_id.trim() : undefined) ||
       c.req.header('idempotency-key')?.trim() ||
-      (parsed.submission_id?.trim() ? parsed.submission_id.trim() : undefined);
+      undefined;
 
     const nowIso = new Date().toISOString();
     const scoringPolicy = await phase2.getGtmScoringPolicy(actor.orgId).catch(() => null);
