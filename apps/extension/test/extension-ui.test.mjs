@@ -59,7 +59,7 @@ function reply(value, status = 200) {
 }
 
 /** A CRM that stores what it is sent. `hits` answers a search by its query. */
-function crm(hits, calls) {
+function crm(hits, calls, saveGate) {
   return async (url, init) => {
     const rpc = init.body ? JSON.parse(init.body) : null;
     if (!rpc) {
@@ -68,6 +68,7 @@ function crm(hits, calls) {
     }
     const { name, arguments: args } = rpc.params;
     calls.push({ name, args });
+    if (name === 'crm_clip_upsert') await saveGate;
     const custom_fields = { source_url: args.source_url, source_kind: args.source_kind };
     const value = name === 'crm_hybrid_search'
       ? { hits: hits(args.query) }
@@ -87,14 +88,14 @@ function crm(hits, calls) {
 }
 
 /** Runs one extension page script against its own markup and a stubbed `chrome`. */
-async function open(page, { url, title = '', hits = () => [] }) {
+async function open(page, { url, title = '', hits = () => [], saveGate }) {
   const elements = new Map(
-    [...source(`${page}.html`).matchAll(/<[a-z]+\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
+    [...source(`${page}.html`).matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
   );
   const $ = (id) => elements.get(id) ?? null;
   const calls = [];
   const browser = { tab: url ? { url, title, windowId: 1 } : undefined, onMessage: () => {} };
-  const fetch = crm(hits, calls);
+  const fetch = crm(hits, calls, saveGate);
   class Client extends apiClient.ArchwayCrmExtensionClient {
     constructor(options) {
       super({ ...options, fetch });
@@ -186,5 +187,88 @@ describe('popup company domain on a plain web page', () => {
     assert.match(popup.$('duplicate-banner').textContent, /Possible match for directory\.example\. It may be another company\./);
     await popup.click('use-host-btn');
     assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
+});
+
+describe('sidebar save of a plain web page', () => {
+  const host = () => [{ object_slug: 'company', record_id: 'other' }];
+
+  async function take(sidebar) {
+    sidebar.$('sp-use-host').checked = true;
+    await sidebar.click('sp-quick-clip-btn');
+  }
+
+  it('offers the page host unchecked and stores no domain unless it is checked', async () => {
+    const sidebar = await open('sidepanel', ALPHA);
+
+    assert.equal(sidebar.shown('sp-host-offer'), true);
+    assert.equal(sidebar.$('sp-use-host-label').textContent, 'Use directory.example');
+    assert.equal(sidebar.$('sp-use-host').checked, false);
+    await sidebar.click('sp-quick-clip-btn');
+    assert.equal(sidebar.saves()[0].company.domain, undefined);
+    assert.match(sidebar.$('sp-clip-status').textContent, /No domain was stored\./);
+  });
+
+  it('sends the host as the domain when it is checked', async () => {
+    const sidebar = await open('sidepanel', ALPHA);
+
+    await take(sidebar);
+    assert.equal(sidebar.saves()[0].company.domain, 'directory.example');
+  });
+
+  it('forgets the choice when the tab changes', async () => {
+    const sidebar = await open('sidepanel', ALPHA);
+
+    sidebar.$('sp-use-host').checked = true;
+    await sidebar.goTo('https://acme.com/', 'Acme');
+    assert.equal(sidebar.$('sp-use-host').checked, false);
+    assert.equal(sidebar.$('sp-use-host-label').textContent, 'Use acme.com');
+  });
+
+  it('offers no host on a LinkedIn page', async () => {
+    const sidebar = await open('sidepanel', { url: 'https://uk.linkedin.com/company/acme', title: 'Acme | LinkedIn' });
+
+    assert.equal(sidebar.shown('sp-host-offer'), false);
+  });
+
+  it('labels a record found by the host as a possible match and still offers the save', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+
+    assert.equal(sidebar.shown('sp-record-body'), true);
+    assert.match(sidebar.$('sp-record-status').textContent, /Possible match for directory\.example.*another company/);
+    assert.equal(sidebar.shown('sp-record-status'), true);
+    assert.equal(sidebar.shown('sp-unmatched-actions'), true);
+    assert.match(sidebar.$('sp-note-target').textContent, /\(possible match\)$/);
+  });
+
+  it('does not label a record found by a name the person looked up', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+
+    sidebar.$('sp-lookup-input').value = 'Beta Banking';
+    await sidebar.click('sp-lookup-form', 'submit');
+    assert.equal(sidebar.shown('sp-record-status'), false);
+    assert.equal(sidebar.shown('sp-unmatched-actions'), false);
+    assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
+  });
+
+  it('keeps showing the page in front when the tab changes during a save', async () => {
+    let finishSave;
+    const saveGate = new Promise((resolve) => (finishSave = resolve));
+    const sidebar = await open('sidepanel', { ...ALPHA, saveGate });
+
+    await sidebar.click('sp-quick-clip-btn');
+    await sidebar.goTo('https://acme.com/', 'Acme');
+    finishSave();
+    await settle();
+    assert.equal(sidebar.shown('sp-record-body'), false);
+    assert.match(sidebar.$('sp-clip-status').textContent, /Saved to Archway CRM/);
+  });
+
+  it('shows the record it saved, not another one found by the host', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+
+    await sidebar.click('sp-quick-clip-btn');
+    assert.equal(sidebar.$('sp-record-name').textContent, 'Record saved-company');
+    assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
   });
 });

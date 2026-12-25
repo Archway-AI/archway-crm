@@ -2,7 +2,7 @@
  * Gmail & LinkedIn Record 360 Sidebar controller for Archway CRM Manifest V3 extension.
  */
 
-import { detectPageContext } from './src/extractors.js';
+import { detectPageContext, pageHost } from './src/extractors.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -29,6 +29,7 @@ const state = {
     orgId: '',
   },
   detectedContext: null,
+  pageHost: undefined,
   activeRecord: null, // { object_slug, record_id, title }
 };
 
@@ -233,6 +234,27 @@ function renderRecord360(objectSlug, recordId, context360, relationshipScore) {
   renderTimeline(context360?.activities);
 }
 
+async function showRecord(client, objectSlug, recordId, fallback, score) {
+  const [ctx360, relScore] = await Promise.all([
+    client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: fallback, activities: [], tasks: [] })),
+    score ? Promise.resolve(score) : client.getRelationshipScore(objectSlug, recordId).catch(() => null),
+  ]);
+
+  renderRecord360(objectSlug, recordId, ctx360, relScore);
+}
+
+/** A record found by the page host alone may belong to another company. */
+function markPossibleMatch(host) {
+  setBanner(
+    $('sp-record-status'),
+    'is-warn',
+    `Possible match for ${host}`,
+    'Found by the site address only. It may be another company.',
+  );
+  $('sp-unmatched-actions').classList.remove('hidden');
+  $('sp-note-target').textContent += ' (possible match)';
+}
+
 async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   if (!state.config.bearerToken) {
     clearActiveRecord(
@@ -251,6 +273,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   );
   $('sp-record-body').classList.add('hidden');
   $('sp-unmatched-actions').classList.add('hidden');
+  const host = !email && (domain || query).toLowerCase() === state.pageHost ? state.pageHost : undefined;
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
@@ -268,20 +291,21 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     const objectSlug = primary.object_slug || (lookup.person ? 'person' : 'company');
     const recordId = primary.record_id || primary.id;
 
-    const [ctx360, relScore] = await Promise.all([
-      client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: primary, activities: [], tasks: [] })),
-      lookup.relationship_score
-        ? Promise.resolve(lookup.relationship_score)
-        : client.getRelationshipScore(objectSlug, recordId).catch(() => null),
-    ]);
-
-    renderRecord360(objectSlug, recordId, ctx360, relScore);
+    await showRecord(client, objectSlug, recordId, primary, lookup.relationship_score);
+    if (host) markPossibleMatch(host);
   } catch (err) {
     const detail = err instanceof ArchwayApiError
       ? `${err.code}: ${err.message}`
       : (err?.message || 'Unable to load Record 360');
     clearActiveRecord('Lookup failed', detail, 'is-error');
   }
+}
+
+function offerHost(host) {
+  state.pageHost = host;
+  $('sp-host-offer').classList.toggle('hidden', !host);
+  $('sp-use-host-label').textContent = host ? `Use ${host}` : '';
+  $('sp-use-host').checked = false;
 }
 
 async function syncActiveTab() {
@@ -303,12 +327,15 @@ async function syncActiveTab() {
   }
 
   state.detectedContext = detected;
+  offerHost(pageHost(detected));
   $('sp-context-pill').textContent = detected ? (SOURCE_LABELS[detected.source_kind] || 'Webpage') : 'No active page';
   $('sp-tab-url').textContent = detected?.source_url || '';
 
+  // The page host is only searched for. It is not stored unless the person takes it.
+  const domain = detected?.company?.domain || state.pageHost || '';
   const seedQuery =
     detected?.person?.email ||
-    detected?.company?.domain ||
+    domain ||
     detected?.person?.full_name ||
     detected?.company?.name ||
     '';
@@ -317,13 +344,15 @@ async function syncActiveTab() {
 
   await lookupAndLoadRecord({
     email: detected?.person?.email || '',
-    domain: detected?.company?.domain || '',
+    domain,
     query: seedQuery,
   });
 }
 
 async function handleQuickClip() {
-  if (!state.detectedContext || !state.config.bearerToken) return;
+  const context = state.detectedContext;
+  if (!context || !state.config.bearerToken) return;
+  const host = $('sp-use-host').checked ? state.pageHost : undefined;
   const btn = $('sp-quick-clip-btn');
   btn.disabled = true;
   btn.textContent = 'Saving…';
@@ -331,8 +360,14 @@ async function handleQuickClip() {
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);
-    const outcome = describeClipResult(await client.upsertClip(state.detectedContext));
-    await syncActiveTab();
+    const clip = host ? { ...context, company: { ...context.company, domain: host } } : context;
+    const result = await client.upsertClip(clip);
+    const outcome = describeClipResult(result);
+    // Searching again could bring up another company that shares the page host.
+    if (state.detectedContext === context) {
+      const saved = result.person ?? result.company;
+      await showRecord(client, result.person ? 'person' : 'company', saved.id, saved);
+    }
     setBanner($('sp-clip-status'), outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
   } catch (err) {
     const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Clip failed');
