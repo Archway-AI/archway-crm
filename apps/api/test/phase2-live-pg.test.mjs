@@ -1107,12 +1107,12 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const rotP1 = await api('POST', '/v1/objects/person/records', {
       first_name: 'Rot',
       last_name: 'One',
-      primary_email: 'rot.one@waveu.io',
+      email: 'rot.one@waveu.io',
     });
     const rotP2 = await api('POST', '/v1/objects/person/records', {
       first_name: 'Rot',
       last_name: 'Two',
-      primary_email: 'rot.two@waveu.io',
+      email: 'rot.two@waveu.io',
     });
     assert.equal(rotP1.status, 201);
     assert.equal(rotP2.status, 201);
