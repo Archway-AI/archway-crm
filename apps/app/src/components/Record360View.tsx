@@ -58,6 +58,7 @@ import {
   formatShortDate,
   recordDisplayTitle,
 } from '@/lib/format';
+import { computeDealHealthScore } from '@/lib/deal-health';
 import { CpqQuoteBuilder } from './CpqQuoteBuilder';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { PricingCounterOfferDrawer, StaleDealRescueButton } from './DealDeskAutopilotControls';
@@ -1484,6 +1485,117 @@ export function Record360View({
               ))}
             </div>
           </section>
+
+          {slug === 'deal' && (() => {
+            const dealHealth = computeDealHealthScore({
+              title,
+              stageSlug: String(record.stage_slug ?? ''),
+              status: String(record.status ?? 'open'),
+              amountCents: Number(record.amount_cents ?? 0),
+              closeDate: record.close_date ? String(record.close_date) : null,
+              daysInStage: Number(record.days_in_stage ?? 0),
+              rottingDays: Number(record.rotting_days ?? 14),
+              isRotting: Boolean(record.is_rotting),
+              committeeCount: related.people.length,
+              recentActivityCount: activities.length,
+              latestActivityAt: activities[0]?.occurred_at ? String(activities[0].occurred_at) : null,
+              quotesCount: quotes.length,
+              intentMemoryCount: memories.filter((m) => String(m.category ?? '') === 'enrichment').length,
+              openTasksCount: tasks.filter((t) => String(t.status ?? '') !== 'completed').length,
+            });
+            return (
+              <section
+                className="crm-card"
+                aria-label="Deal health and coaching brief"
+                style={{ gap: '0.75rem', padding: '0.875rem 1rem' }}
+              >
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                      <Brain size={15} /> AI Deal Health &amp; Coaching Brief
+                    </strong>
+                    <span
+                      className={`crm-pill crm-mono ${
+                        dealHealth.band === 'healthy'
+                          ? 'crm-pill-ok'
+                          : dealHealth.band === 'watch'
+                            ? 'crm-pill-warn'
+                            : 'crm-pill-danger'
+                      }`}
+                    >
+                      {dealHealth.score}/100 · {dealHealth.label}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="crm-btn crm-btn-sm"
+                    onClick={() =>
+                      dispatchRevenueAgentAsk({
+                        question: dealHealth.agentPrompt,
+                        routeContext: `/records/deal/${recordId}`,
+                        recordObjectSlug: 'deal',
+                        recordId,
+                        recordTitle: title,
+                      })
+                    }
+                  >
+                    <Sparkles size={12} /> Ask Agent to Coach
+                  </button>
+                </div>
+
+                <div style={{ height: '0.375rem', borderRadius: '999px', backgroundColor: 'var(--ds-subtle)', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${dealHealth.score}%`,
+                      height: '100%',
+                      backgroundColor:
+                        dealHealth.band === 'healthy'
+                          ? 'var(--ds-success)'
+                          : dealHealth.band === 'watch'
+                            ? 'var(--ds-warning)'
+                            : 'var(--ds-danger)',
+                    }}
+                  />
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr))', gap: '0.5rem' }}>
+                  {dealHealth.dimensions.map((dim) => (
+                    <div
+                      key={dim.key}
+                      style={{
+                        padding: '0.5rem 0.625rem',
+                        borderRadius: '8px',
+                        border: '1px solid var(--ds-line)',
+                        backgroundColor: 'var(--ds-subtle)',
+                        display: 'grid',
+                        gap: '0.1875rem',
+                        minWidth: 0,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.25rem' }}>
+                        <span className="crm-dim" style={{ fontSize: '0.75rem' }}>{dim.label}</span>
+                        <span
+                          className={`crm-pill ${
+                            dim.status === 'good' ? 'crm-pill-ok' : dim.status === 'warn' ? 'crm-pill-warn' : 'crm-pill-danger'
+                          }`}
+                          style={{ fontSize: '0.625rem', padding: '0 0.3125rem' }}
+                        >
+                          {dim.status === 'good' ? 'Good' : dim.status === 'warn' ? 'Watch' : 'Risk'}
+                        </span>
+                      </div>
+                      <span style={{ fontSize: '0.75rem', fontWeight: 500, overflowWrap: 'anywhere' }}>{dim.detail}</span>
+                    </div>
+                  ))}
+                </div>
+
+                <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem', fontSize: '0.8125rem', color: 'var(--ds-muted)' }}>
+                  {dealHealth.recommendations.map((rec, i) => (
+                    <li key={i}>{rec}</li>
+                  ))}
+                </ul>
+              </section>
+            );
+          })()}
 
           <section style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
             <div className="crm-underline-bar">

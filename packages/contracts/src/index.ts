@@ -482,6 +482,32 @@ export const publicQuoteDocumentSubmitSchema = z.object({
   submitted_by_email: z.string().trim().email().max(254).optional(),
 }).strict();
 
+export const portalBrandingSchema = z.object({
+  brand_name: z.string().trim().min(1).max(100).default('Archway CRM'),
+  logo_url: z
+    .string()
+    .trim()
+    .max(600)
+    .refine((v) => v === '' || /^https:\/\//i.test(v), 'Logo URL must start with https://')
+    .optional()
+    .default(''),
+  accent_color: z
+    .string()
+    .trim()
+    .regex(/^#[0-9a-fA-F]{6}$/, 'Accent color must be a 6-digit hex code like #0f766e')
+    .default('#0f766e'),
+  support_email: z
+    .string()
+    .trim()
+    .max(254)
+    .refine((v) => v === '' || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v), 'Invalid support email')
+    .optional()
+    .default(''),
+  footer_text: z.string().trim().max(180).optional().default(''),
+}).strict();
+
+export type PortalBranding = z.infer<typeof portalBrandingSchema>;
+
 export const estateCommerceOrderSyncSchema = z.object({
   commerce_company_id: z.string().min(1).max(128),
   company_name: z.string().min(1).max(256),

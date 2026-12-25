@@ -1,19 +1,27 @@
 ---
 import '../styles/portal.css';
+import type { PublicPortalBranding } from '../lib/portal-client';
 
 interface Props {
   title: string;
   eyebrow?: string;
   embed?: boolean;
+  branding?: PublicPortalBranding | null;
 }
-const { title, eyebrow = 'Customer Portal', embed = false } = Astro.props;
+const { title, eyebrow = 'Customer Portal', embed = false, branding = null } = Astro.props;
+const brandName = branding?.brand_name?.trim() || 'Archway CRM';
+const safeLogoUrl = branding?.logo_url && /^https:\/\//i.test(branding.logo_url.trim()) ? branding.logo_url.trim() : '';
+const safeAccent = branding?.accent_color && /^#[0-9a-fA-F]{6}$/.test(branding.accent_color.trim()) ? branding.accent_color.trim() : '';
+const safeSupportEmail = branding?.support_email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(branding.support_email.trim()) ? branding.support_email.trim() : '';
+const footerCopy = branding?.footer_text?.trim() || `${brandName} · Verified Customer Portal`;
+const accentStyle = safeAccent ? `--accent:${safeAccent};--accent-hover:${safeAccent};` : undefined;
 ---
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{title} · Archway CRM</title>
+    <title>{title} · {brandName}</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -21,19 +29,27 @@ const { title, eyebrow = 'Customer Portal', embed = false } = Astro.props;
       rel="stylesheet"
     />
   </head>
-  <body data-embed={embed ? 'true' : undefined}>
+  <body data-embed={embed ? 'true' : undefined} style={accentStyle}>
     <div class="portal-shell" data-embed={embed ? 'true' : undefined}>
       {!embed && (
         <header class="portal-topbar">
           <div class="portal-topbar-inner">
             <a href="/" class="portal-brand">
-              <span class="portal-brand-mark" aria-hidden="true">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M4 20V11a8 8 0 0 1 16 0v9" />
-                  <path d="M9 20v-6a3 3 0 0 1 6 0v6" />
-                </svg>
-              </span>
-              <span>Archway CRM</span>
+              {safeLogoUrl ? (
+                <img
+                  src={safeLogoUrl}
+                  alt={brandName}
+                  style="height: 26px; width: auto; max-width: 140px; object-fit: contain; border-radius: 5px;"
+                />
+              ) : (
+                <span class="portal-brand-mark" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M4 20V11a8 8 0 0 1 16 0v9" />
+                    <path d="M9 20v-6a3 3 0 0 1 6 0v6" />
+                  </svg>
+                </span>
+              )}
+              <span>{brandName}</span>
             </a>
             <span class="pill">{eyebrow}</span>
           </div>
@@ -46,8 +62,14 @@ const { title, eyebrow = 'Customer Portal', embed = false } = Astro.props;
 
       {!embed && (
         <footer class="portal-footer">
-          <span>Archway CRM · Verified Customer Portal</span>
-          <span>Encrypted session · Instant account sync</span>
+          <span>{footerCopy}</span>
+          {safeSupportEmail ? (
+            <a href={`mailto:${safeSupportEmail}`} style="color: inherit; text-decoration: underline;">
+              Need help? {safeSupportEmail}
+            </a>
+          ) : (
+            <span>Encrypted session · Instant account sync</span>
+          )}
         </footer>
       )}
     </div>

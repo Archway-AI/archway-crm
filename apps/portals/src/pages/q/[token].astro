@@ -255,7 +255,12 @@ const safeBookingHref =
     ? rawBookingUrl
     : null;
 ---
-<PortalLayout title={result.ok ? result.data.quote.title : 'Quote Room'} eyebrow="Buyer Quote Room" embed={isEmbed}>
+<PortalLayout
+  title={result.ok ? result.data.quote.title : 'Quote Room'}
+  eyebrow="Buyer Quote Room"
+  embed={isEmbed}
+  branding={result.ok ? result.data.branding ?? null : null}
+>
   {!result.ok ? (
     <section class="banner-err">
       <strong>Portal Link Unavailable</strong>

@@ -24,9 +24,18 @@ export interface PublicSigner {
   signed_at?: string | null;
 }
 
+export interface PublicPortalBranding {
+  brand_name: string;
+  logo_url?: string;
+  accent_color?: string;
+  support_email?: string;
+  footer_text?: string;
+}
+
 export interface PublicQuoteData {
   source: 'live' | 'preview';
   portal_booking_url?: string | null;
+  branding?: PublicPortalBranding | null;
   quote: {
     id: string;
     version_num: number;
@@ -235,6 +244,7 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
         data: {
           source: 'live',
           portal_booking_url: json.portal_booking_url ?? null,
+          branding: json.branding ?? null,
           quote: json.quote,
           line_items: json.line_items ?? [],
           deal: json.deal!,

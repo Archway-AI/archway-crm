@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { formatWebhookBodyForTarget } from '@archwayai/crm-db';
 import { computeWebIntentSignal, parseTrackerEvents, renderArchwayTrackerScript } from '../dist/web-tracker.js';
 
 describe('Wave I website and product intent tracker (archway.js)', () => {
@@ -67,5 +68,19 @@ describe('Wave I website and product intent tracker (archway.js)', () => {
     assert.ok(js.includes('https://api.crm.archwayai.com/v1/public/tracker/tok_123/events'));
     assert.equal(js.includes('</script>'), false);
     assert.ok(js.includes('\\u003c/script>'));
+  });
+
+  it('formats Slack and Discord webhook payloads natively while preserving generic JSON webhooks', () => {
+    const base = { schema: 'archway.webhook.v1', event_name: 'crm_intent_signal_detected', properties: { company_name: 'Velocity Cloud', score: 92 } };
+    const slack = JSON.parse(formatWebhookBodyForTarget('https://hooks.slack.com/services/T1/B1/X1', base, 'crm_intent_signal_detected', base.properties));
+    assert.ok(slack.text.includes('[Archway CRM]'));
+    assert.ok(slack.text.includes('Velocity Cloud'));
+
+    const discord = JSON.parse(formatWebhookBodyForTarget('https://discord.com/api/webhooks/123/abc', base, 'crm_intent_signal_detected', base.properties));
+    assert.ok(discord.content.includes('[Archway CRM]'));
+
+    const generic = JSON.parse(formatWebhookBodyForTarget('https://hooks.zapier.com/hooks/catch/1/2/', base, 'crm_intent_signal_detected', base.properties));
+    assert.equal('text' in generic, false);
+    assert.equal('content' in generic, false);
   });
 });

@@ -53,6 +53,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
 
   const mail = new SandboxMailTransport();
   const events = new ConnectionsEventEmitter();
+  const webhookCalls = [];
   const { app } = createCrmApp({
     repo: new CrmRepository(appPool),
     mail,
@@ -60,6 +61,10 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     replyToDomain: 'inbound.archway.local',
     replySigningSecret: 'p2_reply_secret_2026',
     portalSigningSecret: 'p2_portal_secret_2026',
+    webhookFetch: async (url, init) => {
+      webhookCalls.push({ url: String(url), body: String(init?.body ?? '') });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
     events,
     auth: {
       standaloneToken: 'phase2_token',
@@ -597,6 +602,54 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     const reportsBoot = await api('GET', '/v1/reports/bootstrap');
     assert.equal(reportsBoot.status, 200);
     assert.equal(reportsBoot.json.funnel.hot_intent_signals, funnelDirect.json.funnel.hot_intent_signals);
+
+    // 3f. Wave K: White-Label Portal Branding across Quote Rooms, Forms, and Booking Schedulers + Live Webhook Test Alert
+    const defaultBrand = await api('GET', '/v1/workspace/portal-branding');
+    assert.equal(defaultBrand.status, 200);
+    assert.equal(defaultBrand.json.branding.brand_name, 'Archway CRM');
+
+    const badBrand = await api('PUT', '/v1/workspace/portal-branding', {
+      brand_name: 'Bad Brand',
+      accent_color: 'not-a-hex',
+    });
+    assert.equal(badBrand.status, 422);
+
+    const savedBrand = await api('PUT', '/v1/workspace/portal-branding', {
+      brand_name: 'Velocity Cloud Studio',
+      logo_url: 'https://cdn.velocitycloud.io/logo.svg',
+      accent_color: '#2563eb',
+      support_email: 'deals@velocitycloud.io',
+      footer_text: 'Velocity Cloud · Client Portal',
+    });
+    assert.equal(savedBrand.status, 200);
+    assert.equal(savedBrand.json.branding.brand_name, 'Velocity Cloud Studio');
+
+    const brandedQuote = await api('GET', `/v1/public/quotes/${quoteRoomWithBook.json.token}`, undefined, { unauth: true });
+    assert.equal(brandedQuote.status, 200);
+    assert.equal(brandedQuote.json.branding.brand_name, 'Velocity Cloud Studio');
+    assert.equal(brandedQuote.json.branding.accent_color, '#2563eb');
+
+    const brandedForm = await api('GET', `/v1/public/forms/${applyPack.json.lead_form.token}`, undefined, { unauth: true });
+    assert.equal(brandedForm.status, 200);
+    assert.equal(brandedForm.json.branding.brand_name, 'Velocity Cloud Studio');
+
+    const brandedBooking = await api('GET', `/v1/public/bookings/${bookTok.json.token}/slots`, undefined, { unauth: true });
+    assert.equal(brandedBooking.status, 200);
+    assert.equal(brandedBooking.json.branding.brand_name, 'Velocity Cloud Studio');
+
+    const slackSub = await api('POST', '/v1/webhooks', {
+      name: 'Slack #inbound-leads',
+      target_url: 'https://hooks.slack.com/services/T000/B000/XXX',
+      event_types: ['crm_lead_routed', 'crm_intent_signal_detected'],
+    });
+    assert.equal(slackSub.status, 201, `Expected 201 creating Slack webhook: ${JSON.stringify(slackSub.json)}`);
+    const testPing = await api('POST', `/v1/webhooks/${slackSub.json.subscription.id}/test`);
+    assert.equal(testPing.status, 200, `Expected 200 testing Slack webhook: ${JSON.stringify(testPing.json)}`);
+    assert.equal(testPing.json.delivery.status, 'delivered');
+    assert.equal(testPing.json.delivery.event_name, 'crm_webhook_test');
+    const slackCall = webhookCalls.find((c) => c.url.includes('hooks.slack.com'));
+    assert.ok(slackCall, 'Expected Slack test webhook HTTP call');
+    assert.ok(JSON.parse(slackCall.body).text.includes('[Archway CRM]'));
 
     // 4. Deep Archway Estate Mesh (Commerce B2B, Subscriptions Renewal, Helpdesk Ticket)
     const commRes = await api('POST', '/v1/estate/commerce/order', {

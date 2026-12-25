@@ -60,6 +60,7 @@ import {
   parseFormulaExpression,
   parseNaturalLanguageFilter,
   pipelineWaterfallRequestSchema,
+  portalBrandingSchema,
   priceQuotePreviewSchema,
   publicBookingSubmitSchema,
   publicLeadFormSubmitSchema,
@@ -4467,6 +4468,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // PHASE 2: SIGNED PUBLIC PORTALS (ASTRO QUOTE ROOM, LEAD FORM, BOOKINGS)
   // =========================================================================
 
+  app.get('/v1/workspace/portal-branding', async (c) => {
+    const actor = c.get('actor');
+    const branding = await phase2.getPortalBranding(actor.orgId);
+    return c.json({ ok: true, branding });
+  });
+
+  app.put('/v1/workspace/portal-branding', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only workspace admins can update portal branding');
+    }
+    const parsed = portalBrandingSchema.parse(await c.req.json());
+    const branding = await phase2.upsertPortalBranding(actor, parsed);
+    return c.json({ ok: true, branding });
+  });
+
   app.get('/v1/workspace/starter-packs', async (c) => {
     const actor = c.get('actor');
     const existingPipelines = await pipelinesRepo.listPipelines(actor).catch(() => []);
@@ -4657,7 +4674,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
   app.get('/v1/public/quotes/:token', async (c) => {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
-    const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    const [room, branding] = await Promise.all([
+      phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
     // Strip internal org_id and email addresses before returning to public buyer portals
     const milestones = (room.milestones ?? []).map(({ org_id: _org, ...rest }) => rest);
     const comments = (room.comments ?? []).map(({ org_id: _org, author_email: _em, ...rest }) => rest);
@@ -4668,6 +4688,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ok: true,
       portal: room.portal,
       portal_booking_url: portalBookingUrl,
+      branding,
       quote: room.quote,
       line_items: room.line_items,
       deal: room.deal,
@@ -5137,7 +5158,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     applyPublicFormCors(c);
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
-    const portal = await phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256);
+    const [portal, branding] = await Promise.all([
+      phase2.getPublicLeadForm(verified.orgId, verified.tokenSha256),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
     const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
     if (cfgJson.mode === 'site_tracker' && cfgJson.form_disabled === true) {
       return c.json({ ok: false, error: { code: 'FORM_DISABLED', message: 'This token is configured for website tracking only' } }, 404);
@@ -5146,6 +5170,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
       ok: true,
+      branding,
       form: {
         slug: typeof portal.slug === 'string' ? portal.slug : 'lead-capture',
         preset: typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_demo',
@@ -5500,13 +5525,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
           : null;
     const days = c.req.query('days') ? Number(c.req.query('days')) : 7;
     const externalBusy = await oauthBroker.fetchExternalCalendarBusy(verified.orgId, hostOwnerId, { daysAhead: days });
-    const availability = await workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
-      daysAhead: days,
-      externalBusy: externalBusy.busy,
-    });
+    const [availability, branding] = await Promise.all([
+      workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
+        daysAhead: days,
+        externalBusy: externalBusy.busy,
+      }),
+      phase2.getPortalBranding(verified.orgId),
+    ]);
     return c.json({
       ok: true,
       ...availability,
+      branding,
       external_calendar_synced: externalBusy.synced,
       external_calendar_provider: externalBusy.provider,
       booking_meta: {
@@ -6536,6 +6565,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
       limit: c.req.query('limit') ? Number(c.req.query('limit')) : undefined,
     });
     return c.json({ ok: true, deliveries });
+  });
+
+  app.post('/v1/webhooks/:id/test', async (c) => {
+    const actor = c.get('actor');
+    if (actor.role !== 'admin') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins can test outbound webhook subscriptions');
+    }
+    const delivery = await enterprise.testWebhookSubscription(actor, c.req.param('id'), webhookMasterSecret, {
+      fetchImpl: shadow?.enabled ? (cfg.shadowFetch ?? cfg.webhookFetch) : cfg.webhookFetch,
+      allowPrivateUrls: cfg.allowPrivateWebhookUrls,
+      shadow,
+    });
+    return c.json({ ok: true, delivery });
   });
 
   app.post('/v1/webhooks/deliveries/:id/replay', async (c) => {

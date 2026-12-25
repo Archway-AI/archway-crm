@@ -40,6 +40,10 @@ const WebFormsStudioPanel = dynamic(
   () => import('./WebFormsStudioPanel').then((m) => m.WebFormsStudioPanel),
   { ssr: false },
 );
+const TeamAlertsStudioPanel = dynamic(
+  () => import('./TeamAlertsStudioPanel').then((m) => m.TeamAlertsStudioPanel),
+  { ssr: false },
+);
 const WorkspaceStudioPanel = dynamic(
   () => import('./WorkspaceStudioPanel').then((m) => m.WorkspaceStudioPanel),
   { ssr: false },
@@ -1199,6 +1203,7 @@ export function CatalogSettingsView({
       {tab === 'forms' && <WebFormsStudioPanel />}
       {tab === 'playbooks' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
+          <TeamAlertsStudioPanel />
           <RolesAndRulesPanel mode="rules" />
           <WorkspaceStudioPanel mode="playbooks" />
         </div>

@@ -321,6 +321,15 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Replayed delivery'),
         },
       },
+      '/v1/webhooks/{id}/test': {
+        post: {
+          tags: ['Webhooks'],
+          security: bearerSecurity,
+          summary: 'Send a live signed test delivery (with native Slack/Discord formatting) to a webhook subscription',
+          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+          responses: okResponse('Test delivery result'),
+        },
+      },
       '/v1/agents/principals': {
         get: { tags: ['Agent Governance'], security: bearerSecurity, summary: 'List scoped AI agent principals and Autonomy Ladder readiness', responses: okResponse('Agent principals') },
         post: {
@@ -555,6 +564,21 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Idempotently install a vertical starter pack (pipeline, ICP knowledge docs, SLA playbook, linked web form + booking scheduler)',
           responses: okResponse('Applied starter pack'),
+        },
+      },
+      '/v1/workspace/portal-branding': {
+        get: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Read workspace white-label portal branding (brand name, logo URL, accent color, support email, footer copy)',
+          responses: okResponse('Portal branding settings'),
+        },
+        put: {
+          tags: ['Workspace'],
+          security: bearerSecurity,
+          summary: 'Update workspace white-label branding applied across Quote Rooms, Web Forms, and Booking Schedulers',
+          requestBody: jsonBody('Portal branding settings', { type: 'object', required: ['brand_name'] }),
+          responses: okResponse('Saved portal branding'),
         },
       },
       '/v1/portals/tokens': {

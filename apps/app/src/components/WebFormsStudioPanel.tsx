@@ -11,6 +11,7 @@ import {
   Globe,
   Layers,
   Link2,
+  Palette,
   Plus,
   Radar,
   RefreshCw,
@@ -159,6 +160,14 @@ export function WebFormsStudioPanel() {
   const [mintedTracker, setMintedTracker] = useState<MintedTrackerResult | null>(null);
   const [trackerEmbedTab, setTrackerEmbedTab] = useState<TrackerEmbedTab>('script');
 
+  // White-Label Portal Branding state
+  const [brandName, setBrandName] = useState('Archway CRM');
+  const [brandLogoUrl, setBrandLogoUrl] = useState('');
+  const [brandAccent, setBrandAccent] = useState('#0f766e');
+  const [brandSupportEmail, setBrandSupportEmail] = useState('');
+  const [brandFooter, setBrandFooter] = useState('');
+  const [savingBranding, setSavingBranding] = useState(false);
+
   // Workspace Starter Packs state
   const [starterPacks, setStarterPacks] = useState<StarterPackCatalogItem[]>([...FALLBACK_STARTER_PACKS]);
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
@@ -180,11 +189,20 @@ export function WebFormsStudioPanel() {
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [tokRes, pipRes, packRes] = await Promise.all([
+      const [tokRes, pipRes, packRes, brandRes] = await Promise.all([
         fetch('/api/crm/portals/tokens').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/pipelines').then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch('/api/crm/workspace/starter-packs').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/workspace/portal-branding').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
+      if (brandRes?.ok && brandRes.branding) {
+        const b = brandRes.branding as Record<string, unknown>;
+        if (typeof b.brand_name === 'string' && b.brand_name) setBrandName(b.brand_name);
+        if (typeof b.logo_url === 'string') setBrandLogoUrl(b.logo_url);
+        if (typeof b.accent_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(b.accent_color)) setBrandAccent(b.accent_color);
+        if (typeof b.support_email === 'string') setBrandSupportEmail(b.support_email);
+        if (typeof b.footer_text === 'string') setBrandFooter(b.footer_text);
+      }
       if (tokRes?.ok) {
         if (Array.isArray(tokRes.portals)) setPortals(tokRes.portals as PortalTokenRow[]);
         if (typeof tokRes.portals_base_url === 'string' && tokRes.portals_base_url) {
@@ -622,6 +640,49 @@ export function WebFormsStudioPanel() {
       setErrorMsg(err instanceof Error ? err.message : 'Could not reach tracker endpoint.');
     } finally {
       setPingingTracker(false);
+    }
+  };
+
+  const handleSaveBranding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanLogo = brandLogoUrl.trim();
+    if (cleanLogo && !cleanLogo.startsWith('https://')) {
+      setErrorMsg('Brand logo URL must start with https://');
+      return;
+    }
+    if (!/^#[0-9a-fA-F]{6}$/.test(brandAccent.trim())) {
+      setErrorMsg('Accent color must be a 6-digit hex code like #0f766e');
+      return;
+    }
+    setSavingBranding(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/crm/workspace/portal-branding', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          brand_name: brandName.trim() || 'Archway CRM',
+          logo_url: cleanLogo,
+          accent_color: brandAccent.trim(),
+          support_email: brandSupportEmail.trim(),
+          footer_text: brandFooter.trim(),
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok) {
+        if (res.status === 503 || res.status === 401) {
+          setNotice(`Previewed white-label branding for "${brandName.trim() || 'Archway CRM'}". Connect live CRM credentials to persist across portals.`);
+          return;
+        }
+        setErrorMsg(json?.error?.message ?? `Could not save portal branding (${res.status}).`);
+        return;
+      }
+      setNotice(`Saved white-label portal branding for "${brandName.trim()}". All hosted Quote Rooms, Forms, and Booking Schedulers update automatically.`);
+    } catch {
+      setErrorMsg('Network error saving portal branding.');
+    } finally {
+      setSavingBranding(false);
     }
   };
 
@@ -1407,7 +1468,115 @@ export function WebFormsStudioPanel() {
         )}
       </section>
 
-      {/* Section 5: Active Forms & Portal Tokens Ledger */}
+      {/* Section 5: White-Label Agency & SaaS Portal Branding */}
+      <section className="crm-card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.75rem' }}>
+          <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 20rem', minWidth: 0 }}>
+            <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
+              <Palette size={15} style={{ flexShrink: 0 }} />
+              <span>White-Label Portal Branding</span>
+            </h2>
+            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+              Configure your agency or SaaS brand once. Every hosted Quote Room, Lead Form, and Booking Scheduler reflects your logo, accent color, and support footer automatically.
+            </p>
+          </div>
+          <span
+            className="crm-pill"
+            style={{
+              flexShrink: 0,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '0.375rem',
+            }}
+          >
+            <span
+              style={{
+                width: '0.625rem',
+                height: '0.625rem',
+                borderRadius: '999px',
+                backgroundColor: /^#[0-9a-fA-F]{6}$/.test(brandAccent) ? brandAccent : '#0f766e',
+                display: 'inline-block',
+              }}
+            />
+            {brandName || 'Archway CRM'}
+          </span>
+        </div>
+
+        <form onSubmit={handleSaveBranding} className="crm-form-panel">
+          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 14rem), 1fr))' }}>
+            <div className="crm-form-field">
+              <label htmlFor="br-name" className="crm-form-label">Brand / Workspace name</label>
+              <input
+                id="br-name"
+                className="crm-input"
+                required
+                value={brandName}
+                onChange={(e) => setBrandName(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="br-accent" className="crm-form-label">Accent color (Hex)</label>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
+                <input
+                  type="color"
+                  aria-label="Pick brand accent color"
+                  value={/^#[0-9a-fA-F]{6}$/.test(brandAccent) ? brandAccent : '#0f766e'}
+                  onChange={(e) => setBrandAccent(e.target.value)}
+                  style={{ width: '2.25rem', height: '2.125rem', padding: '0.125rem', borderRadius: '6px', border: '1px solid var(--ds-line)', background: 'var(--ds-card)', cursor: 'pointer', flexShrink: 0 }}
+                />
+                <input
+                  id="br-accent"
+                  className="crm-input crm-mono"
+                  value={brandAccent}
+                  onChange={(e) => setBrandAccent(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="br-logo" className="crm-form-label">Logo image URL (https://, optional)</label>
+              <input
+                id="br-logo"
+                type="url"
+                className="crm-input crm-mono"
+                placeholder="https://cdn.yourcompany.com/logo.svg"
+                value={brandLogoUrl}
+                onChange={(e) => setBrandLogoUrl(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field">
+              <label htmlFor="br-email" className="crm-form-label">Support email (optional)</label>
+              <input
+                id="br-email"
+                type="email"
+                className="crm-input"
+                placeholder="deals@yourcompany.com"
+                value={brandSupportEmail}
+                onChange={(e) => setBrandSupportEmail(e.target.value)}
+              />
+            </div>
+            <div className="crm-form-field" style={{ gridColumn: '1 / -1' }}>
+              <label htmlFor="br-footer" className="crm-form-label">Custom portal footer text (optional)</label>
+              <input
+                id="br-footer"
+                className="crm-input"
+                placeholder="Acme Studio · Client Deal Room & Onboarding Portal"
+                value={brandFooter}
+                onChange={(e) => setBrandFooter(e.target.value)}
+              />
+            </div>
+          </div>
+          <div className="crm-form-footer">
+            <span className="crm-dim">
+              Applies instantly to all active <span className="crm-mono">/q/*</span>, <span className="crm-mono">/apply/*</span>, and <span className="crm-mono">/book/*</span> buyer portals.
+            </span>
+            <button type="submit" className="crm-btn crm-btn-primary" disabled={savingBranding}>
+              <Palette size={14} /> {savingBranding ? 'Saving branding...' : 'Save Portal Branding'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      {/* Section 6: Active Forms & Portal Tokens Ledger */}
       <section className="crm-card">
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div>

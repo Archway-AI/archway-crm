@@ -1,6 +1,6 @@
 ---
 import PortalLayout from '../../layouts/PortalLayout.astro';
-import { getCrmApiUrl } from '../../lib/portal-client';
+import { getCrmApiUrl, type PublicPortalBranding } from '../../lib/portal-client';
 
 interface PublicFormConfig {
   slug: string;
@@ -51,19 +51,25 @@ const utmTerm = Astro.url.searchParams.get('utm_term')?.trim() ?? '';
 const headerReferrer = Astro.request.headers.get('referer')?.trim() ?? '';
 
 let formConfig: PublicFormConfig = DEFAULT_DEMO_FORM;
+let branding: PublicPortalBranding | null = null;
 let invalidFormError: string | null = null;
 
 if (apiUrl && token && token !== 'demo') {
   try {
     const cfgRes = await fetch(`${apiUrl}/v1/public/forms/${encodeURIComponent(token)}`);
     if (cfgRes.ok) {
-      const cfgJson = (await cfgRes.json()) as { ok?: boolean; form?: Partial<PublicFormConfig> };
+      const cfgJson = (await cfgRes.json()) as {
+        ok?: boolean;
+        branding?: PublicPortalBranding | null;
+        form?: Partial<PublicFormConfig>;
+      };
       if (cfgJson.ok && cfgJson.form) {
         formConfig = {
           ...DEFAULT_DEMO_FORM,
           ...cfgJson.form,
         };
       }
+      if (cfgJson.branding) branding = cfgJson.branding;
     } else if (cfgRes.status === 401 || cfgRes.status === 404) {
       invalidFormError = 'This lead capture form link is invalid, expired, or has been revoked.';
     }
@@ -149,7 +155,7 @@ if (Astro.request.method === 'POST' && !invalidFormError) {
   }
 }
 ---
-<PortalLayout title={formConfig.title} eyebrow={formConfig.eyebrow} embed={embed}>
+<PortalLayout title={formConfig.title} eyebrow={formConfig.eyebrow} embed={embed} branding={branding}>
   {invalidFormError && (
     <section class="banner-err">
       <strong>Form unavailable</strong>

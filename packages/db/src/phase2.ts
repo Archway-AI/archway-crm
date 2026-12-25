@@ -1048,6 +1048,80 @@ export class CrmPhase2Repository {
     return res.rows[0]!.payload;
   }
 
+  /** Reads workspace white-label portal branding from crm_workspace_policies (`policy_key = 'portal_branding'`). */
+  async getPortalBranding(orgId: string): Promise<{
+    brand_name: string;
+    logo_url: string;
+    accent_color: string;
+    support_email: string;
+    footer_text: string;
+  }> {
+    const defaults = {
+      brand_name: 'Archway CRM',
+      logo_url: '',
+      accent_color: '#0f766e',
+      support_email: '',
+      footer_text: '',
+    };
+    const res = await withOrgReadQuery<{ policy_json: Record<string, unknown> }>(
+      this.pool,
+      orgId,
+      `SELECT policy_json
+       FROM public.crm_workspace_policies
+       WHERE policy_key = 'portal_branding'
+       LIMIT 1`,
+    ).catch(() => ({ rows: [] as Array<{ policy_json: Record<string, unknown> }> }));
+    const raw = res.rows[0]?.policy_json;
+    if (!raw || typeof raw !== 'object') return defaults;
+    return {
+      brand_name: typeof raw.brand_name === 'string' && raw.brand_name.trim() ? raw.brand_name.trim() : defaults.brand_name,
+      logo_url: typeof raw.logo_url === 'string' && /^https:\/\//i.test(raw.logo_url.trim()) ? raw.logo_url.trim() : '',
+      accent_color:
+        typeof raw.accent_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.accent_color.trim())
+          ? raw.accent_color.trim()
+          : defaults.accent_color,
+      support_email: typeof raw.support_email === 'string' ? raw.support_email.trim() : '',
+      footer_text: typeof raw.footer_text === 'string' ? raw.footer_text.trim() : '',
+    };
+  }
+
+  async upsertPortalBranding(
+    ctx: ActorContext,
+    branding: {
+      brand_name: string;
+      logo_url?: string;
+      accent_color: string;
+      support_email?: string;
+      footer_text?: string;
+    },
+  ): Promise<{
+    brand_name: string;
+    logo_url: string;
+    accent_color: string;
+    support_email: string;
+    footer_text: string;
+  }> {
+    const clean = {
+      brand_name: branding.brand_name.trim() || 'Archway CRM',
+      logo_url: branding.logo_url?.trim() ?? '',
+      accent_color: branding.accent_color.trim() || '#0f766e',
+      support_email: branding.support_email?.trim() ?? '',
+      footer_text: branding.footer_text?.trim() ?? '',
+    };
+    await withOrgWriteQuery(
+      this.pool,
+      ctx.orgId,
+      `INSERT INTO public.crm_workspace_policies (org_id, policy_key, policy_json, updated_by)
+       VALUES ($1, 'portal_branding', $2::jsonb, $3)
+       ON CONFLICT (org_id, policy_key) DO UPDATE SET
+         policy_json = EXCLUDED.policy_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = now()`,
+      [ctx.orgId, JSON.stringify(clean), ctx.actorId],
+    );
+    return clean;
+  }
+
   // =========================================================================
   // DEEP ARCHWAY ESTATE MESH (COMMERCE B2B, SUBSCRIPTIONS, HELPDESK)
   // =========================================================================

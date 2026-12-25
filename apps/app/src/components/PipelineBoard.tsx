@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
+import { computeDealHealthScore } from '@/lib/deal-health';
 import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
@@ -1438,6 +1439,17 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     const ownerLabel = deal.owner_id ? String(deal.owner_id).trim() : 'Unassigned';
                     const daysInStage = Number(deal.days_in_stage ?? 0);
                     const linkedCount = Number(deal.linked_count ?? 0);
+                    const health = computeDealHealthScore({
+                      title: String(deal.title ?? ''),
+                      stageSlug: String(deal.stage_slug ?? col.stage.slug ?? ''),
+                      status: String(deal.status ?? 'open'),
+                      amountCents,
+                      closeDate: closeDate ? String(closeDate) : null,
+                      daysInStage,
+                      rottingDays: Number(col.stage.rotting_days ?? 14),
+                      isRotting: Boolean(deal.is_rotting),
+                      committeeCount: linkedCount,
+                    });
                     return (
                       <article
                         key={dealId}
@@ -1577,13 +1589,27 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                             {linkedCount > 0 && (
                               <span
                                 className="crm-mono"
-                                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem', marginLeft: 'auto' }}
+                                style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                                 title={`${linkedCount} buying committee ${linkedCount === 1 ? 'contact' : 'contacts'}`}
                               >
                                 <Users size={11} />
                                 {linkedCount}
                               </span>
                             )}
+
+                            <span
+                              className={`crm-pill crm-mono ${
+                                health.band === 'healthy'
+                                  ? 'crm-pill-ok'
+                                  : health.band === 'watch'
+                                    ? 'crm-pill-warn'
+                                    : 'crm-pill-danger'
+                              }`}
+                              style={{ fontSize: '0.6875rem', padding: '0 0.375rem', marginLeft: 'auto' }}
+                              title={`Deal Health ${health.score}/100 (${health.label}): ${health.topCue}`}
+                            >
+                              {health.score}
+                            </span>
                           </div>
                         </div>
 

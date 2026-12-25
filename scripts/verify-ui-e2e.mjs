@@ -225,6 +225,22 @@ try {
   await snap('05-reports-funnel-dark.png');
   await runB('js', `document.documentElement.removeAttribute('data-ds-mode')`);
 
+  // Wave K: Team Alerts Studio on /catalog?tab=playbooks + White-Label Branding on /catalog?tab=forms + Pipeline Deal Health
+  await runB('goto', `${baseUrl}/catalog?tab=playbooks`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 400));
+  const hasTeamAlerts = await runB(
+    'js',
+    `Boolean(document.body.textContent?.includes('Real-Time Team Alerts') && document.body.textContent?.includes('Grade A Web Leads'))`,
+  );
+  assert.equal(hasTeamAlerts, 'true', 'Expected Real-Time Team Alerts & Outbound Webhooks Studio on /catalog?tab=playbooks');
+  await snap('06-playbooks-alerts-desktop.png');
+
+  await runB('goto', `${baseUrl}/pipeline`);
+  await runB('wait', '--load');
+  await new Promise((r) => setTimeout(r, 400));
+  await snap('07-pipeline-health-desktop.png');
+
   // 2. Responsive Audit (390x844 mobile + 768x1024 tablet across 16 routes/tabs)
   const viewports = [
     { label: 'mobile', size: '390x844' },
