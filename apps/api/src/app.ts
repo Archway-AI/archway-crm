@@ -4661,7 +4661,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const milestones = (room.milestones ?? []).map(({ org_id: _org, ...rest }) => rest);
     const comments = (room.comments ?? []).map(({ org_id: _org, author_email: _em, ...rest }) => rest);
     const signers = (room.signers ?? []).map(({ org_id: _org, signer_email: _em, ...rest }) => rest);
-    const portalCfg = (room.portal?.config_json as Record<string, unknown> | undefined) ?? {};
+    const portalCfg = ((room.portal?.config ?? room.portal?.config_json) as Record<string, unknown> | undefined) ?? {};
     const portalBookingUrl = sanitizePublicHttpsUrl(portalCfg.booking_url);
     return c.json({
       ok: true,
