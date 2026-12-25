@@ -273,7 +273,8 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   );
   $('sp-record-body').classList.add('hidden');
   $('sp-unmatched-actions').classList.add('hidden');
-  const host = !email && (domain || query).toLowerCase() === state.pageHost ? state.pageHost : undefined;
+  const term = email || domain || query;
+  const host = term.toLowerCase() === state.pageHost ? state.pageHost : undefined;
 
   try {
     const client = new ArchwayCrmExtensionClient(state.config);

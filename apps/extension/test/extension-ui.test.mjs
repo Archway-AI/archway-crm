@@ -188,6 +188,17 @@ describe('popup company domain on a plain web page', () => {
     await popup.click('use-host-btn');
     assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
   });
+
+  it('does not put a match by a typed email down to the host', async () => {
+    const hits = () => [{ object_slug: 'person', record_id: 'other', title: 'Sam' }];
+    const popup = await open('popup', { ...ALPHA, hits });
+
+    popup.$('person-email').value = 'sam@beta.example';
+    await popup.$('person-email').dispatch('input');
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    assert.equal(popup.calls.at(-1).args.query, 'sam@beta.example');
+    assert.match(popup.$('duplicate-banner').textContent, /A matching email or domain is updated\./);
+  });
 });
 
 describe('popup typed domain and email', () => {
