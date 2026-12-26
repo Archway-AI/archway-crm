@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "repository": "Archway-AI/archway-crm",
+  "description": "Grandfathered implementation-source and unresolved-read baseline for Archway-AI/archway-crm. Monotonic ratchet: counts and target sets may only decrease.",
+  "maxTotalFiles": 3,
+  "maxTotalLeads": 15,
+  "maxEstateAuditInlineFiles": 1,
+  "files": {
+    "apps/app/test/hydration-stability.test.mjs": {
+      "count": 3,
+      "targets": [
+        "unresolved-read:f",
+        "unresolved-read:file",
+        "unresolved-read:filePath"
+      ]
+    },
+    "apps/extension/test/extension.test.mjs": {
+      "count": 2,
+      "targets": [
+        "unresolved-read:helper-call:buildExtension",
+        "unresolved-read:helper-call:validateDistBundle"
+      ]
+    },
+    "scripts/check-source-grep-tests.test.mjs": {
+      "count": 10,
+      "targets": [
+        "scripts/check-source-grep-tests.mjs",
+        "unresolved-read:HOST_TS_PATH",
+        "unresolved-read:bPath",
+        "unresolved-read:bPath#2",
+        "unresolved-read:helper-call:loadBaseline",
+        "unresolved-read:helper-call:loadBaseline#2",
+        "unresolved-read:helper-call:loadBaseline#3",
+        "unresolved-read:invFile",
+        "unresolved-read:trustedBasePath",
+        "unresolved-read:trustedBasePath#2"
+      ]
+    }
+  }
+}
