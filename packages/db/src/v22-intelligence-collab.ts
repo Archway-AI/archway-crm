@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 import { extractMentionedHandles } from './v20-collab-sequences.js';
@@ -205,19 +206,6 @@ function assertCanWrite(ctx: ActorContext, action: string): void {
   if (ctx.role === 'read_only') {
     throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot ${action}`);
   }
-}
-
-function normalizeEmail(raw: unknown): string | null {
-  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  const at = s.indexOf('@');
-  return at > 0 && s.slice(at + 1).includes('.') ? s : null;
-}
-
-function normalizeDomain(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const host = raw.trim().toLowerCase().replace(/^https?:\/\//, '').split(/[/?#:]/)[0] ?? '';
-  const s = host.replace(/^www\./, '').replace(/^\.+|\.+$/g, '');
-  return s.length >= 3 && s.includes('.') ? s : null;
 }
 
 /** Finds unique, lowercased `@handle` mentions, in order. Email addresses never match. */

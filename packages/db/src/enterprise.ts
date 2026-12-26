@@ -1,7 +1,8 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { BlockList, isIP } from 'node:net';
 import { allowedToolsSchema } from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
@@ -153,9 +154,7 @@ export interface AgentPrincipalInput {
   max_auto_deal_cents?: number;
 }
 
-export function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
+export { sha256Hex };
 
 export function deriveWebhookSigningKey(masterSecret: string, orgId: string, subscriptionId: string): string {
   if (!masterSecret || masterSecret.length < 16) {

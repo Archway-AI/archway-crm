@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { ChevronDown, ChevronUp, ListOrdered, Mail, Pause, Play, Plus, RefreshCw, Sparkles, Square, StepForward, Trash2 } from 'lucide-react';
+import { slugify } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
 
 export interface SequenceStepDraft {
@@ -385,9 +386,12 @@ export const VERTICAL_SEQUENCE_PRESETS: ReadonlyArray<{
 
 /** Enrollment only accepts underscores, so the generated slug never contains a hyphen. */
 export function slugifySequenceName(name: string): string {
-  const cleaned = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+/, '');
-  const prefixed = cleaned && !/^[a-z]/.test(cleaned) ? `s_${cleaned}` : cleaned;
-  return prefixed.slice(0, 63).replace(/_+$/, '');
+  return slugify(name, {
+    prefix: 's',
+    maxLength: 63,
+    collapseUnderscores: true,
+    trimTrailingAfterSlice: true,
+  });
 }
 
 /** Errors are keyed by field: `name`, `slug`, `description`, `steps`, or `steps.<index>.<field>`. */

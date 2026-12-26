@@ -1,9 +1,9 @@
-import { createHash } from 'node:crypto';
 import {
   CRM_CONFIG_SCHEMA,
   crmConfigPackSchema,
   type CrmConfigPack,
 } from '@archwayai/crm-contracts';
+import { sha256Hex as rawSha256Hex } from '@archwayai/crm-contracts/server';
 import { initKernel, type SecretFinding } from '@archwayai/crm-kernel-wasm';
 
 export interface ConfigValidationError {
@@ -59,7 +59,7 @@ export function canonicalJson(value: unknown): string {
 }
 
 export function sha256Hex(input: string): string {
-  return `sha256:${createHash('sha256').update(input, 'utf8').digest('hex')}`;
+  return `sha256:${rawSha256Hex(input)}`;
 }
 
 export function stripContentHash(pack: CrmConfigPack): Omit<CrmConfigPack, 'content_sha256'> {

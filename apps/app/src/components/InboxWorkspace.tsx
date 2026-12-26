@@ -19,7 +19,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import { renderTemplateVariables } from '@archwayai/crm-contracts';
+import { renderTemplateVariables, slugify } from '@archwayai/crm-contracts';
 import { formatCaptureConfidence } from '@/components/AutoCaptureQueueCard';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { DealRoomReplyComposer, postDealRoomReply } from '@/components/DealRoomSellerPanel';
@@ -290,17 +290,6 @@ function messageLabel(message: InboxMessage): string {
   const inbound = message.direction === 'inbound';
   if (isDealRoomActivity(message)) return inbound ? 'Buyer Question' : 'Deal Room Reply';
   return inbound ? 'Buyer Reply' : 'Sent by CRM';
-}
-
-function slugify(input: string): string {
-  const cleaned = input
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+/, '')
-    .replace(/_+$/, '');
-  if (!cleaned) return '';
-  return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `t_${cleaned}`.slice(0, 62);
 }
 
 const SAMPLE_VARS: Record<string, string> = {
@@ -696,7 +685,7 @@ export function InboxWorkspace({
 
   const handleSaveTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resolvedSlug = slugify(tplSlug || tplName);
+    const resolvedSlug = slugify(tplSlug || tplName, { prefix: 't', maxLength: 62 });
     if (!tplName.trim() || resolvedSlug.length < 2) {
       setErrorMsg('Provide a template name and valid lowercase slug.');
       return;
@@ -747,7 +736,7 @@ export function InboxWorkspace({
 
   const handleEnrollSequence = async (e: React.FormEvent) => {
     e.preventDefault();
-    const normalizedSlug = slugify(seqSlug);
+    const normalizedSlug = slugify(seqSlug, { prefix: 't', maxLength: 62 });
     if (!normalizedSlug || !seqMailboxId || !seqPersonId || seqSteps.length === 0) {
       setErrorMsg('Select a rep mailbox, target contact, cadence slug, and at least 1 step.');
       return;
@@ -1195,7 +1184,7 @@ export function InboxWorkspace({
                     value={tplName}
                     onChange={(e) => {
                       setTplName(e.target.value);
-                      if (!tplSlug) setTplSlug(slugify(e.target.value));
+                      if (!tplSlug) setTplSlug(slugify(e.target.value, { prefix: 't', maxLength: 62 }));
                     }}
                   />
                 </div>

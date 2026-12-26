@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import type { Pool } from 'pg';
 import { CrmV24Repository, withOrgReadQuery, type ActorContext } from '@archwayai/crm-db';
 
@@ -340,10 +340,6 @@ export async function embedTexts(texts: string[], opts: EmbedTextsOptions = {}):
     vectors: texts.map((text) => deterministicSemanticEmbed(text, EMBEDDING_FALLBACK_DIM)),
     usedApi: false,
   };
-}
-
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
 }
 
 function formatCustomFields(raw: unknown): string {

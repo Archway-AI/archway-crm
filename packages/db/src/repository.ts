@@ -3,11 +3,13 @@ import {
   planConfigApply,
   type ConfigPlan,
 } from '@archwayai/crm-config';
-import type {
-  CdpCohortSyncRequest,
-  CompositeRequest,
-  CrmConfigPack,
-  InboundLeadRouteRequest,
+import {
+  normalizeDomain,
+  normalizeEmail,
+  type CdpCohortSyncRequest,
+  type CompositeRequest,
+  type CrmConfigPack,
+  type InboundLeadRouteRequest,
 } from '@archwayai/crm-contracts';
 import {
   initKernel,
@@ -347,23 +349,7 @@ function buildImmutableCustomFieldsUpdateSql(paramRef: string): string {
   END`;
 }
 
-function normalizeDomain(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  let s = raw.trim().toLowerCase();
-  s = s.replace(/^https?:\/\//, '');
-  s = s.split(/[/?#]/)[0] ?? '';
-  s = s.split(':')[0] ?? '';
-  s = s.replace(/^www\./, '').replace(/^\.+|\.+$/g, '');
-  return s.length >= 3 && s.includes('.') ? s : null;
-}
-
-function normalizeEmail(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim().toLowerCase();
-  const at = s.indexOf('@');
-  if (at <= 0 || !s.slice(at + 1).includes('.')) return null;
-  return s;
-}
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function hydrateNumericCols(row: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...row };
@@ -434,6 +420,9 @@ async function syncCustomFieldIndexes(
   const valTs: (string | null)[] = [];
   const valBools: (boolean | null)[] = [];
   const valUuids: (string | null)[] = [];
+  const uniqueFieldIdsToDelete: string[] = [];
+  const uniqueFieldIdsToInsert: string[] = [];
+  const uniqueNormValuesToInsert: string[] = [];
 
   for (const field of meta.customFieldsBySlug.values()) {
     const raw = values[field.slug];
@@ -485,19 +474,28 @@ async function syncCustomFieldIndexes(
     }
 
     if (field.isUnique) {
-      await client.query(
-        `DELETE FROM public.crm_field_unique WHERE org_id = $1 AND object_id = $2 AND field_id = $3 AND record_id = $4`,
-        [orgId, meta.objectId, field.id, recordId],
-      );
+      uniqueFieldIdsToDelete.push(field.id);
       if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
-        const norm = String(raw).trim().toLowerCase();
-        await client.query(
-          `INSERT INTO public.crm_field_unique (org_id, object_id, field_id, norm_value, record_id)
-           VALUES ($1, $2, $3, $4, $5)`,
-          [orgId, meta.objectId, field.id, norm, recordId],
-        );
+        uniqueFieldIdsToInsert.push(field.id);
+        uniqueNormValuesToInsert.push(String(raw).trim().toLowerCase());
       }
     }
+  }
+
+  if (uniqueFieldIdsToDelete.length > 0) {
+    await client.query(
+      `DELETE FROM public.crm_field_unique
+       WHERE org_id = $1 AND object_id = $2 AND record_id = $3 AND field_id = ANY($4::uuid[])`,
+      [orgId, meta.objectId, recordId, uniqueFieldIdsToDelete],
+    );
+  }
+  if (uniqueFieldIdsToInsert.length > 0) {
+    await client.query(
+      `INSERT INTO public.crm_field_unique (org_id, object_id, field_id, norm_value, record_id)
+       SELECT $1, $2, u.field_id, u.norm_value, $3
+       FROM unnest($4::uuid[], $5::text[]) AS u(field_id, norm_value)`,
+      [orgId, meta.objectId, recordId, uniqueFieldIdsToInsert, uniqueNormValuesToInsert],
+    );
   }
 
   if (fieldIds.length > 0) {
@@ -1078,6 +1076,72 @@ export class CrmRepository {
     }
     return withOrgRead(this.pool, ctx.orgId, async (client) => {
       return this.getRecordTx(client, ctx, objectSlug, recordId);
+    });
+  }
+
+  async getRecordsByIds(
+    ctx: ActorContext,
+    objectSlug: string,
+    ids: readonly string[],
+  ): Promise<Record<string, unknown>[]> {
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of ids) {
+      if (typeof rawId !== 'string') continue;
+      const trimmed = rawId.trim().toLowerCase();
+      if (!UUID_RE.test(trimmed) || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      uniqueIds.push(trimmed);
+    }
+    if (uniqueIds.length === 0) return [];
+
+    const standardTables: Record<string, { table: string; hasArchivedAt: boolean }> = {
+      company: { table: 'crm_companies', hasArchivedAt: true },
+      person: { table: 'crm_people', hasArchivedAt: true },
+      deal: { table: 'crm_deals', hasArchivedAt: true },
+      quote: { table: 'crm_quotes', hasArchivedAt: false },
+    };
+    const std = standardTables[objectSlug];
+    if (std) {
+      const archivedClause = std.hasArchivedAt ? ' AND archived_at IS NULL' : '';
+      const res = await withOrgReadQuery<Record<string, unknown>>(
+        this.pool,
+        ctx.orgId,
+        `SELECT * FROM public.${std.table} WHERE id = ANY($1::uuid[])${archivedClause}`,
+        [uniqueIds],
+      );
+      const byId = new Map(res.rows.map((row) => [String(row.id), hydrateNumericCols(row)]));
+      return uniqueIds.map((id) => byId.get(id)).filter((r): r is Record<string, unknown> => r !== undefined);
+    }
+
+    const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
+    if (cachedMeta) {
+      if (cachedMeta.kind !== 'custom' || !cachedMeta.objectId) return [];
+      const res = await withOrgReadQuery<Record<string, unknown>>(
+        this.pool,
+        ctx.orgId,
+        `SELECT * FROM public.crm_custom_records WHERE object_id = $1 AND id = ANY($2::uuid[]) AND archived_at IS NULL`,
+        [cachedMeta.objectId, uniqueIds],
+      );
+      const byId = new Map(res.rows.map((row) => [String(row.id), hydrateNumericCols(row)]));
+      return uniqueIds.map((id) => byId.get(id)).filter((r): r is Record<string, unknown> => r !== undefined);
+    }
+
+    return withOrgRead(this.pool, ctx.orgId, async (client) => {
+      const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
+      if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
+      const res =
+        meta.kind === 'custom'
+          ? await client.query<Record<string, unknown>>(
+              `SELECT * FROM public.crm_custom_records WHERE object_id = $1 AND id = ANY($2::uuid[]) AND archived_at IS NULL`,
+              [meta.objectId, uniqueIds],
+            )
+          : await client.query<Record<string, unknown>>(
+              `SELECT * FROM public.${meta.storageTable} WHERE id = ANY($1::uuid[]) AND archived_at IS NULL`,
+              [uniqueIds],
+            );
+      const byId = new Map(res.rows.map((row) => [String(row.id), hydrateNumericCols(row)]));
+      return uniqueIds.map((id) => byId.get(id)).filter((r): r is Record<string, unknown> => r !== undefined);
     });
   }
 
@@ -2181,8 +2245,8 @@ export class CrmRepository {
     uniqueFieldId: string,
     uniqueField: string,
     entries: Array<{ normKey: string; rawKey: string; merged: Record<string, unknown> }>,
-  ): Promise<void> {
-    if (entries.length === 0 || !meta.objectId) return;
+  ): Promise<Array<{ key: string; action: 'created' | 'updated'; id: string }>> {
+    if (entries.length === 0 || !meta.objectId) return [];
 
     const reqFields = [...meta.customFieldsBySlug.values()].filter((f) => f.isRequired).map((f) => f.slug);
     if (reqFields.length > 0 || meta.validationRules.length > 0) {
@@ -2376,6 +2440,12 @@ export class CrmRepository {
         ],
       );
     }
+
+    const byKey = new Map(syncedRows.map((r) => [r.normKey, r]));
+    return entries.map((e) => {
+      const r = byKey.get(e.normKey)!;
+      return { key: e.normKey, action: r.action, id: r.id };
+    });
   }
 
   /**
@@ -2422,6 +2492,36 @@ export class CrmRepository {
           client,
           ctx,
           isCompanyDomain ? 'company' : 'person',
+          entries,
+        );
+        return { coalescedInputCount: records.length - coalesced.size, results };
+      }
+
+      const customMeta = await loadObjectMeta(client, objectSlug, ctx.orgId);
+      const uniqueFieldMeta =
+        customMeta?.kind === 'custom' ? customMeta.customFieldsBySlug.get(uniqueField) : undefined;
+      const extraUniqueFields =
+        customMeta?.kind === 'custom'
+          ? [...customMeta.customFieldsBySlug.values()].filter((f) => f.isUnique && f.slug !== uniqueField)
+          : [];
+
+      if (
+        customMeta?.kind === 'custom' &&
+        customMeta.objectId &&
+        uniqueFieldMeta?.isUnique &&
+        extraUniqueFields.length === 0
+      ) {
+        const entries = [...coalesced.entries()].map(([normKey, entry]) => ({
+          normKey,
+          rawKey: entry.raw,
+          merged: entry.merged,
+        }));
+        const results = await this.batchUpsertCustomTx(
+          client,
+          ctx,
+          customMeta,
+          uniqueFieldMeta.id,
+          uniqueField,
           entries,
         );
         return { coalescedInputCount: records.length - coalesced.size, results };
@@ -2950,29 +3050,44 @@ export class CrmRepository {
       );
       const quote = qRes.rows[0]!;
 
-      const savedItems: Record<string, unknown>[] = [];
-      for (const item of computedItems) {
-        const li = await client.query<Record<string, unknown>>(
-          `INSERT INTO public.crm_quote_line_items
-            (org_id, quote_id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval, commerce_variant_id, selling_plan_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-           RETURNING *`,
-          [
-            ctx.orgId,
-            quote.id,
-            item.name,
-            item.sku ?? null,
-            item.quantity,
-            item.unit_price_cents,
-            item.discountBps,
-            item.lineTotal,
-            item.billing_interval ?? 'one_time',
-            item.commerce_variant_id ?? null,
-            item.selling_plan_id ?? null,
-          ],
-        );
-        savedItems.push(li.rows[0]!);
-      }
+      const savedItems: Record<string, unknown>[] =
+        computedItems.length === 0
+          ? []
+          : (
+              await client.query<Record<string, unknown>>(
+                `WITH src AS (
+                   SELECT u.name, u.sku, u.quantity, u.unit_price_cents, u.discount_bps, u.line_total_cents,
+                          u.billing_interval, u.commerce_variant_id, u.selling_plan_id, u.ord
+                   FROM unnest(
+                     $3::text[], $4::text[], $5::int[], $6::bigint[], $7::smallint[], $8::bigint[],
+                     $9::text[], $10::text[], $11::text[]
+                   ) WITH ORDINALITY AS u(
+                     name, sku, quantity, unit_price_cents, discount_bps, line_total_cents,
+                     billing_interval, commerce_variant_id, selling_plan_id, ord
+                   )
+                 )
+                 INSERT INTO public.crm_quote_line_items
+                   (org_id, quote_id, name, sku, quantity, unit_price_cents, discount_bps, line_total_cents, billing_interval, commerce_variant_id, selling_plan_id)
+                 SELECT $1, $2, src.name, src.sku, src.quantity, src.unit_price_cents, src.discount_bps, src.line_total_cents,
+                        src.billing_interval, src.commerce_variant_id, src.selling_plan_id
+                 FROM src
+                 ORDER BY src.ord
+                 RETURNING *`,
+                [
+                  ctx.orgId,
+                  quote.id,
+                  computedItems.map((item) => item.name),
+                  computedItems.map((item) => item.sku ?? null),
+                  computedItems.map((item) => item.quantity),
+                  computedItems.map((item) => item.unit_price_cents),
+                  computedItems.map((item) => item.discountBps),
+                  computedItems.map((item) => item.lineTotal),
+                  computedItems.map((item) => item.billing_interval ?? 'one_time'),
+                  computedItems.map((item) => item.commerce_variant_id ?? null),
+                  computedItems.map((item) => item.selling_plan_id ?? null),
+                ],
+              )
+            ).rows;
 
       if (input.sync_to_deal ?? true) {
         await client.query(
@@ -5076,6 +5191,71 @@ export class CrmRepository {
     const listSlug = input.list_slug ?? input.cohort_slug;
     const syncCtx: ActorContext = { ...ctx, actorKind: 'sync', sourceKind: 'sync' };
 
+    const companyMap = new Map<string, { domainNorm: string; name: string; cdpAccountId: string | null }>();
+    const personMap = new Map<
+      string,
+      {
+        emailNorm: string;
+        firstName: string | null;
+        lastName: string | null;
+        title: string | null;
+        companyDomainNorm: string | null;
+        cdpProfileId: string | null;
+        consentState: 'unknown' | 'granted' | 'withdrawn';
+      }
+    >();
+    const orderedMembers: Array<{
+      emailNorm: string;
+      consentState: 'unknown' | 'granted' | 'withdrawn';
+      action: 'upsert' | 'remove';
+      traits: Record<string, unknown>;
+    }> = [];
+
+    for (const m of input.members) {
+      const emailNorm = normalizeEmail(m.email);
+      if (!emailNorm) continue;
+
+      const domainNorm = m.company_domain ? normalizeDomain(m.company_domain) : null;
+      if (domainNorm) {
+        const prevComp = companyMap.get(domainNorm);
+        const hasName = typeof m.company_name === 'string' && m.company_name.trim().length > 0;
+        companyMap.set(domainNorm, {
+          domainNorm,
+          name: hasName ? m.company_name! : (prevComp?.name ?? domainNorm),
+          cdpAccountId: m.cdp_account_id ?? prevComp?.cdpAccountId ?? null,
+        });
+      }
+
+      const consentState = m.consent_state ?? 'granted';
+      const action = m.action ?? 'upsert';
+      const prevPerson = personMap.get(emailNorm);
+      personMap.set(emailNorm, {
+        emailNorm,
+        firstName: m.first_name ?? prevPerson?.firstName ?? null,
+        lastName: m.last_name ?? prevPerson?.lastName ?? null,
+        title: m.title ?? prevPerson?.title ?? null,
+        companyDomainNorm: domainNorm ?? prevPerson?.companyDomainNorm ?? null,
+        cdpProfileId: m.cdp_profile_id ?? prevPerson?.cdpProfileId ?? null,
+        consentState,
+      });
+
+      orderedMembers.push({
+        emailNorm,
+        consentState,
+        action,
+        traits: m.traits ?? {},
+      });
+    }
+
+    // Globally sort deduplicated entities before chunking so concurrent syncs acquire row locks in identical order.
+    const companies = [...companyMap.values()].sort((a, b) =>
+      a.domainNorm < b.domainNorm ? -1 : a.domainNorm > b.domainNorm ? 1 : 0,
+    );
+    const people = [...personMap.values()].sort((a, b) =>
+      a.emailNorm < b.emailNorm ? -1 : a.emailNorm > b.emailNorm ? 1 : 0,
+    );
+    const BATCH_SIZE = 500;
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const listRes = await client.query<{ id: string }>(
         `INSERT INTO public.crm_lists (org_id, slug, name, target_object_slug)
@@ -5086,75 +5266,205 @@ export class CrmRepository {
       );
       const listId = listRes.rows[0]!.id;
 
+      if (people.length === 0) {
+        return { listSlug, upserted: 0, removed: 0, consentSuppressed: 0 };
+      }
+
+      const companyIdByDom = new Map<string, string>();
+      for (let off = 0; off < companies.length; off += BATCH_SIZE) {
+        const batch = companies.slice(off, off + BATCH_SIZE);
+        const compRes = await client.query<{ id: string; domain_norm: string; inserted: boolean }>(
+          `INSERT INTO public.crm_companies
+             (org_id, name, domain_norm, owner_id, cdp_account_id)
+           SELECT $1, u.name, u.domain_norm, $5, u.cdp_account_id
+           FROM unnest($2::text[], $3::text[], $4::text[]) AS u(name, domain_norm, cdp_account_id)
+           ORDER BY u.domain_norm COLLATE "C"
+           ON CONFLICT (org_id, domain_norm) WHERE domain_norm IS NOT NULL AND archived_at IS NULL
+           DO UPDATE SET
+             name = CASE
+               WHEN NULLIF(EXCLUDED.name, '') IS NOT NULL AND EXCLUDED.name <> EXCLUDED.domain_norm
+                 THEN EXCLUDED.name
+               ELSE public.crm_companies.name
+             END,
+             cdp_account_id = COALESCE(EXCLUDED.cdp_account_id, public.crm_companies.cdp_account_id),
+             owner_id = COALESCE(public.crm_companies.owner_id, EXCLUDED.owner_id),
+             updated_at = now()
+           RETURNING id, domain_norm, (xmax = 0) AS inserted`,
+          [
+            ctx.orgId,
+            batch.map((c) => c.name),
+            batch.map((c) => c.domainNorm),
+            batch.map((c) => c.cdpAccountId),
+            syncCtx.actorId,
+          ],
+        );
+
+        for (const row of compRes.rows) {
+          companyIdByDom.set(row.domain_norm.toLowerCase(), row.id);
+        }
+
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+           SELECT $1, 'company', u.id, u.action, $5, $6, $7, $8, u.changes
+           FROM unnest($2::uuid[], $3::text[], $4::jsonb[]) AS u(id, action, changes)`,
+          [
+            ctx.orgId,
+            compRes.rows.map((r) => r.id),
+            compRes.rows.map((r) => (r.inserted ? 'record.created' : 'record.updated')),
+            compRes.rows.map((r) => JSON.stringify({ domain_norm: r.domain_norm })),
+            syncCtx.sourceKind,
+            syncCtx.actorKind,
+            syncCtx.actorId,
+            syncCtx.ledgerReceiptId ?? null,
+          ],
+        );
+      }
+
+      const personIdByEmail = new Map<string, string>();
+      for (let off = 0; off < people.length; off += BATCH_SIZE) {
+        const batch = people.slice(off, off + BATCH_SIZE);
+        const personRes = await client.query<{
+          id: string;
+          primary_email_norm: string;
+          consent_state: string;
+          inserted: boolean;
+        }>(
+          `INSERT INTO public.crm_people
+             (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, cdp_profile_id, consent_state)
+           SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, $9, u.cdp_profile_id, u.consent_state
+           FROM unnest(
+             $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::text[]
+           ) AS u(first_name, last_name, email, title, company_id, cdp_profile_id, consent_state)
+           ORDER BY u.email COLLATE "C"
+           ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
+           DO UPDATE SET
+             first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
+             last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
+             title = COALESCE(EXCLUDED.title, public.crm_people.title),
+             company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
+             owner_id = COALESCE(public.crm_people.owner_id, EXCLUDED.owner_id),
+             cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
+             consent_state = EXCLUDED.consent_state,
+             updated_at = now()
+           RETURNING id, primary_email_norm, consent_state, (xmax = 0) AS inserted`,
+          [
+            ctx.orgId,
+            batch.map((p) => p.firstName),
+            batch.map((p) => p.lastName),
+            batch.map((p) => p.emailNorm),
+            batch.map((p) => p.title),
+            batch.map((p) => (p.companyDomainNorm ? (companyIdByDom.get(p.companyDomainNorm) ?? null) : null)),
+            batch.map((p) => p.cdpProfileId),
+            batch.map((p) => p.consentState),
+            syncCtx.actorId,
+          ],
+        );
+
+        for (const row of personRes.rows) {
+          personIdByEmail.set(row.primary_email_norm.toLowerCase(), row.id);
+        }
+
+        await client.query(
+          `INSERT INTO public.crm_audit_events
+             (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
+           SELECT $1, 'person', u.id, u.action, $5, $6, $7, $8, u.changes
+           FROM unnest($2::uuid[], $3::text[], $4::jsonb[]) AS u(id, action, changes)`,
+          [
+            ctx.orgId,
+            personRes.rows.map((r) => r.id),
+            personRes.rows.map((r) => (r.inserted ? 'record.created' : 'record.updated')),
+            personRes.rows.map((r) =>
+              JSON.stringify({ primary_email_norm: r.primary_email_norm, consent_state: r.consent_state }),
+            ),
+            syncCtx.sourceKind,
+            syncCtx.actorKind,
+            syncCtx.actorId,
+            syncCtx.ledgerReceiptId ?? null,
+          ],
+        );
+      }
+
+      // Batch-read existing list memberships once, then replay input.members sequentially in JS
+      // to preserve exact transition counters and delete->reinsert semantics on duplicate emails.
+      const allPersonIds = [...new Set(personIdByEmail.values())].sort();
+      const present = new Set<string>();
+      for (let off = 0; off < allPersonIds.length; off += BATCH_SIZE) {
+        const batch = allPersonIds.slice(off, off + BATCH_SIZE);
+        const curRes = await client.query<{ record_id: string }>(
+          `SELECT record_id
+           FROM public.crm_list_entries
+           WHERE org_id = $1 AND list_id = $2 AND record_id = ANY($3::uuid[])`,
+          [ctx.orgId, listId, batch],
+        );
+        for (const row of curRes.rows) present.add(row.record_id);
+      }
+
+      const crossedDelete = new Set<string>();
+      const finalEntryValues = new Map<string, string>();
+      const syncedAt = new Date().toISOString();
       let upserted = 0;
       let removed = 0;
       let consentSuppressed = 0;
 
-      for (const m of input.members) {
-        const emailNorm = normalizeEmail(m.email);
-        if (!emailNorm) continue;
+      for (const m of orderedMembers) {
+        const personId = personIdByEmail.get(m.emailNorm);
+        if (!personId) continue;
 
-        let companyId: string | null = null;
-        if (m.company_domain) {
-          const dom = normalizeDomain(m.company_domain);
-          if (dom) {
-            const comp = await this.upsertByUniqueFieldTx(client, syncCtx, 'company', 'domain_norm', dom, {
-              name: m.company_name ?? dom,
-              cdp_account_id: m.cdp_account_id ?? null,
-            });
-            companyId = String(comp.record.id);
-          }
-        }
-
-        const personUp = await this.upsertByUniqueFieldTx(client, syncCtx, 'person', 'primary_email_norm', emailNorm, {
-          first_name: m.first_name ?? undefined,
-          last_name: m.last_name ?? undefined,
-          title: m.title ?? undefined,
-          company_id: companyId ?? undefined,
-          cdp_profile_id: m.cdp_profile_id ?? undefined,
-        });
-        const personId = String(personUp.record.id);
-
-        // Always persist consent state explicitly on crm_people
-        await client.query(
-          `UPDATE public.crm_people SET consent_state = $2, updated_at = now() WHERE id = $1`,
-          [personId, m.consent_state],
-        );
-
-        if (m.consent_state === 'withdrawn') {
+        if (m.consentState === 'withdrawn') {
           consentSuppressed += 1;
-          await client.query(`DELETE FROM public.crm_list_entries WHERE list_id = $1 AND record_id = $2`, [
-            listId,
-            personId,
-          ]);
+          present.delete(personId);
+          crossedDelete.add(personId);
+          finalEntryValues.delete(personId);
           continue;
         }
-
         if (m.action === 'remove') {
-          const del = await client.query(
-            `DELETE FROM public.crm_list_entries WHERE list_id = $1 AND record_id = $2`,
-            [listId, personId],
-          );
-          if ((del.rowCount ?? 0) > 0) removed += 1;
+          if (present.delete(personId)) removed += 1;
+          crossedDelete.add(personId);
+          finalEntryValues.delete(personId);
         } else {
-          await client.query(
-            `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
-             VALUES ($1, $2, $3, $4::jsonb, 'connections-cdp')
-             ON CONFLICT (org_id, list_id, record_id)
-             DO UPDATE SET entry_values_json = EXCLUDED.entry_values_json`,
-            [
-              ctx.orgId,
-              listId,
-              personId,
-              JSON.stringify({
-                cohort_slug: input.cohort_slug,
-                synced_at: new Date().toISOString(),
-                traits: m.traits,
-              }),
-            ],
-          );
           upserted += 1;
+          present.add(personId);
+          finalEntryValues.set(
+            personId,
+            JSON.stringify({
+              cohort_slug: input.cohort_slug,
+              synced_at: syncedAt,
+              traits: m.traits,
+            }),
+          );
         }
+      }
+
+      const sortedDeleteIds = [...crossedDelete].sort();
+      for (let off = 0; off < sortedDeleteIds.length; off += BATCH_SIZE) {
+        const batch = sortedDeleteIds.slice(off, off + BATCH_SIZE);
+        await client.query(
+          `DELETE FROM public.crm_list_entries
+           WHERE org_id = $1 AND list_id = $2 AND record_id = ANY($3::uuid[])`,
+          [ctx.orgId, listId, batch],
+        );
+      }
+
+      const sortedUpsertEntries = [...finalEntryValues.entries()].sort(([a], [b]) =>
+        a < b ? -1 : a > b ? 1 : 0,
+      );
+      for (let off = 0; off < sortedUpsertEntries.length; off += BATCH_SIZE) {
+        const batch = sortedUpsertEntries.slice(off, off + BATCH_SIZE);
+        await client.query(
+          `INSERT INTO public.crm_list_entries (org_id, list_id, record_id, entry_values_json, added_by)
+           SELECT $1, $2, u.record_id, u.entry_values_json, 'connections-cdp'
+           FROM unnest($3::uuid[], $4::jsonb[]) AS u(record_id, entry_values_json)
+           ORDER BY u.record_id
+           ON CONFLICT (org_id, list_id, record_id)
+           DO UPDATE SET entry_values_json = EXCLUDED.entry_values_json`,
+          [
+            ctx.orgId,
+            listId,
+            batch.map(([recordId]) => recordId),
+            batch.map(([, entryValuesJson]) => entryValuesJson),
+          ],
+        );
       }
 
       return { listSlug, upserted, removed, consentSuppressed };
