@@ -12,6 +12,8 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r --workspace-concurrency=1 test",
+    "test:source-grep-ratchet": "node scripts/check-source-grep-tests.mjs",
+    "test:source-grep-ratchet:unit": "node --test scripts/check-source-grep-tests.test.mjs",
     "check": "node scripts/check-invariants.mjs",
     "verify:estate": "node scripts/verify-estate-contracts.mjs",
     "smoke:app": "node scripts/smoke-ssr.mjs",
