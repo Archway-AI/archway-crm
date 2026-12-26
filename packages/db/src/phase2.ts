@@ -1,22 +1,8 @@
 import type { Pool } from 'pg';
+import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
-
-function normalizeEmail(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const s = raw.trim().toLowerCase();
-  const at = s.indexOf('@');
-  return at > 0 && s.slice(at + 1).includes('.') ? s : null;
-}
-
-function normalizeDomain(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  let s = raw.trim().toLowerCase().replace(/^https?:\/\//, '');
-  s = (s.split(/[/?#]/)[0] ?? '').split(':')[0] ?? '';
-  s = s.replace(/^www\./, '').replace(/^\.+|\.+$/g, '');
-  return s.length >= 3 && s.includes('.') ? s : null;
-}
 
 export interface RedactedSyncMessageInput {
   externalMessageId: string;

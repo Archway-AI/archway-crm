@@ -821,3 +821,4 @@ export * from './rbac-surfaces.js';
 export * from './v23-rules-formulas.js';
 export * from './v24.js';
 export * from './v25-pipelines.js';
+export * from './normalize.js';

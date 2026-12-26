@@ -52,7 +52,7 @@ import {
   Database,
   MessageSquare,
 } from 'lucide-react';
-import type { FilterChip, FilterNode } from '@archwayai/crm-contracts';
+import { slugify, type FilterChip, type FilterNode } from '@archwayai/crm-contracts';
 import {
   buildFilterAstFromRules,
   evaluateRecordAgainstAst,
@@ -616,17 +616,6 @@ function formatDealTotal(rows: Array<Record<string, unknown>>): string {
     byCurrency.set(currency, (byCurrency.get(currency) ?? 0) + Number(row.amount_cents ?? 0));
   }
   return [...byCurrency].map(([currency, cents]) => formatCurrencyCents(cents, currency)).join(' + ');
-}
-
-function slugifyViewName(name: string): string {
-  const cleaned = name
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+/, '')
-    .replace(/_+$/, '');
-  if (!cleaned) return '';
-  return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `v_${cleaned}`.slice(0, 62);
 }
 
 const DEFAULT_CADENCE_STEPS: Array<Partial<CadenceStep>> = [
@@ -1755,7 +1744,7 @@ export function DirectoryView({
 
   const handleSaveCurrentView = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = slugifyViewName(newViewName);
+    const slug = slugify(newViewName, { prefix: 'v', maxLength: 62 });
     if (!newViewName.trim() || slug.length < 2) return;
     setSavingViewBusy(true);
     setBulkNotice(null);
@@ -2195,7 +2184,7 @@ export function DirectoryView({
 
   const sequenceTemplate = sequenceTemplates.find((t) => t.slug === sequenceSlug);
   // Template slugs may contain hyphens but cadence slugs may not, so both sources are normalized.
-  const cadenceSlug = slugifyViewName(sequenceTemplate?.slug ?? cadenceName);
+  const cadenceSlug = slugify(sequenceTemplate?.slug ?? cadenceName, { prefix: 'v', maxLength: 62 });
   const cadenceTemplate = cadenceRuns.find((r) => r.cadence_slug === cadenceSlug && r.steps_json?.length);
   const cadenceSteps = toBulkCadenceSteps(cadenceTemplate?.steps_json ?? DEFAULT_CADENCE_STEPS);
 

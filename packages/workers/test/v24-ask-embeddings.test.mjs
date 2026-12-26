@@ -371,8 +371,8 @@ describe('v2.4 dense semantic embeddings', () => {
     assert.equal(out.indexed_chunks, 7);
     assert.equal(out.used_api, false);
     assert.equal(out.dimensions, EMBEDDING_FALLBACK_DIM);
-    assert.equal(upsertedParams.length, 7);
-    const indexedKinds = new Set(upsertedParams.map((p) => p[1]));
+    assert.equal(upsertedParams.length, 1);
+    const indexedKinds = new Set(upsertedParams.flatMap((p) => p[1]));
     assert.deepEqual(
       indexedKinds,
       new Set(['company', 'person', 'deal', 'activity', 'memory', 'deal_room_comment', 'workspace_file']),

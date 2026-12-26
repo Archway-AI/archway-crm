@@ -1,4 +1,5 @@
 import { parseCsvRecords } from './csv.js';
+import { slugify } from './normalize.js';
 
 export type MigrationSource = 'salesforce' | 'hubspot' | 'folk';
 
@@ -9,16 +10,6 @@ export interface NormalizedMigrationBundle {
   deals: Array<Record<string, unknown>>;
   listAssignments: Array<{ listSlug: string; listName: string; email: string }>;
   warnings: string[];
-}
-
-function slugify(raw: string): string {
-  const s = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
-  if (!s) return 'imported_list';
-  return (/^[a-z]/.test(s) ? s : `l_${s}`).slice(0, 62);
 }
 
 function mapStageName(raw: unknown): { stageSlug: string; status: 'open' | 'won' | 'lost' } {
@@ -124,7 +115,11 @@ export function parseIncumbentCrmExport(
       const groupsRaw = String(r.groups ?? r.folk_groups ?? r.list ?? '').trim();
       if (groupsRaw) {
         for (const g of groupsRaw.split(/[;,|]/).map((x) => x.trim()).filter(Boolean)) {
-          listAssignments.push({ listSlug: slugify(g), listName: g, email: email.toLowerCase() });
+          listAssignments.push({
+            listSlug: slugify(g, { prefix: 'l', maxLength: 62, fallback: 'imported_list', collapseUnderscores: true }),
+            listName: g,
+            email: email.toLowerCase(),
+          });
         }
       }
 

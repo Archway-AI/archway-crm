@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { Blocks, CheckCircle2, GitBranch, Layers, Plus, ShieldCheck, Zap } from 'lucide-react';
+import { slugify } from '@archwayai/crm-contracts';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -67,17 +68,6 @@ interface PlaybookRun {
   trigger_event_name: string;
   status: string;
   started_at: string;
-}
-
-function slugify(input: string): string {
-  const cleaned = input
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+/, '')
-    .replace(/_+$/, '');
-  if (!cleaned) return '';
-  return /^[a-z]/.test(cleaned) ? cleaned.slice(0, 62) : `x_${cleaned}`.slice(0, 62);
 }
 
 export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' }) {
@@ -149,7 +139,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
 
   const handleCreateCustomObject = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = slugify(objSlug || objSingular);
+    const slug = slugify(objSlug || objSingular, { prefix: 'x', maxLength: 62 });
     if (!objSingular.trim() || slug.length < 2) {
       setErrorMsg('Enter a singular name and valid lowercase slug.');
       return;
@@ -207,7 +197,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
   const handleAddField = async (e: React.FormEvent) => {
     e.preventDefault();
     const obj = objects.find((o) => o.slug === targetObjSlug);
-    const fSlug = slugify(fieldSlug || fieldLabel);
+    const fSlug = slugify(fieldSlug || fieldLabel, { prefix: 'x', maxLength: 62 });
     if (!obj || !fieldLabel.trim() || fSlug.length < 2) {
       setErrorMsg('Select a custom object and provide a valid field label and slug.');
       return;
@@ -268,7 +258,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
   const handleAddStage = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activePipeline || !stageName.trim()) return;
-    const newStageSlug = slugify(stageName);
+    const newStageSlug = slugify(stageName, { prefix: 'x', maxLength: 62 });
     if (newStageSlug.length < 2) return;
     const probBps = Math.min(10000, Math.max(0, Math.round((Number(stageProbPct) || 50) * 100)));
     const rottingDays = Math.max(1, Math.min(365, Math.round(Number(stageRottingDays) || 14)));
@@ -457,7 +447,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
               value={objSingular}
               onChange={(e) => {
                 setObjSingular(e.target.value);
-                if (!objSlug) setObjSlug(slugify(e.target.value));
+                if (!objSlug) setObjSlug(slugify(e.target.value, { prefix: 'x', maxLength: 62 }));
               }}
             />
           </div>
@@ -518,7 +508,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
                 value={fieldLabel}
                 onChange={(e) => {
                   setFieldLabel(e.target.value);
-                  if (!fieldSlug) setFieldSlug(slugify(e.target.value));
+                  if (!fieldSlug) setFieldSlug(slugify(e.target.value, { prefix: 'x', maxLength: 62 }));
                 }}
               />
             </div>

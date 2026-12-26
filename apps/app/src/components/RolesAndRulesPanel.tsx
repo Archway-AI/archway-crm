@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, Lock, Plus, ShieldCheck, Trash2, Zap } from 'lucide-react';
+import { slugify } from '@archwayai/crm-contracts';
 import { formatHumanLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -65,17 +66,6 @@ interface PlaybookRuleRow {
   actions_json: Array<Record<string, unknown>>;
 }
 
-function slugify(input: string): string {
-  const s = input
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9_]+/g, '_')
-    .replace(/^_+/, '')
-    .replace(/_+$/, '');
-  if (!s) return '';
-  return /^[a-z]/.test(s) ? s.slice(0, 62) : `r_${s}`.slice(0, 62);
-}
-
 export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
   const [policies, setPolicies] = useState<RolePolicyRow[]>([]);
   const [rules, setRules] = useState<PlaybookRuleRow[]>([]);
@@ -115,7 +105,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
 
   const handleSaveRole = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = slugify(roleName);
+    const slug = slugify(roleName, { prefix: 'r', maxLength: 62 });
     if (!slug) return;
     setBusy(true);
     setNotice(null);
@@ -159,7 +149,7 @@ export function RolesAndRulesPanel({ mode }: { mode: 'rbac' | 'rules' }) {
 
   const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
-    const slug = slugify(ruleName);
+    const slug = slugify(ruleName, { prefix: 'r', maxLength: 62 });
     if (!slug) return;
     setBusy(true);
     setNotice(null);

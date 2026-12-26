@@ -8365,14 +8365,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       phase2.listMailboxes(actor),
       listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
       phase2.getCommercialEligibilityFlags(actor, personIds).catch(() => ({} as Record<string, { is_existing_customer: boolean; has_open_critical_support: boolean }>)),
-      Promise.all(
-        personIds.slice(0, 100).map((pid) =>
-          cfg.repo
-            .getRecord(actor, 'person', pid)
-            .then((r) => r.record)
-            .catch(() => null),
-        ),
-      ),
+      cfg.repo.getRecordsByIds(actor, 'person', personIds.slice(0, 100)).catch(() => [] as Record<string, unknown>[]),
     ]);
 
     const people = personRecords

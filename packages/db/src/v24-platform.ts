@@ -3,6 +3,31 @@ import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
+function compareUtf8Bytes(a: string, b: string): number {
+  if (a === b) return 0;
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+/**
+ * Canonicalizes PostgreSQL-accepted UUID representations (trimmed, optional `{...}`,
+ * optional hyphens, any hex case) to lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`,
+ * whose UTF-8 byte order matches PostgreSQL's big-endian 16-byte `uuid` sort order.
+ * Invalid inputs are returned trimmed so PostgreSQL rejects them with SQLSTATE 22P02.
+ */
+function canonicalizeUuidKey(raw: string): string {
+  let s = raw.trim().toLowerCase();
+  if (s.startsWith('{') && s.endsWith('}')) {
+    s = s.slice(1, -1);
+  }
+  if (/^[0-9a-f]+(?:-[0-9a-f]+)*$/.test(s)) {
+    const hex = s.replaceAll('-', '');
+    if (hex.length === 32) {
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+    }
+  }
+  return raw.trim();
+}
+
 export interface AskThreadRow {
   id: string;
   org_id: string;
@@ -673,14 +698,90 @@ export class CrmV24Repository {
     }>,
   ): Promise<number> {
     if (chunks.length === 0) return 0;
+
+    // Deduplicate by unique key (last-write-wins) to prevent PG 21000 intra-batch conflict,
+    // and validate + serialize each embedding vector as a PG array literal to avoid 2D array flattening.
+    const dedupedMap = new Map<
+      string,
+      { chunk: (typeof chunks)[number]; chunkIndex: number; embeddingLiteral: string }
+    >();
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.embedding.length; i++) {
+        if (!Number.isFinite(chunk.embedding[i])) {
+          throw new CrmDomainError(
+            422,
+            'INVALID_EMBEDDING_VECTOR',
+            `Embedding vector contains non-finite float at index ${i}`,
+          );
+        }
+      }
+      const chunkIndex = chunk.chunk_index ?? 0;
+      const key = `${chunk.source_kind}\0${chunk.source_id}\0${chunkIndex}`;
+      dedupedMap.set(key, {
+        chunk,
+        chunkIndex,
+        embeddingLiteral: `{${chunk.embedding.join(',')}}`,
+      });
+    }
+
+    // Globally sort in exact PostgreSQL COLLATE "C" UTF-8 byte order before 500-row chunking
+    // so concurrent multi-chunk upserts acquire row locks in identical order (deadlock-free).
+    const deduped = [...dedupedMap.values()].sort(
+      (a, b) =>
+        compareUtf8Bytes(a.chunk.source_kind, b.chunk.source_kind) ||
+        compareUtf8Bytes(a.chunk.source_id, b.chunk.source_id) ||
+        a.chunkIndex - b.chunkIndex,
+    );
+    const BATCH_SIZE = 500;
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      let upserted = 0;
-      for (const chunk of chunks) {
+      for (let off = 0; off < deduped.length; off += BATCH_SIZE) {
+        const batch = deduped.slice(off, off + BATCH_SIZE);
         await client.query(
           `INSERT INTO public.crm_semantic_embeddings (
              org_id, source_kind, source_id, object_slug, record_id, chunk_index,
              content_sha256, content_preview, embedding_model, dimensions, embedding, metadata_json
-           ) VALUES ($1, $2, $3, $4, $5::uuid, $6, $7, $8, $9, $10, $11::real[], $12::jsonb)
+           )
+           SELECT DISTINCT ON (u.source_kind COLLATE "C", u.source_id COLLATE "C", u.chunk_index)
+             $1,
+             u.source_kind,
+             u.source_id,
+             u.object_slug,
+             u.record_id,
+             u.chunk_index,
+             u.content_sha256,
+             u.content_preview,
+             u.embedding_model,
+             u.dimensions,
+             u.embedding_lit::real[],
+             u.metadata_json
+           FROM unnest(
+             $2::text[],
+             $3::text[],
+             $4::text[],
+             $5::uuid[],
+             $6::int[],
+             $7::text[],
+             $8::text[],
+             $9::text[],
+             $10::int[],
+             $11::text[],
+             $12::jsonb[]
+           ) WITH ORDINALITY AS u(
+             source_kind,
+             source_id,
+             object_slug,
+             record_id,
+             chunk_index,
+             content_sha256,
+             content_preview,
+             embedding_model,
+             dimensions,
+             embedding_lit,
+             metadata_json,
+             ord
+           )
+           ORDER BY u.source_kind COLLATE "C", u.source_id COLLATE "C", u.chunk_index, u.ord DESC
            ON CONFLICT (org_id, source_kind, source_id, chunk_index) DO UPDATE SET
              object_slug = EXCLUDED.object_slug,
              record_id = EXCLUDED.record_id,
@@ -693,22 +794,21 @@ export class CrmV24Repository {
              updated_at = now()`,
           [
             ctx.orgId,
-            chunk.source_kind,
-            chunk.source_id,
-            chunk.object_slug,
-            chunk.record_id ?? null,
-            chunk.chunk_index ?? 0,
-            chunk.content_sha256,
-            chunk.content_preview.slice(0, 1000),
-            chunk.embedding_model,
-            chunk.embedding.length,
-            chunk.embedding,
-            JSON.stringify(chunk.metadata ?? {}),
+            batch.map((b) => b.chunk.source_kind),
+            batch.map((b) => b.chunk.source_id),
+            batch.map((b) => b.chunk.object_slug),
+            batch.map((b) => (b.chunk.record_id ? canonicalizeUuidKey(b.chunk.record_id) : null)),
+            batch.map((b) => b.chunkIndex),
+            batch.map((b) => b.chunk.content_sha256),
+            batch.map((b) => b.chunk.content_preview.slice(0, 1000)),
+            batch.map((b) => b.chunk.embedding_model),
+            batch.map((b) => b.chunk.embedding.length),
+            batch.map((b) => b.embeddingLiteral),
+            batch.map((b) => JSON.stringify(b.chunk.metadata ?? {})),
           ],
         );
-        upserted += 1;
       }
-      return upserted;
+      return chunks.length;
     });
   }
 
@@ -1085,16 +1185,91 @@ export class CrmV24Repository {
     scores: Array<Omit<RelationshipScoreRow, 'id' | 'computed_at'>>,
   ): Promise<number> {
     if (scores.length === 0) return 0;
+
+    // Deduplicate by (object_slug, canonical UUID) last-write-wins in JS (preserving original ordinal),
+    // globally sort in exact PG (COLLATE "C", uuid) byte order before 500-row chunking (deadlock-free),
+    // and keep native PG DISTINCT ON ... ORDER BY ..., u.orig_ord DESC as belt-and-suspenders.
+    const dedupedMap = new Map<
+      string,
+      { row: Omit<RelationshipScoreRow, 'id' | 'computed_at'>; canonicalRecordId: string; origOrd: number }
+    >();
+    for (let idx = 0; idx < scores.length; idx++) {
+      const s = scores[idx]!;
+      const canonicalRecordId = canonicalizeUuidKey(s.record_id);
+      dedupedMap.set(`${s.object_slug}\0${canonicalRecordId}`, {
+        row: { ...s, record_id: canonicalRecordId },
+        canonicalRecordId,
+        origOrd: idx,
+      });
+    }
+    const deduped = [...dedupedMap.values()].sort(
+      (a, b) =>
+        compareUtf8Bytes(a.row.object_slug, b.row.object_slug) ||
+        compareUtf8Bytes(a.canonicalRecordId, b.canonicalRecordId),
+    );
+    const BATCH_SIZE = 500;
+
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      let count = 0;
-      for (const s of scores) {
+      for (let off = 0; off < deduped.length; off += BATCH_SIZE) {
+        const batch = deduped.slice(off, off + BATCH_SIZE);
         await client.query(
           `INSERT INTO public.crm_relationship_scores (
              org_id, object_slug, record_id, score, tier,
              emails_sent, emails_received, meetings_count, calls_count,
              median_reply_hours, last_interaction_at,
              strongest_actor_id, strongest_actor_score, team_connections_json, trend, computed_at
-           ) VALUES ($1,$2,$3::uuid,$4,$5,$6,$7,$8,$9,$10,$11::timestamptz,$12,$13,$14::jsonb,$15,now())
+           )
+           SELECT DISTINCT ON (u.object_slug COLLATE "C", u.record_id)
+             $1,
+             u.object_slug,
+             u.record_id,
+             u.score,
+             u.tier,
+             u.emails_sent,
+             u.emails_received,
+             u.meetings_count,
+             u.calls_count,
+             u.median_reply_hours,
+             u.last_interaction_at,
+             u.strongest_actor_id,
+             u.strongest_actor_score,
+             u.team_connections_json,
+             u.trend,
+             now()
+           FROM unnest(
+             $2::text[],
+             $3::uuid[],
+             $4::int[],
+             $5::text[],
+             $6::int[],
+             $7::int[],
+             $8::int[],
+             $9::int[],
+             $10::double precision[],
+             $11::timestamptz[],
+             $12::text[],
+             $13::int[],
+             $14::jsonb[],
+             $15::text[],
+             $16::int[]
+           ) AS u(
+             object_slug,
+             record_id,
+             score,
+             tier,
+             emails_sent,
+             emails_received,
+             meetings_count,
+             calls_count,
+             median_reply_hours,
+             last_interaction_at,
+             strongest_actor_id,
+             strongest_actor_score,
+             team_connections_json,
+             trend,
+             orig_ord
+           )
+           ORDER BY u.object_slug COLLATE "C", u.record_id, u.orig_ord DESC
            ON CONFLICT (org_id, object_slug, record_id) DO UPDATE SET
              score = EXCLUDED.score,
              tier = EXCLUDED.tier,
@@ -1112,25 +1287,25 @@ export class CrmV24Repository {
              updated_at = now()`,
           [
             ctx.orgId,
-            s.object_slug,
-            s.record_id,
-            s.score,
-            s.tier,
-            s.emails_sent,
-            s.emails_received,
-            s.meetings_count,
-            s.calls_count,
-            s.median_reply_hours,
-            s.last_interaction_at,
-            s.strongest_actor_id,
-            s.strongest_actor_score,
-            JSON.stringify(s.team_connections),
-            s.trend,
+            batch.map((b) => b.row.object_slug),
+            batch.map((b) => b.row.record_id),
+            batch.map((b) => b.row.score),
+            batch.map((b) => b.row.tier),
+            batch.map((b) => b.row.emails_sent),
+            batch.map((b) => b.row.emails_received),
+            batch.map((b) => b.row.meetings_count),
+            batch.map((b) => b.row.calls_count),
+            batch.map((b) => b.row.median_reply_hours),
+            batch.map((b) => b.row.last_interaction_at),
+            batch.map((b) => b.row.strongest_actor_id),
+            batch.map((b) => b.row.strongest_actor_score),
+            batch.map((b) => JSON.stringify(b.row.team_connections)),
+            batch.map((b) => b.row.trend),
+            batch.map((b) => b.origOrd),
           ],
         );
-        count += 1;
       }
-      return count;
+      return scores.length;
     });
   }
 
