@@ -2,7 +2,7 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
 import Link from 'next/link';
-import { Check, History, ListPlus, Play, Send, Sparkles } from 'lucide-react';
+import { Check, History, ListPlus, Play, Send } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 import {
   dispatchRevenueAgentAsk,
@@ -131,9 +131,9 @@ export function askActionRiskTone(risk: string): string {
 }
 
 export function agentScopeLabel(pathname: string, recordObjectSlug?: string | null, recordTitle?: string | null): string {
-  if (recordObjectSlug) return `Scoped to ${formatHumanLabel(recordObjectSlug)}${recordTitle ? ` · ${recordTitle}` : ''}`;
+  if (recordObjectSlug) return `Scoped to ${formatHumanLabel(recordObjectSlug)}${recordTitle ? `, ${recordTitle}` : ''}`;
   const section = routeSection(pathname);
-  return `Workspace-wide · ${ROUTE_LABELS[section] ?? formatHumanLabel(section)}`;
+  return `Workspace-wide, ${ROUTE_LABELS[section] ?? formatHumanLabel(section)}`;
 }
 
 export type JsonObject = Record<string, unknown>;
@@ -220,7 +220,7 @@ export function parseAskSession(value: unknown, fallbackQuestion = ''): AskSessi
 
 function receiptText(status: string, mode: ExecuteMode, summary: string): string {
   const queued = mode === 'queue_autopilot' || /queued|pending/.test(status);
-  return `${queued ? 'Queued in Autopilot' : 'Executed'} · ${summary}`;
+  return `${queued ? 'Queued in Autopilot' : 'Executed'}. ${summary}`;
 }
 
 const INLINE_RE = /\*\*(.+?)\*\*|`([^`]+)`|\[([^\]]+)\]\(([^)\s]+)\)/g;
@@ -421,7 +421,7 @@ export function RevenueAgentDrawer({
     <section className="crm-section" aria-label="Revenue Agent">
       <div style={WRAP_ROW}>
         <span className="crm-pill crm-pill-agent" style={WRAP_TEXT}>
-          <Sparkles size={12} aria-hidden="true" style={{ flexShrink: 0 }} /> {agentScopeLabel(pathname, recordObjectSlug, recordTitle)}
+          {agentScopeLabel(pathname, recordObjectSlug, recordTitle)}
         </span>
       </div>
 

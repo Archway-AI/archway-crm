@@ -356,7 +356,7 @@ function SuggestionRow({ item, busy, onDecide }: { item: CaptureSuggestion; busy
           </span>
         </div>
       </div>
-      {details.length > 0 && <div className="crm-dim">{details.join(' · ')}</div>}
+      {details.length > 0 && <div className="crm-dim">{details.join(', ')}</div>}
       {item.snippet && (
         <p
           className="crm-muted"

@@ -198,7 +198,7 @@ function CounterOfferResult({
         )}
         {violations.length > 0 && <span>Simulation: {violations.join('; ')}</span>}
         <span>
-          Action Ledger gate: nothing reaches the buyer until this counter-offer is approved with a verified warrant.{' '}
+          Action Ledger gate: nothing reaches the buyer until this counter-offer is approved.{' '}
           <TodayLink>Review in /today approval inbox</TodayLink>
         </span>
       </div>

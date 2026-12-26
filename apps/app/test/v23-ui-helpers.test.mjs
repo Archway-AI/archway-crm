@@ -202,7 +202,7 @@ describe('Meeting prep helpers', () => {
       corrections: [{}],
     });
     const html = render(MeetingPrepBrief, { prep, busy: null, onCorrect: async () => true });
-    for (const text of ['Northstar review', 'Priya · Fading warmth', 'No next step', 'Champion left', 'Confirm budget', 'KB page', 'pricing.md', '1 correction']) {
+    for (const text of ['Northstar review', 'Priya, Fading warmth', 'No next step', 'Champion left', 'Confirm budget', 'KB page', 'pricing.md', '1 correction']) {
       assert.ok(html.includes(text), text);
     }
     assert.match(html, /href="\/records\/deal\/d1"/);

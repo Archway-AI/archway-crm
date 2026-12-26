@@ -13,11 +13,11 @@ import {
   Plus,
   RefreshCw,
   Send,
-  Sparkles,
   StickyNote,
   Trash2,
   Workflow,
   X,
+  PenLine,
 } from 'lucide-react';
 import { renderTemplateVariables, slugify } from '@archwayai/crm-contracts';
 import { formatCaptureConfidence } from '@/components/AutoCaptureQueueCard';
@@ -907,7 +907,8 @@ export function InboxWorkspace({
                   key={value}
                   type="button"
                   aria-pressed={threadFilter === value}
-                  className={`crm-btn crm-btn-sm ${threadFilter === value ? 'crm-btn-primary' : ''}`}
+                  className="crm-chip-toggle"
+                  data-active={threadFilter === value}
                   style={{ borderRadius: '999px' }}
                   onClick={() => setPickedFilter(value)}
                 >
@@ -983,8 +984,8 @@ export function InboxWorkspace({
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                     <div style={{ minWidth: 0 }}>
                       <strong style={{ fontSize: '0.9375rem' }}>{activeThread.record_title}</strong>
-                      <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                        {activeThread.contact_email ?? 'No primary email'} · {activeThread.message_count} message{activeThread.message_count === 1 ? '' : 's'}
+                      <div className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
+                        {activeThread.contact_email ?? 'No primary email'}, {activeThread.message_count} message{activeThread.message_count === 1 ? '' : 's'}
                       </div>
                     </div>
                     <Link
@@ -1049,7 +1050,8 @@ export function InboxWorkspace({
                     <button
                       type="button"
                       aria-pressed={replyInDealRoom}
-                      className={`crm-btn crm-btn-sm ${replyInDealRoom ? 'crm-btn-primary' : ''}`}
+                      className="crm-chip-toggle"
+                      data-active={replyInDealRoom}
                       onClick={() => setEmailThreadKey(null)}
                     >
                       <MessagesSquare size={13} /> Reply in Deal Room
@@ -1057,7 +1059,8 @@ export function InboxWorkspace({
                     <button
                       type="button"
                       aria-pressed={!replyInDealRoom}
-                      className={`crm-btn crm-btn-sm ${replyInDealRoom ? '' : 'crm-btn-primary'}`}
+                      className="crm-chip-toggle"
+                      data-active={!replyInDealRoom}
                       onClick={() => setEmailThreadKey(activeThread.thread_key)}
                     >
                       <Mail size={13} /> Reply by email
@@ -1145,7 +1148,7 @@ export function InboxWorkspace({
                       />
                     </div>
                     <div className="crm-form-footer">
-                      <span className="crm-dim">Consent-checked · Signed reply+ tracking</span>
+                      <span className="crm-dim">Consent-checked. Signed reply+ tracking.</span>
                       <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply || draftingKey === activeThread.thread_key}>
                         <Send size={13} /> {sendingReply ? 'Sending...' : 'Send Reply'}
                       </button>
@@ -1438,7 +1441,7 @@ export function InboxWorkspace({
                     }}
                   >
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <span className="crm-pill crm-mono">Step {idx + 1}</span>
+                      <span className="crm-pill crm-num">Step {idx + 1}</span>
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.625rem' }}>
                         <label htmlFor={`seq-step-delay-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                           <span className="crm-form-label">Delay (hrs)</span>
@@ -1466,7 +1469,7 @@ export function InboxWorkspace({
                               )
                             }
                           />
-                          Warrant gate
+                          Approval required
                         </label>
                         <button
                           type="button"
@@ -1747,7 +1750,7 @@ function InternalNotesPanel({
       <summary style={{ cursor: 'pointer', fontSize: '0.875rem', fontWeight: 600 }}>
         Internal Team Notes{count > 0 ? ` (${count})` : ''}{' '}
         <span className="crm-pill crm-pill-warn" style={WRAP_PILL}>
-          Internal team only · never sent to buyer
+          Internal team only, never sent to buyer
         </span>
       </summary>
       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', marginTop: '0.625rem' }}>
@@ -1756,7 +1759,7 @@ function InternalNotesPanel({
             {ordered.map((note) => (
               <li key={note.id} style={{ paddingLeft: '0.625rem', borderLeft: '2px solid var(--ds-warning)' }}>
                 <div className="crm-dim">
-                  <strong>{note.author_name || note.author_actor_id}</strong> · {formatRelativeTime(note.created_at)}
+                  <strong>{note.author_name || note.author_actor_id}</strong>, {formatRelativeTime(note.created_at)}
                 </div>
                 <NoteBody text={note.body_text} />
               </li>
@@ -1812,7 +1815,7 @@ function CopilotDraftBar({
           onChange={(val) => onToneChange(val as CopilotTone)}
         />
         <button type="button" className="crm-btn crm-btn-sm" disabled={disabled} onClick={onDraft}>
-          <Sparkles size={13} aria-hidden="true" /> {drafting ? 'Drafting...' : 'Draft with AI Copilot'}
+          <PenLine size={13} aria-hidden="true" /> {drafting ? 'Drafting...' : 'Draft with AI Copilot'}
         </button>
       </div>
       {draft && (

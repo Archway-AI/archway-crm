@@ -543,7 +543,7 @@ export function EnterpriseAdminPanel({
       setScimTokens(parseScimTokens(tokensJson));
       setScimUsers(parseScimUsers(usersJson));
       setSsoLoaded(true);
-      if (warnings.length > 0) setLoadError(warnings.join(' · '));
+      if (warnings.length > 0) setLoadError(warnings.join('; '));
     } catch (err) {
       if (seq === loadSeq.current) setLoadError(errorMessage(err));
     } finally {
@@ -1092,7 +1092,7 @@ export function EnterpriseAdminPanel({
                       ) : (
                         team.members.map((m) => (
                           <span key={`${team.slug}:${m.user_id}`} className="crm-pill crm-mono" style={WRAP_PILL}>
-                            {m.user_id} · {m.member_role}
+                            {m.user_id} ({m.member_role})
                           </span>
                         ))
                       )}
@@ -1109,7 +1109,7 @@ export function EnterpriseAdminPanel({
               <strong style={{ fontSize: '0.9375rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                 <Compass size={15} aria-hidden="true" /> Priority Territory Rules
               </strong>
-              <span className="crm-dim crm-num">{territories.length} rules · lowest priority wins</span>
+              <span className="crm-dim crm-num">{territories.length} rules. Lowest priority wins.</span>
             </div>
 
             <form onSubmit={createTerritory} className="crm-form-panel">
@@ -1295,7 +1295,7 @@ export function EnterpriseAdminPanel({
                         <span className="crm-pill crm-mono">Owner: {rule.assign_owner_id}</span>
                       ) : rule.round_robin_actors.length > 0 ? (
                         <span className="crm-pill crm-mono" style={WRAP_PILL}>
-                          Round-robin ({rule.round_robin_actors.length}): {rule.round_robin_actors.join(', ')} · cursor #{rule.round_robin_cursor}
+                          Round-robin ({rule.round_robin_actors.length}): {rule.round_robin_actors.join(', ')}, cursor #{rule.round_robin_cursor}
                         </span>
                       ) : null}
                     </div>
@@ -1311,7 +1311,7 @@ export function EnterpriseAdminPanel({
               <strong style={{ fontSize: '0.9375rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                 <Play size={14} aria-hidden="true" /> Test Territory Routing (Dry-Run)
               </strong>
-              <span className="crm-dim">Zero-write evaluation · round-robin cursor unchanged</span>
+              <span className="crm-dim">Zero-write evaluation. Round-robin cursor unchanged.</span>
             </div>
 
             <form onSubmit={runTerritorySimulator} className="crm-form-panel">
@@ -1727,7 +1727,7 @@ export function EnterpriseAdminPanel({
                       ))}
                       <span className="crm-dim">
                         Created {formatRelativeTime(t.created_at)}
-                        {t.last_used_at ? ` · Last used ${formatRelativeTime(t.last_used_at)}` : ' · Never used'}
+                        {t.last_used_at ? `, last used ${formatRelativeTime(t.last_used_at)}` : ', never used'}
                       </span>
                     </div>
                   </li>
@@ -1803,9 +1803,6 @@ export function EnterpriseAdminPanel({
       {activeTab === 'catalog' && (
         <div className="crm-section">
           <div style={SPREAD_ROW}>
-            <p className="crm-muted" style={{ margin: 0 }}>
-              Pre-built recipes for billing, engineering, messaging, CDP, support, and warehouse pipelines.
-            </p>
             <span className="crm-dim crm-num">{catalog.length} connectors</span>
           </div>
 
@@ -1918,11 +1915,8 @@ export function EnterpriseAdminPanel({
               <strong style={{ fontSize: '0.9375rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                 <Chrome size={15} aria-hidden="true" /> Archway CRM Browser Clipper (Manifest V3)
               </strong>
-              <span className="crm-pill crm-pill-ok">Chrome · Arc · Brave</span>
+              <span className="crm-pill crm-pill-ok">Chrome, Arc, Brave</span>
             </div>
-            <p className="crm-muted" style={{ margin: 0 }}>
-              Zero-dependency Chromium extension for 1-click prospect capture, live duplicate lookup, and a Record 360 side panel.
-            </p>
 
             <div style={FORM_GRID}>
               <div style={ROW}>

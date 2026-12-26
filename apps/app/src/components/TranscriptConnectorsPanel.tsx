@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Check, Copy, FileText, Sparkles } from 'lucide-react';
+import { Check, Copy, FileText } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 import {
@@ -376,7 +376,7 @@ export function TranscriptConnectorsPanel({
           disabled={busy || !transcript.trim()}
           onClick={() => void handleExtract()}
         >
-          <Sparkles size={13} /> {busy ? 'Extracting...' : 'Extract MEDDPICC Signals'}
+          <FileText size={13} /> {busy ? 'Extracting...' : 'Extract MEDDPICC Signals'}
         </button>
         {error && (
           <div className="crm-subtle-banner" role="alert" style={{ borderColor: 'var(--ds-danger)' }}>

@@ -486,9 +486,6 @@ export function CreateRecordDialog({
             <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>
               New {activeTab.singular}
             </h2>
-            <p className="crm-muted" style={{ margin: '0.1875rem 0 0', fontSize: '0.8125rem' }}>
-              Validated by <span className="crm-mono">crm-kernel</span> and written under Postgres 18 FORCE RLS.
-            </p>
           </div>
           <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
             <X size={16} />

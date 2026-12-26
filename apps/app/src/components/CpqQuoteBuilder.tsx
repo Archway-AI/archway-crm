@@ -159,7 +159,7 @@ export function CpqQuoteBuilder({
     () => [
       ...products.map((p) => ({
         value: p.sku,
-        label: `${p.sku} · ${p.name}`,
+        label: `${p.name} (${p.sku})`,
       })),
       { value: '__custom__', label: 'Custom line item...' },
     ],
@@ -397,9 +397,6 @@ export function CpqQuoteBuilder({
           <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
             <Calculator size={14} /> Interactive CPQ Quote Builder
           </h3>
-          <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-            Combine catalog SKUs, volume tiers, price books, and BigInt FX conversion.
-          </p>
         </div>
         <Link href="/catalog" className="crm-btn crm-btn-ghost crm-btn-sm">
           Manage Catalog &amp; FX →
@@ -596,7 +593,7 @@ export function CpqQuoteBuilder({
                     {formatCurrencyCents(resolved?.line_total_cents ?? 0, currency)}
                   </div>
                   {Boolean(resolved?.volume_discount_bps) && (
-                    <div className="crm-mono" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)', whiteSpace: 'nowrap' }}>
+                    <div className="crm-num" style={{ fontSize: '0.6875rem', color: 'var(--ds-success)', whiteSpace: 'nowrap' }}>
                       -{(resolved!.volume_discount_bps! / 100).toFixed(1)}% tier
                     </div>
                   )}

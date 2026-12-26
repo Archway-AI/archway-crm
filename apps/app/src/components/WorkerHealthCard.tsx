@@ -138,8 +138,8 @@ export function WorkerHealthCard({
         <>
           <p className="crm-dim" style={{ margin: 0, overflowWrap: 'anywhere' }}>
             Last tick {formatRelativeTime(heartbeat.last_tick_at)}
-            {heartbeat.worker_version && ` · ${heartbeat.worker_version}`}
-            {summary.stale && ' · The worker may have stopped'}
+            {heartbeat.worker_version && `, version ${heartbeat.worker_version}`}
+            {summary.stale && '. The worker may have stopped.'}
           </p>
           <div
             style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr))', gap: '0.75rem' }}

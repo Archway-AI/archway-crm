@@ -435,7 +435,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
             <Blocks size={15} /> Create Custom Object
           </h2>
           <p className="crm-dim" style={{ margin: 0 }}>
-            Compiles directly to an <span className="crm-mono">archway.crm.config.v1</span> revision under FORCE RLS.
+            Compiles directly to an <span className="crm-mono">archway.crm.config.v1</span> revision.
           </p>
           <div className="crm-form-field">
             <label htmlFor="studio-obj-singular" className="crm-form-label">Singular name</label>
@@ -598,7 +598,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
             <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
               <GitBranch size={15} /> Pipeline Stages &amp; Stage-Gate Blueprints ({activePipeline.name})
             </h2>
-            <span className="crm-dim crm-mono">{activePipeline.stages.length} stages</span>
+            <span className="crm-dim crm-num">{activePipeline.stages.length} stages</span>
           </div>
 
           <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
@@ -608,7 +608,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
                   <th>Stage</th>
                   <th style={{ textAlign: 'right' }}>Win Prob</th>
                   <th style={{ textAlign: 'right' }}>Rotting SLA</th>
-                  <th>Stage Gate &amp; Warrant</th>
+                  <th>Stage Gate &amp; Approval</th>
                 </tr>
               </thead>
               <tbody>
@@ -642,7 +642,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
                           ))}
                           {warrant && (
                             <span className="crm-pill crm-pill-warn" style={{ fontSize: '0.6875rem' }}>
-                              <ShieldCheck size={11} /> Action Ledger Warrant
+                              <ShieldCheck size={11} /> Action Ledger approval
                             </span>
                           )}
                           {reqFields.length === 0 && reqRoles.length === 0 && !warrant && (
@@ -704,7 +704,7 @@ export function WorkspaceStudioPanel({ mode }: { mode: 'studio' | 'playbooks' })
                   checked={stageRequiresApproval}
                   onChange={(e) => setStageRequiresApproval(e.target.checked)}
                 />
-                Require warrant
+                Require approval
               </label>
               <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
                 <Plus size={14} /> Add Stage

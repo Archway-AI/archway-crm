@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowRight, Keyboard, Plus, Search, Sparkles } from 'lucide-react';
+import { ArrowRight, Keyboard, Plus, Search, Filter } from 'lucide-react';
 import { parseNaturalLanguageFilter } from '@archwayai/crm-contracts';
 
 interface CustomObjectLink {
@@ -108,7 +108,7 @@ export function CommandBar({
         id: 'nl-filter',
         section: 'nl',
         label: `Filter ${targetLabel} in Directory`,
-        detail: nlPreview.chips.map((c) => c.label).join(' · ') || trimmed,
+        detail: nlPreview.chips.map((c) => c.label).join(', ') || trimmed,
         hint: '↵',
         href: `/directory/${inferredSlug}?q=${encodeURIComponent(trimmed)}`,
       });
@@ -313,7 +313,7 @@ export function CommandBar({
         <div style={{ maxHeight: '22rem', overflowY: 'auto', padding: '0.5rem', display: 'grid', gap: '0.25rem' }}>
           {nlItems.length > 0 && (
             <>
-              <div className="crm-cmd-section">Natural language filter · crm-kernel AST</div>
+              <div className="crm-cmd-section">Natural language filter</div>
               {nlItems.map((item) => {
                 const idx = items.indexOf(item);
                 return (
@@ -326,7 +326,7 @@ export function CommandBar({
                     onClick={() => activate(item)}
                   >
                     <span style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
-                      <Sparkles size={15} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
+                      <Filter size={15} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
                       <span style={{ display: 'grid', gap: '0.125rem', minWidth: 0 }}>
                         <strong style={{ fontWeight: 600 }}>{item.label}</strong>
                         {item.detail && (
@@ -382,7 +382,7 @@ export function CommandBar({
           {(hybridItems.length > 0 || searchingHybrid) && (
             <>
               <div className="crm-cmd-section">
-                Hybrid Search · FTS + Trigram + Semantic RRF {searchingHybrid ? '(searching...)' : ''}
+                Search results {searchingHybrid ? '(searching...)' : ''}
               </div>
               {hybridItems.map((item) => {
                 const idx = items.indexOf(item);
@@ -470,8 +470,11 @@ export function CommandBar({
         </div>
 
         <div className="crm-cmd-footer">
-          <span>↑↓ Navigate · ↵ Open or filter · Esc Close</span>
-          <span className="crm-mono">Zero raw SQL · crm-kernel</span>
+          <span style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <span>↑↓ Navigate</span>{' '}
+            <span>↵ Open or filter</span>{' '}
+            <span>Esc Close</span>
+          </span>
         </div>
       </div>
     </div>

@@ -21,7 +21,6 @@ import {
   Plus,
   RefreshCw,
   Send,
-  Sparkles,
   Square,
   Trash2,
   Wrench,
@@ -316,7 +315,7 @@ function parseSchemaProposal(raw: unknown): AskSchemaProposal | null {
 
 function formatActionReceipt(status: string, mode: ActionRunMode, summary: string): string {
   const queued = mode === 'queue_autopilot' || /queued|pending/.test(status);
-  return `${queued ? 'Queued in Autopilot' : 'Executed'} · ${summary}`;
+  return `${queued ? 'Queued in Autopilot' : 'Executed'}. ${summary}`;
 }
 
 function parseProposedAction(raw: unknown, executedRows: JsonObject[]): AskProposedActionItem | null {
@@ -653,7 +652,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
       const json = await crmRequest('search/embeddings/reindex', 'POST', { limit: 150 });
       const indexedChunks = Number(json.indexed_chunks ?? 0);
       const model = asText(json.model) || 'local-hash-v1';
-      setReindexNotice(`Indexed ${indexedChunks} chunks · ${model}`);
+      setReindexNotice(`Indexed ${indexedChunks} chunks with ${model}`);
       const statsRes = await crmRequest('search/embeddings/stats').catch(() => null);
       if (statsRes?.stats) {
         setEmbeddingStats(parseEmbeddingStats(statsRes.stats));
@@ -1257,8 +1256,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                         <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                           <span className="crm-num">
                             {thread.turn_count} {thread.turn_count === 1 ? 'turn' : 'turns'}
-                          </span>
-                          <span>·</span>
+                          </span>{' '}
                           <span>{isLoading ? 'Loading…' : formatRelativeTime(thread.last_message_at)}</span>
                         </span>
                       </button>
@@ -1385,16 +1383,12 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                   }}
                 >
                   <div className="crm-empty-icon">
-                    <Sparkles size={18} aria-hidden="true" style={{ color: 'var(--ds-accent)' }} />
+                    <MessageSquare size={18} aria-hidden="true" style={{ color: 'var(--ds-accent)' }} />
                   </div>
                   <div style={{ display: 'grid', gap: '0.375rem', width: '100%', maxWidth: '34rem', minWidth: 0 }}>
                     <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600, letterSpacing: '-0.015em', overflowWrap: 'anywhere' }}>
                       Ask across your CRM, transcripts, and relationships
                     </h2>
-                    <p className="crm-muted" style={{ margin: 0, lineHeight: 1.55, overflowWrap: 'anywhere' }}>
-                      Run live multi-turn analysis with inline sortable tables, SVG charts, schema-evolution proposals,
-                      and Action Ledger governed execution.
-                    </p>
                   </div>
                   <div
                     style={{
@@ -1459,7 +1453,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                         >
                           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                             <span className="crm-dim" style={{ fontWeight: 600 }}>
-                              You · Turn {idx + 1}
+                              You, turn {idx + 1}
                             </span>
                             {turn.created_at && (
                               <span className="crm-dim">{formatRelativeTime(turn.created_at)}</span>
@@ -1793,7 +1787,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                   }}
                 >
                   <span className="crm-dim">
-                    {activeThreadId ? 'Continuing multi-turn thread' : 'New thread'} · Enter to send, Shift+Enter for newline
+                    {activeThreadId ? 'Continuing multi-turn thread' : 'New thread'}. Enter to send, Shift+Enter for newline
                   </span>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
                     {streamingTurn && (
@@ -1831,9 +1825,6 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                     <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>
                       Launch Governed AI Field Backfill
                     </h2>
-                    <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
-                      Extract structured field values from emails, call transcripts, notes, and deal context.
-                    </p>
                   </div>
                   <span className="crm-pill crm-pill-agent">Evidence-grounded</span>
                 </div>
@@ -1930,7 +1921,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                       className="crm-btn crm-btn-primary crm-btn-sm"
                       disabled={bfSubmitting}
                     >
-                      <Sparkles size={13} aria-hidden="true" />
+                      <Play size={13} aria-hidden="true" />
                       {bfSubmitting ? 'Running backfill…' : 'Start AI Backfill Job'}
                     </button>
                   </div>
@@ -2091,7 +2082,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                                           prop.record_title
                                         )}
                                       </td>
-                                      <td className="crm-mono" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
+                                      <td className="crm-num" style={{ fontSize: '0.75rem', whiteSpace: 'nowrap' }}>
                                         {formatProposedValue(prop.proposed_value)}
                                       </td>
                                       <td style={{ whiteSpace: 'nowrap' }}>
@@ -2117,7 +2108,7 @@ export function AskWorkspace({ initialBootstrap }: AskWorkspaceProps) {
                             </table>
                             <div className="crm-table-footer">
                               <span className="crm-num">
-                                {job.proposals.length} proposal{job.proposals.length === 1 ? '' : 's'} · {job.applied_count} applied
+                                {job.proposals.length} proposal{job.proposals.length === 1 ? '' : 's'}, {job.applied_count} applied
                               </span>
                               <span>Records apply automatically at ≥ 70% confidence in Apply mode.</span>
                             </div>
