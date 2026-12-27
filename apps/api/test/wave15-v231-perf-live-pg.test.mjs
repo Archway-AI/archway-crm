@@ -84,12 +84,12 @@ describe('Wave 15 Live Postgres 18 FORCE RLS Performance Pass (v2.3.1): InitPlan
   });
 
   it('proves 75-table InitPlan FORCE RLS, 0018 indexes, immediate cache invalidation on writes, GIN hybrid search, custom UNNEST bulk ingest, discovery ETag/304, and governance bootstrap', async () => {
-    // 1. Verify all 75 crm_* tables use InitPlan scalar-subquery FORCE RLS & 0018 indexes exist
+    // 1. Verify all 89 tenant crm_* tables use InitPlan scalar-subquery FORCE RLS via public.archway_org_id() & 0018 indexes exist
     const rlsCheck = await adminPool.query(
       `SELECT count(*)::int AS total,
-              count(*) FILTER (WHERE qual ~* '\\(\\s*select\\s+nullif\\(btrim\\(current_setting\\(')::int AS initplan_policies
+              count(*) FILTER (WHERE qual ~* '\\(\\s*select\\s+(?:public\\.)?archway_org_id\\(\\)') ::int AS initplan_policies
        FROM pg_policies
-       WHERE schemaname = 'public' AND tablename LIKE 'crm_%' AND policyname = 'tenant_isolation'`,
+       WHERE schemaname = 'public' AND tablename LIKE 'crm_%' AND tablename <> 'crm_schema_migrations' AND policyname = 'tenant_isolation'`,
     );
     assert.equal(rlsCheck.rows[0].total, 89);
     assert.equal(rlsCheck.rows[0].initplan_policies, 89);
