@@ -57,8 +57,24 @@ jobs:
           CRM_REQUIRE_CARGO: "1"
         run: node scripts/check-invariants.mjs
 
-  typescript-and-postgres18:
-    name: TypeScript, Postgres 18 FORCE RLS, CLI, and Phase 0 Proving Flow
+  next-app:
+    name: Next.js production build, checks and SSR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'true'
+      - run: pnpm --filter '@archwayai/crm-app...' --fail-if-no-match build
+      - run: pnpm --filter '@archwayai/crm-app' --fail-if-no-match typecheck
+      - run: pnpm --filter '@archwayai/crm-app' --fail-if-no-match test
+      - run: node scripts/smoke-ssr.mjs
+
+  workspace:
+    name: Workspace packages and PostgreSQL 18
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -85,8 +101,8 @@ jobs:
           pnpm-version: '10'
           install: 'true'
       - run: node packages/kernel-wasm/scripts/build.mjs
-      - run: pnpm -r build
-      - run: pnpm -r typecheck
+      - run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' build
+      - run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' typecheck
       - name: Check source-grep test ratchet
         shell: bash
         env:
@@ -137,10 +153,22 @@ jobs:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"
           CRM_LIVE_DOMAIN_ENRICH: "0"
-        run: pnpm -r --workspace-concurrency=1 test
-      - name: Run Calm 4-Screen Next.js, Astro Portals, Python SDK & Estate contract checks
+        run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
+      - name: Run Astro Portals, Python SDK & Estate contract checks
         run: |
           PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v
           node scripts/verify-estate-contracts.mjs
-          node scripts/smoke-ssr.mjs
           node scripts/smoke-portals.mjs
+
+  typescript-and-postgres18:
+    name: TypeScript, Postgres 18 FORCE RLS, CLI, and Phase 0 Proving Flow
+    needs: [workspace, next-app]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require both the workspace and Next.js checks
+        env:
+          WORKSPACE_RESULT: ${{ needs.workspace.result }}
+          APP_RESULT: ${{ needs.next-app.result }}
+        run: test "$WORKSPACE_RESULT" = success && test "$APP_RESULT" = success
