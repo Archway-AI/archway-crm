@@ -25,6 +25,23 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching based on trigrams';
 
 --
+-- Name: archway_org_id(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.archway_org_id() RETURNS text
+    LANGUAGE sql STABLE PARALLEL RESTRICTED
+    SET search_path TO 'pg_catalog'
+    AS $$
+  SELECT NULLIF(pg_catalog.btrim(pg_catalog.current_setting('app.org_id', true)), '');
+$$;
+
+--
+-- Name: FUNCTION archway_org_id(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.archway_org_id() IS 'Returns the transaction-local Archway CRM org_id GUC or NULL (fail-closed) for PG18 InitPlan RLS policies.';
+
+--
 -- Name: crm_cosine_similarity(real[], real[]); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -2295,6 +2312,23 @@ ALTER TABLE ONLY public.crm_role_policies FORCE ROW LEVEL SECURITY;
 COMMENT ON TABLE public.crm_role_policies IS 'Custom RBAC policy definitions mapping workspace actors to base roles and granular permission rules.';
 
 --
+-- Name: crm_schema_migrations; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.crm_schema_migrations (
+    filename text NOT NULL,
+    sha256 text NOT NULL,
+    applied_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT crm_schema_migrations_sha256_check CHECK ((sha256 ~ '^[0-9a-f]{64}$'::text))
+);
+
+--
+-- Name: TABLE crm_schema_migrations; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.crm_schema_migrations IS 'Durable SHA-256 migration ledger recording applied forward-only PostgreSQL migrations.';
+
+--
 -- Name: crm_scim_tokens; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -3748,6 +3782,13 @@ ALTER TABLE ONLY public.crm_role_policies
 
 ALTER TABLE ONLY public.crm_role_policies
     ADD CONSTRAINT crm_role_policies_pkey PRIMARY KEY (id);
+
+--
+-- Name: crm_schema_migrations crm_schema_migrations_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.crm_schema_migrations
+    ADD CONSTRAINT crm_schema_migrations_pkey PRIMARY KEY (filename);
 
 --
 -- Name: crm_scim_tokens crm_scim_tokens_org_id_token_sha256_key; Type: CONSTRAINT; Schema: public; Owner: -
@@ -5283,532 +5324,532 @@ ALTER TABLE public.crm_workspace_policies ENABLE ROW LEVEL SECURITY;
 -- Name: crm_account_memories tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_account_memories USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_account_memories USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_activities tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_activities USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_activities USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_ask_sessions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_ask_sessions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_ask_sessions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_ask_threads tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_ask_threads USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_ask_threads USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_eval_runs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_eval_runs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_eval_runs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_leases tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_leases USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_leases USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_principals tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_principals USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_principals USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_proposals tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_proposals USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_proposals USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_agent_runs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_agent_runs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_agent_runs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_audit_events tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_audit_events USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_audit_events USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_bookings tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_bookings USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_bookings USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_bulk_jobs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_bulk_jobs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_bulk_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_cadence_runs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_cadence_runs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_cadence_runs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_calendar_connections tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_calendar_connections USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_calendar_connections USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_capture_policies tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_capture_policies USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_capture_policies USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_capture_suggestions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_capture_suggestions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_capture_suggestions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_companies tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_companies USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_companies USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_config_revisions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_config_revisions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_config_revisions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_custom_records tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_custom_records USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_custom_records USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_deal_attribution_touches tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_deal_attribution_touches USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_deal_attribution_touches USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_deal_documents tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_deal_documents USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_deal_documents USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_deal_line_items tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_deal_line_items USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_deal_line_items USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_deal_room_comments tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_deal_room_comments USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_deal_room_comments USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_deal_room_milestones tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_deal_room_milestones USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_deal_room_milestones USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_deals tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_deals USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_deals USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_document_blobs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_document_blobs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_document_blobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_email_templates tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_email_templates USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_email_templates USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_email_tracking_events tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_email_tracking_events USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_email_tracking_events USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_enrichment_policies tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_enrichment_policies USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_enrichment_policies USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_excluded_activities tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_excluded_activities USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_excluded_activities USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_field_backfill_jobs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_field_backfill_jobs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_field_backfill_jobs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_field_definitions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_field_definitions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_field_definitions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_field_index tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_field_index USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_field_index USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_field_unique tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_field_unique USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_field_unique USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_formula_fields tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_formula_fields USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_formula_fields USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_fx_rates tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_fx_rates USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_fx_rates USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_inbox_thread_notes tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_inbox_thread_notes USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_inbox_thread_notes USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_inbox_thread_states tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_inbox_thread_states USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_inbox_thread_states USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_list_entries tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_list_entries USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_list_entries USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_lists tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_lists USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_lists USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_mailbox_sync_events tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_mailbox_sync_events USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_mailbox_sync_events USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_mailboxes tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_mailboxes USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_mailboxes USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_mcp_connectors tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_mcp_connectors USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_mcp_connectors USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_meeting_preps tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_meeting_preps USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_meeting_preps USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_notifications tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_notifications USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_notifications USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_oauth_sealed_bindings tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_oauth_sealed_bindings USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_oauth_sealed_bindings USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_oauth_states tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_oauth_states USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_oauth_states USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_object_definitions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_object_definitions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_object_definitions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_org_quotas tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_org_quotas USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_org_quotas USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_people tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_people USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_people USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_pipeline_snapshots tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_pipeline_snapshots USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_pipeline_snapshots USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_pipeline_stages tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_pipeline_stages USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_pipeline_stages USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_pipelines tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_pipelines USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_pipelines USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_playbook_rules tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_playbook_rules USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_playbook_rules USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_playbook_runs tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_playbook_runs USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_playbook_runs USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_portal_tokens tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_portal_tokens USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_portal_tokens USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_price_books tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_price_books USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_price_books USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_products tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_products USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_products USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_quote_line_items tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_quote_line_items USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_quote_line_items USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_quote_signers tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_quote_signers USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_quote_signers USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_quotes tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_quotes USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_quotes USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_record_layouts tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_record_layouts USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_record_layouts USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_record_links tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_record_links USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_record_links USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_record_redirects tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_record_redirects USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_record_redirects USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_relation_definitions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_relation_definitions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_relation_definitions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_relationship_scores tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_relationship_scores USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_relationship_scores USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_rep_quotas tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_rep_quotas USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_rep_quotas USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_report_dashboards tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_report_dashboards USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_report_dashboards USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_report_widgets tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_report_widgets USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_report_widgets USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_role_policies tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_role_policies USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_role_policies USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_scim_tokens tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_scim_tokens USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_scim_tokens USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_scim_users tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_scim_users USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_scim_users USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_semantic_embeddings tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_semantic_embeddings USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_semantic_embeddings USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_sequence_templates tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_sequence_templates USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_sequence_templates USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_slack_connections tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_slack_connections USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_slack_connections USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_slack_deliveries tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_slack_deliveries USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_slack_deliveries USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_sso_providers tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_sso_providers USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_sso_providers USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_tasks tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_tasks USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_tasks USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_team_members tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_team_members USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_team_members USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_teams tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_teams USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_teams USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_territory_rules tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_territory_rules USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_territory_rules USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_user_agent_memories tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_user_agent_memories USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_user_agent_memories USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_validation_rules tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_validation_rules USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_validation_rules USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_views tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_views USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_views USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_webhook_deliveries tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_webhook_deliveries USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_webhook_deliveries USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_webhook_subscriptions tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_webhook_subscriptions USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_webhook_subscriptions USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_worker_heartbeats tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_worker_heartbeats USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_worker_heartbeats USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_workspace_files tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_workspace_files USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_workspace_files USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));
 
 --
 -- Name: crm_workspace_policies tenant_isolation; Type: POLICY; Schema: public; Owner: -
 --
 
-CREATE POLICY tenant_isolation ON public.crm_workspace_policies USING ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif"))) WITH CHECK ((org_id = ( SELECT NULLIF(btrim(current_setting('app.org_id'::text, true)), ''::text) AS "nullif")));
+CREATE POLICY tenant_isolation ON public.crm_workspace_policies USING ((org_id = ( SELECT public.archway_org_id() AS archway_org_id))) WITH CHECK ((org_id = ( SELECT public.archway_org_id() AS archway_org_id)));

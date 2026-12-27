@@ -76,7 +76,7 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     if (
       /FORCE\s+ROW\s+LEVEL\s+SECURITY/i.test(around) &&
       /ENABLE\s+ROW\s+LEVEL\s+SECURITY/i.test(around) &&
-      /current_setting\(''app\.org_id'',\s*true\)|current_setting\('app\.org_id',\s*true\)/i.test(around)
+      /(?:current_setting\(''app\.org_id'',\s*true\)|current_setting\('app\.org_id',\s*true\)|(?:public\.)?archway_org_id\(\))/i.test(around)
     ) {
       for (const name of match[1].matchAll(/'([a-z0-9_]+)'/g)) rlsLoopTables.add(name[1]);
     }
@@ -87,9 +87,9 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     const escaped = table.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const hasEnable = new RegExp(`ALTER\\s+TABLE\\s+(?:public\\.)?${escaped}\\s+ENABLE\\s+ROW\\s+LEVEL\\s+SECURITY`, 'i').test(combined);
     const hasForce = new RegExp(`ALTER\\s+TABLE\\s+(?:public\\.)?${escaped}\\s+FORCE\\s+ROW\\s+LEVEL\\s+SECURITY`, 'i').test(combined);
-    const hasPolicy = new RegExp(`CREATE\\s+POLICY\\s+\\S+\\s+ON\\s+(?:public\\.)?${escaped}[\\s\\S]{0,300}current_setting\\('app\\.org_id',\\s*true\\)`, 'i').test(combined);
+    const hasPolicy = new RegExp(`CREATE\\s+POLICY\\s+\\S+\\s+ON\\s+(?:public\\.)?${escaped}[\\s\\S]{0,300}(?:current_setting\\('app\\.org_id',\\s*true\\)|(?:public\\.)?archway_org_id\\(\\))`, 'i').test(combined);
     if (!hasEnable || !hasForce || !hasPolicy) {
-      errors.push(`[sql-rls] Table public.${table} lacks ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY, or tenant_isolation policy scoped to current_setting('app.org_id', true).`);
+      errors.push(`[sql-rls] Table public.${table} lacks ENABLE ROW LEVEL SECURITY, FORCE ROW LEVEL SECURITY, or tenant_isolation policy scoped to public.archway_org_id() / current_setting('app.org_id', true).`);
     }
   }
 

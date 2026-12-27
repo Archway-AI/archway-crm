@@ -148,9 +148,9 @@ BEGIN
     RAISE EXCEPTION 'application role % or PUBLIC still holds TEMPORARY privilege on database %', app_role, current_database();
   END IF;
 
-  -- Dynamically grant least-privilege access across all existing public.crm_* tables
-  -- (and any explicitly listed known_tables that exist), so setup-app-role.sql is
-  -- idempotent when run both before and after migrations 0001-0008 and future crm_* tables.
+  -- Dynamically grant least-privilege access across all existing tenant public.crm_* tables
+  -- (and any explicitly listed known_tables that exist), excluding admin-only migration ledger
+  -- tables, so setup-app-role.sql is idempotent both before and after migrations.
   FOR table_name IN
     SELECT DISTINCT c.relname
     FROM pg_catalog.pg_class c
@@ -158,6 +158,7 @@ BEGIN
     WHERE n.nspname = 'public'
       AND c.relkind IN ('r', 'p')
       AND (c.relname LIKE 'crm\_%' ESCAPE '\' OR c.relname = ANY (known_tables))
+      AND c.relname <> 'crm_schema_migrations'
     ORDER BY c.relname
   LOOP
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', table_name, app_role);
@@ -168,6 +169,15 @@ BEGIN
     END IF;
   END LOOP;
 
+  -- Never grant runtime DML or read privileges on the migration ledger.
+  IF to_regclass('public.crm_schema_migrations') IS NOT NULL THEN
+    EXECUTE format('REVOKE ALL ON TABLE public.crm_schema_migrations FROM PUBLIC, %I', app_role);
+  END IF;
+
+  IF to_regprocedure('public.archway_org_id()') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.archway_org_id() FROM PUBLIC';
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.archway_org_id() TO %I', app_role);
+  END IF;
   IF to_regprocedure('public.crm_discover_active_orgs(integer)') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_discover_active_orgs(integer) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_discover_active_orgs(integer) TO %I', app_role);
