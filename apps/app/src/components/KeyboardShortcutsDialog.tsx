@@ -37,7 +37,6 @@ const SECTION_HEADING_STYLE: CSSProperties = {
   fontSize: '0.6875rem',
   fontWeight: 600,
   letterSpacing: '0.03em',
-  textTransform: 'uppercase',
   color: 'var(--ds-dim)',
 };
 
@@ -89,7 +88,6 @@ export function KeyboardShortcutsDialog({
               <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, letterSpacing: '-0.01em' }}>
                 Keyboard shortcuts
               </h2>
-              <span className="crm-dim">Navigate and act across Archway CRM without leaving the keyboard</span>
             </div>
           </div>
           <button

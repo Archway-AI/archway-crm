@@ -346,7 +346,7 @@ function NotificationEntry({ item, onSelect }: { item: NotificationItem; onSelec
           {!item.read_at && <span className="crm-pill-dot" role="img" aria-label="Unread" />}
           {pill.label}
         </span>
-        <span className="crm-dim crm-mono" style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}>
+        <span className="crm-dim crm-num" style={{ marginLeft: 'auto', whiteSpace: 'nowrap' }}>
           {formatRelativeTime(item.created_at)}
         </span>
       </span>

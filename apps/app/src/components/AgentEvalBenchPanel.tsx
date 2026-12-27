@@ -165,7 +165,7 @@ export function AgentEvalBenchPanel({
       agents.map((a) => ({
         value: a.id,
         label: a.display_name,
-        hint: `${a.slug} · ${formatHumanLabel(a.autonomy_rung)}`,
+        hint: `${a.slug}, ${formatHumanLabel(a.autonomy_rung)}`,
       })),
     [agents],
   );
@@ -303,7 +303,7 @@ export function AgentEvalBenchPanel({
         <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
           <FlaskConical size={16} /> Unified Eval &amp; Promotion Console
         </h2>
-        <span className="crm-dim crm-mono">Gate: 5+ cases, 85% accuracy, 100% opt-out, 0 violations</span>
+        <span className="crm-dim crm-num">Gate: 5+ cases, 85% accuracy, 100% opt-out, 0 violations</span>
       </div>
 
       {banner && (
@@ -467,7 +467,7 @@ export function AgentEvalBenchPanel({
                       <span style={{ fontWeight: 600 }}>
                         {agents.find((a) => a.slug === run.agent_slug)?.display_name ?? run.agent_slug}
                       </span>
-                      <span className="crm-dim crm-mono">{formatRelativeTime(run.created_at)}</span>
+                      <span className="crm-dim crm-num">{formatRelativeTime(run.created_at)}</span>
                     </div>
                   </td>
                   <td>

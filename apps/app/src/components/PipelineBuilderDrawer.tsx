@@ -16,7 +16,6 @@ import {
   RotateCcw,
   Save,
   ShieldCheck,
-  Sparkles,
   Star,
   Trash2,
   X,
@@ -1039,10 +1038,10 @@ function StageListEditor({
                       }}
                     >
                       <Lock size={13} style={{ color: row.requiresApproval ? 'var(--ds-warning)' : 'var(--ds-dim)' }} />
-                      Require Action Ledger approval warrant
+                      Require Action Ledger approval
                     </span>
                     <span className="crm-dim">
-                      Pauses transitions into this stage until an approver signs a warrant in Action Ledger.
+                      Pauses transitions into this stage until an approver approves it in Action Ledger.
                     </span>
                   </div>
                   <input
@@ -1056,7 +1055,7 @@ function StageListEditor({
 
                 {row.preservedRules.length > 0 && (
                   <p className="crm-dim" style={{ margin: 0 }}>
-                    Preserving {row.preservedRules.length} kernel expression validation{' '}
+                    Preserving {row.preservedRules.length} expression validation{' '}
                     {row.preservedRules.length === 1 ? 'rule' : 'rules'} configured on this stage.
                   </p>
                 )}
@@ -1361,7 +1360,7 @@ export function PipelineBuilderDrawer({
     () =>
       activePipelines.map((pip) => ({
         value: pip.slug,
-        label: `${pip.name}${pip.is_default ? ' · Default' : ''}`,
+        label: `${pip.name}${pip.is_default ? ', default' : ''}`,
         hint: `${pip.deal_count} ${pip.deal_count === 1 ? 'deal' : 'deals'}`,
       })),
     [activePipelines],
@@ -2097,17 +2096,14 @@ export function PipelineBuilderDrawer({
           <section className="crm-card">
             <div style={{ display: 'grid', gap: '0.1875rem' }}>
               <h3 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.4375rem' }}>
-                <Sparkles size={15} style={{ color: 'var(--ds-brand)' }} />
+                <Plus size={15} style={{ color: 'var(--ds-brand)' }} />
                 Create Pipeline
               </h3>
-              <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                Start from an Archway blueprint or build a blank custom motion with tailored entry rules.
-              </p>
             </div>
 
             {/* Starter Template Selector */}
             <div style={{ display: 'grid', gap: '0.375rem' }}>
-              <span className="crm-dim" style={{ fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              <span className="crm-dim" style={{ fontWeight: 600 }}>
                 Starter template
               </span>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
@@ -2251,9 +2247,6 @@ export function PipelineBuilderDrawer({
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
               <div style={{ display: 'grid', gap: '0.125rem' }}>
                 <h4 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Initial Stages</h4>
-                <span className="crm-dim">
-                  Reorder stages, tune win probabilities and inactivity alerts, or set entry rules.
-                </span>
               </div>
               <span className="crm-pill crm-num">{createStages.length} stages</span>
             </div>
@@ -2315,9 +2308,6 @@ export function PipelineBuilderDrawer({
                     {selectedPipeline.deal_count} {selectedPipeline.deal_count === 1 ? 'deal' : 'deals'}
                   </span>
                 </div>
-                <span className="crm-dim">
-                  Edit workspace metadata or promote this pipeline as the default for new deals.
-                </span>
               </div>
 
               {!selectedPipeline.is_default && !selectedPipeline.archived_at && (
@@ -2400,7 +2390,7 @@ export function PipelineBuilderDrawer({
                   Stages &amp; Stage-Gate Blueprint
                 </h4>
                 <span className="crm-dim">
-                  Reorder stages, adjust probabilities and inactivity alerts, or set entry rules. Stage updates save together.
+                  Stage updates save together.
                 </span>
               </div>
               <span className="crm-pill crm-num">{editStages.length} stages</span>
@@ -2696,7 +2686,7 @@ export function PipelineBuilderDrawer({
     view === 'create' ? (
       <>
         <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-          {createStages.length} {createStages.length === 1 ? 'stage' : 'stages'} · {createCurrency}
+          {createStages.length} {createStages.length === 1 ? 'stage' : 'stages'}, {createCurrency}
         </span>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
           <button
@@ -2768,9 +2758,6 @@ export function PipelineBuilderDrawer({
               <GitBranch size={16} style={{ color: 'var(--ds-brand)' }} />
               Pipelines &amp; Stage-Gate Blueprints
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Configure stages, win probabilities, inactivity alerts, and entry rules.
-            </p>
           </div>
         </div>
         {subheaderSwitcher}
@@ -2855,9 +2842,6 @@ export function PipelineBuilderDrawer({
               <GitBranch size={16} style={{ color: 'var(--ds-brand)' }} />
               Pipeline &amp; Stage-Gate Builder
             </h2>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              Configure stages, win probabilities, inactivity alerts, and entry rules.
-            </p>
           </div>
           <button
             type="button"

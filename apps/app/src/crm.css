@@ -1197,7 +1197,6 @@ select.crm-input {
 .crm-gate-callout {
   padding: 0.75rem 1rem;
   border: 1px solid color-mix(in srgb, var(--ds-danger) 24%, transparent);
-  border-left: 3px solid var(--ds-danger);
   border-radius: var(--ds-radius-md);
   background-color: var(--ds-danger-soft);
   display: grid;
@@ -1208,7 +1207,6 @@ select.crm-input {
 .crm-approval-callout {
   padding: 0.75rem 1rem;
   border: 1px solid color-mix(in srgb, var(--ds-warning) 28%, transparent);
-  border-left: 3px solid var(--ds-warning);
   border-radius: var(--ds-radius-md);
   background-color: var(--ds-warning-soft);
   display: grid;
@@ -2169,8 +2167,6 @@ select.crm-input {
   padding: 0 0.625rem 0.25rem;
   font-size: 0.6875rem;
   font-weight: 600;
-  letter-spacing: 0.03em;
-  text-transform: uppercase;
   color: var(--ds-dim);
 }
 

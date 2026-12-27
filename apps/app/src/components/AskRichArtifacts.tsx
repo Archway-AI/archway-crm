@@ -15,8 +15,8 @@ import {
   Check,
   Database,
   ExternalLink,
-  Sparkles,
   Table2,
+  Plus,
 } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 import { asObject, asText, crmRequest, errorMessage } from './RevenueAgentDrawer';
@@ -427,7 +427,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="11"
                   fontWeight={600}
                   fill="var(--ds-foreground)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatChartValue(item.value, artifact.unit)} ({pct}%)
                 </text>
@@ -512,7 +512,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="11"
                   fontWeight={isActive ? 600 : 500}
                   fill="var(--ds-foreground)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatChartValue(item.value, artifact.unit)}
                 </text>
@@ -597,7 +597,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   textAnchor="end"
                   fontSize="10"
                   fill="var(--ds-dim)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatAxisTick(maxVal * t, artifact.unit)}
                 </text>
@@ -672,7 +672,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                     fontSize="10.5"
                     fontWeight={600}
                     fill="var(--ds-foreground)"
-                    style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                    className="crm-num"
                   >
                     {formatChartValue(item.value, artifact.unit)}
                   </text>
@@ -726,7 +726,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                 textAnchor="end"
                 fontSize="10"
                 fill="var(--ds-dim)"
-                style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                className="crm-num"
               >
                 {formatAxisTick(maxVal * t, artifact.unit)}
               </text>
@@ -786,7 +786,7 @@ export function AskArtifactChartCard({ artifact }: { artifact: AskArtifactChart 
                   fontSize="10.5"
                   fontWeight={600}
                   fill="var(--ds-foreground)"
-                  style={{ fontFamily: 'var(--font-geist-mono), monospace' }}
+                  className="crm-num"
                 >
                   {formatChartValue(isStacked ? primaryVal + secondaryVal : primaryVal, artifact.unit)}
                 </text>
@@ -1080,7 +1080,6 @@ export function AskSchemaProposalCard({
           className="crm-subtle-banner"
           style={{ justifyContent: 'flex-start', alignItems: 'flex-start', gap: '0.5rem', fontSize: '0.75rem' }}
         >
-          <Sparkles size={13} aria-hidden="true" style={{ color: 'var(--ds-accent)', marginTop: '0.125rem', flexShrink: 0 }} />
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <strong style={{ color: 'var(--ds-foreground)' }}>Backfill prompt:</strong>{' '}
             <span>{proposal.backfill_prompt}</span>
@@ -1113,8 +1112,8 @@ export function AskSchemaProposalCard({
               : `Added field ${state.result.object_slug}.${state.result.field_slug}`}
             {state.result.revision !== null ? ` (config rev ${state.result.revision})` : ''}
             {state.result.backfill_job
-              ? ` · 1 backfill job created (${Number(state.result.backfill_job.proposed_count ?? 0)} proposed across ${Number(state.result.backfill_job.processed_records ?? 0)} records)`
-              : ' · 0 backfill jobs created'}
+              ? `, 1 backfill job created (${Number(state.result.backfill_job.proposed_count ?? 0)} proposed across ${Number(state.result.backfill_job.processed_records ?? 0)} records)`
+              : ', 0 backfill jobs created'}
           </span>
         </div>
       ) : (
@@ -1133,7 +1132,7 @@ export function AskSchemaProposalCard({
             disabled={isBusy}
             onClick={() => void applySchema(true)}
           >
-            <Sparkles size={12} aria-hidden="true" />{' '}
+            <Plus size={12} aria-hidden="true" />{' '}
             {isBusy && state.withBackfill ? 'Adding field & running backfill…' : 'Add Field + Run AI Backfill'}
           </button>
         </div>

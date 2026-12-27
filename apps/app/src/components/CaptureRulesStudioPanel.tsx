@@ -529,7 +529,7 @@ function ValidationRules() {
                 <ConfirmButton label="Delete" subject={rule.name} disabled={busy !== null} onConfirm={() => void remove(rule)} />
               </div>
               <div className="crm-dim">
-                {[rule.triggerStage ? `On entering ${formatHumanLabel(rule.triggerStage)}` : 'At any stage', ...rule.requirements].join(' · ')}
+                {[rule.triggerStage ? `On entering ${formatHumanLabel(rule.triggerStage)}` : 'At any stage', ...rule.requirements].join(', ')}
               </div>
             </li>
           ))}

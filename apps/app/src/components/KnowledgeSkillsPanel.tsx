@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
-import { BookOpen, Check, Compass, Copy, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
+import { BookOpen, Check, Compass, Copy, Pencil, Plus, Trash2, Play, Eye } from 'lucide-react';
 import {
   AgentAnswer,
   asObject,
@@ -639,7 +639,7 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
             style={{ width: '100%', justifyContent: 'flex-start' }}
             onClick={() => dispatchRevenueAgentAsk({ question: ONBOARD_ME_PROMPT })}
           >
-            <Sparkles size={14} aria-hidden="true" /> Onboard me
+            <Compass size={14} aria-hidden="true" /> Onboard me
           </button>
 
           <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '0.375rem' }}>
@@ -671,7 +671,7 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                 <div key={group.scope} style={{ display: 'grid', gap: '0.3125rem', minWidth: 0 }}>
                   <div style={SPREAD_ROW}>
                     <span className="crm-kpi-label">{group.label}</span>
-                    <span className="crm-dim crm-mono">{groupFiles.length}</span>
+                    <span className="crm-dim crm-num">{groupFiles.length}</span>
                   </div>
                   {groupFiles.length === 0 ? (
                     <span className="crm-dim" style={{ fontSize: '0.75rem', paddingLeft: '0.25rem' }}>
@@ -832,9 +832,6 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
               <div style={SPREAD_ROW}>
                 <div style={{ display: 'grid', gap: '0.125rem' }}>
                   <strong style={{ fontSize: '0.9375rem' }}>Explore skills</strong>
-                  <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-                    Run ready-made GTM playbooks right away or copy them into your workspace to customize.
-                  </span>
                 </div>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
                   <label htmlFor="ks-explore-copy-scope" className="crm-form-label" style={{ whiteSpace: 'nowrap' }}>
@@ -895,7 +892,7 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                           aria-label={`Try ${skill.title}`}
                           onClick={() => dispatchRevenueAgentAsk({ question: skill.prompt })}
                         >
-                          <Sparkles size={12} aria-hidden="true" /> Try
+                          <Play size={12} aria-hidden="true" /> Try
                         </button>
                         <button
                           type="button"
@@ -950,7 +947,7 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                       dispatchRevenueAgentAsk({ question: extractSkillRunPrompt(selectedFile.title, selectedFile.path) })
                     }
                   >
-                    <Sparkles size={12} aria-hidden="true" /> Try in Ask Agent
+                    <Play size={12} aria-hidden="true" /> Try in Ask Agent
                   </button>
                   {selectedFile.scope === 'system' ? (
                     <button
@@ -1058,7 +1055,6 @@ function GtmDreamingLoopCard({ reload }: { reload: () => Promise<void> }) {
       <div style={SPREAD_ROW}>
         <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0, flex: '1 1 18rem' }}>
           <div style={WRAP_ROW}>
-            <Sparkles size={14} aria-hidden="true" style={{ color: 'var(--ds-brand)' }} />
             <strong style={{ fontSize: '0.875rem' }}>GTM Knowledge Dreaming Loop</strong>
             <span className="crm-pill crm-pill-agent">Human-Approved Diff</span>
           </div>
@@ -1074,7 +1070,7 @@ function GtmDreamingLoopCard({ reload }: { reload: () => Promise<void> }) {
             disabled={busy !== null}
             onClick={() => void runDream(false)}
           >
-            <Sparkles size={12} aria-hidden="true" /> {busy === 'dream-preview' ? 'Synthesizing...' : 'Preview Dreaming Diff'}
+            <Eye size={12} aria-hidden="true" /> {busy === 'dream-preview' ? 'Synthesizing...' : 'Preview Dreaming Diff'}
           </button>
           {proposal && (
             <button
@@ -1294,7 +1290,7 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
                     aria-label={`Try ${file.title} in Ask Agent`}
                     onClick={() => dispatchRevenueAgentAsk({ question: extractSkillRunPrompt(file.title, file.path) })}
                   >
-                    <Sparkles size={12} aria-hidden="true" /> Try in Ask Agent
+                    <Play size={12} aria-hidden="true" /> Try in Ask Agent
                   </button>
                 )}
                 {file.scope !== 'system' && (

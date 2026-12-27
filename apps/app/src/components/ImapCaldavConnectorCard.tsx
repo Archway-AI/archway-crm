@@ -128,7 +128,7 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
           <Mail size={16} /> IMAP, SMTP &amp; CalDAV Mailbox
         </h2>
         <span className="crm-pill crm-pill-ok">
-          <Lock size={11} /> SSRF Guarded · AES-256-GCM Sealed
+          <Lock size={11} /> SSRF Guarded, AES-256-GCM Sealed
         </span>
       </div>
 

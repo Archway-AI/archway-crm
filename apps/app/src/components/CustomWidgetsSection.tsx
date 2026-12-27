@@ -553,7 +553,7 @@ export function CustomWidgetsSection({
                         { value: '', label: 'No company join' },
                         ...JOIN_COMPANY_FIELDS.map((jf) => ({
                           value: jf,
-                          label: `Company · ${formatHumanLabel(jf)}`,
+                          label: `Company ${formatHumanLabel(jf)}`,
                         })),
                       ]}
                       onChange={(val) => setJoinField(val as typeof joinField)}
@@ -573,7 +573,7 @@ export function CustomWidgetsSection({
 
       {orderedWidgets.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-          No custom widgets on this tab yet. Add an interactive SVG time-series chart, stacked cohort bar, funnel, or cross-object pivot powered by bounded crm-kernel analytics.
+          No custom widgets on this tab yet. Add a time-series chart, stacked cohort bar, funnel, or cross-object pivot.
         </p>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.75rem' }}>
@@ -632,7 +632,7 @@ export function CustomWidgetsSection({
                     <div style={{ minWidth: 0 }}>
                       <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
                       <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                        {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)} ·{' '}
+                        {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)},{' '}
                         {w.metric === 'sum_amount_cents'
                           ? 'Deal value'
                           : w.metric === 'avg_amount_cents'
@@ -642,11 +642,11 @@ export function CustomWidgetsSection({
                               : w.metric === 'win_rate'
                                 ? 'Win rate'
                                 : 'Count'}
-                        {w.time_bucket ? ` · by ${w.time_bucket}` : ''}
+                        {w.time_bucket ? `, by ${w.time_bucket}` : ''}
                         {w.join_field
-                          ? ` · Company ${formatHumanLabel(w.join_field)}`
+                          ? `, company ${formatHumanLabel(w.join_field)}`
                           : w.group_by
-                            ? ` · by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
+                            ? `, by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
                             : ''}
                       </div>
                     </div>

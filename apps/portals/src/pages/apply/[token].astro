@@ -289,13 +289,10 @@ if (Astro.request.method === 'POST' && !invalidFormError) {
 
         <div class="turnstile-slot" data-turnstile-slot>
           <span>Anti-abuse verification ready</span>
-          <span class="mono" style="font-size: 0.75rem; color: var(--dim);">
-            {formConfig.turnstile_required ? 'Cloudflare Turnstile enforced' : 'Honeypot + optional Turnstile'}
-          </span>
         </div>
 
         <div class="form-actions">
-          <span class="trust-note">Instant CRM routing · Multi-touch attribution enabled.</span>
+          <span class="trust-note">Instant CRM routing. Multi-touch attribution enabled.</span>
           <button type="submit" class="btn">{formConfig.submit_label}</button>
         </div>
       </form>

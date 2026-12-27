@@ -42,11 +42,11 @@ import {
   Plus,
   Send,
   Share2,
-  Sparkles,
   Star,
   Users,
   Wand2,
   X,
+  MessageSquare,
 } from 'lucide-react';
 import {
   isFavoriteRecord,
@@ -108,6 +108,8 @@ const ACTIVITY_KIND_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'call', label: 'Call' },
   { value: 'meeting', label: 'Meeting' },
 ];
+
+const DOC_KIND_LABELS: Record<string, string> = { w9: 'W-9', msa: 'MSA', soc2: 'SOC 2', proposal_pdf: 'Proposal PDF', order_form: 'Order form', other: 'Other' };
 
 const DOC_KIND_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'msa', label: 'MSA / Agreement' },
@@ -1023,7 +1025,7 @@ export function Record360View({
   const warmthBandForPinned = initialContext.relationship?.tier ?? relationshipBreakdown?.band ?? null;
   const warmthPinnedLabel =
     warmthScoreForPinned !== null && Number.isFinite(warmthScoreForPinned)
-      ? `${Math.round(warmthScoreForPinned)}/100${warmthBandForPinned ? ` · ${formatHumanLabel(warmthBandForPinned)}` : ''}`
+      ? `${Math.round(warmthScoreForPinned)}/100${warmthBandForPinned ? `, ${formatHumanLabel(warmthBandForPinned)}` : ''}`
       : '—';
 
   const pinnedFacts: PinnedFact[] =
@@ -1281,7 +1283,7 @@ export function Record360View({
             </span>
             {slug === 'deal' && (
               <span className="crm-pill crm-pill-brand">
-                {formatHumanLabel(String(record.stage_slug ?? ''))} · {Math.round(Number(record.probability_bps ?? 0) / 100)}%
+                {formatHumanLabel(String(record.stage_slug ?? ''))}, {Math.round(Number(record.probability_bps ?? 0) / 100)}%
               </span>
             )}
             {slug === 'person' && Boolean(consentKey) && consentKey !== 'unknown' && (
@@ -1332,7 +1334,7 @@ export function Record360View({
               <div className="crm-dim crm-num">
                 Close {formatShortDate(record.close_date ? String(record.close_date) : null)}
                 {record.weighted_cents
-                  ? ` · Wt ${formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? 'USD'))}`
+                  ? `, Wt ${formatCurrencyCents(Number(record.weighted_cents), String(record.currency ?? 'USD'))}`
                   : ''}
               </div>
             </div>
@@ -1371,7 +1373,7 @@ export function Record360View({
                 disabled={mintingPortal}
                 onClick={() => void handleMintAbmRoom()}
               >
-                <Sparkles size={13} /> 1:1 Buyer Room
+                <Link2 size={13} /> 1:1 Buyer Room
               </button>
             )}
             {slug === 'deal' && (
@@ -1419,7 +1421,7 @@ export function Record360View({
                       });
                     }}
                   >
-                    <Sparkles size={13} /> Ask Revenue Agent
+                    <MessageSquare size={13} /> Ask Revenue Agent
                   </button>
                   <button
                     type="button"
@@ -1598,7 +1600,7 @@ export function Record360View({
                       <Brain size={15} /> AI Deal Health &amp; Coaching Brief
                     </strong>
                     <span
-                      className={`crm-pill crm-mono ${
+                      className={`crm-pill crm-num ${
                         dealHealth.band === 'healthy'
                           ? 'crm-pill-ok'
                           : dealHealth.band === 'watch'
@@ -1606,7 +1608,7 @@ export function Record360View({
                             : 'crm-pill-danger'
                       }`}
                     >
-                      {dealHealth.score}/100 · {dealHealth.label}
+                      {dealHealth.score}/100, {dealHealth.label}
                     </span>
                   </div>
                   <button
@@ -1622,7 +1624,7 @@ export function Record360View({
                       })
                     }
                   >
-                    <Sparkles size={12} /> Ask Agent to Coach
+                    <MessageSquare size={12} /> Ask Agent to Coach
                   </button>
                 </div>
 
@@ -1787,7 +1789,7 @@ export function Record360View({
                 <form className="crm-card" onSubmit={handleSendInlineEmail}>
                   <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                     <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>1:1 Email Composer</h3>
-                    <span className="crm-dim">Consent-guarded · Signed Reply-To</span>
+                    <span className="crm-dim">Consent-guarded. Signed Reply-To.</span>
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(13rem, 1fr))', gap: '0.75rem' }}>
                     <div className="crm-form-field">
@@ -1901,8 +1903,8 @@ export function Record360View({
                             </span>
                           )}
                           <strong style={{ fontSize: '0.8125rem' }}>{String(a.summary)}</strong>
-                          <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
-                            {formatHumanLabel(String(a.actor_kind ?? 'system'))} · {formatRelativeTime(String(a.occurred_at))}
+                          <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
+                            {formatHumanLabel(String(a.actor_kind ?? 'system'))}, {formatRelativeTime(String(a.occurred_at))}
                           </span>
                         </div>
                         {Boolean(a.body_text) ? (
@@ -1967,7 +1969,7 @@ export function Record360View({
                   <div key={String(q.id)} className="crm-card">
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                        <span className="crm-pill crm-mono" style={{ borderRadius: '6px' }}>
+                        <span className="crm-pill crm-num" style={{ borderRadius: '6px' }}>
                           v{String(q.version_num)}
                         </span>
                         <strong style={{ fontSize: '0.875rem' }}>{String(q.title)}</strong>
@@ -2071,7 +2073,7 @@ export function Record360View({
                         </table>
                         <div className="crm-table-footer">
                           <span className="crm-num">
-                            {items.length} line {items.length === 1 ? 'item' : 'items'} · <span className="crm-mono">{quoteCurrency}</span>
+                            {items.length} line {items.length === 1 ? 'item' : 'items'}, <span className="crm-mono">{quoteCurrency}</span>
                           </span>
                           <span style={{ display: 'inline-flex', alignItems: 'baseline', gap: '0.5rem' }}>
                             <span>Quote total</span>
@@ -2200,8 +2202,8 @@ export function Record360View({
                           <div>
                             <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{String(doc.title)}</div>
                             <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                              {String(doc.doc_kind).toUpperCase()}
-                              {bytes > 0 ? ` · ${Math.max(1, Math.round(bytes / 1024))} KB` : ''} · {String(doc.storage_ref)}
+                              {DOC_KIND_LABELS[String(doc.doc_kind)] ?? formatHumanLabel(String(doc.doc_kind))}
+                              {bytes > 0 ? `, ${Math.max(1, Math.round(bytes / 1024))} KB` : ''}, {String(doc.storage_ref)}
                             </div>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
@@ -2301,7 +2303,7 @@ export function Record360View({
                             </span>
                           )}
                           {Boolean(t.due_at) && (
-                            <span className="crm-dim crm-mono">{formatShortDate(String(t.due_at))}</span>
+                            <span className="crm-dim crm-num">{formatShortDate(String(t.due_at))}</span>
                           )}
                         </div>
                       </div>
@@ -2351,9 +2353,9 @@ export function Record360View({
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', alignItems: 'center' }}>
                           <span className="crm-pill crm-mono">{String(h.action)}</span>
                           <span className="crm-dim">
-                            via {String(h.source_kind)} · {formatHumanLabel(String(h.actor_kind ?? 'system'))}:{String(h.actor_id)}
+                            via {String(h.source_kind)}, {formatHumanLabel(String(h.actor_kind ?? 'system'))}:{String(h.actor_id)}
                           </span>
-                          <span className="crm-dim crm-mono" style={{ marginLeft: 'auto' }}>
+                          <span className="crm-dim crm-num" style={{ marginLeft: 'auto' }}>
                             {formatRelativeTime(String(h.occurred_at))}
                           </span>
                         </div>
@@ -2491,7 +2493,7 @@ export function Record360View({
                   {String(related.company.name)}
                 </Link>
                 <div className="crm-dim crm-mono">
-                  {String(related.company.domain_norm ?? 'No domain')} · {String(related.company.industry ?? 'B2B')}
+                  {String(related.company.domain_norm ?? 'No domain')}, {String(related.company.industry ?? 'B2B')}
                 </div>
               </div>
             </section>
@@ -2515,7 +2517,7 @@ export function Record360View({
                     {slug === 'deal' ? 'Buying Committee' : 'People'}
                   </h2>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                    <span className="crm-dim crm-mono">{related.people.length}</span>
+                    <span className="crm-dim crm-num">{related.people.length}</span>
                     <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                       + Link
                     </button>
@@ -2587,7 +2589,7 @@ export function Record360View({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Related Deals</h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-mono">{related.deals.length}</span>
+                  <span className="crm-dim crm-num">{related.deals.length}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                     + Link
                   </button>
@@ -2626,7 +2628,7 @@ export function Record360View({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                 <h2 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Linked Records</h2>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-dim crm-mono">{links.length}</span>
+                  <span className="crm-dim crm-num">{links.length}</span>
                   <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setLinkOpen(true)}>
                     + Link
                   </button>
@@ -2658,7 +2660,7 @@ export function Record360View({
                           href={`/records/${peerSlug}/${peerId}`}
                           style={{ fontSize: '0.8125rem', fontWeight: 500, textDecoration: 'none' }}
                         >
-                          {formatHumanLabel(peerSlug)} · <span className="crm-mono">{peerId.slice(0, 8)}</span>
+                          {formatHumanLabel(peerSlug)} <span className="crm-mono">{peerId.slice(0, 8)}</span>
                         </Link>
                         <button
                           type="button"

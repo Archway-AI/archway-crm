@@ -43,7 +43,7 @@ const DEFAULT_DEMO_ESTIMATOR: EstimatorConfig = {
     {
       id: 'platform_core',
       name: 'Platform Workspace (Core)',
-      description: 'Unlimited records, Postgres 18 FORCE RLS isolation, MCP server, and white-label portals.',
+      description: 'Unlimited records, tenant isolation, MCP server, and white-label portals.',
       unit_label: 'workspace',
       unit_price_cents: 99_000,
       billing_interval: 'monthly',
@@ -299,7 +299,7 @@ const discountPct = estimator.annual_discount_pct;
                   <span style="display: block; font-size: 0.8125rem; color: var(--muted); margin-top: 0.125rem;">
                     {pkg.description}
                   </span>
-                  <span class="mono" style="display: inline-block; font-size: 0.75rem; color: var(--dim); margin-top: 0.25rem;">
+                  <span class="num" style="display: inline-block; font-size: 0.75rem; color: var(--dim); margin-top: 0.25rem;">
                     {formatMoney(pkg.unit_price_cents)} / {pkg.unit_label}
                     {pkg.billing_interval === 'monthly' ? ' per month' : pkg.billing_interval === 'annual' ? ' per year' : ' one-time'}
                   </span>
@@ -327,10 +327,10 @@ const discountPct = estimator.annual_discount_pct;
           style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.875rem 1rem; border-radius: 10px; border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 6%, #ffffff);"
         >
           <div>
-            <div style="font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--dim);">
+            <div style="font-size: 0.75rem; color: var(--dim);">
               Estimated Proposal Total
             </div>
-            <div id="est-total" class="mono" style="font-size: 1.5rem; font-weight: 700; color: var(--ink);">
+            <div id="est-total" class="num" style="font-size: 1.5rem; font-weight: 700; color: var(--ink);">
               $0
             </div>
           </div>

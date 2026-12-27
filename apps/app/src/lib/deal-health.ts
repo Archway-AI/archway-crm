@@ -207,7 +207,7 @@ export function computeDealHealthScore(input: DealHealthInput): DealHealthAssess
       key: 'momentum',
       label: 'Buyer Momentum',
       status: 'good',
-      detail: detailBits.join(' · ') || 'Active engagement',
+      detail: detailBits.join(', ') || 'Active engagement',
     };
   } else if (activityCount === 0 || (latestDaysAgo !== null && latestDaysAgo >= 14)) {
     score -= 12;

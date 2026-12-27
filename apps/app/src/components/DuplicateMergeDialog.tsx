@@ -206,7 +206,7 @@ export function DuplicateMergeDialog({
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
             <GitMerge size={16} style={{ color: 'var(--ds-brand)' }} />
             <strong style={{ fontSize: '0.9375rem' }}>
-              Duplicate Hygiene · {objectSlug === 'company' ? 'Companies' : 'People'}
+              Duplicate Hygiene ({objectSlug === 'company' ? 'Companies' : 'People'})
             </strong>
             <span className="crm-pill crm-num">
               {candidates.length} {candidates.length === 1 ? 'pair' : 'pairs'}
@@ -237,7 +237,7 @@ export function DuplicateMergeDialog({
 
           {loading ? (
             <div className="crm-card" style={{ textAlign: 'center', padding: '1.5rem' }}>
-              <span className="crm-muted">Scanning active records with Rust crm-kernel fuzzy dedupe...</span>
+              <span className="crm-muted">Scanning active records for duplicates...</span>
             </div>
           ) : candidates.length === 0 ? (
             <div className="crm-empty-card" style={{ padding: '1.75rem' }}>
@@ -287,7 +287,7 @@ export function DuplicateMergeDialog({
                         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
                           <span className="crm-pill crm-pill-warn crm-num">
                             <span className="crm-pill-dot" />
-                            {Math.round(activePair.score_bps / 100)}% · {formatHumanLabel(activePair.match_band)}
+                            {Math.round(activePair.score_bps / 100)}%, {formatHumanLabel(activePair.match_band)}
                           </span>
                           <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
                             {activePair.reason}

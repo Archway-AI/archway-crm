@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ArrowUpRight, Check, Eye, EyeOff, GitBranch, Lock, RefreshCw, Sparkles } from 'lucide-react';
+import { AlertTriangle, ArrowUpRight, Check, Eye, EyeOff, GitBranch, Lock, RefreshCw } from 'lucide-react';
 import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
 
 export interface AccountJourneyTouch {
@@ -211,11 +211,11 @@ export function AccountSignalBriefCard({
               }`}
             >
               {journey.motion_lane} Lane
-              {journey.gtm_score !== null ? ` · ${journey.gtm_score}/100` : ''}
+              {journey.gtm_score !== null ? `, ${journey.gtm_score}/100` : ''}
             </span>
             {journey.promoted && (
               <span className="crm-pill crm-pill-ok">
-                <Sparkles size={10} /> Promoted
+                <Check size={10} /> Promoted
                 {journey.previous_motion_lane ? ` from ${journey.previous_motion_lane}` : ''}
               </span>
             )}
@@ -291,7 +291,7 @@ export function AccountSignalBriefCard({
                   <Check size={10} /> {journey.return_stroke.deal_outcome === 'won' ? 'Closed Won' : 'Closed Lost'} Return Stroke
                 </span>
                 {journey.return_stroke.time_in_motion_days !== null && (
-                  <span className="crm-dim crm-mono">{journey.return_stroke.time_in_motion_days}d in motion</span>
+                  <span className="crm-dim crm-num">{journey.return_stroke.time_in_motion_days}d in motion</span>
                 )}
                 {journey.return_stroke.competitor && (
                   <span className="crm-pill">vs. {journey.return_stroke.competitor}</span>
@@ -308,14 +308,14 @@ export function AccountSignalBriefCard({
           {journey.touches.length > 0 && (
             <div style={{ display: 'grid', gap: '0.3125rem' }}>
               <span className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
-                Multi-Touch Capture Timeline ({journey.capture_event_count} events · {journey.distinct_bucket_count} buckets)
+                Multi-Touch Capture Timeline ({journey.capture_event_count} events, {journey.distinct_bucket_count} buckets)
               </span>
               <ol style={{ margin: 0, paddingLeft: '1rem', display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
                 {journey.touches.slice(-5).map((t, idx) => (
                   <li key={`${t.bucket}:${t.captured_at}:${idx}`}>
-                    <strong>{t.bucket_label}</strong> · {formatHumanLabel(t.event)}
+                    <strong>{t.bucket_label}</strong>, {formatHumanLabel(t.event)}
                     {t.signal_score !== null ? ` (${t.signal_score}/100)` : ''}
-                    <span className="crm-dim"> · {formatRelativeTime(t.captured_at)}</span>
+                    <span className="crm-dim">, {formatRelativeTime(t.captured_at)}</span>
                   </li>
                 ))}
               </ol>

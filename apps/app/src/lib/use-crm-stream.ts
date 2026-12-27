@@ -105,7 +105,7 @@ export function formatCrmEventToast(evt: CrmStreamEvent): string {
     case 'crm_quote_created':
       return `New quote v${String(props.version_num ?? '')} drafted`;
     case 'crm_approval_requested':
-      return 'Action Ledger approval warrant requested';
+      return 'Action Ledger approval requested';
     case 'crm_deal_stage_changed':
       return `Deal moved to ${String(props.to_stage ?? 'new stage').replace(/_/g, ' ')}`;
     case 'crm_lead_routed':

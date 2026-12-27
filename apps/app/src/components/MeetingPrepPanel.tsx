@@ -2,7 +2,7 @@
 
 import { useId, useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { CalendarClock, FileText, Send, Sparkles } from 'lucide-react';
+import { CalendarClock, FileText, Send } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { AgentAnswer, asObject, asText, crmRequest, sanitizeCitationHref, type JsonObject } from '@/components/RevenueAgentDrawer';
 import {
@@ -200,7 +200,7 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
                 disabled={busy !== null || !preps}
                 onClick={() => void generate('record', record)}
               >
-                <Sparkles size={12} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+                <FileText size={12} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
               </button>
             </div>
           )}
@@ -213,7 +213,7 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
                 <FileText size={13} aria-hidden="true" /> {transcriptOpen ? 'Hide transcript' : 'Paste transcript'}
               </button>
               <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null || !preps} onClick={() => void generate('record', record)}>
-                <Sparkles size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
+                <FileText size={13} aria-hidden="true" /> {busy === 'record' ? 'Preparing...' : 'Prepare brief'}
               </button>
             </div>
           )}
@@ -247,7 +247,7 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
           <div className="crm-form-footer">
             <span className="crm-dim">Extracts pain, budget, champion, and next steps into record memory.</span>
             <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !transcriptText.trim()}>
-              <Sparkles size={12} aria-hidden="true" /> {busy === 'transcript' ? 'Analyzing...' : 'Extract MEDDPICC & Log'}
+              <FileText size={12} aria-hidden="true" /> {busy === 'transcript' ? 'Analyzing...' : 'Extract MEDDPICC & Log'}
             </button>
           </div>
         </form>
@@ -262,8 +262,8 @@ export function MeetingPrepPanel({ bookings = [], objectSlug, recordId, compact 
             return (
               <li key={id} style={{ ...ROW, ...SPREAD_ROW }}>
                 <div style={{ flex: '1 1 10rem', minWidth: 0 }}>
-                  <strong style={{ fontSize: '0.875rem' }}>{[guest, asText(row.company_name)].filter(Boolean).join(' · ')}</strong>
-                  {slot.day && <div className="crm-dim">{slot.day} · {slot.time} UTC</div>}
+                  <strong style={{ fontSize: '0.875rem' }}>{[guest, asText(row.company_name)].filter(Boolean).join(', ')}</strong>
+                  {slot.day && <div className="crm-dim">{slot.day}, {slot.time} UTC</div>}
                 </div>
                 <button
                   type="button"
@@ -356,7 +356,7 @@ export function MeetingPrepBrief({
         <div style={WRAP_ROW} role="group" aria-label="Attendees">
           {prep.attendees.map((a, i) => (
             <span key={i} className={`crm-pill ${WARMTH_TONES[a.band] ?? ''}`} style={WRAP_PILL}>
-              {a.name} · {formatAttendeeWarmthBadge(a.band)}
+              {a.name}, {formatAttendeeWarmthBadge(a.band)}
             </span>
           ))}
         </div>
