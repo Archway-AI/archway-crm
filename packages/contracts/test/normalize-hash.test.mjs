@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import * as mainExports from '../dist/index.js';
 import { normalizeDomain, normalizeEmail, slugify } from '../dist/index.js';
@@ -55,9 +55,39 @@ function refSequenceSlugify(name) {
 }
 
 describe('canonical normalizers (browser/edge-safe @archwayai/crm-contracts)', () => {
-  it('keeps normalize.ts free of node:* imports and keeps sha256Hex off the main entrypoint', () => {
-    const src = readFileSync(new URL('../src/normalize.ts', import.meta.url), 'utf8');
-    assert.equal(/\bnode:/.test(src), false);
+  it('loads and executes normalize.js and main entrypoint without any Node builtin imports and keeps sha256Hex off the main entrypoint', () => {
+    const normalizeUrl = new URL('../dist/normalize.js', import.meta.url).href;
+    const indexUrl = new URL('../dist/index.js', import.meta.url).href;
+    const probeScript = [
+      "import { isBuiltin, registerHooks } from 'node:module';",
+      'registerHooks({',
+      '  resolve(specifier, context, next) {',
+      "    if (specifier.startsWith('node:') || isBuiltin(specifier)) {",
+      '      throw new Error(`Disallowed Node builtin import in browser/edge module: ${specifier}`);',
+      '    }',
+      '    return next(specifier, context);',
+      '  },',
+      '});',
+      `const normMod = await import(${JSON.stringify(normalizeUrl)});`,
+      `const mainMod = await import(${JSON.stringify(indexUrl)});`,
+      'const summary = {',
+      "  email: normMod.normalizeEmail('  Alice@Acme.COM '),",
+      "  domain: normMod.normalizeDomain('https://WWW.Acme.com:8080/a?b=1#c'),",
+      "  slug: normMod.slugify('3-Step B2B', { prefix: 's', maxLength: 63, collapseUnderscores: true }),",
+      "  hasSha256OnMain: 'sha256Hex' in mainMod,",
+      '};',
+      'process.stdout.write(JSON.stringify(summary));',
+    ].join('\n');
+
+    const raw = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+      encoding: 'utf8',
+    });
+    assert.deepEqual(JSON.parse(raw), {
+      email: 'alice@acme.com',
+      domain: 'acme.com',
+      slug: 's_3_step_b2b',
+      hasSha256OnMain: false,
+    });
     assert.equal('sha256Hex' in mainExports, false);
   });
 

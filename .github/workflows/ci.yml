@@ -23,19 +23,20 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check CI workflow policy
+        uses: Archway-AI/.github/actions/ci-policy-check@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
+          check-workflows: 'true'
+      - uses: Archway-AI/.github/actions/setup-rust@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v5
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
-          version: 10
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'true'
       - name: Check lockfile, formatting, and Clippy
         run: |
           cargo fmt --all -- --check
@@ -62,14 +63,11 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - uses: pnpm/action-setup@v5
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
-          version: 10
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'true'
       - run: pnpm --filter '@archwayai/crm-app...' --fail-if-no-match build
       - run: pnpm --filter '@archwayai/crm-app' --fail-if-no-match typecheck
       - run: pnpm --filter '@archwayai/crm-app' --fail-if-no-match test
@@ -93,21 +91,63 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Archway-AI/.github/actions/setup-rust@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v5
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
-          version: 10
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'true'
       - run: node packages/kernel-wasm/scripts/build.mjs
       - run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' build
       - run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' typecheck
+      - name: Check source-grep test ratchet
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          RATCHET_TMP=""
+          trap '[ -n "$RATCHET_TMP" ] && rm -rf "$RATCHET_TMP"' EXIT
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! [[ "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+              echo "FAIL: pull_request event has invalid or missing 40-hex BASE_SHA: '${BASE_SHA}'" >&2
+              exit 1
+            fi
+            if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            fi
+            BASE_BASELINE_TREE="$(git ls-tree "${BASE_SHA}" -- scripts/source-grep-ratchet-baseline.json)"
+            BASE_SCANNER_TREE="$(git ls-tree "${BASE_SHA}" -- scripts/check-source-grep-tests.mjs)"
+            if [ -n "$BASE_BASELINE_TREE" ]; then
+              if [ -z "$BASE_SCANNER_TREE" ]; then
+                echo "FAIL: trusted base commit ${BASE_SHA} has scripts/source-grep-ratchet-baseline.json without scripts/check-source-grep-tests.mjs" >&2
+                exit 1
+              fi
+              RATCHET_TMP="$(mktemp -d "${RUNNER_TEMP}/source-grep-ratchet.XXXXXX")"
+              git show "${BASE_SHA}:scripts/source-grep-ratchet-baseline.json" > "$RATCHET_TMP/base-source-grep-baseline.json"
+              git show "${BASE_SHA}:scripts/check-source-grep-tests.mjs" > "$RATCHET_TMP/base-check-source-grep-tests.mjs"
+              node "$RATCHET_TMP/base-check-source-grep-tests.mjs" --root . --baseline scripts/source-grep-ratchet-baseline.json --base-baseline "$RATCHET_TMP/base-source-grep-baseline.json" --require-trusted-base
+              node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json --base-baseline "$RATCHET_TMP/base-source-grep-baseline.json" --require-trusted-base
+            else
+              echo "Bootstrap PR: scripts/source-grep-ratchet-baseline.json not yet present on base commit ${BASE_SHA}; asserting exact AST bootstrap bounds."
+              node -e '
+                const fs = require("node:fs");
+                const b = JSON.parse(fs.readFileSync("scripts/source-grep-ratchet-baseline.json", "utf8"));
+                if (b.maxTotalFiles > 3 || b.maxTotalLeads > 15 || b.maxEstateAuditInlineFiles > 1) {
+                  console.error("FAIL: bootstrap baseline exceeds expected AST bounds (files<=3, leads<=15, inline<=1):", b.maxTotalFiles, b.maxTotalLeads, b.maxEstateAuditInlineFiles);
+                  process.exit(1);
+                }
+              '
+              node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json
+            fi
+          else
+            node scripts/check-source-grep-tests.mjs --root . --baseline scripts/source-grep-ratchet-baseline.json
+          fi
+          node --test scripts/check-source-grep-tests.test.mjs
       - name: Run Postgres 18 FORCE RLS, API, MCP, Mail, and Phase 0/1 Proving Flow tests
         env:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres

@@ -1,35 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
-import { createRequire, registerHooks } from 'node:module';
+import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
-import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
+import { registerAppTsxLoader } from './_tsx-loader.mjs';
 
-// Node strips types but does not compile JSX, so the app's own TypeScript compiles these components.
-const SRC = new URL('../src/', import.meta.url);
-const CONTRACTS = '@archwayai/crm-contracts';
-const contractsUrl = import.meta.resolve(CONTRACTS);
-registerHooks({
-  resolve: (specifier, context, next) => {
-    // The contracts package only exports an `import` condition, which require() does not use.
-    if (specifier === CONTRACTS) return { url: contractsUrl, format: 'module', shortCircuit: true };
-    if (!specifier.startsWith('@/')) return next(specifier, context);
-    const url = ['.ts', '.tsx'].map((ext) => new URL(`${specifier.slice(2)}${ext}`, SRC)).find((u) => existsSync(u));
-    return { url: url.href, format: 'commonjs', shortCircuit: true };
-  },
-  load: (url, context, next) => {
-    if (!url.startsWith(SRC.href)) return next(url, context);
-    const { outputText } = ts.transpileModule(readFileSync(fileURLToPath(url), 'utf8'), {
-      compilerOptions: {
-        module: ts.ModuleKind.CommonJS,
-        target: ts.ScriptTarget.ES2022,
-        jsx: ts.JsxEmit.ReactJSX,
-        esModuleInterop: true,
-      },
-    });
-    return { format: 'commonjs', source: outputText, shortCircuit: true };
-  },
-});
+registerAppTsxLoader();
 
 const require = createRequire(import.meta.url);
 const { createElement } = require('react');

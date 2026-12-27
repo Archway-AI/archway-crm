@@ -1,12 +1,19 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
 
 import * as extractors from '../src/extractors.js';
 import * as apiClient from '../src/api-client.js';
+import { runExtensionScriptInContext } from './_mv3-vm-loader.mjs';
 
-const source = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
+const PAGE_HTML = {
+  popup: readFileSync(new URL('../popup.html', import.meta.url), 'utf8'),
+  sidepanel: readFileSync(new URL('../sidepanel.html', import.meta.url), 'utf8'),
+};
+const PAGE_SCRIPT_URL = {
+  popup: new URL('../popup.js', import.meta.url),
+  sidepanel: new URL('../sidepanel.js', import.meta.url),
+};
 
 function element(tag = '') {
   const listeners = {};
@@ -94,7 +101,7 @@ function crm(hits, calls, hold) {
 /** Runs one extension page script against its own markup and a stubbed `chrome`. */
 async function open(page, { url, title = '', hits = () => [], hold = () => {} }) {
   const elements = new Map(
-    [...source(`${page}.html`).matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
+    [...PAGE_HTML[page].matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
   );
   const $ = (id) => elements.get(id) ?? null;
   const calls = [];
@@ -106,23 +113,27 @@ async function open(page, { url, title = '', hits = () => [], hold = () => {} })
     }
   }
   const config = { baseUrl: 'https://crm.example.com', bearerToken: 'fake_test_key' };
-  vm.runInNewContext(source(`${page}.js`).replace(/^import [^;]+;$/gm, ''), {
-    ...extractors,
-    ...apiClient,
-    ArchwayCrmExtensionClient: Client,
-    URL,
-    setTimeout,
-    clearTimeout,
-    document: { getElementById: $, querySelectorAll: () => [], createElement: () => element() },
-    chrome: {
-      storage: { local: { get: async () => ({ archwayCrmConfig: config }), set: async () => {} } },
-      tabs: { query: async () => (browser.tab ? [browser.tab] : []) },
-      runtime: {
-        onMessage: { addListener: (fn) => (browser.onMessage = fn) },
-        sendMessage: async () => {},
+  runExtensionScriptInContext(
+    PAGE_SCRIPT_URL[page],
+    {
+      ...extractors,
+      ...apiClient,
+      ArchwayCrmExtensionClient: Client,
+      URL,
+      setTimeout,
+      clearTimeout,
+      document: { getElementById: $, querySelectorAll: () => [], createElement: () => element() },
+      chrome: {
+        storage: { local: { get: async () => ({ archwayCrmConfig: config }), set: async () => {} } },
+        tabs: { query: async () => (browser.tab ? [browser.tab] : []) },
+        runtime: {
+          onMessage: { addListener: (fn) => (browser.onMessage = fn) },
+          sendMessage: async () => {},
+        },
       },
     },
-  });
+    { stripImports: true },
+  );
   await settle();
   const saves = () => calls.filter((call) => call.name === 'crm_clip_upsert').map((call) => call.args);
   const click = async (id, type = 'click') => {

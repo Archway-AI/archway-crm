@@ -1,9 +1,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import vm from 'node:vm';
+import { runExtensionScriptInContext } from './_mv3-vm-loader.mjs';
 
-const POPUP_JS = readFileSync(new URL('../../../extensions/chrome-clipper/popup.js', import.meta.url), 'utf8');
+const POPUP_JS_URL = new URL('../../../extensions/chrome-clipper/popup.js', import.meta.url);
 
 const POPUP_HTML = readFileSync(new URL('../../../extensions/chrome-clipper/popup.html', import.meta.url), 'utf8');
 
@@ -45,7 +45,7 @@ function openPopup({ url, title = '', reply }) {
   $('apiUrl').value = 'https://crm.example.com/';
   $('apiToken').value = 'fake_test_key';
   $('kind').value = 'person';
-  vm.runInNewContext(POPUP_JS, {
+  runExtensionScriptInContext(POPUP_JS_URL, {
     URL,
     AbortSignal,
     document: { getElementById: $ },

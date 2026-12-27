@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import {
   evaluateFormulaField,
@@ -285,9 +285,38 @@ describe('formula parsing', () => {
     assert.throws(() => parseFormulaExpression(' '.repeat(5000)), /too long/);
   });
 
-  it('contains no dynamic code execution', () => {
-    const source = readFileSync(new URL('../src/v23-rules-formulas.ts', import.meta.url), 'utf8');
-    assert.doesNotMatch(source, /\beval\s*\(|\bnew\s+Function\b|\bFunction\s*\(/);
+  it('executes parser, formulas, and validation rules under V8 --disallow-code-generation-from-strings', () => {
+    const moduleUrl = new URL('../dist/v23-rules-formulas.js', import.meta.url).href;
+    const probeScript = [
+      "import assert from 'node:assert/strict';",
+      `const mod = await import(${JSON.stringify(moduleUrl)});`,
+      "assert.throws(() => new Function('return 1')(), EvalError);",
+      "assert.throws(() => (0, eval)('1 + 1'), EvalError);",
+      'const ctx = {',
+      `  nowMs: ${NOW},`,
+      "  record: { amount_cents: '4800000', probability_bps: 2500, status: 'open', custom_fields: { region: 'EMEA' } },",
+      "  related: { deals: [{ amount_cents: '10000', status: 'open' }, { amount_cents: 30000, status: 'open' }] },",
+      '};',
+      "const ast = mod.parseFormulaExpression('ROUND(amount_cents * probability_bps / 10000) + SUM(deals.amount_cents, status=\"open\")');",
+      "const evaluated = mod.evaluateFormulaField('ROUND(amount_cents * probability_bps / 10000) + SUM(deals.amount_cents, status=\"open\")', ctx);",
+      "const batch = mod.evaluateFormulaFieldsForRecord([{ slug: 'region_tag', expression: 'CONCAT(lower(region), \":\", COUNT(deals))' }], ctx);",
+      "const adv = mod.evaluateFormulaField('eval(\"1+1\")', ctx);",
+      "const rules = mod.evaluateValidationRules([{ slug: 'r1', requirements: { min_amount_cents: 100000 } }], ctx.record, ctx.related);",
+      'process.stdout.write(JSON.stringify({ astType: ast.type, evaluated, batch, advOk: adv.ok, rulesValid: rules.valid }));',
+    ].join('\n');
+
+    const raw = execFileSync(
+      process.execPath,
+      ['--disallow-code-generation-from-strings', '--input-type=module', '-e', probeScript],
+      { encoding: 'utf8' },
+    );
+    assert.deepEqual(JSON.parse(raw), {
+      astType: 'binary',
+      evaluated: { ok: true, value: 1240000 },
+      batch: { region_tag: 'emea:2' },
+      advOk: false,
+      rulesValid: true,
+    });
   });
 });
 
