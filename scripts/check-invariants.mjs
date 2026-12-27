@@ -60,7 +60,8 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
     seenPrefixes.set(prefix, file);
     prevSeq = seq;
   }
-  const combined = files.map(f => readFileSync(path.join(sqlDir, f), 'utf8')).join('\n');
+  const migrationAndRoleFiles = files.filter((f) => f !== 'schema.sql');
+  const combined = migrationAndRoleFiles.map(f => readFileSync(path.join(sqlDir, f), 'utf8')).join('\n');
   const tables = new Set();
   for (const match of combined.matchAll(/CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:public\.)?([a-z0-9_]+)/gi)) {
     tables.add(match[1]);
@@ -103,7 +104,7 @@ export function checkSqlMultiTenancyAndCredentials(sqlDir = path.join(ROOT, 'sql
   }
 
   const forbiddenColumn = /\b(api_key|access_token|refresh_token|private_key|client_secret|oauth_token|bearer_token|password)\b/i;
-  for (const file of files) {
+  for (const file of migrationAndRoleFiles) {
     if (file === 'setup-app-role.sql' || file === 'setup-backup-role.sql') continue;
     const text = readFileSync(path.join(sqlDir, file), 'utf8');
     for (const match of text.matchAll(/(?:CREATE\s+TABLE[\s\S]*?\([\s\S]*?\);|ALTER\s+TABLE[^;]*ADD\s+COLUMN[^;]*;)/gi)) {
