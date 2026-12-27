@@ -23,19 +23,20 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check CI workflow policy
+        uses: Archway-AI/.github/actions/ci-policy-check@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
+          check-workflows: 'true'
+      - uses: Archway-AI/.github/actions/setup-rust@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          toolchain: stable
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v5
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
-          version: 10
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'true'
       - name: Check lockfile, formatting, and Clippy
         run: |
           cargo fmt --all -- --check
@@ -74,18 +75,15 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: Archway-AI/.github/actions/setup-rust@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: pnpm/action-setup@v5
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
         with:
-          version: 10
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'true'
       - run: node packages/kernel-wasm/scripts/build.mjs
       - run: pnpm -r build
       - run: pnpm -r typecheck
