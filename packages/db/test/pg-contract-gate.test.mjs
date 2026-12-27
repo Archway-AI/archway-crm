@@ -10,6 +10,7 @@ import {
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
   resolveOrderedMigrationFiles,
+  runDetachedFromOrgScope,
   withOrgRead,
   withOrgReadQuery,
   withOrgScope,
@@ -561,6 +562,29 @@ describe(
           /Refusing read-write org scope inside an active read-only transaction/,
         );
       });
+
+      // Detached / post-commit promises inheriting AsyncLocalStorage never reuse a closed/released client.
+      let detachedHookPromise;
+      let delayedPostCommitPromise;
+      await withOrgScope(singleConnAppPool, ORG_A, async (client) => {
+        await client.query(`SELECT 1`);
+        runDetachedFromOrgScope(() => {
+          detachedHookPromise = withOrgReadQuery(
+            singleConnAppPool,
+            ORG_A,
+            `SELECT public.archway_org_id() AS org_id`,
+          );
+        });
+        delayedPostCommitPromise = new Promise((resolve) => setTimeout(resolve, 10)).then(() =>
+          withOrgScope(singleConnAppPool, ORG_B, async (c) => {
+            const res = await c.query(`SELECT public.archway_org_id() AS org_id`);
+            return res.rows[0].org_id;
+          }),
+        );
+      });
+      const [detachedRes, delayedOrg] = await Promise.all([detachedHookPromise, delayedPostCommitPromise]);
+      assert.equal(detachedRes.rows[0].org_id, ORG_A);
+      assert.equal(delayedOrg, ORG_B);
 
       // 5. Re-running applyCrmMigrations() + setup-app-role.sql is strictly idempotent and NEVER overwrites archway_org_id() policies.
       const ledgerBefore = (

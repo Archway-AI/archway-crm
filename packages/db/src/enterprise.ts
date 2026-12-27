@@ -1398,9 +1398,14 @@ export class CrmEnterpriseRepository {
       if (oldest !== undefined) lastSeenMap.delete(oldest);
     }
     lastSeenMap.set(principalId, now);
-    void withOrgTx(this.pool, orgId, async (client) => {
-      await client.query(`UPDATE public.crm_agent_principals SET last_seen_at = now() WHERE id = $1`, [principalId]);
-    }).catch(() => {});
+    void withOrgTx(
+      this.pool,
+      orgId,
+      async (client) => {
+        await client.query(`UPDATE public.crm_agent_principals SET last_seen_at = now() WHERE id = $1`, [principalId]);
+      },
+      { isolated: true },
+    ).catch(() => {});
   }
 
   async authenticateAgentToken(rawToken: string): Promise<

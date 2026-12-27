@@ -1,4 +1,5 @@
 import { createHmac, randomUUID } from 'node:crypto';
+import { runDetachedFromOrgScope } from '@archwayai/crm-db';
 import { dispatchCrmShadowWebhook, type CrmShadowConfig } from '@archwayai/crm-mail';
 
 export interface CrmDomainEvent {
@@ -146,12 +147,15 @@ export class ConnectionsEventEmitter implements EventEmitterPort {
       }
     }
 
-    // Fan out asynchronously to attached webhook/playbook hooks without blocking API writes
-    for (const hook of this.onEmitHooks) {
-      Promise.resolve()
-        .then(() => hook(event))
-        .catch(() => {});
-    }
+    // Fan out asynchronously to attached webhook/playbook hooks outside any active SQL tx scope
+    // so detached background tasks never contend on an emitter's committing PoolClient.
+    runDetachedFromOrgScope(() => {
+      for (const hook of this.onEmitHooks) {
+        Promise.resolve()
+          .then(() => hook(event))
+          .catch(() => {});
+      }
+    });
     return event;
   }
 }

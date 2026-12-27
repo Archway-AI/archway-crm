@@ -107,6 +107,7 @@ const PRE_LEDGER_PROBE_MAP = new Map<string, string>(PRE_LEDGER_PROBES);
 interface TxScopeState {
   nextSavepoint: number;
   poisoned: boolean;
+  closed: boolean;
 }
 
 interface ActiveOrgScope {
@@ -136,6 +137,22 @@ export interface ApplyCrmMigrationsOptions {
 }
 
 const orgScopeStore = new AsyncLocalStorage<Map<Pool, ActiveOrgScope>>();
+
+/**
+ * Runs a detached/background callback outside any enclosing `withOrgTx` transaction scope
+ * so fire-and-forget tasks (such as event hooks or throttled metadata updates) acquire
+ * their own pooled connections instead of contending on a caller's committing transaction client.
+ */
+export function runDetachedFromOrgScope<T>(fn: () => T): T {
+  return orgScopeStore.run(new Map(), fn);
+}
+
+function getActiveOrgScope(pool: Pool, isolated?: boolean): ActiveOrgScope | undefined {
+  if (isolated) return undefined;
+  const active = orgScopeStore.getStore()?.get(pool);
+  if (!active || active.txState.closed) return undefined;
+  return active;
+}
 
 function getClientTxStatus(client: PoolClient): string | null {
   const fn = (client as unknown as { getTransactionStatus?: () => string | null }).getTransactionStatus;
@@ -265,7 +282,7 @@ export async function withOrgTx<T>(
   }
 
   const parentScopes = orgScopeStore.getStore();
-  const active = opts.isolated ? undefined : parentScopes?.get(pool);
+  const active = getActiveOrgScope(pool, opts.isolated);
   if (active) {
     assertSafeNestedScope(active, orgId, !opts.readOnly);
     const sp = `archway_org_sp_${++active.txState.nextSavepoint}`;
@@ -294,7 +311,7 @@ export async function withOrgTx<T>(
 
   const client = await pool.connect();
   const beginSql = opts.readOnly ? 'BEGIN READ ONLY' : 'BEGIN';
-  const txState: TxScopeState = { nextSavepoint: 0, poisoned: false };
+  const txState: TxScopeState = { nextSavepoint: 0, poisoned: false, closed: false };
   let beginStarted = false;
   let txOpen = false;
   let destroyClient = false;
@@ -312,7 +329,15 @@ export async function withOrgTx<T>(
       txState,
     });
 
-    const out = await orgScopeStore.run(childScopes, () => fn(client));
+    let out: T;
+    try {
+      out = await orgScopeStore.run(childScopes, () => fn(client));
+    } finally {
+      // Detach immediately once the callback exits so any un-awaited promises
+      // that inherited this AsyncLocalStorage context cannot reuse `client`
+      // while it is committing, rolling back, or released back to the pool.
+      txState.closed = true;
+    }
     if (txState.poisoned) {
       throw new Error(`Transaction state poisoned during nested savepoint cleanup for '${orgId}'`);
     }
@@ -320,6 +345,7 @@ export async function withOrgTx<T>(
     txOpen = false;
     return out;
   } catch (err) {
+    txState.closed = true;
     if (!txOpen && beginStarted) {
       // Scope establishment failed; attempt best-effort cleanup and never return this client to the pool.
       await client.query('ROLLBACK').catch(() => {});
@@ -378,7 +404,7 @@ export async function withOrgReadQuery<R extends QueryResultRow = Record<string,
     Number.isInteger(opts.statementTimeoutMs) &&
     (opts.statementTimeoutMs as number) > 0;
 
-  const active = orgScopeStore.getStore()?.get(pool);
+  const active = getActiveOrgScope(pool);
   if (active) {
     assertSafeNestedScope(active, orgId, false);
     if (!hasTimeout) {
@@ -474,7 +500,7 @@ export async function withOrgWriteQuery<R extends QueryResultRow = Record<string
     throw new Error(`Invalid org_id '${orgId}'`);
   }
 
-  const active = orgScopeStore.getStore()?.get(pool);
+  const active = getActiveOrgScope(pool);
   if (active) {
     assertSafeNestedScope(active, orgId, true);
     return values !== undefined

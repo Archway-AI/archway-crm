@@ -104,7 +104,7 @@ export async function runRottingDealSweep(
   };
   const nowIso = (opts.now ?? new Date()).toISOString();
 
-  return withOrgTx(deps.pool, orgId, async (client) => {
+  const { result, escalatedDeals } = await withOrgTx(deps.pool, orgId, async (client) => {
     const rotting = await client.query<{
       id: string;
       title: string;
@@ -130,10 +130,13 @@ export async function runRottingDealSweep(
 
     if (rotting.rows.length === 0) {
       return {
-        checkedCount: 0,
-        escalatedCount: 0,
-        skippedExistingCount: 0,
-        createdTaskIds: [],
+        result: {
+          checkedCount: 0,
+          escalatedCount: 0,
+          skippedExistingCount: 0,
+          createdTaskIds: [] as string[],
+        },
+        escalatedDeals: [] as typeof rotting.rows,
       };
     }
 
@@ -182,29 +185,34 @@ export async function runRottingDealSweep(
       );
       const taskIdByDealId = new Map(insRes.rows.map((r) => [r.record_id, r.id]));
       createdTaskIds = toEscalate.map((d) => taskIdByDealId.get(d.id)!);
-
-      if (deps.onEvent) {
-        for (const deal of toEscalate) {
-          await deps.onEvent(orgId, 'crm_deal_rotting', {
-            deal_id: deal.id,
-            stage_slug: deal.stage_slug,
-            days_in_stage: deal.days_in_stage,
-            rotting_days: deal.rotting_days,
-            amount_cents: Number(deal.amount_cents),
-            currency: deal.currency,
-            occurred_at: nowIso,
-          });
-        }
-      }
     }
 
     return {
-      checkedCount: rotting.rows.length,
-      escalatedCount: createdTaskIds.length,
-      skippedExistingCount,
-      createdTaskIds,
+      result: {
+        checkedCount: rotting.rows.length,
+        escalatedCount: createdTaskIds.length,
+        skippedExistingCount,
+        createdTaskIds,
+      },
+      escalatedDeals: toEscalate,
     };
   });
+
+  if (deps.onEvent && escalatedDeals.length > 0) {
+    for (const deal of escalatedDeals) {
+      await deps.onEvent(orgId, 'crm_deal_rotting', {
+        deal_id: deal.id,
+        stage_slug: deal.stage_slug,
+        days_in_stage: deal.days_in_stage,
+        rotting_days: deal.rotting_days,
+        amount_cents: Number(deal.amount_cents),
+        currency: deal.currency,
+        occurred_at: nowIso,
+      });
+    }
+  }
+
+  return result;
 }
 
 /**
