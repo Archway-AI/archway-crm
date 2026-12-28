@@ -79,8 +79,49 @@ it('cleans up even when pool construction and database drop fail', { timeout: 15
     if (target === url) return server;
     throw failed;
   }), error => error.suppressed === failed && error.error === drop);
-  assert.deepEqual(calls, ['CREATE DATABASE', 'DROP DATABASE', 'DROP ROLE', 'end']);
+  assert.deepEqual(calls, ['CREATE DATABASE', 'DROP DATABASE', 'end']);
 });
+
+it('attempts all cleanup after fixture failure and preserves a replacement login',
+  { skip, timeout: 30_000 }, async () => {
+    assert.ok(adminUrl, 'CRM_TEST_DATABASE_URL is required');
+    const admin = createCrmPool(adminUrl, { pipeline: false });
+    const login = async () => (await admin.query("SELECT oid FROM pg_roles WHERE rolname = 'crm_app'")).rows[0];
+    const failed = Error('fixture failed');
+    const drop = Error('database drop reported failure');
+    try {
+      for (const replace of [false, true]) {
+        let replacement;
+        let ended = false;
+        const server = {
+          async query(sql) {
+            const result = await admin.query(sql);
+            if (!sql.startsWith('DROP DATABASE')) return result;
+            if (replace) {
+              await admin.query('DROP ROLE crm_app; CREATE ROLE crm_app');
+              replacement = await login();
+              assert.ok(replacement);
+            }
+            throw drop;
+          },
+          async end() { ended = true; },
+        };
+        const makePool = (target, options) => target === adminUrl ? server : createCrmPool(target, options);
+        try {
+          await assert.rejects(withInstallation(adminUrl, async () => {
+            assert.ok(await login());
+            throw failed;
+          }, false, makePool), error => error.suppressed === failed && error.error === drop);
+          assert.equal(ended, true);
+          assert.deepEqual(await login(), replacement);
+        } finally {
+          if (replacement) await admin.query('DROP ROLE IF EXISTS crm_app');
+        }
+      }
+    } finally {
+      await admin.end();
+    }
+  });
 
 it('matches the committed privileges on fresh, replayed and pre-ledger 0023 installs',
   { skip, timeout: 60_000 }, async () => {
@@ -122,6 +163,12 @@ it('rejects a same-count tenant table rename under the writer policy', () => {
   assert.throws(() => compare(renamed, renamed), {
     message: 'Privilege drift\ntables missing [public.crm_companies], unexpected [public.crm_companies_v2]',
   });
+});
+
+it('rejects a leaf partition under the writer policy', () => {
+  const mutated = baseline();
+  mutated.tables['public.crm_companies'].relispartition = true;
+  assert.throws(() => compare(mutated, mutated), /tables\.public\.crm_companies\.relispartition/);
 });
 
 it('rejects independent catalog changes and accepts the restored state after each rollback',

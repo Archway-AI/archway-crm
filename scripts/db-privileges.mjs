@@ -38,18 +38,25 @@ export async function withInstallation(adminUrl, run, adopted = false, makePool 
   const db = 'crm_priv_' + randomBytes(10).toString('hex');
   const options = { appRole: app, appPassword: randomBytes(24).toString('hex') };
   await server.query(`CREATE DATABASE ${db}`);
-  cleanup.defer(() => server.query(`DROP ROLE IF EXISTS crm_app`));
-  cleanup.defer(() => server.query(`DROP DATABASE ${db} WITH (FORCE)`));
+  await using database = new AsyncDisposableStack();
+  database.defer(() => server.query(`DROP DATABASE ${db} WITH (FORCE)`));
   const url = new URL(adminUrl);
   url.pathname = '/' + db;
   const pool = makePool(url.href, { pipeline: false });
-  cleanup.defer(() => pool.end());
+  database.defer(() => pool.end());
   if (adopted) {
     const files = readdirSync(sql).filter(f => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) <= 23).sort();
     assert.equal(files.length, 23);
     for (const name of files) await pool.query(readFileSync(new URL(name, sql), 'utf8'));
   }
   await applyCrmMigrations(pool, options);
+  const roleQuery = "SELECT oid FROM pg_roles WHERE rolname = 'crm_app'";
+  const { rows: [created] } = await server.query(roleQuery);
+  assert.ok(created?.oid, 'Installation did not create crm_app');
+  cleanup.defer(async () => {
+    const { rows: [current] } = await server.query(roleQuery);
+    if (current?.oid === created.oid) await server.query('DROP ROLE crm_app');
+  });
   const fixtureUrl = url.href;
   url.username = app;
   url.password = options.appPassword;
@@ -284,6 +291,7 @@ function enforce(m) {
     const allowed = immutable ? ['INSERT', 'SELECT'] : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
     requireAccess(path, table, tenant ? allowed : [], creator, rights.tables);
     assert.equal(table.relkind, 'r', path + '.relkind');
+    assert.equal(table.relispartition, false, path + '.relispartition');
     assert.equal(table.relrowsecurity, tenant, path + '.relrowsecurity');
     assert.equal(table.relforcerowsecurity, tenant, path + '.relforcerowsecurity');
     assert.deepEqual(table.policies, tenant ?

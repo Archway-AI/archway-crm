@@ -114,7 +114,7 @@ JS
 
 Full-stack Docker Compose cold and warm timings remain open on a Docker host. Time `./deploy/single-host/up.sh` without seed through API and worker readiness and the tenant smoke test.
 
-On an isolated deployment, run these checks from the repository root after startup. Each command reads the service's own `DATABASE_URL` and verifies both login identities, forced RLS, committed writes, cross-tenant isolation, denied inserts and discovery. Each run commits two companies and two config revisions under fresh tenant IDs. Discovery returns at most 1,000 tenants. Use a stack below that limit.
+On an isolated deployment, run these checks from the repository root after startup. Each command reads the service's own `DATABASE_URL` and verifies both login identities, committed writes, cross-tenant isolation, denied inserts and discovery. `runtime-smoke.mjs` checks active RLS for the current login with `row_security_active`. The privilege manifest checks that `FORCE ROW LEVEL SECURITY` applies to table owners. Each run commits two companies and two config revisions under fresh tenant IDs. Discovery returns at most 1,000 tenants. Use a stack below that limit.
 
 ```sh
 set -e
