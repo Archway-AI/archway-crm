@@ -1,9 +1,12 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { withRollback } from '../packages/db/rollback.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { applyCrmMigrations, createCrmPool } from '../packages/db/dist/index.js';
 
 const sql = new URL('../sql/', import.meta.url);
@@ -15,50 +18,44 @@ export const serialize = value => JSON.stringify(value, null, 2).replace(
 ) + '\n';
 export const baseline = () => JSON.parse(readFileSync(file, 'utf8'));
 
-export async function withInstallation(adminUrl, run, adopted = false) {
-  const server = createCrmPool(adminUrl, { pipeline: false });
+async function preflight(client) {
+  const { rows: [info] } = await client.query(`
+    SELECT current_user AS owner, session_user AS login,
+           current_setting('server_version_num')::int / 10000 AS major,
+           EXISTS (SELECT FROM pg_roles WHERE rolname = 'crm_app') AS existing`);
+  assert.equal(info.major, 18);
+  assert.equal(info.owner, info.login);
+  assert.ok(![app, creator, 'PUBLIC', 'pg_database_owner'].includes(info.owner));
+  return info;
+}
+
+export async function withInstallation(adminUrl, run, adopted = false, makePool = createCrmPool) {
+  await using cleanup = new AsyncDisposableStack();
+  const server = makePool(adminUrl, { pipeline: false });
+  cleanup.defer(() => server.end());
+  const info = await preflight(server);
+  if (info.existing) throw Error('Use a clean PostgreSQL 18 cluster without crm_app.');
   const db = 'crm_priv_' + randomBytes(10).toString('hex');
   const options = { appRole: app, appPassword: randomBytes(24).toString('hex') };
-  let pool;
-  let createdRole = false;
-  try {
-    const { rows: [info] } = await server.query(`
-      SELECT current_user AS owner, current_setting('server_version_num')::int / 10000 AS major,
-             EXISTS (SELECT FROM pg_roles WHERE rolname = 'crm_app') AS existing`);
-    assert.equal(info.major, 18);
-    assert.notEqual(info.owner, app);
-    assert.ok(![creator, 'PUBLIC', 'pg_database_owner'].includes(info.owner));
-    if (info.existing && process.env.CRM_DISPOSABLE_PG !== '1') {
-      throw Error('Use a clean PostgreSQL 18 test cluster. Setup resets the crm_app password.');
-    }
-    await server.query(`CREATE DATABASE ${db}`);
-    const url = new URL(adminUrl);
-    url.pathname = '/' + db;
-    pool = createCrmPool(url.href, { pipeline: false });
-    if (adopted) {
-      const files = readdirSync(sql).filter(f => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) <= 23).sort();
-      assert.equal(files.length, 23);
-      for (const name of files) await pool.query(readFileSync(new URL(name, sql), 'utf8'));
-    }
-    if (!info.existing) {
-      await server.query('CREATE ROLE crm_app NOLOGIN');
-      createdRole = true;
-    }
-    await applyCrmMigrations(pool, options);
-    url.username = app;
-    url.password = options.appPassword;
-    return await run({ pool, options, role: app, owner: info.owner, appUrl: url.href });
-  } finally {
-    try {
-      if (pool) {
-        await pool.end();
-        await server.query(`DROP DATABASE ${db} WITH (FORCE)`);
-      }
-      if (createdRole) await server.query('DROP ROLE crm_app');
-    } finally {
-      await server.end();
-    }
+  await server.query(`CREATE DATABASE ${db}`);
+  cleanup.defer(() => server.query(`DROP ROLE IF EXISTS crm_app`));
+  cleanup.defer(() => server.query(`DROP DATABASE ${db} WITH (FORCE)`));
+  const url = new URL(adminUrl);
+  url.pathname = '/' + db;
+  const pool = makePool(url.href, { pipeline: false });
+  cleanup.defer(() => pool.end());
+  if (adopted) {
+    const files = readdirSync(sql).filter(f => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) <= 23).sort();
+    assert.equal(files.length, 23);
+    for (const name of files) await pool.query(readFileSync(new URL(name, sql), 'utf8'));
   }
+  await applyCrmMigrations(pool, options);
+  const fixtureUrl = url.href;
+  url.username = app;
+  url.password = options.appPassword;
+  return await run({
+    pool, options, role: app, owner: info.owner, adminUrl: fixtureUrl, appUrl: url.href,
+  });
 }
 
 const rights = {
@@ -102,7 +99,7 @@ const inventory = {
     attacl AS acl, 'c' AS kind, attnum FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
     JOIN pg_namespace n ON n.oid=c.relnamespace WHERE attnum>0 AND NOT attisdropped
     AND attacl IS NOT NULL AND ${applicationObject('pg_class', 'c')}`,
-  defaults: `SELECT format('%s/%s/%s', pg_get_userbyid(defaclrole), coalesce(nspname,'*'), defaclobjtype) AS key,
+  defaults: `SELECT json_build_array(coalesce(nspname,'*'), defaclobjtype)::text AS key,
     a.oid, defaclrole AS owner, defaclacl AS acl, defaclobjtype AS kind
     FROM pg_default_acl a LEFT JOIN pg_namespace n ON n.oid=defaclnamespace`,
 };
@@ -151,7 +148,7 @@ export async function capture(client, { owner, role }) {
       value.owner = normalize(value.owner);
       value.grants = (value.grants ?? []).map(([from, to, privilege, option]) =>
         [normalize(from), to === null ? 'PUBLIC' : normalize(to), privilege, option]).sort();
-      const name = group === 'defaults' && key.startsWith(owner + '/') ? '@creator' + key.slice(owner.length) : key;
+      const name = group === 'defaults' ? [value.owner, ...JSON.parse(key)].join('/') : key;
       assert.ok(!Object.hasOwn(manifest[group], name), 'Duplicate catalog identity ' + name);
       manifest[group][name] = value;
     }
@@ -177,17 +174,27 @@ async function probeDefaults(client, role) {
   }
 }
 
-export async function snapshot(fixture) {
-  const client = await fixture.pool.connect();
-  try {
-    await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+export function snapshot(fixture) {
+  return withRollback(fixture.pool, async client => {
     const result = await capture(client, fixture);
     await probeDefaults(client, fixture.role);
     return result;
-  } finally {
-    await client.query('ROLLBACK');
-    client.release();
-  }
+  }, 'BEGIN ISOLATION LEVEL REPEATABLE READ');
+}
+
+async function check(url) {
+  await using cleanup = new AsyncDisposableStack();
+  const pool = createCrmPool(url, { pipeline: false });
+  cleanup.defer(() => pool.end());
+  await withRollback(pool, async client => {
+    const { owner, existing } = await preflight(client);
+    assert.ok(existing, 'Missing runtime login crm_app');
+    const actual = await capture(client, { owner, role: app });
+    const raw = readFileSync(file);
+    compare(JSON.parse(raw), actual);
+    assert.ok(raw.equals(Buffer.from(serialize(actual))), 'Noncanonical bytes in sql/privileges.json');
+  }, 'BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+  console.log('sql/privileges.json matches PostgreSQL 18.');
 }
 
 const creator = '@creator';
@@ -195,11 +202,38 @@ const app = 'crm_app';
 const ledger = 'public.crm_schema_migrations';
 const appendOnly = ['public.crm_audit_events', 'public.crm_config_revisions'];
 
+const tenantTables = [
+  'crm_account_memories', 'crm_activities', 'crm_agent_ask_sessions', 'crm_agent_ask_threads',
+  'crm_agent_eval_runs', 'crm_agent_leases', 'crm_agent_principals', 'crm_agent_proposals',
+  'crm_agent_runs', 'crm_audit_events', 'crm_bookings', 'crm_bulk_jobs', 'crm_cadence_runs',
+  'crm_calendar_connections', 'crm_capture_policies', 'crm_capture_suggestions', 'crm_companies',
+  'crm_config_revisions', 'crm_custom_records', 'crm_deal_attribution_touches',
+  'crm_deal_documents', 'crm_deal_line_items', 'crm_deal_room_comments',
+  'crm_deal_room_milestones', 'crm_deals', 'crm_document_blobs', 'crm_email_templates',
+  'crm_email_tracking_events', 'crm_enrichment_policies', 'crm_excluded_activities',
+  'crm_field_backfill_jobs', 'crm_field_definitions', 'crm_field_index', 'crm_field_unique',
+  'crm_formula_fields', 'crm_fx_rates', 'crm_inbox_thread_notes', 'crm_inbox_thread_states',
+  'crm_list_entries', 'crm_lists', 'crm_mailbox_sync_events', 'crm_mailboxes',
+  'crm_mcp_connectors', 'crm_meeting_preps', 'crm_notifications', 'crm_oauth_sealed_bindings',
+  'crm_oauth_states', 'crm_object_definitions', 'crm_org_quotas', 'crm_people',
+  'crm_pipeline_snapshots', 'crm_pipeline_stages', 'crm_pipelines', 'crm_playbook_rules',
+  'crm_playbook_runs', 'crm_portal_tokens', 'crm_price_books', 'crm_products',
+  'crm_quote_line_items', 'crm_quote_signers', 'crm_quotes', 'crm_record_layouts',
+  'crm_record_links', 'crm_record_redirects', 'crm_relation_definitions',
+  'crm_relationship_scores', 'crm_rep_quotas', 'crm_report_dashboards', 'crm_report_widgets',
+  'crm_role_policies', 'crm_scim_tokens', 'crm_scim_users', 'crm_semantic_embeddings',
+  'crm_sequence_templates', 'crm_slack_connections', 'crm_slack_deliveries', 'crm_sso_providers',
+  'crm_tasks', 'crm_team_members', 'crm_teams', 'crm_territory_rules', 'crm_user_agent_memories',
+  'crm_validation_rules', 'crm_views', 'crm_webhook_deliveries', 'crm_webhook_subscriptions',
+  'crm_worker_heartbeats', 'crm_workspace_files', 'crm_workspace_policies',
+].map(name => 'public.' + name);
+const expectedTables = [...tenantTables, ledger].sort();
+
 function requireAccess(path, object, allowed, owner, ownerRights) {
   assert.equal(object.owner, owner, path + '.owner');
-  assert.deepEqual(object.effective, allowed, path + '.effective');
   const shared = path === 'database' || path === 'schemas.public';
   assert.deepEqual(object.public, shared ? allowed : [], path + '.public');
+  assert.deepEqual(object.effective, allowed, path + '.effective');
   const grants = [
     ...ownerRights.map(p => [owner, owner, p, false]),
     ...allowed.map(p => [owner, app, p, false]),
@@ -211,26 +245,37 @@ function requireAccess(path, object, allowed, owner, ownerRights) {
 function enforce(m) {
   assert.equal(m.version, 1);
   assert.equal(m.creatorBypassesRls, true, 'discovery owner must bypass forced RLS');
-  assert.deepEqual(m.role, {
+  const flags = {
     rolcanlogin: true, rolsuper: false, rolbypassrls: false, rolcreatedb: false,
     rolcreaterole: false, rolreplication: false, rolinherit: true,
-  }, 'role');
-  for (const key of ['memberships', 'access', 'columns', 'sequences']) {
-    assert.deepEqual(m[key], ['memberships', 'access'].includes(key) ? [] : {}, key);
+  };
+  for (const [key, value] of Object.entries(flags)) assert.equal(m.role[key], value, 'role.' + key);
+  assert.deepEqual(m.role, flags, 'role');
+  assert.deepEqual(m.memberships, [], 'memberships');
+  assert.deepEqual(m.access, [], 'access');
+  for (const key of ['columns', 'sequences']) {
+    const [name] = Object.keys(m[key]);
+    assert.deepEqual(m[key], {}, name ? key + '.' + name : key);
   }
   assert.deepEqual(Object.keys(m.database), ['database']);
   requireAccess('database', m.database.database, ['CONNECT'], creator, rights.database);
   assert.deepEqual(Object.keys(m.schemas), ['public']);
   requireAccess('schemas.public', m.schemas.public, ['USAGE'], 'pg_database_owner', rights.schemas);
-  assert.deepEqual(m.defaults, {
-    '@creator/public/S': {
-      kind: 'S', owner: creator, implicit: false, effective: null, public: null,
-      grants: [[creator, app, 'SELECT', false], [creator, app, 'USAGE', false]],
-    },
-  }, 'defaults');
+  const sequenceDefaults = '@creator/public/S';
+  assert.deepEqual(Object.keys(m.defaults), [sequenceDefaults], 'defaults');
+  const { grants, ...metadata } = m.defaults[sequenceDefaults];
+  assert.deepEqual(metadata, {
+    kind: 'S', owner: creator, implicit: false, effective: null, public: null,
+  }, 'defaults.' + sequenceDefaults);
+  assert.deepEqual(grants, [[creator, app, 'SELECT', false], [creator, app, 'USAGE', false]],
+    'defaults.' + sequenceDefaults + '.grants');
 
-  assert.equal(Object.keys(m.tables).length, 90, 'tables');
-  assert.ok(m.tables[ledger] && appendOnly.every(key => m.tables[key]));
+  const actualTables = Object.keys(m.tables).sort();
+  const missing = expectedTables.filter(name => !Object.hasOwn(m.tables, name));
+  const unexpected = actualTables.filter(name => !expectedTables.includes(name));
+  if (missing.length || unexpected.length) {
+    throw Error(`tables missing [${missing.join(', ')}], unexpected [${unexpected.join(', ')}]`);
+  }
   const expression = '(org_id = ( SELECT public.archway_org_id() AS archway_org_id))';
   for (const [name, table] of Object.entries(m.tables)) {
     const path = 'tables.' + name;
@@ -238,10 +283,9 @@ function enforce(m) {
     const immutable = appendOnly.includes(name);
     const allowed = immutable ? ['INSERT', 'SELECT'] : ['DELETE', 'INSERT', 'SELECT', 'UPDATE'];
     requireAccess(path, table, tenant ? allowed : [], creator, rights.tables);
-    assert.match(name, /^public\.crm_\w+$/);
-    assert.equal(table.relkind, 'r', path);
-    assert.equal(table.relrowsecurity, tenant, path);
-    assert.equal(table.relforcerowsecurity, tenant, path);
+    assert.equal(table.relkind, 'r', path + '.relkind');
+    assert.equal(table.relrowsecurity, tenant, path + '.relrowsecurity');
+    assert.equal(table.relforcerowsecurity, tenant, path + '.relforcerowsecurity');
     assert.deepEqual(table.policies, tenant ?
       [['tenant_isolation', '*', true, ['PUBLIC'], expression, expression]] : [], path + '.policies');
     const base = name.slice('public.'.length);
@@ -265,13 +309,13 @@ function enforce(m) {
     requireAccess(path, fn, name === 'public.crm_reject_immutable_change()' ? [] : ['EXECUTE'], creator, rights.routines);
     assert.equal(fn.prokind, 'f', path);
     assert.equal(fn.prosecdef, name === 'public.crm_discover_active_orgs(integer)', path);
-    assert.deepEqual(fn.proconfig, ['search_path=' + search], path);
+    assert.deepEqual(fn.proconfig, ['search_path=' + search], path + '.proconfig');
   }
 }
 
 export function compare(expected, actual) {
   try {
-    assert.deepEqual(actual, expected);
+    assert.ok(isDeepStrictEqual(actual, expected), 'Manifest structure differs');
     assert.ok(serialize(actual) === serialize(expected), 'Serialized bytes differ');
     enforce(actual);
   } catch (err) {
@@ -295,25 +339,39 @@ export function compare(expected, actual) {
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const mode = process.argv[2];
-  if (process.argv.length !== 3 || !['--write', '--check'].includes(mode)) {
-    throw Error('Usage: node scripts/db-privileges.mjs --write | --check');
+  if (process.argv.length !== 3 || !['--write', '--check', '--provision'].includes(mode)) {
+    throw Error('Usage: node scripts/db-privileges.mjs --write | --check | --provision');
   }
   const url = process.env.CRM_TEST_DATABASE_URL ?? process.env.DATABASE_URL;
-  assert.ok(url, 'Set CRM_TEST_DATABASE_URL to a disposable PostgreSQL 18 cluster');
+  assert.ok(url, 'Set CRM_TEST_DATABASE_URL or DATABASE_URL');
   try {
-    const actual = await withInstallation(url, snapshot);
-    if (mode === '--write') {
+    if (mode === '--check') {
+      await check(url);
+    } else if (mode === '--provision') {
+      await withInstallation(url, async fixture => {
+        await snapshot(fixture);
+        execFileSync('pnpm', ['db:privileges:check'], {
+          env: { ...process.env, CRM_TEST_DATABASE_URL: fixture.adminUrl }, stdio: 'inherit',
+        });
+      });
+    } else {
+      const actual = await withInstallation(url, snapshot);
       enforce(actual);
       writeFileSync(file, serialize(actual));
       console.log('Wrote sql/privileges.json');
-    } else {
-      const raw = readFileSync(file, 'utf8');
-      compare(JSON.parse(raw), actual);
-      assert.ok(raw === serialize(actual), 'Noncanonical bytes in sql/privileges.json');
-      console.log('sql/privileges.json matches PostgreSQL 18.');
     }
   } catch (error) {
-    console.error(error.message.slice(0, 800));
+    function report(err) {
+      if (err instanceof SuppressedError) {
+        report(err.suppressed);
+        report(err.error);
+      } else if (err instanceof AggregateError) {
+        err.errors.forEach(report);
+      } else {
+        console.error(err.message.slice(0, 800));
+      }
+    }
+    report(error);
     process.exitCode = 1;
   }
 }
