@@ -38,7 +38,7 @@ WITH CHECK (org_id = (SELECT public.archway_org_id()))
 
 - **InitPlan optimization (`0018` -> `0024_rls_org_helper.sql`):** Wrapping `public.archway_org_id()` (`STABLE`, `SECURITY INVOKER`, `PARALLEL RESTRICTED`, `SET search_path = pg_catalog`) in an uncorrelated scalar `SELECT` subquery allows PostgreSQL 18's planner to hoist the tenant lookup into an `InitPlan` evaluated once per statement execution rather than per scanned row, while failing closed (`NULL`) whenever `app.org_id` is unset, empty, or whitespace-only. `PUBLIC` holds no `EXECUTE` privilege on `public.archway_org_id()`; `EXECUTE` is granted strictly to the least-privilege runtime role (`crm_app`).
 - **Strict scope-await, safe nesting & clean pool release (`packages/db/src/pool.ts`):** `createCrmPool()` enables `pg` wire-protocol pipelining. `withOrgTx` (aliased as `withOrgScope`) and `withOrgRead` validate `orgId` against `ORG_ID_RE`, **strictly `await` `BEGIN [READ ONLY]; SELECT set_config('app.org_id', '<orgId>', true)` before invoking the application callback**, reuse active transactions via `SAVEPOINT` only for same-org nesting (refusing accidental cross-org or read-only-to-read-write nesting), and destroy the pooled client (`client.release(true)`) if scope establishment fails, `ROLLBACK` fails, or transaction state remains uncertain. Single-statement `withOrgReadQuery` / `withOrgWriteQuery` preserve 1-RTT pipelining and identical nesting/destroy guarantees. Unscoped sessions fail closed (zero rows on read, SQLSTATE `42501` on write).
-- **Hardened helper functions & `TEMP` revocation (`0020_harden_definer_search_path_and_temp.sql`):** Every CRM function (including the `SECURITY DEFINER` org-discovery helper `crm_discover_active_orgs(integer)`) pins `SET search_path = pg_catalog, pg_temp`, revokes `EXECUTE` from `PUBLIC`, and revokes `TEMPORARY` on the database from both `PUBLIC` and `crm_app` to defeat `pg_temp` object shadowing.
+- **Hardened helper functions & `TEMP` revocation (`0020_harden_definer_search_path_and_temp.sql`):** The org-discovery definer, cosine similarity helper, and immutable-change trigger pin `search_path` to `pg_catalog, pg_temp`. The `archway_org_id()` invoker pins it to `pg_catalog` alone. All four deny `PUBLIC` execution. Setup revokes database `TEMPORARY` from both `PUBLIC` and `crm_app` to defeat `pg_temp` object shadowing.
 - **Append-only audit & config history:** `crm_audit_events` and `crm_config_revisions` are protected by both `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` immutability triggers (`crm_reject_immutable_change()`) and revoked `UPDATE`/`DELETE` grants for `crm_app`.
 
 ### 4. Least-Privilege Role Separation & Extension Prerequisites
@@ -69,7 +69,44 @@ pnpm db:schema:check
 ```
 
 ### 6. Live PostgreSQL 18 Contract Verification Gate
-CI (`workspace` job with `CRM_REQUIRE_PG=1`) enforces two live PostgreSQL 18 verification gates on every push and pull request:
+The `workspace` job sets `CRM_REQUIRE_PG=1`. It checks privileges before parallel tests create cluster-wide logins.
+
+#### Check database privileges
+
+Use a disposable PostgreSQL 18 cluster with a trusted superuser and no existing `crm_app`. Build the DB workspace first. Set `CRM_TEST_DATABASE_URL` to the cluster admin URL. Each command creates a scratch database, runs migrations and role setup, then drops the database and the role it created. The fixture refuses an existing `crm_app` unless you set `CRM_DISPOSABLE_PG=1` on a dedicated test cluster. Setup resets that login's password.
+
+```sh
+pnpm db:privileges:check
+node --test packages/db/test/privilege-manifest.test.mjs
+```
+
+The check compares the live catalog with `sql/privileges.json` byte for byte. It reports up to five differences. The manifest records the installer as `@creator`, the runtime login, memberships, object owners, grants, effective rights, RLS policies, triggers, routine settings and creator defaults. Each grant lists grantor, grantee, privilege and grant option in that order. The check creates future objects in a transaction and rolls it back. The live tests compare fresh, replayed and adopted databases and exercise tenant isolation as `crm_app`.
+
+After an intentional access change, review the policy in `scripts/db-privileges.mjs`, run `pnpm db:privileges:write`, inspect the JSON diff and rerun both checks. Only the write command updates the file.
+
+#### Database bootstrap timing
+
+On 2026-12-28, five fresh database installs on an already running PostgreSQL 18.7 server took **0.848012035 seconds** at the median. The runs took 1.078601954, 0.776829820, 0.848012035, 0.844358419 and 0.893134252 seconds in order. All five passed the catalog comparison.
+
+The host ran Debian 13 on x86-64 with eight available CPUs and Node 26.14.0. The source was `3d59bfdd` plus this gate. The local cluster on port 55437 had an existing disposable login. Dependencies were built and caches were warm. Each run used a new database with no seed or network pulls. From the repository root, run this with the admin URL exported. The timer starts before connecting and stops after database creation, all 24 migrations and role setup. Catalog checks and cleanup follow each measurement.
+
+```sh
+node --input-type=module <<'JS'
+import { withInstallation, snapshot, compare, baseline } from './scripts/db-privileges.mjs';
+for (let i = 0; i < 5; i++) {
+  const start = process.hrtime.bigint();
+  await withInstallation(process.env.CRM_TEST_DATABASE_URL, async fixture => {
+    const elapsed = process.hrtime.bigint() - start;
+    compare(baseline(), await snapshot(fixture));
+    console.log(Number(elapsed) / 1e9);
+  });
+}
+JS
+```
+
+Full-stack Docker Compose cold and warm timings remain open on a Docker host. Time `./deploy/single-host/up.sh` without seed through API and worker readiness and the tenant smoke test. Check both services' `DATABASE_URL` settings in `deploy/docker-compose.prod.yml` without logging credentials. Connect through each runtime URL and verify that both session and current user are `crm_app`. Use the company write, cross-tenant read and update, rejected insert and unscoped checks in `packages/db/test/privilege-manifest.test.mjs` against the running database. Start cold with uncached images, build layers and empty project volumes. For the warm run, restart the stopped stack with the same images and initialized volumes. Use new tenant IDs each time.
+
+#### Other live checks
 
 - **`packages/db/test/schema-snapshot.test.mjs`:** Verifies **zero `sql/schema.sql` drift** and **100% `COMMENT ON TABLE` coverage**.
 - **`packages/db/test/pg-contract-gate.test.mjs`:** Executes against a real PostgreSQL 18 instance using the actual `NOSUPERUSER NOBYPASSRLS` runtime role to verify:

@@ -153,7 +153,11 @@ jobs:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"
           CRM_LIVE_DOMAIN_ENRICH: "0"
-        run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
+        run: |
+          # Migrations inspect cluster-wide roles. Check before sibling tests create logins.
+          pnpm db:privileges:check
+          node --test packages/db/test/privilege-manifest.test.mjs
+          CRM_PARALLEL_PG=1 pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
       - name: Run Astro Portals, Python SDK & Estate contract checks
         run: |
           PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v

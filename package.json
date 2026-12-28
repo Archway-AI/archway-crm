@@ -22,6 +22,8 @@
     "verify": "pnpm run build && pnpm run typecheck && pnpm run check && pnpm run verify:estate && pnpm run smoke:app && pnpm run smoke:portals",
     "db:schema:dump": "node scripts/db-schema.mjs --write",
     "db:schema:check": "node scripts/db-schema.mjs --check",
+    "db:privileges:write": "node scripts/db-privileges.mjs --write",
+    "db:privileges:check": "node scripts/db-privileges.mjs --check",
     "wasm:build": "node packages/kernel-wasm/scripts/build.mjs"
   }
 }
