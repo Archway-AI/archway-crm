@@ -1,5 +1,7 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
 import { DirectoryTask } from './DirectoryTask';
 import { Steps } from '@archwayai/ui/ui';
 import { useDraftNavigation } from '@/lib/draft-navigation';
@@ -69,6 +71,7 @@ export function CsvImportDialog({
   onClose: () => void;
   onImported?: () => void;
 }) {
+  const access = useDirectoryAccess();
   const fieldId = useId();
   const defaults = SAMPLE_CSV_BY_OBJECT[objectSlug] ?? SAMPLE_CSV_BY_OBJECT.company!;
   const fileRef = useRef<HTMLInputElement>(null);
@@ -109,7 +112,7 @@ export function CsvImportDialog({
   };
 
   const runCsv = async (dryRun: boolean) => {
-    if (loading || sent.current || (!dryRun && !preview)) return;
+    if (loading || sent.current || (!dryRun && (!preview || !access.canWrite()))) return;
     if (!dryRun) sent.current = true;
     setLoading(true);
     setError(null);
@@ -309,7 +312,7 @@ export function CsvImportDialog({
             <button
               type="button"
               className="crm-btn crm-btn-primary"
-              disabled={loading || sent.current || !preview}
+              disabled={access.paused || loading || sent.current || !preview}
               onClick={() => runCsv(false)}
             >
 

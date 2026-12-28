@@ -10,12 +10,30 @@ export function ReviewLines({lines}: {lines:string[]}) {
     {lines.filter(Boolean).map((line,i)=>{
       const split = line.indexOf(' · ');
       return split < 1 ? <span key={i}>{line}</span> :
-        <span key={i} style={{display:'grid',gridTemplateColumns:'minmax(0, 1fr) minmax(0, 3fr)',gap:'1rem',paddingInline:'1rem',fontSize:13,lineHeight:'20px'}}>
+        <span key={i} style={{display:'grid',gridTemplateColumns:'minmax(0, min(8rem, 42%)) minmax(0, 1fr)',gap:'1rem',paddingInline:'1rem',fontSize:13,lineHeight:'20px'}}>
           <span style={{color:'var(--ds-muted)'}}>{line.slice(0,split)}</span>
           <span style={{textAlign:'right',color:'var(--ds-foreground)'}}>{line.slice(split+3)}</span>
         </span>;
     })}
   </span>;
+}
+
+export function useConfirmationKey(open: boolean) {
+  const [dialogKey, setDialogKey] = useState(0);
+  useEffect(() => {
+    if (!open) return;
+    // The shared editor becomes a new modal on phones. Keep the pending
+    // confirmation last in the modal stack when the viewport changes.
+    const panels = new MutationObserver(records => {
+      if (records.some(record => Array.from(record.addedNodes).some(node =>
+        node instanceof Element && node.matches('.aui-side-panel[aria-modal="true"]')
+      ))) setDialogKey(key => key + 1);
+    });
+    panels.observe(document.body, { childList: true });
+    return () => panels.disconnect();
+  }, [open]);
+
+  return dialogKey;
 }
 
 export function useSettingsReview() {
@@ -27,19 +45,7 @@ export function useSettingsReview() {
     pending.current = null;
   }, []);
 
-  const [dialogKey, setDialogKey] = useState(0);
-  useEffect(() => {
-    if (!question || question.panel) return;
-    // The shared editor becomes a new modal on phones. Keep the pending
-    // confirmation last in the modal stack when the viewport changes.
-    const panels = new MutationObserver(records => {
-      if (records.some(record => Array.from(record.addedNodes).some(node =>
-        node instanceof Element && node.matches('.aui-side-panel[aria-modal="true"]')
-      ))) setDialogKey(key => key + 1);
-    });
-    panels.observe(document.body, { childList: true });
-    return () => panels.disconnect();
-  }, [question]);
+  const dialogKey = useConfirmationKey(Boolean(question && !question.panel));
 
   function review(action: string, destructive = false, panel = false) {
     return (message: string, comparison?: ReactNode) => new Promise<boolean>(resolve => {

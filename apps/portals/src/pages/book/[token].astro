@@ -278,7 +278,7 @@ if (slotChanged && calendarTimezone) {
       )}
 
       {!retryTimes && <div class="booking-choice" aria-live="polite">
-        <span id="chosen-time">{selectedSlot?.time_label ?? slots[0]?.time_label}</span>
+        <span id="chosen-time" data-zone={calendarTimezone === 'Europe/London' ? 'UK time' : calendarTimezone}>{selectedSlot?.time_label ?? slots[0]?.time_label}</span>
         <button type="button" class="btn btn-secondary btn-sm" id="change-time" aria-label="Change time">←</button>
       </div>}
       <div class="grid-2">
@@ -343,7 +343,7 @@ if (slotChanged && calendarTimezone) {
         if (chosen && selected) chosen.textContent = [
           selected.closest('.booking-day')?.querySelector('strong')?.textContent?.replace(/^[a-z]+day /i, ''),
           selected.nextElementSibling?.textContent,
-        ].join(', ');
+        ].join(', ') + (chosen.dataset.zone ? ' ' + chosen.dataset.zone : '');
         if (chosen && selected) {
           next.textContent = 'Continue with ' + chosen.textContent;
           const submit = form?.querySelector('button[type="submit"]');

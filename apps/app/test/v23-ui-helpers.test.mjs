@@ -191,7 +191,7 @@ describe('server rendering', () => {
       const tabs=render(KnowledgeSkillsPanel,{initial});
       assert.match(tabs,new RegExp('<button[^>]*aria-selected="true"[^>]*>'+initial+'</button>'));
       assert.equal(tabs.match(/aria-selected="false"/g)?.length, initial === 'Knowledge' ? 3 : 2);
-      if (initial !== 'Knowledge') assert.match(tabs, /<summary>More<\/summary>.*Knowledge/s);
+      if (initial !== 'Knowledge') assert.match(tabs, /<summary>Knowledge settings<\/summary>.*Knowledge/s);
     }
     // The mode is unknown until the first response.
     assert.doesNotMatch(html, /Standalone|Connected/);

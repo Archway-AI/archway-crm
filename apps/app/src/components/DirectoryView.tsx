@@ -5,8 +5,10 @@ import { CustomValueInput } from './CustomValueInput';
 
 import { Notice } from './Notice';
 import { Disclosure } from '@archwayai/ui/ui';
+import { useConfirmationKey } from './SettingsReview';
 import { useDraftNavigation } from '@/lib/draft-navigation';
 import { saveReply } from '@/lib/save-reply';
+import { DirectoryAccess } from './TitleTools';
 import { EditRecordDialog } from './EditRecordDialog';
 import { RelationshipHealthCard } from './RelationshipHealthCard';
 import { PageActions } from '@archwayai/ui/frame';
@@ -19,6 +21,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -309,7 +312,7 @@ const BULK_LIFECYCLE_OPTIONS: readonly CrmSelectOption[] = [
 const BULK_CONSENT_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'granted', label: 'Granted' },
   { value: 'unknown', label: 'Unknown' },
-  { value: 'withdrawn', label: 'Withdrawn' },
+  { value: 'withdrawn', label: 'Opted out' },
 ];
 
 const BULK_DEAL_STATUS_OPTIONS: readonly CrmSelectOption[] = [
@@ -429,6 +432,9 @@ function resolveCustomSelectOptions(
   ];
 }
 
+const dealEditFields = ['deal_title', 'status', 'stage_slug', 'amount', 'close_date', 'owner_id'] as const;
+const personEditFields = ['first_name', 'last_name', 'title', 'primary_email_norm', 'consent_state', 'owner_id'] as const;
+
 function buildQuickEditDraft(
   row: Record<string, unknown>,
   customFields: ReadonlyArray<Record<string, unknown>>,
@@ -513,6 +519,7 @@ function LatestActivity({slug, id, edit, health, children, compact, company, onC
 }) {
 
   const [menuOpen, setMenuOpen] = useState(false);
+  const [peers, setPeers] = useState<{href:string; label:string}[] | null>(null);
   const [entries, setEntries] = useState<{text:string; date:string}[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -525,6 +532,17 @@ function LatestActivity({slug, id, edit, health, children, compact, company, onC
         const result = await response.json();
         if (!response.ok || !result.ok || !Array.isArray(result.activities)) throw new Error();
         if (slug === 'company' && result.record?.id !== id) throw new Error();
+        if (compact && !controller.signal.aborted && result.record?.id === id && Array.isArray(result.links)) {
+          setPeers(result.links.flatMap((link: Record<string, unknown>) => {
+            const source = link.source_record_id === id && link.source_object_slug === slug;
+            if (!source && (link.target_record_id !== id || link.target_object_slug !== slug)) return [];
+            const type = source ? link.target_object_slug : link.source_object_slug;
+            const peer = source ? link.target_record_id : link.source_record_id;
+            if (typeof type !== 'string' || !type || typeof peer !== 'string' || !peer) return [];
+            return [{href: '/records/' + encodeURIComponent(type) + '/' + encodeURIComponent(peer),
+              label: formatHumanLabel(type) + ' · ' + peer}];
+          }));
+        }
         if (!controller.signal.aborted && slug === 'company') {
           onCompany(result.record);
         }
@@ -536,7 +554,7 @@ function LatestActivity({slug, id, edit, health, children, compact, company, onC
       })
       .catch(() => {if (!controller.signal.aborted) setFailed(true);});
     return () => controller.abort();
-  }, [slug, id, onCompany, attempt]);
+  }, [slug, id, onCompany, attempt, compact]);
   return <section aria-label="Latest activity">
     <div className="crm-section-head">
       {compact && !entries?.length ? <span/> : <h3>Latest</h3>}
@@ -555,6 +573,11 @@ function LatestActivity({slug, id, edit, health, children, compact, company, onC
         </PopoverContent>
       </Popover>}
     </div>
+    {compact && peers && <section className="crm-setting-stack">
+      <h3>Related records</h3>
+      {peers.length ? peers.map(({href,label},i) =>
+        <Link key={href+i} href={href} style={{overflowWrap:'anywhere'}}>{label}</Link>) : <p>No linked records.</p>}
+    </section>}
     {compact && children}
     {failed ? <Notice error title="Could not load recent activity." action={
       <Button variant="secondary" size="sm" onClick={() => setAttempt(n => n + 1)}>Try again</Button>
@@ -572,11 +595,58 @@ function retryTime(header?: string | null) {
   return Number.isFinite(date) ? date : Date.now() + 60_000;
 }
 
-export function DirectoryView(props: React.ComponentProps<typeof Directory>) {
-  return <ToastProvider><Directory {...props} /></ToastProvider>;
+const deniedRecords = 'You don’t have access to these records.';
+type DirectoryRetry = { initialFilterAst: FilterNode | null; initialSort: unknown; initialQuery: string };
+
+type QueryChange =
+  | { kind: 'search' | 'clear' | 'clearSearch' | 'more' | 'calendar' }
+  | { kind: 'group'; field: string }
+  | { kind: 'rules'; rules: FilterRuleSet }
+  | { kind: 'view'; view: SavedViewRow };
+
+type RemovedDraft = 'unsaved' | 'saving' | null;
+
+type DirectoryProps = Omit<React.ComponentProps<typeof Directory>, 'onDenied' | 'onDraftRemoved'>;
+
+export function DirectoryView(props: DirectoryProps) {
+  const object = props.objects.find(item => item.slug === props.activeSlug);
+  const fields = Array.isArray(object?.fields) ? object.fields.map(field => field.slug).sort() : [];
+  // A missing live policy pauses the current session. Only a known change replaces it.
+  const access = props.policyKey === null && props.dataSource === 'live'
+    ? null : JSON.stringify([props.policyKey, props.canCreate]);
+  const [lastAccess, setLastAccess] = useState(access);
+  if (access !== null && access !== lastAccess) setLastAccess(access);
+  const [removed, setRemoved] = useState<RemovedDraft>(null);
+  return <>
+    {removed && <div className="crm-subtle-banner" role="status">
+      This record is no longer available. {removed === 'saving'
+        ? 'We couldn’t confirm whether your last save succeeded.'
+        : 'Your unsaved changes were removed.'}
+      <Button variant="ghost" size="sm" onClick={() => setRemoved(null)}>Dismiss</Button>
+    </div>}
+    <DirectorySession onDraftRemoved={setRemoved} key={JSON.stringify([
+      props.activeSlug, object?.id, fields, props.initialQuery, props.dataSource, access ?? lastAccess,
+      props.initialReadError === deniedRecords,
+    ])} {...props} />
+  </>;
+}
+
+function DirectorySession(props: DirectoryProps & {onDraftRemoved: (removed: RemovedDraft) => void}) {
+  const [retry, setRetry] = useState<{ query: DirectoryRetry; attempt: number; snapshot: DirectoryProps["initialRows"] } | null>(null);
+  // Remount on denial so pending edits, selections and late responses belong to the old list.
+  const denied = retry?.snapshot === props.initialRows || props.initialReadError === deniedRecords;
+  const safeRows = useMemo(() => denied ? [] : props.initialRows, [denied, props.initialRows]);
+  return <ToastProvider key={props.activeSlug + ':' + (retry?.attempt ?? 0)}>
+      <Directory {...props} {...retry?.query}
+        onDenied={query => setRetry(previous => ({query, snapshot: props.initialRows, attempt: (previous?.attempt ?? 0) + 1}))}
+        initialRows={safeRows}
+        initialReadError={denied ? deniedRecords : props.initialReadError} />
+  </ToastProvider>;
 }
 
 function Directory({
+  onDenied,
+  onDraftRemoved,
   activeSlug,
   objects,
   lists,
@@ -588,6 +658,7 @@ function Directory({
   initialSort = null,
   initialHasMore = false,
   canCreate = true,
+  policyKey,
   initialReadError = '',
   initialRetryAfter,
   dataSource,
@@ -597,7 +668,7 @@ function Directory({
   objects: Array<Record<string, unknown>>;
   lists: Array<Record<string, unknown>>;
   initialViews?: Array<Record<string, unknown>>;
-  initialPipelines?: Array<{ slug?: string; stages?: Array<{ slug: string }> }>;
+  initialPipelines?: Array<{ slug?: string; stages?: Array<{ slug: string; rotting_days?: number | null }> }>;
   initialRows: Array<Record<string, unknown>>;
   initialQuery: string;
   initialChips: FilterChip[];
@@ -605,10 +676,13 @@ function Directory({
   initialSort?: unknown;
   initialHasMore?: boolean;
   canCreate?: boolean;
+  policyKey?: string | null;
   initialReadError?: string;
   initialRetryAfter?: string | null;
   dataSource: 'live' | 'preview';
   portalsBaseUrl?: string;
+  onDraftRemoved: (removed: RemovedDraft) => void;
+  onDenied: (retry: DirectoryRetry) => void;
 }) {
   const router = useRouter();
   const quickEditId = useId();
@@ -648,17 +722,39 @@ function Directory({
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
   const [truncated, setTruncated] = useState(initialHasMore);
   const querySeq = useRef(0);
+  const searchSeq = useRef<number | null>(null);
   const lastSort = useRef<unknown>(initialSort);
-  const [rows, setRows] = useState<Array<Record<string, unknown>>>(() =>
+  type Rows = typeof initialRows;
+  // Preview supplies the full dataset even for a filtered first render.
+  const [sampleRows, setSampleRows] = useState<Rows | null>(
+    initialReadError || initialRetryAfter || (initialFilterAst && dataSource !== 'preview') ? null : initialRows,
+  );
+  const [rows, setVisibleRows] = useState<Rows>(() =>
     dataSource === 'preview' && initialFilterAst
       ? initialRows.filter((row) => evaluateRecordAgainstAst(row, initialFilterAst))
       : initialRows,
   );
+  // Apply local edits, creates and removals to both views of the loaded records.
+  const setRows = (update: (previous: Rows) => Rows) => {
+    setVisibleRows(update);
+    setSampleRows(previous => previous && update(previous));
+  };
   const [showAst, setShowAst] = useState(false);
   const [readError, setReadError] = useState(initialReadError);
-  const accessDenied = readError === 'You don’t have access to these records.';
+  const accessDenied = readError === deniedRecords;
   const [listRefused, setListRefused] = useState(accessDenied);
-  const allowNew = canCreate && !listRefused;
+  const paused = policyKey === null && dataSource === 'live';
+  const allowNew = canCreate && !listRefused && !paused;
+  // A bulk loop or deferred callback may outlive the render that started it.
+  const writesEnabled = useRef(false);
+  useLayoutEffect(() => {
+    writesEnabled.current = !paused && !listRefused;
+    return () => { writesEnabled.current = false; };
+  }, [paused, listRefused]);
+  const canWrite = useCallback(() => writesEnabled.current, []);
+  const write = (url: string, init: RequestInit) => canWrite()
+    ? fetch(url, init)
+    : Promise.reject(new Error('Directory access unavailable'));
   const [throttled, setThrottled] = useState<'records' | 'search' | null>(initialRetryAfter ? 'records' : null);
   const [retryAt, setRetryAt] = useState(() => initialRetryAfter ? retryTime(initialRetryAfter) : 0);
   useEffect(() => {
@@ -672,8 +768,10 @@ function Directory({
     check();
     return () => window.clearTimeout(timer);
   }, [retryAt]);
+  const [pendingQuery, setPendingQuery] = useState<QueryChange | null>(null);
+  const queryDialogKey = useConfirmationKey(pendingQuery !== null);
+  const [changingQuery, setChangingQuery] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [phoneFiltersOpen, setPhoneFiltersOpen] = useState(false);
   const lastLimit = useRef(TABLE_LIMIT);
   const params = useSearchParams();
   const task = params.get('task');
@@ -705,7 +803,7 @@ function Directory({
   const [bulkStatusVal, setBulkStatusVal] = useState('');
   const [bulkListSlug, setBulkListSlug] = useState(params.get('addTo') ?? '');
   const [bulkBusy, setBulkBusy] = useState(false);
-  const [bulkConfirmArchive, setBulkConfirmArchive] = useState(false);
+  const [archiveReview, setArchiveReview] = useState<Array<{id: string; title: string}> | null>(null);
   const [ownerFailure, setOwnerFailure] = useState<{id:string; message:string} | null>(null);
   const [companyChange, setCompanyChange] = useState<'owner' | 'type' | 'enrich' | null>(null);
   const [patchResults, setPatchResults] = useState<Array<{title:string; result:string}>>([]);
@@ -793,7 +891,7 @@ function Directory({
     const controller = new AbortController();
     fetch('/api/crm/metadata', { signal: controller.signal })
       .then((r) => (r.ok ? r.json() : null))
-      .then((meta: { pipelines?: Array<{ slug?: string; stages?: Array<{ slug: string }> }> } | null) => {
+      .then((meta: { pipelines?: Array<{ slug?: string; stages?: Array<{ slug: string; rotting_days?: number | null }> }> } | null) => {
         setPipelineStages(
           Object.fromEntries((meta?.pipelines ?? []).map((p) => [String(p.slug ?? ''), (p.stages ?? []).map((s) => s.slug)])),
         );
@@ -909,6 +1007,7 @@ function Directory({
   const [manualCustomOwner, setManualCustomOwner] = useState(false);
   const [openAfterEdit, setOpenAfterEdit] = useState(false);
   const [previewEditMode, setPreviewEditMode] = useState(false);
+  const [editStart, setEditStart] = useState<QuickEditDraft | null>(null);
   const [previewDraft, setPreviewDraft] = useState<QuickEditDraft | null>(null);
   const [previewSaving, setPreviewSaving] = useState(false);
   const [previewEditError, setPreviewEditError] = useState<string | null>(null);
@@ -988,7 +1087,7 @@ function Directory({
     const viewSlug = targetViewSlug ?? activeViewSlug;
     if (!viewSlug) return;
     const payload = buildViewColumnsPayload(rawColumns, layoutRef.current, pinnedCols);
-    const res = await fetch(`/api/crm/views/${encodeURIComponent(viewSlug)}/columns`, {
+    const res = await write(`/api/crm/views/${encodeURIComponent(viewSlug)}/columns`, {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1241,37 +1340,87 @@ function Directory({
   const companyPanel = activeSlug === 'company' && !!(previewRecordId || companyEdit || healthRecord || createOpen);
   const fitted = !!gridWidth && (gridWidth < 760 || companyPanel || !!bulkReview || !!previewRecordId || createOpen || captureOpen);
   let available = gridWidth - 40 - (isCustom ? 112 : 0);
-  const phoneCompany = activeSlug === 'company' && gridWidth > 0 && gridWidth < 540;
-  const tableColumns = fitted ? visibleColumns.filter(col => {
+  const stacked = !isCustom && gridWidth > 0 && gridWidth < 540;
+  const tableColumns = fitted && !stacked ? visibleColumns.filter(col => {
     if (companyPanel && ['last_contacted_at','open_deal_cents'].includes(col.key)) return false;
     available -= colWidths[col.key] ?? (col.locked ? 275 : col.key === 'primary_email_norm' ? 260 : 150);
-    return col.locked || (!phoneCompany && available >= 0);
+    return col.locked || available >= 0;
   }) : visibleColumns;
 
   const previewIndex = useMemo(
     () => (previewRecordId ? sortedRows.findIndex((r) => String(r.id) === previewRecordId) : -1),
     [previewRecordId, sortedRows],
   );
-  const previewRow = previewIndex >= 0 ? sortedRows[previewIndex]! : null;
+  // Local filters can hide an edit. Only the current query can supply its record.
+  const previewRow = previewIndex >= 0 ? sortedRows[previewIndex]! :
+    previewEditMode ? rows.find(row => String(row.id) === previewRecordId) ?? null : null;
   const previewGrade = useMemo(
     () => (previewRow ? deriveAccountGrade(previewRow, activeSlug) : null),
     [previewRow, activeSlug],
   );
 
-  const draftChanged = previewEditMode && previewDraft && previewRow &&
-    JSON.stringify(previewDraft) !== JSON.stringify(buildQuickEditDraft(previewRow, customFields));
-  useDraftNavigation(Boolean(draftChanged));
-  const mayDiscard = () => !draftChanged || window.confirm('Discard your unsaved changes?');
+  // Keep an explicit opt-out even if a refresh briefly agrees with it.
+  const [pendingOptOut, setPendingOptOut] = useState(false);
+  const consentConflict = activeSlug === 'person' && previewDraft?.consent_state === '';
+  useLayoutEffect(() => {
+    if (!previewRow || !editStart || !previewDraft || (activeSlug !== 'person' && activeSlug !== 'deal')) return;
+    const current = buildQuickEditDraft(previewRow, customFields);
+    const next = { ...previewDraft };
+    let changed = false;
+    for (const field of activeSlug === 'person' ? personEditFields : dealEditFields) {
+      if (current[field] === editStart[field]) continue;
+      changed = true;
+      if (field === 'consent_state' && pendingOptOut) continue;
+      if (previewDraft[field] === editStart[field]) next[field] = current[field];
+      else if (field === 'consent_state' && previewDraft[field] !== current[field]) next[field] = '';
+    }
+    if (changed) {
+      setEditStart(current);
+      setPreviewDraft(next);
+    }
+  }, [activeSlug, previewRow, customFields, editStart, previewDraft, pendingOptOut]);
+
+  const draftChanged = previewEditMode && (pendingOptOut ||
+    (!!previewDraft && JSON.stringify(previewDraft) !== JSON.stringify(editStart)));
+  useDraftNavigation(draftChanged, previewSaving);
+  // A scope change or denial replaces the directory. Only a notice survives it.
+  const draftState: RemovedDraft = previewSaving ? 'saving' : draftChanged ? 'unsaved' : null;
+  const lastDraft = useRef(draftState);
+  useLayoutEffect(() => { lastDraft.current = draftState; }, [draftState]);
+  useLayoutEffect(() => () => {
+    ++querySeq.current;
+    if (lastDraft.current) onDraftRemoved(lastDraft.current);
+  }, [onDraftRemoved]);
+  const editVersion = useRef(0);
+  useLayoutEffect(() => () => { ++editVersion.current; }, [previewRecordId, previewEditMode]);
+  const mayDiscard = () => !previewSaving && (!draftChanged || window.confirm('Discard your unsaved changes?'));
   const exitPreviewEdit = () => {
+    setPendingQuery(null);
+    setPreviewSaving(false);
     setPreviewEditMode(false);
+    setPendingOptOut(false);
     setPreviewEditError(null);
     setPreviewDraft(null);
+    setEditStart(null);
   };
 
+  useLayoutEffect(() => {
+    if (!previewRecordId || previewRow) return;
+    if (draftState) onDraftRemoved(draftState);
+    if (previewEditMode && dataSource === 'live') setSampleRows(previous => previous?.filter(row => String(row.id) !== previewRecordId) ?? null);
+    setPreviewRecordId(null);
+    exitPreviewEdit();
+  }, [previewRecordId, previewRow, previewEditMode, draftState, dataSource, onDraftRemoved]);
+
   const openPreviewEdit = (row: Record<string, unknown>) => {
+    if (changingQuery) return;
+    onDraftRemoved(null);
     setOpenAfterEdit(false);
     setManualCustomOwner(false);
-    setPreviewDraft(buildQuickEditDraft(row, customFields));
+    const draft = buildQuickEditDraft(row, customFields);
+    setPendingOptOut(false);
+    setEditStart(draft);
+    setPreviewDraft(draft);
     setPreviewEditError(null);
     setPreviewEditMode(true);
   };
@@ -1284,7 +1433,7 @@ function Directory({
 
   const handlePreviewEditSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!previewRow || !previewDraft) return;
+    if (paused || loading || consentConflict || previewSaving || !previewRow || !previewDraft || !editStart) return;
     setPreviewEditError(null);
     const pId = String(previewRow.id);
     let patch: Record<string, unknown> = {};
@@ -1300,38 +1449,27 @@ function Directory({
         setPreviewEditError('Provide a first name, last name, or work email.');
         return;
       }
-      patch = {
-        first_name: previewDraft.first_name.trim() || null,
-        last_name: previewDraft.last_name.trim() || null,
-        title: previewDraft.title.trim() || null,
-        primary_email_norm: previewDraft.primary_email_norm.trim() || null,
-        consent_state: previewDraft.consent_state || 'unknown',
-        owner_id: previewDraft.owner_id.trim() || null,
-      };
+      for (const field of personEditFields) {
+        const value = previewDraft[field].trim();
+        if (value !== editStart[field].trim()) patch[field] = value || (field === 'consent_state' ? 'unknown' : null);
+      }
     } else if (activeSlug === 'deal') {
       if (!previewDraft.deal_title.trim()) {
         setPreviewEditError('Deal title is required.');
         return;
       }
-      let amountCents = 0;
-      if (previewDraft.amount.trim()) {
-        const parsed = parseMoneyToCents(previewDraft.amount);
-        if (!parsed.ok) {
-          setPreviewEditError(parsed.error);
-          return;
-        }
-        amountCents = parsed.cents;
-      }
-      patch = {
-        title: previewDraft.deal_title.trim(),
-        status: previewDraft.status || 'open',
-        amount_cents: amountCents,
-        close_date: previewDraft.close_date.trim() || null,
-        owner_id: previewDraft.owner_id.trim() || null,
-      };
-      const currentStage = String(previewRow.stage_slug ?? '');
-      if (previewDraft.stage_slug && previewDraft.stage_slug !== currentStage) {
-        patch.stage_slug = previewDraft.stage_slug;
+      for (const field of dealEditFields) {
+        const value = previewDraft[field].trim();
+        if (value === editStart[field].trim()) continue;
+        if (field === 'amount') {
+          const parsed = parseMoneyToCents(value || '0');
+          if (!parsed.ok) {
+            setPreviewEditError(parsed.error);
+            return;
+          }
+          if (parsed.cents !== Number(previewRow.amount_cents ?? 0)) patch.amount_cents = parsed.cents;
+        } else if (field === 'deal_title') patch.title = value;
+        else if (field !== 'stage_slug' || value) patch[field] = value || null;
       }
     } else {
       if (!previewDraft.display_name.trim()) {
@@ -1372,9 +1510,14 @@ function Directory({
       };
     }
 
+    if (!Object.keys(patch).length) {
+      exitPreviewEdit();
+      return;
+    }
+    const version = editVersion.current;
     setPreviewSaving(true);
     try {
-      const res = await fetch(
+      const res = await write(
         `/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(pId)}`,
         {
           method: 'PATCH',
@@ -1390,6 +1533,7 @@ function Directory({
           details?: { violations?: Array<{ message?: string }> };
         };
       } | null;
+      if (version !== editVersion.current) return;
       if (!res.ok || !json?.ok || !json.record) {
         const violationMsg = json?.error?.details?.violations
           ?.map((v) => v.message)
@@ -1412,9 +1556,9 @@ function Directory({
         router.push('/records/' + encodeURIComponent(activeSlug) + '/' + encodeURIComponent(pId));
       }
     } catch {
-      setPreviewEditError('Network error saving changes.');
+      if (version === editVersion.current) setPreviewEditError('Network error saving changes.');
     } finally {
-      setPreviewSaving(false);
+      if (version === editVersion.current) setPreviewSaving(false);
     }
   };
 
@@ -1510,28 +1654,52 @@ function Directory({
     return [...dated.filter((f) => !isFallback(f.key)), ...dated.filter((f) => isFallback(f.key))];
   }, [filterFields]);
 
+  const refuseQuery = (filter: FilterNode | null, sort: unknown) => {
+    setListRefused(true);
+    setVisibleRows([]);
+    setSampleRows(null);
+    setReadError(deniedRecords);
+    onDenied({ initialFilterAst: filter, initialSort: sort, initialQuery: queryText });
+  };
+
+  const finishQuery = () => {
+    setLoading(false);
+    setChangingQuery(false);
+  };
+
   const runQuery = async (
     nextFilter: FilterNode | null,
     { sort = null, limit = recordLimit(viewMode, groupBy), keepSelection = false }: { sort?: unknown; limit?: number; keepSelection?: boolean } = {},
+    seq = ++querySeq.current,
   ) => {
-    if (!accessDenied) setReadError('');
-    const seq = ++querySeq.current;
+    if (!listRefused) setReadError('');
     lastSort.current = sort;
     lastLimit.current = limit;
     if (retryAt) {
+      finishQuery();
       setThrottled('records');
       return;
     }
     setThrottled(null);
     setLoading(true);
-    if (!keepSelection) setSelectedIds([]);
-    setBulkConfirmArchive(false);
+    if (!keepSelection) {
+      setSelectedIds([]);
+      setArchiveReview(null);
+    }
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/query`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ filter: nextFilter, sort, limit }),
       });
+      if (seq !== querySeq.current) return;
+      if (res.status === 401 || res.status === 403) return refuseQuery(nextFilter, sort);
+      if (res.status === 404 || res.status === 410) {
+        setVisibleRows([]);
+        setSampleRows(null);
+        setReadError('Could not load these records.');
+        return;
+      }
       const json = (await res.json()) as {
         ok?: boolean;
         previewMode?: boolean;
@@ -1546,30 +1714,54 @@ function Directory({
         return;
       }
       if (!res.ok || !json.ok || !Array.isArray(json.rows)) {
-        if (res.status === 401 || res.status === 403) setListRefused(true);
-        setReadError([401,403].includes(res.status) ? 'You don’t have access to these records.' : 'Could not load these records.');
+        setReadError('Could not load these records.');
         return;
       }
       setListRefused(false);
       setReadError('');
       // The preview route ignores `in` and strict date ranges, so apply kernel semantics to its full demo set here.
-      const isPreview = json.previewMode && dataSource === 'preview';
-      setRows(
-        isPreview && nextFilter ? initialRows.filter((r) => evaluateRecordAgainstAst(r, nextFilter)) : json.rows,
-      );
+      const preview = json.previewMode && dataSource === 'preview' ? sampleRows : null;
+      if (!nextFilter) setSampleRows(preview ?? json.rows);
+      setVisibleRows(preview && nextFilter
+        ? preview.filter(row => evaluateRecordAgainstAst(row, nextFilter))
+        : preview ?? json.rows);
       setTruncated(Boolean(json.nextCursor));
     } catch {
       if (seq === querySeq.current) setReadError('Could not load these records.');
     } finally {
-      if (seq === querySeq.current) setLoading(false);
+      if (seq === querySeq.current) finishQuery();
     }
   };
+
+  // A server snapshot refreshes the current query without replacing the editor or its session.
+  const previousRows = useRef(initialRows);
+  useLayoutEffect(() => {
+    if (previousRows.current === initialRows || activeSlug === 'lists') return;
+    previousRows.current = initialRows;
+    // The text parser and its record query share one sequence number.
+    if (searchSeq.current === querySeq.current) {
+      if (dataSource === 'live' && !initialFilterAst && !initialReadError && !initialRetryAfter) setSampleRows(initialRows);
+      return;
+    }
+    if (initialRetryAfter || initialReadError) {
+      ++querySeq.current;
+      finishQuery();
+      if (initialRetryAfter) {
+        setThrottled('records');
+        setRetryAt(retryTime(initialRetryAfter));
+      } else if (!listRefused) setReadError(initialReadError);
+      return;
+    }
+    if (dataSource === 'live' && !initialFilterAst) setSampleRows(initialRows);
+    void runQuery(filterAst, { sort: lastSort.current, limit: lastLimit.current, keepSelection: true });
+  }, [initialRows]);
 
   useEffect(() => {
     setActionsOpen(false);
     setPreviewRecordId(null);
     setPreviewEditMode(false);
     setPreviewDraft(null);
+    setEditStart(null);
     setPreviewEditError(null);
     setFocusedRowIdx(-1);
     setDraggingColKey(null);
@@ -1579,7 +1771,7 @@ function Directory({
 
   const kbdHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   kbdHandlerRef.current = (event: KeyboardEvent) => {
-    if (healthRecord || companyEdit || activeSlug === 'lists' || document.querySelector('.crm-record-form')) return;
+    if (listRefused || healthRecord || companyEdit || activeSlug === 'lists' || document.querySelector('.crm-record-form')) return;
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (hasOpenModalDialog() || csvOpen || dupOpen || createOpen || editingCell || actionsOpen) return;
 
@@ -1675,7 +1867,7 @@ function Directory({
       const targetId = String(targetRow.id);
       if (previewRecordId === targetId) {
         closePreview();
-      } else {
+      } else if (mayDiscard()) {
         setFocusedRowIdx(targetIdx);
         setPreviewRecordId(targetId);
         exitPreviewEdit();
@@ -1683,7 +1875,7 @@ function Directory({
       return;
     }
 
-    if (key === 'e') {
+    if (key === 'e' && !changingQuery) {
       event.preventDefault();
       if (previewRow) {
         if (previewEditMode) {
@@ -1708,8 +1900,40 @@ function Directory({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Only user changes replace the query. Refreshes keep the current editor.
+  const changeQuery = (change: QueryChange, discard = false) => {
+    if (retryAt || previewSaving) return;
+    if (draftChanged && !discard) {
+      setPendingQuery(change);
+      return;
+    }
+    if (previewEditMode) {
+      setPreviewRecordId(null);
+      exitPreviewEdit();
+    }
+    setChangingQuery(true);
+    setRulesOpen(false);
+    setActionsOpen(false);
+    switch (change.kind) {
+      case 'search': return void handleNlSubmit();
+      case 'rules': return void applyRuleSet(change.rules);
+      case 'view': return void applySavedView(change.view);
+      case 'clearSearch': return void clearSearch();
+      case 'clear': return void clearAllFilters();
+      case 'more': return void runQuery(filterAst, {
+        sort:lastSort.current, limit:Math.min(lastLimit.current + TABLE_LIMIT, SUMMARY_LIMIT), keepSelection:true,
+      });
+      case 'calendar':
+        showCalendar();
+        break;
+      case 'group':
+        groupRowsBy(change.field);
+        break;
+    }
+    void runQuery(filterAst, {sort:lastSort.current, limit:SUMMARY_LIMIT});
+  };
+
   const applyRuleSet = async (next: FilterRuleSet) => {
-    const onlyCombinatorChanged = next.rules === ruleSet.rules;
     setActiveViewSlug(null);
     setSearchBase(null);
     setQueryText('');
@@ -1717,39 +1941,39 @@ function Directory({
     if (next.rules.length === 0) {
       setShowAst(false);
     }
-    if (onlyCombinatorChanged && next.rules.length < 2) return;
     await runQuery(buildFilterAstFromRules(next, filterFields));
   };
 
-  const loadSummaryRows = () => {
-    if (truncated && rows.length < SUMMARY_LIMIT) {
-      void runQuery(filterAst, { sort: lastSort.current, limit: SUMMARY_LIMIT });
-    }
+  const needsSummary = truncated && rows.length < SUMMARY_LIMIT;
+  const showCalendar = () => {
+    setExpandedDay(null);
+    setViewMode('calendar');
+    setSelectedIds([]);
+    setArchiveReview(null);
   };
 
   const changeViewMode = (next: ViewMode) => {
+    if (next === 'calendar') return needsSummary ? changeQuery({kind:'calendar'}) : showCalendar();
     setExpandedDay(null);
     setViewMode(next);
-    if (next === 'calendar') {
-      setSelectedIds([]);
-      setBulkConfirmArchive(false);
-      loadSummaryRows();
-    }
   };
 
-  const changeGroupBy = (next: string) => {
+  const groupRowsBy = (next: string) => {
     setGroupBy(next);
     setCollapsedGroups([]);
-    if (next) loadSummaryRows();
+  };
+  const changeGroupBy = (field: string) => {
+    if (field && needsSummary) changeQuery({kind:'group', field});
+    else groupRowsBy(field);
   };
 
   const toggleGroup = (value: string) => {
     setCollapsedGroups((prev) => (prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value]));
   };
 
-  const handleNlSubmit = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (retryAt) return;
+  const handleNlSubmit = async () => {
+    const seq = ++querySeq.current;
+    searchSeq.current = seq;
     setThrottled(null);
     setActiveViewSlug(null);
     setLoading(true);
@@ -1759,26 +1983,29 @@ function Directory({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ object_slug: activeSlug, query: queryText }),
       });
+      if (seq !== querySeq.current) return;
+      if (res.status === 401 || res.status === 403) return refuseQuery(filterAst, lastSort.current);
       if (res.status === 429) {
         setThrottled('search');
         setRetryAt(retryTime(res.headers.get('Retry-After')));
         return;
       }
       const json = (await res.json()) as { ok?: boolean; filter?: FilterNode | null; sort?: unknown };
+      if (seq !== querySeq.current) return;
       if (res.ok && json.ok) {
         const next = parseFilterAstToRules(json.filter, filterFields);
         if (activeSlug === 'deal' && next.rules.some(rule => rule.kind === 'condition' && rule.field === 'status')) setCategory('');
         setSearchBase(searchBase ?? { rules: ruleSet, sort: lastSort.current, viewSlug: activeViewSlug });
         setRuleSet(next);
-        await runQuery(buildFilterAstFromRules(next, filterFields), { sort: json.sort });
+        await runQuery(buildFilterAstFromRules(next, filterFields), { sort: json.sort }, seq);
       } else {
-        if (res.status === 401 || res.status === 403) setListRefused(true);
-        setReadError([401,403].includes(res.status) ? 'You don’t have access to these records.' : 'Could not apply this filter.');
+        setReadError('Could not apply this filter.');
       }
     } catch {
-      setReadError('Could not apply this filter.');
+      if (seq === querySeq.current) setReadError('Could not apply this filter.');
     } finally {
-      setLoading(false);
+      if (seq === querySeq.current) finishQuery();
+      if (searchSeq.current === seq) searchSeq.current = null;
     }
   };
 
@@ -1795,7 +2022,7 @@ function Directory({
   };
 
   const clearSearch = async () => {
-    if (!searchBase) return;
+    if (!searchBase) return finishQuery();
     setQueryText('');
     setActiveViewSlug(searchBase.viewSlug);
     setRuleSet(searchBase.rules);
@@ -1856,7 +2083,7 @@ function Directory({
     setBulkNotice(null);
     try {
       const columnsConfigPayload = buildViewColumnsPayload(rawColumns, layoutRef.current, pinnedCols);
-      const res = await fetch('/api/crm/views', {
+      const res = await write('/api/crm/views', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -1899,19 +2126,26 @@ function Directory({
     }
   };
 
+  const viewWithoutEditor = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    viewWithoutEditor.current = previewEditMode ? null : activeViewSlug;
+  }, [activeViewSlug, previewEditMode]);
   const handleDeleteView = async (slug: string) => {
+    if (activeViewSlug === slug && (retryAt || previewSaving || !mayDiscard())) return;
+    if (activeViewSlug === slug && previewEditMode) exitPreviewEdit();
+    const seq = querySeq.current;
     setRemoveView(null);
     setActionsOpen(false);
-    const res = await fetch(`/api/crm/views/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => null);
+    const res = await write(`/api/crm/views/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => null);
     if (!(await saveReply(res))) return setBulkNotice('Could not delete the view.');
     {
       setSavedViews((prev) => prev.filter((v) => v.slug !== slug));
-      if (activeViewSlug === slug) {
+      if (activeViewSlug === slug && viewWithoutEditor.current === slug && seq === querySeq.current) {
         setGroupBy('');
         setExpandedDay(null);
         setViewMode('table');
         setSortField(null);
-        await clearAllFilters();
+        changeQuery({kind:'clear'}, true);
       }
     }
   };
@@ -1962,7 +2196,7 @@ function Directory({
       else setBulkNotice(message);
     };
     try {
-      const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(recordId)}`, {
+      const res = await write(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(recordId)}`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(patch),
@@ -1981,7 +2215,7 @@ function Directory({
 
   const commitInlineEdit = (overrideVal?: string) => {
     const cell = editingRef.current;
-    if (!cell) return;
+    if (!cell || !writesEnabled.current) return;
     setEditingCell(null);
     const { recordId, field } = cell;
     const input = (overrideVal ?? cell.value).trim();
@@ -2036,7 +2270,7 @@ function Directory({
   const handleShareIntakeLink = async () => {
     setMintingIntake(true);
     try {
-      const res = await fetch('/api/crm/portals/tokens', {
+      const res = await write('/api/crm/portals/tokens', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ kind: 'lead_form', slug: 'wholesale-intake', expires_in_hours: 720 }),
@@ -2109,7 +2343,7 @@ function Directory({
       if (dataSource === 'preview') {
         setRemovedSamples(old => ({...old, [selectedListSlug]: [...(old[selectedListSlug] ?? []), entry.record_id]}));
       } else {
-        const response = await fetch('/api/crm/lists/' + encodeURIComponent(selectedListSlug) +
+        const response = await write('/api/crm/lists/' + encodeURIComponent(selectedListSlug) +
           '/entries/' + encodeURIComponent(entry.record_id), {method:'DELETE'});
         if (response.status === 403 || response.status === 401) {
           setRemoveError('You don’t have permission to edit this list.');
@@ -2137,10 +2371,18 @@ function Directory({
   const allVisibleIds = (
     recordGroups?.filter((g) => !collapsedGroups.includes(g.value)).flatMap((g) => g.rows) ?? sortedRows
   ).map((r) => String(r.id));
+  const visibleIds = new Set(allVisibleIds);
+  const archiveTargets = selectedRows.filter(row => visibleIds.has(String(row.id))).map(row => ({
+    id: String(row.id), title: recordDisplayTitle(activeSlug, row),
+  }));
+  const archiveMatches = archiveReview !== null && archiveReview.length === archiveTargets.length &&
+    archiveReview.every(({id, title}, index) => id === archiveTargets[index]?.id && title === archiveTargets[index]?.title);
+  if (archiveReview && (!archiveMatches || paused || readError || throttled)) setArchiveReview(null);
+  if (selectedIds.some(id => !visibleIds.has(id))) setSelectedIds(selectedIds.filter(id => visibleIds.has(id)));
   const allSelected = allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
 
   const toggleSelectAll = () => {
-    setBulkConfirmArchive(false);
+    setArchiveReview(null);
     if (allSelected) {
       setSelectedIds([]);
     } else {
@@ -2149,7 +2391,7 @@ function Directory({
   };
 
   const toggleSelectRow = (id: string) => {
-    setBulkConfirmArchive(false);
+    setArchiveReview(null);
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
@@ -2162,7 +2404,7 @@ function Directory({
     let failed = 0;
     try {
       for (const id of ids) {
-        const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
+        const res = await write(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(patch),
@@ -2209,7 +2451,7 @@ function Directory({
           activeSlug === 'company'
             ? { domain: row?.domain_norm ? String(row.domain_norm) : undefined, apply_fields: true }
             : { email: row?.primary_email_norm ? String(row.primary_email_norm) : undefined, apply_fields: true };
-        const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}/enrich`, {
+        const res = await write(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}/enrich`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body),
@@ -2259,7 +2501,7 @@ function Directory({
         const title = recordDisplayTitle(activeSlug, row);
         const lane = resolveRecordMotionLane(row);
         const origin = resolveRecordOriginBucket(row);
-        const res = await fetch('/api/crm/agent-proposals', {
+        const res = await write('/api/crm/agent-proposals', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -2295,7 +2537,7 @@ function Directory({
     setBulkBusy(true);
     setBulkNotice(null);
     try {
-      const res = await fetch(reviewFirst ? '/api/crm/cadences/enroll-reviewed' : '/api/crm/cadences/enroll-batch', {
+      const res = await write(reviewFirst ? '/api/crm/cadences/enroll-reviewed' : '/api/crm/cadences/enroll-batch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -2333,7 +2575,7 @@ function Directory({
     const results: typeof bulkRooms = [];
     try {
       for (const {id, title} of previewSelectedRows(5)) {
-        const res = await fetch('/api/crm/abm/rooms', {
+        const res = await write('/api/crm/abm/rooms', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -2363,7 +2605,7 @@ function Directory({
     let skipped = 0;
     try {
       for (const entry of entries) {
-        const res = await fetch(`/api/crm/lists/${encodeURIComponent(targetList.value)}/entries`, {
+        const res = await write(`/api/crm/lists/${encodeURIComponent(targetList.value)}/entries`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ record_id: entry.id, add_only: true }),
@@ -2423,7 +2665,7 @@ function Directory({
           skip(recordJson?.record || demoRow ? reason : 'consent_unverified');
           continue;
         }
-        const res = await fetch('/api/crm/cadences/enroll', {
+        const res = await write('/api/crm/cadences/enroll', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -2463,14 +2705,14 @@ function Directory({
   };
 
   const runBulkArchive = async () => {
-    if (selectedIds.length === 0) return;
+    if (!archiveMatches || !archiveReview.length || loading || bulkBusy || paused) return;
     setBulkBusy(true);
     setBulkNotice(null);
     const archivedIds: string[] = [];
     let failed = 0;
     try {
-      for (const id of selectedIds) {
-        const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
+      for (const {id} of archiveReview) {
+        const res = await write(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
           method: 'DELETE',
         }).catch(() => null);
         if (await saveReply(res)) {
@@ -2486,7 +2728,7 @@ function Directory({
         `Archived ${archivedIds.length} record${archivedIds.length === 1 ? '' : 's'}${failed > 0 ? ` (${failed} failed)` : ''}.`,
       );
       setSelectedIds([]);
-      setBulkConfirmArchive(false);
+      setArchiveReview(null);
     } finally {
       setBulkBusy(false);
     }
@@ -2702,7 +2944,7 @@ function Directory({
         switch (col.key) {
           case 'title':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0, flex: 1 }}>
                     <Link href={href} className="crm-table-name" title={dealTitle}>
@@ -2716,7 +2958,7 @@ function Directory({
             );
           case 'stage_slug':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {stageOptions.length > 0
                   ? renderInlineSelect(
                       'stage_slug',
@@ -2736,13 +2978,13 @@ function Directory({
             );
           case 'ai_score':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <AiReasoningCell row={row} objectSlug="deal" recordHref={href} mode="grade" />
               </td>
             );
           case 'status':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {renderInlineSelect(
                   'status',
                   status,
@@ -2757,7 +2999,7 @@ function Directory({
             );
           case 'amount_cents':
             return (
-              <td key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap' }}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap' }}>
                 {renderInlineText(
                   'amount_cents',
                   amountCents == null ? 'No amount' : formatCurrencyCents(amountCents, String(row.currency ?? '')),
@@ -2768,7 +3010,7 @@ function Directory({
           case 'weighted_cents': {
             const weighted = computeDealWeightedCents(row);
             return (
-              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                 {amountCents == null ? 'No amount' : formatCurrencyCents(weighted, String(row.currency ?? ''))}
               </td>
             );
@@ -2787,22 +3029,25 @@ function Directory({
             });
             const stalled = row.is_rotting === true;
             const days = typeof row.days_in_stage === 'number' ? Math.floor(row.days_in_stage) : null;
-            const limit = Number(row.rotting_days);
+            const stage = initialPipelines?.find(p => p.slug === row.pipeline_slug)?.stages?.find(s => s.slug === stageSlug);
+            const limit = Number(row.rotting_days ?? stage?.rotting_days);
             const label = stalled && days !== null
               ? days + ' days' + (limit > 0 ? ', limit ' + limit : ' in stage')
               : stalled ? 'Overdue' : health.band === 'healthy' ? 'On track' : health.label.charAt(0) + health.label.slice(1).toLowerCase();
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <span className="crm-state" data-tone={stalled || health.band === 'at_risk' ? 'bad' : health.band === 'watch' ? 'warn' : 'ok'}
                   title={health.label + ' (' + health.score + ') · ' + health.topCue}>
                   {label}
                 </span>
+                {(!stalled || days === null) && Number.isFinite(limit) && limit > 0 &&
+                  <small className="crm-dim block">Limit {limit} {limit === 1 ? 'day' : 'days'}</small>}
               </td>
             );
           }
           case 'close_date':
             return (
-              <td key={col.key} style={{ whiteSpace: 'nowrap' }}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key} style={{ whiteSpace: 'nowrap' }}>
                 {renderInlineText(
                   'close_date',
                   formatShortDate(row.close_date ? String(row.close_date) : null),
@@ -2812,7 +3057,7 @@ function Directory({
             );
           case 'owner_id':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {renderInlineText('owner_id', ownerId || '-', {
                   initial: ownerId,
                   displayNode: <Teammate row={row} />,
@@ -2820,7 +3065,7 @@ function Directory({
               </td>
             );
           default:
-            return <td key={col.key}>-</td>;
+            return <td data-field={col.locked ? undefined : col.label} key={col.key}>-</td>;
         }
       };
       return (
@@ -2847,7 +3092,7 @@ function Directory({
         switch (col.key) {
           case 'name':
             return (
-              <td key={col.key} className="crm-company-name">
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-company-name">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
                     <EntityAvatar label={companyName} />
@@ -2857,39 +3102,31 @@ function Directory({
                   </span>
                   {renderQuickPreviewTrigger(companyName)}
                 </div>
-                <span className="crm-company-row-description crm-dim">
-                  {formatHumanLabel(lifecycle)}, {phoneCompany ? renderInlineText('owner_id', ownerId || '-', {
-                    initial: ownerId, displayNode: recordOwnerLabel(row.owner_id, row.owner_name),
-                  }) : recordOwnerLabel(row.owner_id, row.owner_name)}
-                </span>
-                <span className="crm-company-row-value" aria-label="Open deal amount">
-                  {row.open_deal_cents == null ? '—' : formatCurrencyCents(Number(row.open_deal_cents), String(row.currency ?? ''))}
-                </span>
               </td>
             );
           case 'last_contacted_at':
-            return <td key={col.key}>{row.last_contacted_at ? formatWorkDate(row.last_contacted_at) : '—'}</td>;
+            return <td data-field={col.locked ? undefined : col.label} key={col.key}>{row.last_contacted_at ? formatWorkDate(row.last_contacted_at) : '—'}</td>;
           case 'open_deal_cents':
           case 'purchases_12m_cents':
-            return <td key={col.key} className="crm-num crm-align-end">{row[col.key] == null
+            return <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-num crm-align-end">{row[col.key] == null
               ? '—' : formatCurrencyCents(Number(row[col.key]), String(row.currency ?? ''))}</td>;
           case 'ai_score':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <AiReasoningCell row={row} objectSlug="company" recordHref={href} mode="grade" />
               </td>
             );
           case 'domain_norm': {
             const domainVal = String(row.domain_norm ?? '').trim();
             return (
-              <td key={col.key} className="crm-muted">
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-muted">
                 {renderInlineText('domain_norm', domainVal || '-', { initial: domainVal })}
               </td>
             );
           }
           case 'industry':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {renderInlineText('industry', industry || '-', {
                   initial: industry,
                   displayNode: industry ? (
@@ -2904,7 +3141,7 @@ function Directory({
             );
           case 'arr_cents':
             return (
-              <td key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
                 {renderInlineText(
                   'arr_cents',
                   row.arr_cents != null ? formatCurrencyCents(arrCents, String(row.currency ?? '')) : '-',
@@ -2915,7 +3152,7 @@ function Directory({
           case 'implied_mrr_cents': {
             const mrr = computeCompanyImpliedMrrCents(row);
             return (
-              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                 {mrr > 0 ? `${formatCurrencyCents(mrr, String(row.currency ?? ''))}/mo` : '-'}
               </td>
             );
@@ -2923,7 +3160,7 @@ function Directory({
           case 'renewal_window': {
             const badge = computeCompanyRenewalBadge(row);
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {badge ? (
                   <span >
                     {badge.label}
@@ -2936,7 +3173,7 @@ function Directory({
           }
           case 'lifecycle_stage':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {renderInlineSelect(
                   'lifecycle_stage',
                   lifecycle,
@@ -2952,7 +3189,7 @@ function Directory({
             );
           case 'owner_id':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {renderInlineText('owner_id', ownerId || '-', {
                   initial: ownerId,
                   displayNode: <Teammate row={row} />,
@@ -2960,7 +3197,7 @@ function Directory({
               </td>
             );
           default:
-            return <td key={col.key}>-</td>;
+            return <td data-field={col.locked ? undefined : col.label} key={col.key}>-</td>;
         }
       };
       return (
@@ -2986,7 +3223,7 @@ function Directory({
         switch (col.key) {
           case 'name':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
                     <EntityAvatar label={personName} round />
@@ -3001,31 +3238,31 @@ function Directory({
             );
           case 'relationship_score':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <AiReasoningCell row={row} objectSlug="person" recordHref={href} mode="score" />
               </td>
             );
           case 'company_name':
-            return <td key={col.key}>{
+            return <td data-field={col.locked ? undefined : col.label} key={col.key}>{
               row.company_id ? <Link href={`/records/company/${encodeURIComponent(String(row.company_id))}`}>
                 {companyName ?? 'Linked company'}
               </Link> : companyName ?? 'Unavailable'
             }</td>;
           case 'title':
             return (
-              <td key={col.key} className="crm-muted">
+              <td data-field={col.locked ? undefined : col.label} key={col.key} className="crm-muted">
                 {renderInlineText('title', String(row.title ?? '-'))}
               </td>
             );
           case 'primary_email_norm':
             return (
-              <td key={col.key} >
+              <td data-field={col.locked ? undefined : col.label} key={col.key} >
                 {String(row.primary_email_norm ?? '-')}
               </td>
             );
           case 'consent_state':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 <span className="crm-state" data-tone={consent === 'granted' ? 'ok' : consent === 'unknown' ? 'warn' : 'neutral'}>{
                   consent === 'granted' ? 'Allowed' : consent === 'withdrawn' ? 'Opted out' :
                     consent === 'unknown' ? 'Not asked' : consent ? formatHumanLabel(consent) : '—'
@@ -3033,12 +3270,12 @@ function Directory({
               </td>
             );
           case 'last_contacted_at':
-            return <td key={col.key} style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
+            return <td data-field={col.locked ? undefined : col.label} key={col.key} style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
               {row.last_contacted_at ? formatShortDate(String(row.last_contacted_at)) : '—'}
             </td>;
           case 'owner_id':
             return (
-              <td key={col.key}>
+              <td data-field={col.locked ? undefined : col.label} key={col.key}>
                 {renderInlineText('owner_id', ownerId || '-', {
                   initial: ownerId,
                   displayNode: <Teammate row={row} />,
@@ -3046,7 +3283,7 @@ function Directory({
               </td>
             );
           default:
-            return <td key={col.key}>-</td>;
+            return <td data-field={col.locked ? undefined : col.label} key={col.key}>-</td>;
         }
       };
       return (
@@ -3247,14 +3484,19 @@ function Directory({
     }
   }
 
-  if (listRefused && !sortedRows.length) return <section role="alert">
+  if (listRefused) return <section role="alert">
     <PageActions title={plural}><Link className="crm-btn" href="/today">Go to Today</Link></PageActions>
     <EmptyState icon={<LockKeyhole/>} title="You do not have access to this page"
-      description={accessDenied ? 'Ask your administrator for access.' : readError || 'Checking access…'} primaryLabel="Try again"
+      description={[deniedRecords, 'Ask your administrator for access.', !accessDenied && readError, throttled && 'CRM is receiving too many requests. Wait before refreshing.'].filter(Boolean).join(' ')} primaryLabel="Try again"
       onPrimary={() => void runQuery(filterAst, {sort:lastSort.current, limit:lastLimit.current})}/>
   </section>;
 
-  if (csvOpen || dupOpen) return <div className="crm-page crm-import-page">
+  const recovery = paused && <div role="alert" className="crm-subtle-banner">
+    Could not check permissions. Saving is paused.
+    <Button type="button" variant="secondary" onClick={() => router.refresh()}>Check permissions</Button>
+  </div>;
+  const access = { paused, canWrite, recovery };
+  if (csvOpen || dupOpen) return <DirectoryAccess.Provider value={access}><div className="crm-page crm-import-page">
     {!csvOpen ? null : activeSlug === 'company' || activeSlug === 'person' || activeSlug === 'deal' ? (
       <CsvImportWizardDialog
         objectSlug={activeSlug}
@@ -3287,16 +3529,15 @@ function Directory({
         setBulkNotice('Merged two records into one.');
       }}
     />
-  </div>;
-  const keepLoaded = accessDenied && sortedRows.length > 0;
+  </div></DirectoryAccess.Provider>;
   const compactTools = companyPanel && gridWidth >= 540;
   const ownerFilter = owners.length > 0 && <CrmSelect size="sm" ariaLabel="Owner on this page" prefix="Owner" value={owner}
                 options={[{value:'',label:'Everyone'}, ...owners.map(value => ({value,label:formatHumanLabel(value)}))]}
                 onChange={value => {setOwner(value); setSelectedIds([]);}} />;
   const directoryActions = <>
     {activeSlug === 'company' && <div className="crm-company-phone-controls">
-      <Button variant="ghost" aria-expanded={phoneFiltersOpen} aria-controls="crm-directory-tools"
-        onClick={() => {setPhoneFiltersOpen(open => !open); setMoreOpen(false);}}>Filter and view</Button>
+      <Button variant="ghost" aria-controls="crm-directory-tools"
+        onClick={() => {setMoreOpen(false); requestAnimationFrame(() => searchInput.current?.focus());}}>Filter and view</Button>
       <Button variant="ghost" onClick={() => {setMoreOpen(false); showTask('import');}}>Import</Button>
       <Button variant="ghost" disabled={!sortedRows.length} onClick={() => {setMoreOpen(false); handleExportCsv();}}>Export</Button>
     </div>}
@@ -3309,7 +3550,7 @@ function Directory({
       setMoreOpen(false);
       showTask('duplicates');
     }}><GitMerge size={13} aria-hidden/> Duplicates</Button>}
-    <Button variant="ghost" disabled={mintingIntake} onClick={() => {
+    <Button variant="ghost" disabled={paused || mintingIntake} onClick={() => {
       setMoreOpen(false);
       void handleShareIntakeLink();
     }}><Share2 size={13} aria-hidden/> {mintingIntake ? 'Creating Intake Link...' : 'Share Intake Link'}</Button>
@@ -3318,7 +3559,25 @@ function Directory({
       setCaptureOpen(true);
     }}>Review suggested contacts</Button>}
   </>;
+  const inlineBulkActions = bulkReview?.field === 'status' || bulkReview?.list;
+  const bulkActions = bulkReview && <div className="crm-panel-buttons">
+    <Button variant="ink" disabled={paused || bulkBusy || !bulkReview.entries.length || (bulkReview.sequence && (!enrollment?.ids.length || !sequenceTemplate)) || (bulkReview.list && (!targetList || selectedIds.length !== bulkReview.entries.length))} onClick={() => {
+      const {submit} = bulkReview;
+      setBulkReview(null);
+      if (bulkReview.sequence && enrollment && sequenceTemplate) {
+        void runBulkEnrollMultiInbox(enrollment.ids,sequenceTemplate,selectedIds.length - enrollment.ids.length);
+      } else if (bulkReview.field) {
+        void runBulkPatch({[bulkReview.field]:bulkStatusVal}, bulkReview.confirm, bulkReview.entries.map(entry => entry.id));
+      } else if (bulkReview.list) void runBulkAddToList(bulkReview.entries);
+      else void submit?.();
+    }}>{bulkReview.sequence ? enrollment?.confirm ?? "Enroll" : bulkReview.field ? 'Update ' + bulkReview.entries.length + (bulkReview.field === 'status'
+      ? bulkReview.entries.length === 1 ? ' deal' : ' deals'
+      : bulkReview.entries.length === 1 ? ' person' : ' people') : bulkReview.confirm}</Button>
+    <Button variant="secondary" onClick={() => setBulkReview(null)}>Cancel</Button>
+  </div>;
   return (
+    <DirectoryAccess.Provider value={access}>
+    {recovery}
     <div className="crm-page crm-page-wide" data-directory={activeSlug} data-custom={isCustom || undefined}>
       {activeSlug !== 'lists' && (
         <PageActions title={plural}>
@@ -3333,15 +3592,26 @@ function Directory({
           {allowNew && <Button ref={newRecordButton} variant={createOpen || previewRecordId || rulesOpen || colsOpen || actionsOpen || selectedIds.length > 0 || (viewMode === 'calendar' && expandedDay) ? 'secondary' : 'ink'} onClick={() => setCreateOpen(true)}>New {singular}</Button>}
         </PageActions>
       )}
+      <Dialog key={queryDialogKey} open={!!pendingQuery} onOpenChange={open => {if (!open) setPendingQuery(null);}}>
+        {pendingQuery && <DialogContent>
+          <DialogTitle>Discard your unsaved changes?</DialogTitle>
+          <DialogDescription>Changing the results will close the editor.</DialogDescription>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setPendingQuery(null)}>Stay</Button>
+            <Button variant="danger" onClick={() => changeQuery(pendingQuery, true)}>Discard</Button>
+          </DialogFooter>
+        </DialogContent>}
+      </Dialog>
       <Dialog open={!!removeView} onOpenChange={open => {if (!open) setRemoveView(null);}}>
         {removeView && <DialogContent>
+          {recovery}
           <DialogTitle>Remove {removeView.name}?</DialogTitle>
           <dl className="crm-plain-facts crm-remove-view"><dt>Return to</dt><dd>{removeView.slug === activeViewSlug ? `All ${plural.toLowerCase()}` : 'Current view'}</dd>
             <dt>Records</dt><dd>{rows.length} loaded, all kept</dd></dl>
           <DialogDescription className="crm-help">Removing the saved view keeps the records.</DialogDescription>
-          <DialogFooter>
+          <DialogFooter style={{justifyContent:"flex-start"}}>
             <Button variant="secondary" onClick={() => setRemoveView(null)}>Cancel</Button>
-            <Button variant="danger" onClick={() => void handleDeleteView(removeView.slug)}>Remove view</Button>
+            <Button variant="danger" disabled={paused} onClick={() => void handleDeleteView(removeView.slug)}>Remove view</Button>
           </DialogFooter>
         </DialogContent>}
       </Dialog>
@@ -3458,13 +3728,14 @@ function Directory({
             </p>}
             <Dialog open={!!removal} onOpenChange={open => {if (!open && !removing) setRemoval(null);}}>
               {removal && <DialogContent>
+                {recovery}
                 <DialogTitle>Remove {removal.label} from {String(activeList.name)}?</DialogTitle>
                 <DialogDescription>The record stays in CRM. Its values for this list will be lost.
                   {dataSource === 'preview' && ' This changes the sample only for this visit.'}</DialogDescription>
                 {removeError && <p role="alert">{removeError}</p>}
                 <DialogFooter>
                   <Button variant="secondary" disabled={removing} onClick={() => setRemoval(null)}>Cancel</Button>
-                  <Button variant="danger" disabled={removing} onClick={() => void removeEntry(removal)}>Remove from list</Button>
+                  <Button variant="danger" disabled={paused || removing} onClick={() => void removeEntry(removal)}>Remove from list</Button>
                 </DialogFooter>
               </DialogContent>}
             </Dialog>
@@ -3503,8 +3774,8 @@ function Directory({
         )
       ) : (
         <>
-          <section style={readError && !rulesOpen && !keepLoaded ? {display:"none"} : undefined} className="crm-list-controls" aria-label="Filter and saved views">
-            <div className="crm-list-tools" id="crm-directory-tools" data-phone-open={phoneFiltersOpen}>
+          <section style={readError && !rulesOpen ? {display:"none"} : undefined} className="crm-list-controls" aria-label="Filter and saved views">
+            <div className="crm-list-tools" id="crm-directory-tools">
               {(!isCustom || categories.length > 0) && <FilterChips label="Filter loaded records" value={category} options={[
                 ...(activeSlug === 'deal' ? [] : [{value:'', label:'All', count:rows.length}]),
                 ...categories.map(value => ({value, label:filterLabels[value] ?? formatHumanLabel(value), count:categoryCounts.get(value) ?? 0})),
@@ -3512,11 +3783,11 @@ function Directory({
               {!compactTools && (activeSlug !== 'deal' || viewMode === 'table') && <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
                 <PopoverTrigger asChild><Button id="record-views" variant="secondary" aria-label="Views"><span className="crm-select-prefix">View</span> <span>{savedViews.find(item => item.slug === activeViewSlug)?.name ?? 'All'}</span> <ChevronDown size={12}/></Button></PopoverTrigger>
                 <PopoverContent align="start" className="crm-view-options crm-saved-views" data-saving={savingViewOpen}>
-                <Button variant="ghost" className="crm-view-choice" onClick={() => void clearAllFilters()}>
+                <Button variant="ghost" className="crm-view-choice" onClick={() => changeQuery({kind:"clear"})}>
                   All {plural.toLowerCase()}{!activeView && <Check size={13}/>}
                 </Button>
                 {savedViews.map(view => <Button key={view.slug} variant="ghost" className="crm-view-choice"
-                  aria-pressed={view.slug === activeViewSlug} onClick={() => void applySavedView(view)}>
+                  aria-pressed={view.slug === activeViewSlug} onClick={() => changeQuery({kind:"view", view})}>
                   {view.name}{view.slug === activeViewSlug && <Check size={13}/>}
                 </Button>)}
                 {motionLaneCounts && (
@@ -3557,7 +3828,11 @@ function Directory({
                 {savingViewOpen ? (
                   <form onSubmit={handleSaveCurrentView} className="crm-runs crm-save-view">
                     <strong>Save a private view</strong>
-                    <span>{plural} {ruleSet.rules.length > 0 && `· ${ruleSet.rules.length} filters`} {queryText}</span>
+                    <span>{plural} {queryText}</span>
+                    {ruleSet.rules.length > 0 && <div>
+                      <span>{ruleSet.combinator === 'or' ? 'Any of these' : 'All of these'}</span>
+                      <ul>{suggestedFilters(ruleSet, filterFields).map((label, index) => <li key={index}>{label}</li>)}</ul>
+                    </div>}
                     <label className="crm-form-field">Name
                     <input
                       aria-label="New saved view name"
@@ -3654,7 +3929,7 @@ function Directory({
                 <span className="crm-select-prefix">Show as</span> {viewMode === 'calendar' ? 'Calendar' : 'Table'} <ChevronDown size={12}/>
               </Button>}
               {(!isCustom || owner) && ownerFilter}
-              <form className="crm-list-search" onSubmit={handleNlSubmit}>
+              <form className="crm-list-search" onSubmit={event => {event.preventDefault(); changeQuery({kind:'search'});}}>
                 <input ref={searchInput} className="crm-input" type="search" value={queryText} onChange={e => setQueryText(e.target.value)}
                   placeholder={`Find a ${singular}`} aria-label={`Find a ${singular}`} />
                 <button type="submit" className="crm-btn crm-btn-ghost" aria-label="Search records" disabled={loading}><Search size={14}/></button>
@@ -3667,12 +3942,9 @@ function Directory({
                   {rulesOpen && <DirectoryFilterBuilder
                     fields={filterFields}
                     ruleSet={ruleSet}
-                    sampleRows={initialRows}
+                    sampleRows={sampleRows}
                     recordLabel={plural.toLowerCase()}
-                    onChange={next => {
-                      setRulesOpen(false);
-                      void applyRuleSet(next);
-                    }}
+                    onChange={rules => changeQuery({kind:'rules', rules})}
                   />}
             {ruleSet.rules.length > 0 && !loading && !!sortedRows.length && viewMode === "table" && <Disclosure className="crm-receipt" open={showAst} onToggle={event => setShowAst(event.currentTarget.open)} summary="For developers">
               <pre className="crm-mono">{JSON.stringify(filterAst, null, 2)}</pre>
@@ -3686,7 +3958,7 @@ function Directory({
               <span className="crm-help">Suggested filters</span>
               {suggestedFilters(ruleSet, filterFields).map((label, index) => <span key={index} className="crm-pill crm-suggested">{label}</span>)}
               <Button style={{marginInlineStart:'auto'}} variant="secondary" onClick={() => setRulesOpen(true)}>Edit filters</Button>
-              <Button variant="secondary" disabled={loading} onClick={() => void applyRuleSet({...ruleSet, rules:[...ruleSet.rules]})}>Apply filters</Button>
+              <Button variant="secondary" disabled={loading} onClick={() => changeQuery({kind:'rules', rules:ruleSet})}>Apply filters</Button>
             </div>}
           </section>
 
@@ -3705,7 +3977,7 @@ function Directory({
           {(companyChange || patchResults.length > 0) && <SidePanel
             title={companyChange ? `Change ${selectedRows.length} ${selectedRows.length === 1 ? 'company' : 'companies'}` : 'Update results'}
             onClose={closeChange} footer={<div className="crm-panel-buttons">
-              {companyChange && <Button variant={patchResults.length ? 'secondary' : 'ink'} disabled={bulkBusy || patchResults.length > 0 || !selectedRows.length ||
+              {companyChange && <Button variant={patchResults.length ? 'secondary' : 'ink'} disabled={paused || bulkBusy || patchResults.length > 0 || !selectedRows.length ||
                 (companyChange === 'owner' ? companyOwner?.trim() === '' : companyChange === 'type' && !bulkStatusVal)}
                 onClick={() => {
                   const ids = selectedRows.map(row => String(row.id));
@@ -3715,6 +3987,7 @@ function Directory({
                 }}>Apply to {selectedRows.length} {selectedRows.length === 1 ? 'company' : 'companies'}</Button>}
               <Button variant="secondary" disabled={bulkBusy} onClick={closeChange}>Cancel</Button>
             </div>}>
+            {recovery}
             {companyChange && <>
               <dl className="crm-plain-facts crm-selection-facts"><dt>Selected</dt><dd>{selectedRows.length} {selectedRows.length === 1 ? 'company' : 'companies'}</dd>
                 <dt>Scope</dt><dd>Selected visible rows</dd></dl>
@@ -3752,6 +4025,7 @@ function Directory({
               {bulkRooms[0]?.url && <a className="crm-btn" href={bulkRooms[0].url} target="_blank" rel="noreferrer">Open first room</a>}
               <Button variant="secondary" onClick={() => setBulkRooms([])}>Done</Button>
             </div>}>
+            {recovery}
             <Notice title="Anyone with a link can open the room.">Share each link only with the intended buyer.</Notice>
             <p>CRM uses up to the first 5 selected {activeSlug === 'company' ? 'companies' : 'deals'}.</p>
             <div className="crm-work-table"><table className="crm-table" aria-label="Room results" style={{overflowWrap:'anywhere'}}>
@@ -3782,7 +4056,7 @@ function Directory({
                   disabled={bulkBusy}
                   onClick={() => {
                     setSelectedIds([]);
-                    setBulkConfirmArchive(false);
+                    setArchiveReview(null);
                   }}
                 >
                   Clear
@@ -3832,7 +4106,7 @@ function Directory({
                     onChange={(e) => setBulkOwner(e.target.value)}
                   />
                   </Disclosure>
-                  <button type="submit" className="crm-btn crm-btn-sm" disabled={bulkBusy || !bulkOwner.trim()}>
+                  <button type="submit" className="crm-btn crm-btn-sm" disabled={paused || bulkBusy || !bulkOwner.trim()}>
                     <UserCheck size={12} /> Assign
                   </button>
                 </form>
@@ -3863,7 +4137,7 @@ function Directory({
                   </button>
                 )}
                 {(activeSlug === 'company' || activeSlug === 'person') &&
-                  <Button variant="secondary" size="sm" disabled={bulkBusy} onClick={() => activeSlug === 'company' ? setCompanyChange('enrich') : void runBulkEnrich()}>Fill missing details</Button>}
+                  <Button variant="secondary" size="sm" disabled={paused || bulkBusy} onClick={() => activeSlug === 'company' ? setCompanyChange('enrich') : void runBulkEnrich()}>Fill missing details</Button>}
                 {activeSlug === 'person' && (
                   <button type="button" className="crm-btn crm-btn-sm"
                     disabled={bulkBusy || !selectedRows.length || !sequenceTemplates.length} onClick={() => {
@@ -4033,26 +4307,14 @@ function Directory({
 
                   </PopoverContent>
                 </Popover>
-                <Button variant="secondary" size="sm" disabled={bulkBusy} onClick={() => setBulkConfirmArchive(true)}>
+                <Button variant="secondary" size="sm" disabled={bulkBusy || loading || paused || Boolean(readError || throttled) || !archiveTargets.length}
+                  onClick={() => setArchiveReview(archiveTargets)}>
                   Archive
                 </Button>
               </div>
               {bulkReview && <SidePanel title={bulkReview.title} onClose={() => {if (!bulkBusy) setBulkReview(null);}}
-                footer={<div className="crm-panel-buttons">
-                    <Button variant="ink" disabled={bulkBusy || !bulkReview.entries.length || (bulkReview.sequence && (!enrollment?.ids.length || !sequenceTemplate)) || (bulkReview.list && (!targetList || selectedIds.length !== bulkReview.entries.length))} onClick={() => {
-                      const {submit} = bulkReview;
-                      setBulkReview(null);
-                      if (bulkReview.sequence && enrollment && sequenceTemplate) {
-                        void runBulkEnrollMultiInbox(enrollment.ids,sequenceTemplate,selectedIds.length - enrollment.ids.length);
-                      } else if (bulkReview.field) {
-                        void runBulkPatch({[bulkReview.field]:bulkStatusVal}, bulkReview.confirm, bulkReview.entries.map(entry => entry.id));
-                      } else if (bulkReview.list) void runBulkAddToList(bulkReview.entries);
-                      else void submit?.();
-                    }}>{bulkReview.sequence ? enrollment?.confirm ?? "Enroll" : bulkReview.field ? 'Update ' + bulkReview.entries.length + (bulkReview.field === 'status'
-                      ? bulkReview.entries.length === 1 ? ' deal' : ' deals'
-                      : bulkReview.entries.length === 1 ? ' person' : ' people') : bulkReview.confirm}</Button>
-                    <Button variant="secondary" onClick={() => setBulkReview(null)}>Cancel</Button>
-                  </div>}>
+                footer={inlineBulkActions ? undefined : bulkActions}>
+                  {recovery}
                   {bulkReview.list ? <>
                     {selectedIds.length !== bulkReview.entries.length && <Notice title="Some selected records are outside this view.">Clear the selection and select visible records before adding them.</Notice>}
                     <div className="crm-work-table"><table className="crm-table">
@@ -4106,8 +4368,7 @@ function Directory({
                     </table></div>}
                     <span className={bulkReview.field === 'consent_state' ? 'crm-form-label' : undefined}>{bulkReview.field === 'status' ? 'Outcome' : 'Email consent'}</span>
                     <CrmSelect ariaLabel={bulkReview.field === 'status' ? 'New outcome' : 'New consent'}
-                      options={bulkReview.field === 'status' ? BULK_DEAL_STATUS_OPTIONS : BULK_CONSENT_OPTIONS.map(option =>
-                        option.value === 'withdrawn' ? {...option, label: 'Opted out'} : option)}
+                      options={bulkReview.field === 'status' ? BULK_DEAL_STATUS_OPTIONS : BULK_CONSENT_OPTIONS}
                       value={bulkStatusVal} onChange={setBulkStatusVal}/>
                      {bulkReview.field === 'status' ? <p>The pipeline stage stays the same.</p> :
                       <Notice title={bulkStatusVal === 'withdrawn' ? 'This stops future sequence email.' : 'This changes email consent.'}>
@@ -4135,48 +4396,46 @@ function Directory({
                     <strong>{entry.title}</strong>
                     {entry.detail && <p className="crm-bulk-draft">{entry.detail}</p>}
                   </li>)}</ul>}
+                  {inlineBulkActions && bulkActions}
               </SidePanel>}
-              <Dialog open={bulkConfirmArchive} onOpenChange={open => {if (!bulkBusy) setBulkConfirmArchive(open);}}>
+              {archiveMatches && <Dialog open onOpenChange={open => {if (!open && !bulkBusy) setArchiveReview(null);}}>
                 <DialogContent>
-                  <DialogTitle>Archive {selectedRows.length === 1 && selectedIds.length === 1
-                    ? recordDisplayTitle(activeSlug, selectedRows[0]!) : selectedIds.length + ' ' + plural.toLowerCase()}?</DialogTitle>
-                  <DialogDescription>{selectedIds.length === 1
+                  <DialogTitle>Archive {archiveReview.length === 1
+                    ? archiveReview[0]!.title : archiveReview.length + ' ' + plural.toLowerCase()}?</DialogTitle>
+                  <DialogDescription>{archiveReview.length === 1
                     ? 'It leaves active lists, pipeline and search. Its history is kept, and you can bring it back from Archived.'
-                    : <>{selectedRows.map(row => recordDisplayTitle(activeSlug, row)).join(', ')} will move to Archived. Their history is kept. You can restore them in CRM settings.</>}</DialogDescription>
+                    : <>{archiveReview.map(row => row.title).join(', ')} will move to Archived. Their history is kept. You can restore them in CRM settings.</>}</DialogDescription>
                   <DialogFooter>
-                    <Button variant="secondary" disabled={bulkBusy} onClick={() => setBulkConfirmArchive(false)}>Cancel</Button>
-                    <Button variant="ink" disabled={bulkBusy} onClick={runBulkArchive}>{bulkBusy ? 'Archiving…' : selectedIds.length === 1 ? 'Archive' : `Archive ${selectedIds.length} ${plural.toLowerCase()}`}</Button>
+                    <Button variant="secondary" disabled={bulkBusy} onClick={() => setArchiveReview(null)}>Cancel</Button>
+                    <Button variant="ink" disabled={bulkBusy || loading} onClick={runBulkArchive}>{bulkBusy ? 'Archiving…' : archiveReview.length === 1 ? 'Archive' : `Archive ${archiveReview.length} ${plural.toLowerCase()}`}</Button>
                   </DialogFooter>
                 </DialogContent>
-              </Dialog>
+              </Dialog>}
             </div>
           )}
 
           {throttled && (
             <div className="crm-subtle-banner crm-read-notice" role="alert">
               <TriangleAlert size={15} color="var(--ds-warning)" aria-hidden="true" />
-              <span><strong>CRM is receiving too many requests.</strong> Wait a moment before refreshing this list.</span>
+              <span><strong>CRM is receiving too many requests.</strong> Wait a moment before refreshing this list.{rows.length > 0 && ' Showing previous results.'}</span>
               <Button variant="secondary" disabled={Boolean(retryAt) || loading}
-                onClick={() => throttled === 'search' ? void handleNlSubmit() :
+                onClick={() => throttled === 'search' ? changeQuery({kind:'search'}) :
                   void runQuery(filterAst, { sort: lastSort.current, limit: lastLimit.current })}>
                 Refresh
               </Button>
             </div>
           )}
-          {keepLoaded && <Notice title={readError} action={<Button variant="secondary" onClick={() => void runQuery(filterAst, {sort:lastSort.current, limit:lastLimit.current})}>Try again</Button>}>
-            Ask your administrator for access. Showing the previous results.
-          </Notice>}
-          {throttled && !rows.length ? null : readError && !keepLoaded ? (
+          {throttled && !rows.length ? null : readError ? (
             <EmptyState icon={<TriangleAlert/>} title={readError === 'Could not load these records.' ? plural + ' did not load' : readError}
-              description="Your records are safe. We could not reach CRM just now." primaryLabel="Try again" onPrimary={() => void runQuery(filterAst, {sort: lastSort.current, limit: lastLimit.current})} />
+              description={<span className="crm-record-message">Your records are safe. We could not reach CRM just now.</span>} primaryLabel="Try again" onPrimary={() => void runQuery(filterAst, {sort: lastSort.current, limit: lastLimit.current})} />
           ) : !loading && sortedRows.length === 0 ? (
             searchBase ?
               <EmptyState icon={<Search aria-hidden="true" />} title={activeSlug === 'company' ? 'No company matches' : 'No matching records'}
-                description="Check the spelling, or remove a filter." secondaryLabel="Clear search" onSecondary={clearSearch}
+                description={<span className="crm-record-message">Check the spelling, or remove a filter.</span>} secondaryLabel="Clear search" onSecondary={() => changeQuery({kind:'clearSearch'})}
                 primaryLabel={searchBase.rules.rules.length || category || owner || motionLaneFilter !== 'all' ? 'Clear filters' : undefined}
-                onPrimary={clearAllFilters} /> :
+                onPrimary={() => changeQuery({kind:'clear'})} /> :
             ruleSet.rules.length || activeViewSlug || category || owner || queryText || motionLaneFilter !== 'all' ?
-              <EmptyState title="No matching records" primaryLabel="Clear filters" onPrimary={clearAllFilters} /> :
+              <EmptyState title="No matching records" primaryLabel="Clear filters" onPrimary={() => changeQuery({kind:'clear'})} /> :
               <EmptyState icon={activeSlug === "company" ? <BookUser/> : undefined} title={`Add your first ${plural.toLowerCase()}`} description="Bring them from a file or add them one by one."
                 primaryLabel={allowNew ? `New ${singular}` : undefined} onPrimary={allowNew ? () => setCreateOpen(true) : undefined} secondaryLabel="Import a file" onSecondary={() => showTask('import')} />
           ) : viewMode === 'calendar' ? (
@@ -4190,7 +4449,7 @@ function Directory({
               truncated={truncated}
             />
           ) : (
-            <div ref={grid} className="crm-table-bleed" data-fitted={fitted} data-plain={phoneCompany && !phoneFiltersOpen && !selectedIds.length}>
+            <div ref={grid} className="crm-table-bleed" data-fitted={fitted} data-stacked={stacked}>
               <datalist id="crm-owner-options">{ownerChoices.map(({value,text}) =>
                 <option key={value} value={text}/>)}</datalist>
               <table
@@ -4271,7 +4530,7 @@ function Directory({
                   })}
                 </>}
                 {!loading && truncated && lastLimit.current < SUMMARY_LIMIT && <Button size="sm" variant="secondary"
-                  onClick={() => void runQuery(filterAst, {sort:lastSort.current, limit: Math.min(lastLimit.current + TABLE_LIMIT, SUMMARY_LIMIT), keepSelection:true})}>
+                  onClick={() => changeQuery({kind:'more'})}>
                   Show more
                 </Button>}
               </div>
@@ -4288,6 +4547,7 @@ function Directory({
 
           {healthRecord && <SidePanel title={healthRecord.title} onClose={() => setHealthRecord(null)}
             footer={<Button variant="secondary" onClick={() => setHealthRecord(null)}>Close</Button>}>
+            {recovery}
             <RelationshipHealthCard objectSlug="company" recordId={healthRecord.id} owner={healthRecord.owner}/>
             <Link className="crm-btn" style={{width:'100%'}} href={'/records/company/' + encodeURIComponent(healthRecord.id)}>Open record</Link>
           </SidePanel>}
@@ -4349,7 +4609,7 @@ function Directory({
                       type="button"
                       className="crm-btn crm-btn-sm"
                       aria-pressed={previewEditMode}
-                      disabled={activeSlug === 'company' && previewCompany?.id !== pId}
+                      disabled={previewSaving || changingQuery || (activeSlug === 'company' && previewCompany?.id !== pId)}
                       title={activeSlug === 'company' ? 'Edit company details' : 'Edit (E)'}
                       style={
                         previewEditMode
@@ -4377,14 +4637,16 @@ function Directory({
                     {isCustom ? <Button variant="secondary" onClick={closePreview}>Close</Button> : askButton}
                 </div>
               }>
+                {recovery}
                 <div className="crm-list-controls">
-                  {!isCustom && <><div className="crm-panel-buttons">
+                  {previewIndex < 0 && <p role="status">This record no longer matches the current filters.</p>}
+                  {!isCustom && previewIndex >= 0 && <><div className="crm-panel-buttons">
                     <span className="crm-muted" style={{marginRight:'auto'}}>{previewIndex + 1} of {sortedRows.length}</span>
 
                       <button
                         type="button"
                         className="crm-btn crm-btn-sm"
-                        disabled={!hasPrev}
+                        disabled={previewSaving || !hasPrev}
                         aria-label="Previous record"
                         title="Previous record (K)"
                         onClick={() => {
@@ -4401,7 +4663,7 @@ function Directory({
                       <button
                         type="button"
                         className="crm-btn crm-btn-sm"
-                        disabled={!hasNext}
+                        disabled={previewSaving || !hasNext}
                         aria-label="Next record"
                         title="Next record (J)"
                         onClick={() => {
@@ -4432,7 +4694,7 @@ function Directory({
                       </div>
 
                       {previewEditMode && previewDraft ? (
-                        <form className={isCustom ? "crm-record-form" : "crm-form-panel"} onSubmit={handlePreviewEditSave}>
+                        <form className={isCustom ? "crm-record-form" : "crm-form-panel"} inert={!isCustom && previewSaving} onSubmit={handlePreviewEditSave}>
                           {previewEditError && (
                             <div className="crm-gate-callout" role="alert">
                               {previewEditError}
@@ -4523,7 +4785,7 @@ function Directory({
                                   }
                                 />
                               </div>
-                              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.625rem' }}>
+                              <div style={{ display: 'grid', alignItems: 'start', gridTemplateColumns: '1fr 1fr', gap: '0.625rem' }}>
                                 <div className="crm-form-field">
                                   <label htmlFor={`${quickEditId}-p-consent`} className="crm-form-label">
                                     Consent
@@ -4533,14 +4795,19 @@ function Directory({
                                     ariaLabel="Consent"
                                     size="sm"
                                     value={previewDraft.consent_state}
-                                    options={withCurrentSelectOption(
+                                    placeholder="Choose consent"
+                                    options={consentConflict ? BULK_CONSENT_OPTIONS : withCurrentSelectOption(
                                       BULK_CONSENT_OPTIONS,
                                       previewDraft.consent_state,
                                     )}
-                                    onChange={(val) =>
-                                      setPreviewDraft((d) => (d ? { ...d, consent_state: val } : d))
-                                    }
+                                    onChange={(val) => {
+                                      setPendingOptOut(val === 'withdrawn');
+                                      setPreviewDraft((d) => (d ? { ...d, consent_state: val } : d));
+                                    }}
                                   />
+                                  {consentConflict && <p role="alert">
+                                    Consent changed elsewhere to {BULK_CONSENT_OPTIONS.find(option => option.value === editStart?.consent_state)?.label ?? editStart?.consent_state}. Choose consent again before saving.
+                                  </p>}
                                 </div>
                                 <div className="crm-form-field">
                                   <label htmlFor={`${quickEditId}-p-owner`} className="crm-form-label">
@@ -4782,7 +5049,7 @@ function Directory({
                           )}
 
                           <div className="crm-panel-buttons">
-                            <Button type="submit" variant="ink" disabled={previewSaving}>{previewSaving ? 'Saving…' : 'Save'}</Button>
+                            <Button type="submit" variant="ink" disabled={paused || loading || consentConflict || previewSaving}>{previewSaving ? 'Saving…' : 'Save'}</Button>
                             <Button type="button" variant="secondary" disabled={previewSaving} onClick={() => {if (mayDiscard()) exitPreviewEdit();}}>
                               {isCustom ? 'Cancel' : 'Discard'}
                             </Button>
@@ -5065,13 +5332,15 @@ function Directory({
                 setCreatedBanner({ slug: createdSlug, id: String(rec.id), label });
               }
               if (createdSlug === activeSlug) {
-                setRows((prev) => [rec, ...prev.filter((r) => String(r.id) !== String(rec.id))]);
-                if (dataSource === 'live') void runQuery(filterAst);
+                const prepend = (prev: Rows) => [rec, ...prev.filter(row => String(row.id) !== String(rec.id))];
+                setSampleRows(previous => previous && prepend(previous));
+                if (!filterAst || evaluateRecordAgainstAst(rec, filterAst)) setVisibleRows(prepend);
               }
             }}
           />
         </>
       )}
     </div>
+    </DirectoryAccess.Provider>
   );
 }

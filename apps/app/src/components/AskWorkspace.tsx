@@ -1456,7 +1456,7 @@ export function AskWorkspace({ initialBootstrap, missingThreadId }: AskWorkspace
                 <div
                   aria-live="polite"
                   aria-busy={streamingTurn !== null}
-                  style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '1rem', minWidth: 0 }}
+                  style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: streamingTurn ? '0.25rem' : '1rem', minWidth: 0 }}
                 >
                   {visibleTurns.map((turn, idx) => {
                     const isStreamingThis = streamingTurn !== null && turn.id === streamingTurn.id;
@@ -1949,7 +1949,8 @@ export function AskWorkspace({ initialBootstrap, missingThreadId }: AskWorkspace
                   </DialogDescription>
                   <dl className="crm-plain-facts">
                     <dt>Field</dt><dd>{formatHumanLabel(bfOverwrite.field_slug)}</dd>
-                    <dt>Records</dt><dd>Up to {bfOverwrite.max_records}</dd>
+                    <dt>Records</dt><dd>{BACKFILL_OBJECT_OPTIONS.find(option => option.value === bfOverwrite.object_slug)?.label ?? formatHumanLabel(bfOverwrite.object_slug)}</dd>
+                    <dt>Limit</dt><dd>Up to {bfOverwrite.max_records}</dd>
                   </dl></>}
                   <DialogFooter>
                     <Button variant="secondary" onClick={() => {setBfOverwrite(null); setBfMode('propose');}}>Cancel</Button>

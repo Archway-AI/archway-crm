@@ -56,7 +56,7 @@ export function TodayOnboardingChecklist({
         <div className="crm-section-head">
           <div className="crm-today-section-label">
             <h2>Set up CRM</h2>
-            <span className="crm-muted">{completed} of {steps.length} done</span><span className="crm-muted">Each step ticks itself when it is done</span>
+            <span className="crm-muted">{completed} of {steps.length} done</span><span className="crm-muted">Only verified steps count as done</span>
           </div>
           <Button variant="ghost" size="sm" aria-label="More setup tools" onClick={() => setToolsOpen(true)}>…</Button>
         </div>
@@ -89,6 +89,12 @@ export function TodayOnboardingChecklist({
       </section>
       {toolsOpen && <SidePanel title="More setup tools" onClose={() => setToolsOpen(false)}>
         <div className="grid gap-3">
+          <strong>Setup steps · {completed} of {steps.length} done</strong>
+          <ol className="crm-runs">
+            {steps.map(step => <li key={step.href}>{step.title} · {step.done ? 'Done' : 'Not confirmed'}</li>)}
+          </ol>
+          <span>Next · {steps.find(step => !step.done)?.title ?? 'Review setup'}</span>
+          <Link href="/directory/company?task=import" className="crm-btn crm-btn-sm">Import a file</Link>
           <Link href="/pipeline" className="crm-btn crm-btn-sm">Open deals</Link>
           <Link href="/governance" className="crm-btn crm-btn-sm">Open agents</Link>
           <Link href="/governance?section=agents&view=Agent%20tests" className="crm-btn crm-btn-sm">Open agent tests</Link>

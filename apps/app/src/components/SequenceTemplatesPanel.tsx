@@ -757,7 +757,7 @@ function ActiveCadenceRotationPanel({
                       <DialogHeader>
                         <DialogTitle>{review.action === 'advance' ? 'Advance ' + contactLabel + '’s sequence?' : 'Stop ' + contactLabel + '’s enrollment?'}</DialogTitle>
                         <DialogDescription>{review.action === 'advance' ?
-                          'This can send “' + (subject || 'Next step') + '” now. ' + deliveryRules :
+                          'This can send “' + (subject || 'Next step') + '” now. ' + (!senderEmail ? 'The sending mailbox is unknown. Check the mailbox before advancing. ' : '') + deliveryRules :
                           name + ' stops for this contact. This enrollment cannot be resumed.'}</DialogDescription>
                       </DialogHeader>
                       <dl className="crm-plain-facts">
@@ -1266,7 +1266,8 @@ function SequenceBuilder({ existingSlugs, onSaved, open, onClose, editing, appen
       id={formId} onSubmit={handleSubmit}
       noValidate
       aria-label={editing ? 'Edit sequence template' : 'New sequence template'}
-      style={{ display: 'grid', gap: '0.875rem', minWidth: 0, paddingTop: '0.875rem', borderTop: '1px solid var(--ds-line)' }}
+      className="crm-sequence-editor"
+      style={{ display: 'grid', gap: '0.625rem', minWidth: 0 }}
     >
         <Labeled label="Name" error={errors.name}>
           <input

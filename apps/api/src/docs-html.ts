@@ -985,7 +985,7 @@ export function unavailableTrackingLink(): string {
     <style>
       :root{color-scheme:light dark;font:15px system-ui}
       body{margin:0}header{border-bottom:1px solid #8885;padding:1rem;font-weight:600}
-      main{max-width:40rem;margin:12vh auto;padding:1rem}h1{font-size:24px;font-weight:600;color:light-dark(#1c1917,#fafaf9)}
+      main{max-width:40rem;margin:1rem auto 0;padding:1rem 1rem 1.5rem}h1{font-size:24px;font-weight:600;color:light-dark(#1c1917,#fafaf9)}
       main p{font-size:13px;color:light-dark(#57534e,#d6d3d1)}
       strong{font-size:14px;font-weight:500;color:light-dark(#1c1917,#fafaf9)}
       p{padding:1rem;background:#8881;border-radius:.5rem}

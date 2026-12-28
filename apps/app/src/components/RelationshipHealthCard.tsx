@@ -1,5 +1,7 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
 import { Button, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
 import { useEffect, useState } from 'react';
 import { Notice } from './Notice';
@@ -114,6 +116,7 @@ export function RelationshipHealthCard({
   initialScore,
   fallbackBreakdown = null,
 }: RelationshipHealthCardProps) {
+  const access = useDirectoryAccess();
   const [score, setScore] = useState<RelationshipScoreData | null>(() =>
     initialScore === undefined ? null : initialScore,
   );
@@ -163,6 +166,7 @@ export function RelationshipHealthCard({
   }, [objectSlug, recordId, initialScore]);
 
   const refreshHealth = async (recompute: boolean) => {
+    if (recompute && !access.canWrite()) return;
     setRecomputing(true);
     setError(null);
     setNotice(null);
@@ -259,7 +263,7 @@ export function RelationshipHealthCard({
           </dl>}
           {!score && fallbackBreakdown && Number.isFinite(fallbackBreakdown.score) &&
             <p>Estimated warmth · {formatHumanLabel(fallbackBreakdown.band)} · {fallbackBreakdown.score}/100</p>}
-          <button type="button" className="crm-btn crm-btn-sm" disabled={loading || recomputing}
+          <button type="button" className="crm-btn crm-btn-sm" disabled={access.paused || loading || recomputing}
             onClick={() => void refreshHealth(true)}>Recompute workspace relationship scores</button>
         </PopoverContent>
       </Popover>

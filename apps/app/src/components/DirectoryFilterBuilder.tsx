@@ -153,7 +153,7 @@ export function DirectoryFilterBuilder({
 }: {
   fields: FilterField[];
   ruleSet: FilterRuleSet;
-  sampleRows: Array<Record<string, unknown>>;
+  sampleRows: Array<Record<string, unknown>> | null;
   recordLabel: string;
   onChange: (next: FilterRuleSet) => void;
 }) {
@@ -169,7 +169,7 @@ export function DirectoryFilterBuilder({
     return ruleToNode(rule, fields) !== null;
   });
   const ast = complete ? buildFilterAstFromRules({ combinator, rules }, fields) : null;
-  const matching = complete ? sampleRows.filter(row => evaluateRecordAgainstAst(row, ast)).length : null;
+  const matching = complete && sampleRows ? sampleRows.filter(row => evaluateRecordAgainstAst(row, ast)).length : null;
   const first = fields[0];
   const firstOperator = first ? operatorsForType(first.type)[0] : undefined;
 
@@ -187,7 +187,7 @@ export function DirectoryFilterBuilder({
       {drafts.map(draft => {
         const remove = () => setDrafts(current => current.filter(rule => rule.id !== draft.id));
         if (draft.kind === 'condition') return <FilterRuleEditor key={draft.id} draft={draft}
-          fields={fields} sampleRows={sampleRows} onRemove={remove}
+          fields={fields} sampleRows={sampleRows ?? []} onRemove={remove}
           onChange={next => setDrafts(current => current.map(rule => rule.id === draft.id ? next : rule))}/>;
         const node = ruleToNode(draft, fields);
         return <div key={draft.id} className="crm-filter-heading">
@@ -203,7 +203,10 @@ export function DirectoryFilterBuilder({
           }]);
         }}><Plus size={14}/> Add a rule</button>
       <div className="crm-filter-footer">
-        <span className="crm-muted">{matching === null ? 'Finish entering the rules' : `${matching} of ${sampleRows.length} loaded records match`}</span>
+        <span className="crm-muted">
+          {!complete ? 'Finish entering the rules' : !sampleRows ? 'Match count unavailable' :
+            `${matching} of ${sampleRows.length} loaded records match`}
+        </span>
         <div className="crm-panel-buttons">
           <button type="button" className="crm-btn crm-btn-sm" onClick={() => { setDrafts([]); setCombinator('and'); }}>Clear</button>
           <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={!complete}>Apply</button>

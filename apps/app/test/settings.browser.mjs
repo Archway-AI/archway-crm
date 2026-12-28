@@ -24,8 +24,7 @@ export async function checkBuyerLinks(page, base, room = false, concurrent = fal
     ]}});
   });
   await page.goto(base + (room ? '/records/deal/01944444-3000-7000-8000-000000000001' : '/catalog?tab=forms'));
-  if (!room) await page.getByText('More', {exact:true}).first().click();
-  await page.getByText(room ? 'Buyer room' : 'Setup', {exact: true}).first().click();
+  await page.getByRole('tab', {name: room ? 'Buyer room' : 'Buyer links', exact: true}).click();
   const links = page.getByRole('region', {name: 'Buyer links'});
   if (room) await links.getByText('More', {exact:true}).click();
   await links.getByText('Live', {exact: true}).waitFor();
@@ -246,7 +245,7 @@ export async function checkSequenceDrafts(page, base) {
   await click('Back');
   await click('Preview sequence');
   assert.equal(await email.inputValue(), 'Hello {{first_name}}');
-  await page.getByText('Hello Maya', {exact:true}).waitFor();
+  await page.getByText('Personalized preview · Hello Maya', {exact:true}).waitFor();
   assert.equal(enrollments, 0);
 }
 

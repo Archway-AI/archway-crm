@@ -1,5 +1,7 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
 import { DirectoryTask } from './DirectoryTask';
 import { CrmSelect } from './CrmSelect';
 import { useDraftNavigation } from '@/lib/draft-navigation';
@@ -71,6 +73,7 @@ export function DuplicateMergeDialog({
   onClose: () => void;
   onMerged: (winnerId: string, loserId: string, winningFields: Record<string, unknown>) => void;
 }) {
+  const access = useDirectoryAccess();
   const [candidates, setCandidates] = useState<DuplicateCandidatePair[]>([]);
   const [loading, setLoading] = useState(false);
   const [selectedIdx, setSelectedIdx] = useState(0);
@@ -147,7 +150,7 @@ export function DuplicateMergeDialog({
   const close = () => { if (leave()) onClose(); };
 
   const handleMerge = async () => {
-    if (!winnerRec || !loserRec) return;
+    if (!access.canWrite() || !winnerRec || !loserRec) return;
     if (!distinctRecords(winnerRec.id, loserRec.id)) {
       setErrorMsg('Choose two different records to merge.');
       setReviewMerge(false);
@@ -199,10 +202,12 @@ export function DuplicateMergeDialog({
     }
   };
 
+  const score = activePair ? Math.round(activePair.score_bps / 100) : 0;
+  const suffix = ` (${score}%)`;
   const matchEvidence = activePair && (
     <p className="crm-help">
-      {Math.round(activePair.score_bps / 100)}% match · {formatHumanLabel(activePair.match_band)}
-      {' · '}{activePair.reason}
+      {score}% match · {formatHumanLabel(activePair.match_band)}
+      {' · '}{activePair.reason.endsWith(suffix) ? activePair.reason.slice(0, -suffix.length) : activePair.reason}
     </p>
   );
 
@@ -223,7 +228,7 @@ export function DuplicateMergeDialog({
   return (
     <DirectoryTask objectSlug={objectSlug} title={'Possible duplicates'} busy={merging} onClose={close}
       actions={<Button variant="secondary" onClick={() => { if (leave()) void loadCandidates(); }} disabled={merging || loading}>Look again</Button>}>
-        <span className="crm-dim">{activePair && `${selectedIdx+1} of ${candidates.length} pairs. `}The one you keep gets the history and links of both. The other record is archived.</span>
+        <span className="crm-dim">The one you keep gets the history and links of both. The other record is archived.</span>
         <div style={{ display: 'grid', gap: '0.875rem', gridTemplateColumns: 'minmax(0,1fr)' }}>
           {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
           {mergedCount > 0 && (
@@ -371,6 +376,7 @@ export function DuplicateMergeDialog({
         </div>
         <Dialog open={reviewMerge} onOpenChange={open => {if (!merging) setReviewMerge(open);}}>
           <DialogContent onEscapeKeyDown={event => event.stopPropagation()}>
+            {access.recovery}
             <DialogTitle> {winnerRec && loserRec ? `Merge ${recordLabel(objectSlug, loserRec)} into ${recordLabel(objectSlug, winnerRec)}?` : 'Merge these records?'}</DialogTitle>
             <DialogDescription>
               {winnerRec ? recordLabel(objectSlug, winnerRec) : 'The record you keep'} keeps the history and links. The other record is archived. This merge cannot be undone.
@@ -384,7 +390,7 @@ export function DuplicateMergeDialog({
             {errorMsg && <p role="alert">{errorMsg}</p>}
             <DialogFooter>
               <Button variant="secondary" disabled={merging} onClick={() => setReviewMerge(false)}>Cancel</Button>
-              <Button variant="danger" disabled={merging} onClick={() => void handleMerge()}>
+              <Button variant="danger" disabled={access.paused || merging} onClick={() => void handleMerge()}>
                 {merging ? 'Merging…' : 'Merge records'}
               </Button>
             </DialogFooter>

@@ -379,7 +379,7 @@ export function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?:
       {connectors?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No other services yet.</p>}
       {connectors && connectors.length > 0 && (
         <DataTable label="Other tools" rows={connectors} rowId={c=>c.slug} onOpen={c=>setSelected(c.slug)} columns={[
-          {id:'tool',label:'Tool the Assistant can use',width:'30%',phone:'primary',cell:c=>c.name},
+          {id:'tool',label:'Tool the Assistant can use',width:'30%',phone:'primary',cell:c=>c.transport !== 'archway_estate' ? c.name : c.name.replace(/\s+\([a-z][a-z0-9_-]*(?:\.[a-z0-9_-]+)+\)$/, '') || c.name},
           {id:'address',label:'Address',width:'31%',phone:'secondary',cell:c=>URL.canParse(c.endpoint)?new URL(c.endpoint).origin:'—'},
           {id:'key',label:'Key',width:'14%',phone:'value',cell:c=>c.credentialRef?'Stored':'None'},
         ]} rowActions={c=><>
@@ -398,6 +398,8 @@ export function McpConnectorsSection({ initialJson, deferLoad }: { initialJson?:
           <ConfirmButton label="Remove access" subject={tool.name+' and stop access to its tools'} disabled={busy!==null} onConfirm={()=>void remove(tool)}/>
           <Disclosure summary="For developers">
             <dl className="crm-access-metrics">
+              <dt>Full name</dt><dd>{tool.name}</dd>
+              <dt>Identifier</dt><dd>{tool.slug}</dd>
               <dt>Transport</dt><dd>{tool.transport || 'Not known'}</dd>
               <dt>Allowed in playbooks</dt><dd>{tool.allowInPlaybooks ? 'Yes' : 'No'}</dd>
             </dl>

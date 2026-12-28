@@ -1310,7 +1310,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               {openDeals.filter(deal => deal.amount_cents != null && String(deal.currency ?? '').trim() === '').map(deal =>
                 <p key={String(deal.id)}>Board deal · {String(deal.title)} · {formatCurrencyCents(Number(deal.amount_cents), '')}</p>)}
               {!!forecast.missing_fx_pairs?.length && <p role="alert">Incomplete forecast. Missing exchange rates for {forecast.missing_fx_pairs.join(', ')}.</p>}
-              <span className="crm-dim">All pipelines · {forecast.currency}</span>
+              <span className="crm-dim">Forecast by owner · All pipelines · {forecast.currency}</span>
               <DataTable label="Forecast by owner" compactColumns={['owner','won','commit','best']} rows={reps} rowId={row => row.owner_id}
                 totals={forecastOwnerId ? undefined : {scope:'all', cells:{
                   count:reps.every(rep => Number.isFinite(rep.deal_count)) ? reps.reduce((sum, rep) => sum + rep.deal_count, 0) : '—',
@@ -1322,10 +1322,10 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 }}}
                 columns={[
                   {id:'owner', label:'Owner', phone:'primary', cell:row => forecastOwner(recordOwnerLabel(row.owner_id, ownerNames.get(row.owner_id)))},
-                  {id:'count', label:'Deals closing', align:'right', phone:'secondary', cell:row => row.deal_count ?? '—'},
+                  {id:'count', label:'Deals closing', align:'right', phone:'extra', cell:row => row.deal_count ?? '—'},
                   {id:'quota', label:'Target', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.quota_cents, forecast.currency)},
                   {id:'won', label:'Won', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.closed_won_cents, forecast.currency)},
-                  {id:'commit', label:'Commit', phone:'value', align:'right', cell:row => formatCurrencyCents(row.commit_cents, forecast.currency)},
+                  {id:'commit', label:'Commit', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.commit_cents, forecast.currency)},
                   {id:'best', label:'Best case', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.best_case_cents, forecast.currency)},
                   {id:'share', label:'Won and commit, of target', phone:'state', width:'22%', cell:forecastShare},
                 ]}/>
@@ -1345,7 +1345,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   columns={[
                     {id:'title', label:'Deal', width:'36%', phone:'primary', cell:row => String(row.title)},
                     {id:'stage', label:'Stage', phone:'secondary', cell:row => stageNameOf(String(row.stage_slug))},
-                    {id:'closes', label:'Closes', phone:'state', cell:row => formatShortDate(String(row.close_date))},
+                    {id:'closes', label:'Closes', phone:'extra', cell:row => formatShortDate(String(row.close_date))},
                     {id:'owner', label:'Owner', phone:'extra', cell:row => forecastOwner(recordOwnerLabel(row.owner_id, row.owner_name))},
                     {id:'amount', label:'Amount', phone:'value', align:'right', cell:row => row.amount_cents == null ? '—' : formatCurrencyCents(Number(row.amount_cents), String(row.currency ?? ''))},
                     {id:'expected', label:'Expected', phone:'extra', align:'right', cell:row => row.amount_cents == null || row.weighted_cents == null ? '—' : formatCurrencyCents(Number(row.weighted_cents), String(row.currency ?? ''))},
@@ -1388,7 +1388,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               <span style={row.deal.is_rotting ? { color: 'var(--ds-danger)' } : undefined}>
                 {stageAge(row.deal, '', row.column.stage.rotting_days, 'limit')}
               </span>},
-            {id:'date', label:'Closes', phone:'state', cell:row => row.kind === 'deal' &&
+            {id:'date', label:'Closes', phone:'extra', cell:row => row.kind === 'deal' &&
               formatShortDate(row.deal.close_date ? String(row.deal.close_date) : null)},
             {id:'owner', label:'Owner', phone:'extra', cell:row => row.kind === 'deal' &&
               <><Initials name={recordOwnerLabel(row.deal.owner_id, row.deal.owner_name)}/>{recordOwnerLabel(row.deal.owner_id, row.deal.owner_name)}</>},

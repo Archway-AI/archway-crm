@@ -119,10 +119,7 @@
 .crm-embed-choice {
   display: flex;
   align-items: center;
-  gap: .375rem;
-  padding-inline: .75rem;
-  border: 1px solid var(--ds-line);
-  border-radius: .375rem;
+  gap: .75rem;
   font-size: .8125rem;
   color: var(--ds-muted);
 }
@@ -234,6 +231,9 @@ button.crm-connected-service { color: var(--ds-muted); }
 .crm-card.crm-ruled-settings { padding: 0; gap: 0; overflow: hidden; }
 .crm-ruled-settings > :is(strong,span) { display: block; padding: .75rem 1rem; border-bottom: 1px solid var(--ds-line); }
 .crm-ruled-settings > :is(div,form) { min-height: 4rem; padding: .75rem 1rem; }
+.crm-exclusions > details { padding: .75rem 1rem; }
+.crm-card.crm-quarantine { gap: 0; align-content: start; }
+.crm-quarantine.crm-settings-rows > div { padding-block: .5rem; }
 .crm-exclusions > div:not(:first-child) { min-height: 3rem; padding-block: .375rem; }
 .crm-settings-rows.crm-agent-permissions > div { border-bottom: 0; }
 .crm-access-groups .crm-plain-facts { margin: 0; padding: .375rem 1rem; }
@@ -254,3 +254,15 @@ button.crm-connected-service { color: var(--ds-muted); }
 .crm-price-field .crm-input { padding-left:2.25rem; width:100%; }
 :is(.crm-price-field, .crm-discount-field) input { appearance:textfield; }
 :is(.crm-price-field, .crm-discount-field) input::-webkit-inner-spin-button { appearance:none; }
+
+@media (min-width: 761px) {
+  .crm-settings-rows > :is(.crm-buyer-head, .crm-buyer-row) {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) 4.5rem 5rem;
+  }
+  .crm-buyer-row > span:first-child { display: contents; }
+  .crm-buyer-head { font-size: .8125rem; color: var(--ds-muted); }
+}
+@media (max-width: 760px) {
+  .crm-settings-rows > .crm-buyer-head { display: none; }
+}

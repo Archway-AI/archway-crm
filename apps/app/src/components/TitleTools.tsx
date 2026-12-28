@@ -13,3 +13,14 @@ export function NewRecord() {
 export function Notices() {
   return useContext(TitleTools).notices;
 }
+
+// Directory tasks and portalled panels share the same live write check.
+export const DirectoryAccess = createContext<{
+  paused: boolean;
+  canWrite: () => boolean;
+  recovery: ReactNode;
+}>({ paused: false, canWrite: () => true, recovery: null });
+
+export function useDirectoryAccess() {
+  return useContext(DirectoryAccess);
+}

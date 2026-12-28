@@ -722,13 +722,14 @@ export function CustomWidgetsSection({
             {widgetType !== 'kpi' && (
                 <div className="crm-form-field">
                   <label htmlFor="widget-group-by" className="crm-form-label">Split by</label>
-                  <CrmSelect
+                  {joinField ? <input id="widget-group-by" className="crm-input" readOnly
+                    value={'Company · ' + formatHumanLabel(joinField)} /> : <CrmSelect
                     id="widget-group-by"
                     ariaLabel="Group by field"
                     value={groupBy}
                     options={groupChoices.map((g) => ({ value: g, label: formatHumanLabel(g.replace(/_(slug|id)$/, "")) }))}
                     onChange={setGroupBy}
-                  />
+                  />}
                 </div>
             )}
           <label className="crm-form-field"><span className="crm-form-label">Period</span>
@@ -773,6 +774,7 @@ export function CustomWidgetsSection({
                       ]}
                       onChange={(val) => setJoinField(val as typeof joinField)}
                     />
+                    {joinField && <small className="crm-help">Choose None to split by a field on the record instead.</small>}
                   </div>
                 )}
               </>

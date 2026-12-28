@@ -2,6 +2,7 @@
 
 import dynamic from 'next/dynamic';
 import NextLink from 'next/link';
+import { useConfirmationKey } from './SettingsReview';
 import { settingsNav } from './Settings';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
@@ -158,6 +159,7 @@ export function CrmAppFrame({
   const [mode, setMode] = useState<'light' | 'dark' | 'auto'>('auto');
   const [createOpen, setCreateOpen] = useState(false);
   const [draftLink, setDraftLink] = useState<DraftLinkRequest | null>(null);
+  const draftDialogKey = useConfirmationKey(draftLink !== null);
   const draftLinkTrigger = useRef<HTMLElement | null>(null);
   const [createSlug, setCreateSlug] = useState<string>('person');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -632,7 +634,7 @@ export function CrmAppFrame({
           onClose={() => setCreateOpen(false)}
         />
       ) : null}
-      <Dialog open={draftLink !== null} onOpenChange={open => {if (!open) setDraftLink(null);}}>
+      <Dialog key={draftDialogKey} open={draftLink !== null} onOpenChange={open => {if (!open) setDraftLink(null);}}>
         <DialogContent onCloseAutoFocus={event => {
           if (draftLinkTrigger.current?.isConnected) {
             event.preventDefault();

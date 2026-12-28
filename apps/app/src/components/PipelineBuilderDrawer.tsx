@@ -863,7 +863,7 @@ function StageListEditor({
                   className="crm-form-label"
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                 >
-                  Slug
+                  Short name
                   {row.isExisting && <Lock size={10} aria-label="Locked" />}
                 </label>
                 <input
@@ -2108,7 +2108,7 @@ export function PipelineBuilderDrawer({
             </div>
             {createSlug && pipelines.some((p) => p.slug === createSlug.trim()) && (
               <p className="crm-dim" style={{ margin: 0, color: 'var(--ds-warning)' }}>
-                This pipeline’s short name is already in use. Choose a different name or change the Slug field.
+                This pipeline’s short name is already in use. Choose a different name or change the Short name field.
               </p>
             )}
 
@@ -2151,7 +2151,7 @@ export function PipelineBuilderDrawer({
           <p className="crm-muted">{createStages.map(stage => stage.name || 'Unnamed stage').join(', ')}</p>
           <div className="crm-form-field">
             <label htmlFor={`${createFormId}-slug`} className="crm-form-label">
-              Slug
+              Short name
             </label>
             <input
               id={`${createFormId}-slug`}
@@ -2195,6 +2195,22 @@ export function PipelineBuilderDrawer({
 
       {screen === 'customize' && selectedPipeline && (
         <div style={{ display: 'grid', gap: '0.875rem', minWidth: 0 }}>
+          <section className="crm-stage-editor">
+            <StageListEditor
+              stages={editStages}
+              removals={removedMigrations}
+              disabled={busy}
+              onChange={setEditStages}
+              onRequestRemove={row => {
+                setDestination('');
+                setPending(row);
+              }}
+              onAddStage={() => appendNewStage(setEditStages, 'edit_stage')}
+            />
+            <p className="crm-muted">A deal that stays longer than the limit shows in red. “Needs approval” holds the move until an approver says yes with a signed approval in Action Ledger.</p>
+
+          </section>
+
           {/* Pipeline Metadata Card */}
           {showSettings && <form
             onSubmit={(e) => {
@@ -2285,22 +2301,6 @@ export function PipelineBuilderDrawer({
               />
             </div>
           </form>}
-          <section className="crm-stage-editor">
-            <StageListEditor
-              stages={editStages}
-              removals={removedMigrations}
-              disabled={busy}
-              onChange={setEditStages}
-              onRequestRemove={row => {
-                setDestination('');
-                setPending(row);
-              }}
-              onAddStage={() => appendNewStage(setEditStages, 'edit_stage')}
-            />
-            <p className="crm-muted">A deal that stays longer than the limit shows in red. “Needs approval” holds the move until an approver says yes with a signed approval in Action Ledger.</p>
-
-          </section>
-
           {dangerExpanded && <section className="crm-card" style={{ gap: '0.625rem' }}>
             <button
               type="button"

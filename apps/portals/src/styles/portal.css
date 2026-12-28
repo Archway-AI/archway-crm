@@ -982,7 +982,7 @@ body[data-embed='true'] {
 
 .portal-shell[data-kind='quote'] { --booking-width: 900px; }
 [data-kind='form'] h1 { font-size: 24px; }
-[data-kind='form'] .portal-form, [data-kind='form'] .grid-2 { gap: 12px; }
+[data-kind='form'] .portal-form, [data-kind='form'] .grid-2 { gap: 18px 12px; }
 [data-kind='form'] .field { gap: 6px; color: var(--ink); font-size: 13px; }
 
 [data-kind='form'] .field :is(input, textarea), .room-editors .field :is(input, select) {
@@ -1222,3 +1222,10 @@ input[data-pkg-toggle]:checked::after { content:''; width:5px; height:9px; borde
 
 #email-error { font-weight:400; }
 .payment-card.method dt { font-weight:500; color:var(--ink); }
+
+.shared-file a.btn { white-space: nowrap; flex-shrink: 0; }
+#est-total { white-space: nowrap; }
+@media (max-width: 640px) {
+  #estimator-summary { flex-wrap: wrap; }
+  [data-kind='quote'] .portal-main:not([data-quote-step]) { box-sizing: border-box; padding-inline: 1rem; }
+}

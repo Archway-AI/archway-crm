@@ -34,7 +34,7 @@ const LIFECYCLE_SELECT_OPTIONS: readonly CrmSelectOption[] = LIFECYCLE_OPTIONS.m
 
 const CONSENT_SELECT_OPTIONS: readonly CrmSelectOption[] = CONSENT_OPTIONS.map((c) => ({
   value: c,
-  label: formatHumanLabel(c),
+  label: c === 'withdrawn' ? 'Opted out' : formatHumanLabel(c),
 }));
 
 const DEAL_STATUS_SELECT_OPTIONS: readonly CrmSelectOption[] = DEAL_STATUS_OPTIONS.map((st) => ({

@@ -336,7 +336,9 @@ try {
   await new Promise((r) => setTimeout(r, 450));
   assert.equal(await runB('js', `document.body.innerText.includes('Create live records and run routing?')`),'true');
   assert.equal(await runB('js', "document.body.innerText.includes('can send alerts')"),'true');
-  await choose('Create test records');
+  const metadata = await fetch(`${baseUrl}/api/crm/metadata`);
+  assert.ok(metadata.ok && (await metadata.json()).previewMode === true, 'Journey simulation requires sample mode');
+  await choose('Create live test records');
   await new Promise(resolve=>setTimeout(resolve,450));
   assert.equal(await runB('js', `document.body.innerText.includes('No records or drafts were created')`),'true');
   const hasSimSteps = await runB(
@@ -489,7 +491,7 @@ try {
   await runB('goto', `${baseUrl}/catalog?tab=knowledge`);
   await runB('wait', '--load');
   await new Promise((r) => setTimeout(r, 450));
-  await choose('More');
+  await choose('Knowledge settings');
   await choose('Knowledge');
   const hasDreamCard = await runB(
     'js',

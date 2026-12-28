@@ -982,7 +982,7 @@ export function InboxWorkspace({
   </>;
   const more = <Popover key={activeKey} onOpenChange={setMoreOpen}>
     <PopoverTrigger asChild><Button variant="secondary" size="sm">More</Button></PopoverTrigger>
-    <PopoverContent align="end" alignOffset={220} className="crm-view-options">
+    <PopoverContent align="end" className="crm-view-options">
       {tab === 'threads' && routing}
     </PopoverContent>
   </Popover>;
@@ -1036,6 +1036,7 @@ export function InboxWorkspace({
             options={THREAD_FILTERS.slice(0, 4).map(filter => ({ ...filter, count: threadsKnown ? filterCounts[filter.value] : '–' }))}
             onValueChange={setPickedFilter} />
           <div className="crm-panel-buttons">
+            {more}
             <div className="crm-thread-search">
               <Search size={14} aria-hidden/>
               <input
@@ -1050,7 +1051,6 @@ export function InboxWorkspace({
             <CrmSelect ariaLabel="Thread direction" prefix="Direction" className="crm-thread-direction" placeholder="All" size="sm" value={THREAD_FILTERS.slice(4).some(f => f.value===threadFilter) ? threadFilter : ''}
               options={THREAD_FILTERS.slice(4).map(f => ({...f, label:f.label+' '+(threadsKnown ? filterCounts[f.value] : '–')}))}
               onChange={v=>setPickedFilter(v as ThreadFilter)} />
-            {more}
           </div>
         </div>
         <div className="crm-inbox-grid">
@@ -1166,8 +1166,8 @@ export function InboxWorkspace({
                 {replyInDealRoom && roomThread === activeThread.thread_key && (
                   <DealRoomReplyComposer
                     key={activeThread.thread_key}
-                    roomTitle={activeThread.record_title}
-                    roomSubtitle={[deal?.company_name,activeThread.quote_title].filter(Boolean).join(' · ')}
+                    roomTitle={deal?.title || activeThread.record_title}
+                    roomSubtitle={[deal?.company_name,activeThread.quote_title && 'Buyer room: ' + activeThread.quote_title].filter(Boolean).join(' · ')}
                     onEmail={()=>{ setRoomThread(null); setEmailThreadKey(activeThread.thread_key); }}
                     onClose={() => setRoomThread(null)}
                     placeholder="Answer the buyer's question..."
@@ -1257,7 +1257,7 @@ export function InboxWorkspace({
                       <small>To {replyToEmail || 'address required'}{senderEmail ? ` · From ${senderEmail}` : ''}</small>
                       {transport.provider === 'sandbox' && <small>Test mode. No email goes to the buyer.</small>}
                       {unresolvedReplyFields.length > 0 && <p role="status">Fill in the remaining template fields before sending.</p>}
-                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={!senderEmail || Boolean(retainedEmail) || unresolvedReplyFields.length > 0 || sendingReply || draftingKey === activeThread.thread_key}>
+                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm crm-reply-submit" disabled={!senderEmail || Boolean(retainedEmail) || unresolvedReplyFields.length > 0 || sendingReply || draftingKey === activeThread.thread_key}>
                          {sendingReply ? 'Sending...' : transport.provider === 'sandbox' ? 'Test reply' : 'Send reply'}
                       </button>
                     {preview ? <Button type="button" variant="secondary" disabled={sendingReply} onClick={()=>updateReplyDraft(activeThread.thread_key,{preview:false})}>Edit</Button>
@@ -1303,7 +1303,8 @@ export function InboxWorkspace({
           if (composer) {event.preventDefault(); composer.focus();}
         }}>
           <DialogTitle>Replace your reply draft?</DialogTitle>
-          {replaceReply && <DialogDescription>Ask Assistant to write a new reply for {replaceReply.record_title}. Your draft stays here if Assistant can’t supply a reply.</DialogDescription>}
+          {replaceReply && <DialogDescription>Ask Assistant to write a new reply for {replaceReply.record_title}. Your draft stays here if Assistant can’t supply a reply.
+            <span className="block">Recipient · {(replyDrafts[replaceReply.thread_key]?.recipient ?? replaceReply.contact_email)?.trim() || 'Not known'}</span></DialogDescription>}
           {replaceReply && replyDrafts[replaceReply.thread_key]?.body && <div className="crm-current-draft">
             <strong>Current draft</strong>
             <p className="crm-preserve-lines crm-summary-preview">{replyDrafts[replaceReply.thread_key]?.body}</p>
@@ -1503,7 +1504,9 @@ export function InboxWorkspace({
                   })}</tbody>
                 </table>
                 </div>
-                <label className="crm-form-field">First email
+                <small className="crm-help">Consent · {sequenceContact?.consent_state === 'granted' ? 'Allows email' :
+                  sequenceContact?.consent_state === 'withdrawn' ? 'Opted out' : 'Permission unknown'}</small>
+                <label className="crm-form-field">First email template
                   <textarea className="crm-textarea" rows={4} value={seqSteps[0]?.body_text ?? ''}
                     placeholder="Checking in." disabled={enrollingSeq}
                     onChange={event => {
@@ -1512,9 +1515,7 @@ export function InboxWorkspace({
                     }}/>
                 </label>
                 {!seqSteps[0]?.body_text.trim() && <p>The empty first email will say “Checking in.”</p>}
-                {seqSteps[0]?.body_text.includes('{{') && <p style={{whiteSpace:'pre-wrap', overflowWrap:'anywhere'}}>{enrollmentText(seqSteps[0].body_text)}</p>}
-                <small className="crm-help">Consent · {sequenceContact?.consent_state === 'granted' ? 'Allows email' :
-                  sequenceContact?.consent_state === 'withdrawn' ? 'Opted out' : 'Permission unknown'}</small>
+                {seqSteps[0]?.body_text.includes('{{') && <p style={{whiteSpace:'pre-wrap', overflowWrap:'anywhere'}}>Personalized preview · {enrollmentText(seqSteps[0].body_text)}</p>}
                 <small className="crm-help">{deliveryRules}</small>
               </> : <>
               <p className="crm-muted crm-enrollment-note">It stops by itself when they answer or opt out, or when the deal closes.</p>
@@ -1574,7 +1575,7 @@ export function InboxWorkspace({
                 {seqSteps[0]?.requires_approval && <span>Waits for approval before sending.</span>}
               </section>
               <p className="crm-muted crm-enrollment-note">{deliveryRules} Steps marked for approval wait for review.</p>
-              <Disclosure summary="For developers" openOnError open={showIdentifier}
+              <Disclosure summary="Edit steps" openOnError open={showIdentifier}
                 onToggle={event => setShowIdentifier(event.currentTarget.open)}>
               <div className="crm-form-field">
                 <label htmlFor="inbox-seq-slug" className="crm-form-label">Sequence identifier</label>
@@ -1593,8 +1594,7 @@ export function InboxWorkspace({
                 />
               </div>
 
-              </Disclosure>
-              <Disclosure summary="Edit steps" openOnError>
+
               <div style={{ display: 'grid', gap: '0.625rem' }}>
                 {seqSteps.map((step, idx) => (
                   <div

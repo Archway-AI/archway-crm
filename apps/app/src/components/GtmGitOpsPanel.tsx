@@ -122,7 +122,7 @@ export function GtmGitOpsPanel({
   const [simResult, setSimResult] = useState<SimulatedJourneyResult | null>(null);
 
   const handleSimulateJourney = async () => {
-    if (!await review('Create test records')('Create live records and run routing? This can send alerts and queue a draft for approval in Today.')) return;
+    if (!await review('Create live test records')('Create live records and run routing? This can send alerts and queue a draft for approval in Today.')) return;
     setSimResult(null);
     setSimulating(true);
     setErrorMsg(null);
@@ -427,8 +427,8 @@ jobs:
               setDiff(null);
               document.getElementById('starter-packs')?.scrollIntoView();
             }}>Choose a starter pack</Button>
-            <Button variant="secondary" disabled={simulating||!!loading} onClick={()=>{setDiff(null);void handleSimulateJourney();}}>Run journey simulation</Button>
             <small>Simulation creates live records and can send alerts. Applying settings is separate.</small>
+            <Button variant="secondary" disabled={simulating||!!loading} onClick={()=>{setDiff(null);void handleSimulateJourney();}}>Run journey simulation</Button>
           </div>
         </SidePanel>}
       </div>

@@ -295,7 +295,7 @@ export function GovernanceView({
   const [testing, setTesting] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   function agentCount(rung: string) {
-    const count = principals.filter(agent => agent.autonomy_rung === rung).length;
+    const count = principals.filter(agent => agent.status !== 'killed' && agent.autonomy_rung === rung).length;
     return count === 1 ? '1 agent' : count + ' agents';
   }
   const selected = principals.find((a) => a.id === selectedId);
@@ -1060,7 +1060,7 @@ export function GovernanceView({
                   <DialogTitle>Revoke all agents in CRM?</DialogTitle>
                   <DialogDescription>
                     This stops future access for every active and paused agent in this organization. Work already
-                    running can finish. To pause one temporarily, open its name.
+                    running can finish. This cannot be undone. To pause one temporarily, open its name.
                   </DialogDescription>
                   <DialogFooter>
                     <Button variant="secondary" onClick={() => setRevoke(false)}>
@@ -1216,6 +1216,7 @@ export function GovernanceView({
                     </div>
                     <section className="crm-card crm-settings-rows crm-agent-permissions">
                       <strong>May do</strong>
+                      <p className="crm-help">Tasks and quote drafts are separate permissions. Drafting does not grant permission to send, change prices or archive records.</p>
                       {[...new Set([...Object.keys(agentPermissions),...(selected.allowed_tools_json ?? [])])].map(tool=>{
                         const label=agentPermissions[tool] ?? tool;
                         return <div key={tool}>
@@ -1286,9 +1287,9 @@ export function GovernanceView({
                         </button>
                       ),
                     },
-                    { id: 'tools', label: 'May do', width: '31%', cell: (a) => toolNames(a.allowed_tools_json) },
+                    { id: 'tools', label: 'May do', phone:'extra', width: '31%', cell: (a) => toolNames(a.allowed_tools_json) },
                     { id: 'step', label: 'On its own', phone: 'secondary', cell: (a) => <span style={{fontSize:14,color:'var(--ds-foreground)'}}>{agentStep(a.autonomy_rung)}</span> },
-                    { id: 'kept', label: 'Changes you kept', align:'right', width:'12%', cell: keptDecisions },
+                    { id: 'kept', label: 'Changes you kept', phone:'extra', align:'right', width:'12%', cell: keptDecisions },
                     {
                       id: 'state',
                       label: 'State',
@@ -1306,6 +1307,7 @@ export function GovernanceView({
               )}
               {!selected && !panel && <section className="crm-card crm-settings-rows crm-ruled-settings">
                 <strong>How far each may go</strong>
+                {principals.some(agent => agent.status === 'killed') && <small>Counts include active and paused agents. Revoked agents are excluded.</small>}
                 {AUTONOMY_RUNG_OPTIONS.map((o) => (
                   <div key={o.value}>
                     <span>
@@ -1506,7 +1508,7 @@ export function GovernanceView({
                         .map(status => <small key={status}>{status}</small>)}
                     </button>},
                   {id:'privacy',label:'Saves',phone:'secondary',cell:([,a])=>a.mail.map(m=>privacy(m.privacy_tier)).join(', ') || '—'},
-                  {id:'sync',label:'Last sync',cell:()=> '—'},
+                  {id:'sync',label:'Last sync', phone:'extra',cell:()=> '—'},
                 ]}
                 rowActions={([,a])=><>
                   {a.mail.filter(m=>m.provider!=='bcc' && m.status==='active').map(m=>
@@ -1674,10 +1676,11 @@ export function GovernanceView({
             </SettingsPanel>
           )}
           {mintedWhSecret && (
-            <SidePanel title={`Signing secret for ${destinationName}`} onClose={() => setMintedWhSecret(null)}>
+            <SidePanel title={`Signing secret for ${destinationName}`} onClose={() => setMintedWhSecret(null)}
+              footer={<Button variant="ink" onClick={() => setMintedWhSecret(null)}>Done</Button>}>
               <p>This value is shown once. Copy it before closing.</p>
               {banner && <p role="status">{banner.text}</p>}
-              <code style={{ userSelect: 'all', overflowWrap: 'anywhere', display: 'block' }}>{mintedWhSecret}</code>
+              <code className="crm-framed" style={{ userSelect: 'all', overflowWrap: 'anywhere', display: 'block', padding: '1rem' }}>{mintedWhSecret}</code>
               <Button
                 variant="secondary"
                 onClick={async () => {
@@ -1690,9 +1693,6 @@ export function GovernanceView({
                 }}
               >
                 Copy
-              </Button>
-              <Button variant="secondary" onClick={() => setMintedWhSecret(null)}>
-                Done
               </Button>
             </SidePanel>
           )}
@@ -1729,6 +1729,7 @@ export function GovernanceView({
           )}
           <Card>
           <CardHeader><CardTitle className="crm-agent-card-title">Recent deliveries</CardTitle></CardHeader>
+          {!loading && !failure && !deliveries.length && <p className="crm-help">No recent deliveries.</p>}
           {!!deliveries.length && (
             <DataTable
               label="Recent deliveries"
@@ -1737,11 +1738,11 @@ export function GovernanceView({
               rowId={(r) => r.id}
               columns={[
                 { id: 'event', label: 'Event', width:'44%', phone: 'primary', cell: (r) => eventLabel(r.event_name) },
-                { id: 'to', label: 'To', phone: 'secondary', cell: (r) => <SettingsName name={r.subscription_name}/> },
+                { id: 'to', label: 'To', phone: 'secondary', cell: (r) => <span style={{whiteSpace:"normal", overflowWrap:"anywhere"}}>{r.subscription_name}</span> },
                 {
                   id: 'status',
                   label: 'Answer',
-                  phone: 'state',
+                  phone: 'extra',
                   cell: (r) => (
                     <div>
                       <Badge className="crm-delivery-state" tone={r.status === 'delivered' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'}>
@@ -1844,8 +1845,8 @@ export function GovernanceView({
                     </Link>
                   ),
                 },
-                { id: 'agent', label: 'Agent', phone: 'secondary', cell: (r) => <span className="crm-hold-name">{agentNameFor(r.holder_agent_slug)}</span> },
-                { id: 'until', label: 'Until', phone: 'state', cell: (r) => <time style={{whiteSpace:'nowrap'}} dateTime={r.expires_at}>{agentTime(r.expires_at)}</time> },
+                { id: 'agent', label: 'Agent', phone: 'extra', cell: (r) => <span className="crm-hold-name">{agentNameFor(r.holder_agent_slug)}</span> },
+                { id: 'until', label: 'Until', phone: 'extra', cell: (r) => <time style={{whiteSpace:'nowrap'}} dateTime={r.expires_at}>{agentTime(r.expires_at)}</time> },
                 {
                   id: 'release', align: 'right',
                   label: '',
@@ -1865,6 +1866,7 @@ export function GovernanceView({
           <Card>
             <CardHeader><CardTitle className="crm-agent-card-title">Notes agents left for each other</CardTitle></CardHeader>
             <section className="crm-agent-notes">
+            {!loading && !failure && !agentRuns.length && <p className="crm-help">No agent notes yet.</p>}
             {agentRuns.map((r) => (
               <div key={r.id}>
                 <span>

@@ -32,7 +32,7 @@ function date(value: string | null) {
   });
 }
 
-export function BuyerLinks({ quoteId, onRevoked, currentId, children }: { currentId?: string; children?: React.ReactNode; quoteId?: string; onRevoked?: (id: string) => void }) {
+export function BuyerLinks({ onCount, quoteId, onRevoked, currentId, children }: { onCount?: (count:number | undefined) => void; currentId?: string; children?: React.ReactNode; quoteId?: string; onRevoked?: (id: string) => void }) {
   const [links, setLinks] = useState<BuyerLink[] | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState('');
@@ -77,11 +77,16 @@ export function BuyerLinks({ quoteId, onRevoked, currentId, children }: { curren
     }
   }
 
+  useEffect(() => { onCount?.(links?.length); }, [links, onCount]);
   const issued = links?.find(link => link.id === currentId);
   const status = issued?.revoked || issued?.revoked_at ? 'Revoked'
     : issued?.expires_at && Date.parse(issued.expires_at) <= Date.now() ? 'Expired' : 'Open';
   const history = <div className="crm-settings-rows" style={{overflowWrap: 'anywhere'}}>
     <strong>Buyer links</strong>
+    {!quoteId && links && <small>{links.length} loaded · The latest 100 and any other live links.</small>}
+    {!quoteId && !!links?.length && <div className="crm-buyer-head" aria-hidden="true">
+      <span>Company and quote</span><span>Created and expiry</span><span>Opens</span><span>State</span><span>Action</span>
+    </div>}
     {!links && !error && <p>Loading buyer links…</p>}
     {links?.length === 0 && <p>No current buyer links.</p>}
     {links?.map(link => {
@@ -89,11 +94,13 @@ export function BuyerLinks({ quoteId, onRevoked, currentId, children }: { curren
       const quote = (link.quote_title || 'Quote') + (link.version_num ? ' · v' + link.version_num : '');
       const issued = 'Created ' + date(link.created_at);
       const state = link.revoked_at || link.revoked ? 'Revoked' : link.expires_at && Date.parse(link.expires_at) <= Date.now() ? 'Expired' : 'Live';
-      return <div key={link.id}>
+      return <div key={link.id} className={quoteId ? undefined : "crm-buyer-row"}>
         <span>
-          {company} · {quote}
-          <small>{issued}</small>
-          <small>{link.expires_at === null ? 'No expiry' : (state === 'Live' ? 'Open until ' : 'Original expiry ') + date(link.expires_at)}</small>
+          <span>{company} · {quote}</span>
+          <span>
+            <small>{issued}</small>
+            <small>{link.expires_at === null ? 'No expiry' : (state === 'Live' ? 'Open until ' : 'Original expiry ') + date(link.expires_at)}</small>
+          </span>
           <small>{link.access_count === 0 ? 'No opens' : typeof link.access_count === 'number'
             ? `${link.access_count} ${link.access_count === 1 ? 'open' : 'opens'} · Last opened ${date(link.last_accessed_at)} · Identity · Not known`
             : 'Opening history unavailable'}</small>
@@ -112,6 +119,9 @@ export function BuyerLinks({ quoteId, onRevoked, currentId, children }: { curren
       setLinks(null);
       setAttempt(n => n + 1);
     }}>Refresh</Button></p>}
+    {quoteId && !issued && links && <small className="crm-dim">
+      {links.length ? 'Links for this version · ' + links.length + '. Check expiry and revocation under More.' : 'No current buyer links for this version.'}
+    </small>}
     {issued && <small className="crm-dim">
       <span className="crm-link-state" data-active={status === 'Open'}>{status}</span>
       Opened {typeof issued.access_count === 'number' ? issued.access_count + (issued.access_count === 1 ? ' time' : ' times') : 'Not known'}

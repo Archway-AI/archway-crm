@@ -952,7 +952,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
 
       {summaryOpen && digest && denied && <SidePanel title="Sales dashboard" onClose={() => setSummaryOpen(false)}>
         <p className="crm-help">{quarterLabel(digest.quarter)}</p>
-        <Notice error title="Report delivery refused."/><p className="crm-help">Your role cannot send this report. Ask an administrator to check delivery access.</p>
+        <Notice error title="Report delivery refused."/><p className="crm-help">Your role cannot send this report. Ask an administrator to check delivery access. Subscribed Slack or webhook destinations are not named in this report.</p>
         <Button variant="secondary" onClick={() => setSummaryOpen(false)}>Open reports</Button>
       </SidePanel>}
       {summaryOpen && digest && !denied && (
@@ -1107,6 +1107,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         {stages.length ? <section className="crm-card">
           <div className="crm-section-head"><h2>Deals by current stage</h2>
             <span>{stages.every(stage => Number.isFinite(stage.deal_count)) ? stages.reduce((sum,stage) => sum + stage.deal_count,0) + ' deals' : 'Total unavailable'}</span></div>
+          <p className="crm-help">Sales totals use deal status across unarchived deals. These rows show current pipeline positions. A won deal can remain in an earlier stage.</p>
           {stages.map(stage => <div className="crm-stage-bar" key={stage.slug}>
             <span>{stage.name}</span>
             <div><div style={{width:((stage.deal_count || 0) / Math.max(1,...stages.map(s=>s.deal_count || 0)) * 100)+'%'}} /></div>
@@ -1122,7 +1123,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             columns={[
               {id:'deal', label:'Deal', width:'42%', phone:'primary', cell:deal => deal.company ?? deal.title, detail:deal => deal.company ? deal.title : undefined},
               {id:'age', label:'Why', width:'29%', phone:'state', cell:deal => <span className="crm-job-failed" title={deal.stage}>{deal.age}</span>},
-              {id:'owner', label:'Owner', cell:deal => <><Initials name={deal.owner}/>{deal.owner}</>},
+              {id:'owner', label:'Owner', phone:'extra', cell:deal => <><Initials name={deal.owner}/>{deal.owner}</>},
               {id:'amount', label:'Amount', phone:'value', align:'right', cell:deal => deal.amount},
             ]}/> : <p className="crm-dim">Deal-level stage limits are unavailable.</p>}
         </section>
@@ -1167,23 +1168,23 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               <tbody>
                 {originBuckets.buckets.map((row) => (
                   <tr key={row.bucket}>
-                    <td>
+                    <td data-label="Source">
                       {row.label}
 
                     </td>
-                    <td className="crm-num" style={{ textAlign: 'right' }}>{row.leads_count}</td>
-                    <td className="crm-num">{row.won_deals_count}</td>
-                    <td className="crm-num">{row.lost_deals_count}</td>
-                    <td className="crm-num" style={{ textAlign: 'right' }}>
+                    <td data-label="Leads" className="crm-num" style={{ textAlign: 'right' }}>{row.leads_count}</td>
+                    <td data-label="Won" className="crm-num">{row.won_deals_count}</td>
+                    <td data-label="Lost" className="crm-num">{row.lost_deals_count}</td>
+                    <td data-label="Win rate" className="crm-num" style={{ textAlign: 'right' }}>
                       {row.win_rate_bps != null && row.won_deals_count + row.lost_deals_count > 0 ? `${Math.round(row.win_rate_bps / 100)}%` : '—'}
                     </td>
-                    <td className="crm-num" style={{ textAlign: 'right' }}>
+                    <td data-label="Won amount" className="crm-num" style={{ textAlign: 'right' }}>
                       {salesAmount(row.won_revenue_cents)}
                     </td>
-                    <td className="crm-num" style={{ textAlign: 'right' }}>
+                    <td data-label="Per lead" className="crm-num" style={{ textAlign: 'right' }}>
                       {row.leads_count > 0 ? salesAmount(row.revenue_per_lead_cents) : '—'}
                     </td>
-                    <td className="crm-num" style={{ textAlign: 'right' }}>
+                    <td data-label="Days to close" className="crm-num" style={{ textAlign: 'right' }}>
                       {row.avg_won_days_in_motion !== null
                         ? <span title="Won deals">{row.avg_won_days_in_motion}</span>
                         : row.avg_lost_days_in_motion !== null
@@ -1222,10 +1223,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         <table className="crm-table crm-link-access" aria-label="Page and link access">
           <thead><tr><th>Page or link</th><th>Type</th><th style={{textAlign:"right"}}>Access events</th><th>Last activity</th></tr></thead>
           <tbody>{funnel.top_forms.map(item => <tr key={item.id}>
-            <td title={item.slug}>{item.title}</td>
-            <td>{item.mode === 'site_tracker' ? 'Tracker' : item.mode === 'booking_link' ? 'Booking' : 'Form'}</td>
-            <td style={{textAlign:"right"}}>{item.access_count?.toLocaleString() ?? '—'}</td>
-            <td>{item.last_accessed_at ? formatRelativeTime(item.last_accessed_at) : '—'}</td>
+            <td data-label="Page or link" title={item.slug}>{item.title}</td>
+            <td data-label="Type">{item.mode === 'site_tracker' ? 'Tracker' : item.mode === 'booking_link' ? 'Booking' : 'Form'}</td>
+            <td data-label="Access events" style={{textAlign:"right"}}>{item.access_count?.toLocaleString() ?? '—'}</td>
+            <td data-label="Last activity">{item.last_accessed_at ? formatRelativeTime(item.last_accessed_at) : '—'}</td>
           </tr>)}</tbody>
         </table>
         <p className="crm-help crm-report-note">Access events can include repeat visits.</p>
@@ -1434,6 +1435,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           </div>}>
           <div className="crm-record-form">
             {notice && <Notice error title={notice}/>}
+            {renewalRefused && <p className="crm-help">Your role cannot queue these drafts. Ask a CRM administrator to check your renewal permissions.</p>}
             {atRisk.map(item => {
               let reason = 'Review before contacting the buyer';
               if (!Number.isFinite(item.days_until_renewal)) reason = 'Renewal date not known';
@@ -1534,7 +1536,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           message="No lost deals have a date to follow up."
           columns={[
             {id:'company', label:'Company', width:'23%', phone:'primary', cell:item => <><Initials name={item.company_name || item.deal_title}/>{item.company_name || item.deal_title}</>},
-            {id:'reason', label:'In their words', width:'39%', phone:'secondary', cell:item => item.reason_for_loss ? <q>{item.reason_for_loss}</q> : 'No reason recorded'},
+            {id:'reason', label:'In their words', width:'39%', phone:'extra', cell:item => item.reason_for_loss ? <q>{item.reason_for_loss}</q> : 'No reason recorded'},
             {id:'date', label:'Ask again', phone:'state', cell:item => item.days_until_revival <= 0 ? <span className="crm-result-warning">Now</span> : formatShortDate(item.revival_date)},
             {id:'amount', label:'Amount', width:'13%', phone:'value', align:'right', cell:item => salesAmount(item.amount_cents)},
           ]}

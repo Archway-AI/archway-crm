@@ -27,7 +27,7 @@ import type {
   SignerInput,
   SignerRole,
 } from '@/lib/deal-room-helpers';
-import { formatHumanLabel, formatShortDate } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel, formatShortDate } from '@/lib/format';
 
 interface Milestone extends MilestoneInput {
   id: string;
@@ -271,7 +271,15 @@ function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, ad
     if (!selectedQuoteId && quotes[0]?.id) setSelectedQuoteId(String(quotes[0].id));
   }, [quotes, selectedQuoteId]);
 
+  const selected = quotes.find(item => item.id === selectedQuoteId);
   const quote = toQuoteOptions(quotes).find(item=>item.id===selectedQuoteId);
+  const summary = selected && <>
+    <p className="crm-help">
+      {selected.version_num == null ? 'Version unknown' : 'Quote ' + selected.version_num} · {formatHumanLabel(String(selected.status ?? 'Not known'))} · {typeof selected.total_cents === 'number'
+        ? formatCurrencyCents(selected.total_cents, String(selected.currency ?? '')) : 'Amount not known'}
+    </p>
+    {(quote?.status === 'draft' || quote?.status === 'pending_approval') && <Notice warning title="Wait for approval before sharing. Anyone with the link may see this version now."/>}
+  </>;
   if (!quote) return <Muted>No quotes on this deal yet. Create a quote, then choose who signs it and in what order.</Muted>;
 
   const handleMintRoom = async () => {
@@ -340,6 +348,7 @@ function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, ad
     fields: <>
       {error && <ErrorBanner>{error}</ErrorBanner>}
       <label className="crm-form-field">Quote shown<input className="crm-input" readOnly value={mintedLinks.quote}/></label>
+      {summary}
       <label className="crm-form-field">Meeting<input className="crm-input" readOnly value={bookingUrl || 'None'}/></label>
       <label className="crm-form-field">Hosted link<input className="crm-input" readOnly aria-label="Buyer link" value={mintedLinks.portalUrl}/></label>
       <label className="crm-form-field">Embed address<input className="crm-input" readOnly value={mintedLinks.embedUrl}/></label>
@@ -359,7 +368,10 @@ function ShareDealRoomSection({ dealTitle, quotes, contactEmail, contactName, ad
           onChange={value=>{if(mayLeaveDraft()){setMintedLinks(null);setSelectedQuoteId(value);}}}/>
       </div>
       {error && <ErrorBanner>{error}</ErrorBanner>}
-      {quote.status === 'pending_approval' && <small className="crm-dim" style={{fontSize:".8125rem"}}>Quote {quote.version} can be shown after it is approved.</small>}
+      {summary}
+      {quote.status === 'pending_approval' && quotes.filter(item => item.status === 'sent').map(item =>
+        <p className="crm-help" key={String(item.id)}>Already sent · {item.version_num == null ? 'Version unknown' : 'Quote ' + item.version_num}
+          {typeof item.total_cents === 'number' && ' · ' + formatCurrencyCents(item.total_cents, String(item.currency ?? ''))}</p>)}
       {mintedLinks ? <>
         <div style={rowStyle}>
           <button className="crm-btn" onClick={()=>void copyLink('portal',mintedLinks.portalUrl)}>{copied==='portal'?'Copied':'Copy link'}</button>

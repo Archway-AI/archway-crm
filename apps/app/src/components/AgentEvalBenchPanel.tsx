@@ -506,12 +506,14 @@ export function AgentEvalBenchPanel({
                 <div className="crm-help" style={{fontWeight:400}}>{r.model_label} · {r.case_count ?? 'Not known'} cases</div>
               </div>
 
+              {r.case_count > 0 && r.accuracy_bps != null && passingCases(r.case_count, r.accuracy_bps).endsWith('%') &&
+                <p className="crm-help">The reported percentage does not identify a whole number of correct cases.</p>}
               {r.results_json?.gate_reasons?.join(' ')}
             </> },
             { id: 'accuracy', align:'right', label: 'Right', phone: 'value', cell: (r) => roundedAccuracy(r.accuracy_bps) },
-            { id: 'opt', align:'right', label: 'Opt-outs', cell: (r) => optOutRate(r) },
-            { id: 'stage', align:'right', label: 'Stage rules broken', cell: (r) => r.stage_gate_violation_count ?? '—' },
-            { id: 'time', align:'right', label: 'Time per case', cell: (r) => r.avg_latency_ms == null ? '—' :
+            { id: 'opt', align:'right', label: 'Opt-outs', phone:'extra', cell: (r) => optOutRate(r) },
+            { id: 'stage', align:'right', label: 'Stage rules broken', phone:'extra', cell: (r) => r.stage_gate_violation_count ?? '—' },
+            { id: 'time', align:'right', label: 'Time per case', phone:'extra', cell: (r) => r.avg_latency_ms == null ? '—' :
               r.avg_latency_ms >= 60000 ? Number((r.avg_latency_ms / 60000).toFixed(2)) + ' min' :
               r.avg_latency_ms >= 1000 ? Number((r.avg_latency_ms / 1000).toFixed(2)) + ' s' : r.avg_latency_ms + ' ms' },
             {

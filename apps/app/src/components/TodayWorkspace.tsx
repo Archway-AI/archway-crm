@@ -797,7 +797,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       const retry = uncertain.has(pid);
       const historyHref = prop.person_id ? '/records/person/'+encodeURIComponent(String(prop.person_id)) : detailsHref;
       if (slackReview === pid && review?.itemId === pid) return <SlackConnectorPanel key={pid} deferLoad={false} proposal={{
-            title: String(prop.headline ?? 'Proposal approval required'),
+            title: [prop.company_name, prop.headline ?? 'Proposal approval required'].filter(Boolean).join(' · '),
             recipient: sends ? recipient : 'No email will be sent',
             sending: sendingSlackProposalId !== null,
             close: () => setSlackReview(null),
@@ -1147,13 +1147,18 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
           />
           {(drafts.length > 0 || (hasSchedule && showSchedule)) && <div className="crm-work-table crm-next" role="region" aria-label="Next">
             <div className="crm-work-row crm-work-head"><span>Next</span><span>Company</span><span>When</span></div>
-            {visibleBookings.map(booking=><div className="crm-work-row" key={'brief-'+booking.id}>
+            {visibleBookings.map(booking => {
+              const slot = formatBookingSlot(typeof booking.slot_start_at === 'string' ? booking.slot_start_at : null);
+              return <div className="crm-work-row" key={'brief-'+booking.id}>
               <div>Upcoming booking<div className="crm-muted">{String(booking.notes || booking.guest_name || 'Not known')}</div></div>
-              <span><Initials name={String(booking.company_name ?? "")}/>{String(booking.company_name ?? '—')}</span><span>{formatWorkDate(booking.slot_start_at)}</span>
+              <span><Initials name={String(booking.company_name ?? "")}/>{String(booking.company_name ?? '—')}</span>
+              <span>{slot.day ? `${slot.day}, ${slot.time} UTC` : '—'}</span>
               <Button variant="secondary" onClick={()=>setBriefing({kind:'booking',booking})}>Brief</Button>
-            </div>)}
+              </div>;
+            })}
             {sequences.map(prop => <div key={'sequence-' + prop.id} className="crm-work-row">
-              <div>Suggested sequence<div className="crm-muted">{String(prop.person_name || prop.person_email || prop.headline)}</div></div>
+              <div>Suggested sequence<div className="crm-muted">{String(prop.person_name || prop.person_email || prop.headline)}</div>
+                <div className="crm-muted">Length and stop conditions depend on the sequence you choose.</div></div>
               <span><Initials name={String(prop.company_name ?? "")}/>{String(prop.company_name ?? '—')}</span>
               <span>{formatWorkDate(prop.due_at)}</span>
               <Button variant="secondary" size="sm" onClick={() => {
@@ -1203,9 +1208,25 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
               <Button variant="secondary" size="sm" onClick={() => {setToolsOpen(false); dispatchRevenueAgentAsk({question:'What should I focus on today?', routeContext:'/today'});}}>Ask Assistant</Button>
               <Link className="crm-btn crm-btn-sm" href="/pipeline">Open pipeline</Link>
             </div>
+            {visibleQuotes.map(quote => <Card key={String(quote.id)}>
+              <CardHeader><CardTitle>{String(quote.company_name || quote.deal_title || 'Company not known')}</CardTitle></CardHeader>
+              <div className="crm-work-detail">
+                <span>Quote {String(quote.version_num ?? '—')} · {quoteAmount(quote)}</span>
+                <span>{String(quote.recipient_email || 'Recipient missing')}</span>
+                {uncertain.has(String(quote.id)) && <span>Delivery unconfirmed</span>}
+                <Button variant="secondary" onClick={() => {
+                  setToolsOpen(false);
+                  setReview({itemId: String(quote.id)});
+                }}>Review quote</Button>
+              </div>
+            </Card>)}
             {visibleProposals.map(prop => <Card key={String(prop.id)}>
               <CardHeader>
                 <CardTitle>{String(prop.headline ?? 'Proposal approval required')}</CardTitle>
+                <p className="crm-muted">{String(prop.company_name || 'Company not known')}</p>
+                <p className="crm-muted">Contact · {String(prop.person_email || prop.person_name || 'Not known')}</p>
+                {Boolean(prop.draft_reply_text) && prop.kind !== 'opt_out_compliance' &&
+                  <p className="crm-muted">Reply to · {String((prop.payload_json as Record<string, unknown> | undefined)?.from_email || 'Not known')}</p>}
               </CardHeader>
               <div className="crm-panel-buttons justify-center px-4 py-3">
                 <Button variant="secondary" disabled={sendingSlackProposalId === prop.id} onClick={()=>{setToolsOpen(false);setReview({itemId:String(prop.id)});setSlackReview(String(prop.id));}}>Send to Slack</Button>

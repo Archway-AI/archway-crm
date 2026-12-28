@@ -538,7 +538,7 @@ export function KnowledgeSkillsPanel({initial='Playbooks'}:{initial?:string} = {
         {data && (tab==='Skills' ? <SkillsSplitTab state={data} reload={reload} knowledge={knowledge}/> : <FilesTab root="knowledge" state={data} reload={reload}/>)}
       </>}
     {tab !== 'Knowledge' && (tab !== 'Skills' || !data) && <details key={tab} className="crm-form-tools">
-      <summary>More</summary>
+      <summary>Knowledge settings</summary>
       {knowledge}
     </details>}
   </>;
@@ -796,7 +796,7 @@ function SkillsSplitTab({ state, reload, knowledge }: { knowledge: ReactNode; st
             </div>
             <label className="crm-form-field">Title<input className="crm-input" value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
             <label className="crm-form-field">Summary<input className="crm-input" value={draft.tldr} onChange={e=>setDraft({...draft,tldr:e.target.value})}/></label>
-            <label className="crm-form-field">Content<textarea className="crm-textarea" rows={3} value={draft.content} onChange={e=>setDraft({...draft,content:e.target.value})}/></label>
+            <label className="crm-form-field">Content<textarea className="crm-textarea" rows={7} value={draft.content} onChange={e=>setDraft({...draft,content:e.target.value})}/></label>
             <div className="crm-form-field"><span style={{fontWeight:500,fontSize:14}}>Save to</span><span className="crm-dim">Knowledge · {draft.scope==='user'?'My skills':'Team skills'}</span></div>
             <p className="crm-help">This sends a change to Knowledge for review.</p>
             <Button type="button" variant="secondary" aria-expanded={showReviewPreview}
@@ -821,7 +821,7 @@ function SkillsSplitTab({ state, reload, knowledge }: { knowledge: ReactNode; st
             <button className="crm-btn" onClick={()=>dispatchRevenueAgentAsk({question:row.prompt})}>Try</button>
             <button className="crm-btn" disabled={!!busy} onClick={row.change}>{row.scope==='Ready-made'?'Copy':'Edit'}</button>
         </>}/> : <p>No skills in this view.</p>}
-          <details className="crm-form-tools"><summary>More</summary>{knowledge}<Button variant="secondary" onClick={()=>dispatchRevenueAgentAsk({question:ONBOARD_ME_PROMPT})}>Onboard me</Button>
+          <details className="crm-form-tools"><summary>Knowledge and copy settings</summary>{knowledge}<Button variant="secondary" onClick={()=>dispatchRevenueAgentAsk({question:ONBOARD_ME_PROMPT})}>Onboard me</Button>
           <CrmSelect ariaLabel="Copy to" value={copyScope} options={WRITABLE_SCOPE_OPTIONS} onChange={v=>setCopyScope(v as WritableScope)}/></details>
 
       </> : (

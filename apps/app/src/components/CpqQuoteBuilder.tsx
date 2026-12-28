@@ -419,7 +419,9 @@ export function CpqQuoteBuilder({
       };
       if (!res.ok || !json.ok || !json.quote?.id || json.quote.deal_id !== dealId || json.quote.total_cents == null) {
         if (res.ok || res.status >= 500) setUnconfirmed({title:finalTitle,version:nextVersionNum});
-        setSaveError(json.error?.message ?? 'Draft unconfirmed. Check Quotes before trying again.');
+        setSaveError(json.error?.message === 'Could not reach Archway CRM API.'
+          ? 'Could not reach Archway CRM.'
+          : json.error?.message ?? 'Draft unconfirmed. Check Quotes before trying again.');
         return;
       }
       onCreated({ ...json.quote, line_items: json.line_items });
@@ -596,7 +598,7 @@ export function CpqQuoteBuilder({
 
               <td>
                   <label htmlFor={`${fieldId}-disc-${line.key}`} className="crm-form-label" style={{ fontSize: '0.6875rem' }}>
-                    Extra (0–100%)
+                    Extra discount (0–100%)
                   </label>
                   <input
                     id={`${fieldId}-disc-${line.key}`}

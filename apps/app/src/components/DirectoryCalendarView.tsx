@@ -249,7 +249,7 @@ export function DirectoryCalendarView({
                   </PopoverTrigger>
                   {chips}
                 </>}
-                <PopoverContent side="left" align="center" collisionPadding={16} className="crm-calendar-day-popover" aria-label={`Records for ${formatDay(day)}`}>
+                <PopoverContent side="bottom" align="center" collisionPadding={16} className="crm-calendar-day-popover" aria-label={`Records for ${formatDay(day)}`}>
                   <h3>{formatDay(day)}</h3>
                   <div className="crm-calendar-day-rows crm-work-table">
                     <table className="crm-table">

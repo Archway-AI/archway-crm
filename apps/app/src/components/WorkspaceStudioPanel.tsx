@@ -235,14 +235,14 @@ export function WorkspaceStudioPanel() {
     {!panel && errorMsg && <div role="alert">{errorMsg} <Button variant="secondary" onClick={()=>void loadData()}>Try again</Button></div>}
     {loading ? <SettingsLoading label="Fields" /> : selected && <>
       <Tabs value={selected.slug} onValueChange={setTargetObjSlug}>
-        <TabsList variant="page" aria-label="Record types">{objects.map(o=><TabsTrigger key={o.slug} value={o.slug} disabled={!!panel}>{o.plural_name} {o.fields?.length}</TabsTrigger>)}</TabsList>
+        <TabsList variant="page" aria-label="Record types">{objects.map(o=><TabsTrigger key={o.slug} value={o.slug} disabled={!!panel}>{o.plural_name} {o.fields?.length ? o.fields.length : ''}</TabsTrigger>)}</TabsList>
       </Tabs>
       {selected.fields?.length ? <DataTable label="Fields" rows={selected.fields} rowId={row=>row.slug} columns={[
         {id:'name',label:'Field',phone:'primary',cell:f=>f.label},
         {id:'kind',label:'Kind',phone:'secondary',cell:f=>f.field_type === 'boolean' ? 'Yes or no' : formatHumanLabel(f.field_type)},
-        {id:'required',label:'Required',phone:'value',cell:f=>flag(f.is_required)},
-        {id:'search',label:'Searchable',cell:f=>flag(f.is_indexed)},
-        {id:'creator',label:'Made by',cell:()=> '—'},
+        {id:'required',label:'Required',phone:'extra',cell:f=>flag(f.is_required)},
+        {id:'search',label:'Searchable', phone:'extra',cell:f=>flag(f.is_indexed)},
+        {id:'creator',label:'Made by', phone:'extra',cell:()=> '—'},
       ]}/> : <p>No fields listed for {selected.plural_name}</p>}
       {!panel && <FormulaFields/>}
     </>}
@@ -258,7 +258,7 @@ export function WorkspaceStudioPanel() {
               id="studio-obj-singular"
               className="crm-input"
               required
-              placeholder="e.g. Distributor Agreement"
+              placeholder="e.g. Contract"
               value={objSingular}
               onChange={(e) => {
                 setObjSingular(e.target.value);
@@ -271,7 +271,7 @@ export function WorkspaceStudioPanel() {
               <input
                 id="studio-obj-plural"
                 className="crm-input"
-                placeholder="e.g. Distributor Agreements"
+                placeholder="e.g. Contracts"
                 value={objPlural}
                 onChange={(e) => setObjPlural(e.target.value)}
               />

@@ -117,7 +117,7 @@ function fieldName(field: string) {
 function roleLimits(role:RolePolicyRow, includeHidden = true) {
   return Object.entries(role.rules_json).map(([name,rule])=>[
     name==='*'?'All records':formatHumanLabel(name),
-    rule.row_scope==='owned'?'Only their own':rule.row_scope==='team'?'Only their team':'All',
+    rule.row_scope==='owned'?'Only their own':rule.row_scope==='team'?'Team and owned':'All',
     includeHidden && rule.hidden_fields?.length?'Hidden fields · '+rule.hidden_fields.map(fieldName).join(', '):'',
     rule.readonly_fields?.length?'Cannot change · '+rule.readonly_fields.map(fieldName).join(', '):'',
     ...Object.entries(rule.object_access ?? {}).filter(([,value])=>value===false).map(([key])=>'Cannot '+(key==='delete'?'archive':key)),
@@ -555,10 +555,10 @@ export function RolesAndRulesPanel({ mode, sectionPicker }: { mode: 'rbac' | 'ru
             {p.name}
             <small className="crm-help block">{p.assigned_actor_ids_json.map(id => names.get(id) || 'Not known').join(', ') || 'Nobody yet'}</small>
           </button>},
-        {id:'base',label:'Starts from',width:'13%',cell:p=>p.base_role==='rep'?'Sales':formatHumanLabel(p.base_role)},
+        {id:'base',label:'Starts from', phone:'extra',width:'13%',cell:p=>p.base_role==='rep'?'Sales':formatHumanLabel(p.base_role)},
         {id:'records',label:'Records',width:'13%',phone:'value',cell:p=>Object.keys(p.rules_json).map(key=>ROLE_OBJECT_OPTIONS.find(o=>o.value===key)?.label || formatHumanLabel(key)).join(', ')},
-        {id:'scope',label:'Sees',cell:p=>Object.values(p.rules_json).map(rule=>rule.row_scope==='owned'?'Only their own':rule.row_scope==='team'?'Only their team':'All').join(', ')},
-        {id:'hidden',label:'Cannot see',cell:p=>hiddenFields(p)},
+        {id:'scope',label:'Sees', phone:'extra',cell:p=>Object.values(p.rules_json).map(rule=>rule.row_scope==='owned'?'Only their own':rule.row_scope==='team'?'Team and owned':'All').join(', ')},
+        {id:'hidden',label:'Cannot see', phone:'extra',cell:p=>hiddenFields(p)},
       ]} rowActions={role => (<>
         {!adding && Object.keys(role.rules_json).length===1 && <Button variant="secondary" disabled={busy} onClick={()=>open(role)}>Edit</Button>}
       </>
@@ -648,7 +648,14 @@ export function RolesAndRulesPanel({ mode, sectionPicker }: { mode: 'rbac' | 'ru
     {rules.length ? <DataTable label="Rules" rows={rules} rowId={r=>r.slug} columns={[
       {id:'name',label:'Rule',width:'29%',phone:'primary',cell:r=>r.name},
       {id:'when',label:'When',phone:'secondary',cell:r=>r.trigger_event.replace(/^crm_/,'')==='deal_stage_changed'?'A deal changes stage':formatHumanLabel(r.trigger_event.replace(/^crm_/,''))},
-      {id:'if',label:'Only if',cell:r=>r.filter_json ? Object.entries(r.filter_json).map(([k,v])=>formatHumanLabel(k)+' '+String(v)).join(', ') : 'Always'},
+      {id:'if',label:'Only if',phone:'extra',cell:r=>{
+        const filter = r.filter_json;
+        if (!filter) return 'Always';
+        if (filter.op === 'eq' && filter.field === 'to_stage' && typeof filter.value === 'string' && Object.keys(filter).length === 3) {
+          return 'Moves to ' + formatHumanLabel(filter.value);
+        }
+        return Object.entries(filter).map(([k,v])=>formatHumanLabel(k)+' '+String(v)).join(', ');
+      }},
       {id:'then',label:'Then',phone:'value',cell:r=>r.actions_json.map(a=>(a.type==='create_task'?'Make a task · ':formatHumanLabel(String(a.type))+' · ')+String(a.title ?? a.summary ?? a.headline ?? a.event_type ?? '')).join(', ')},
       {id:'status',label:'On',align:'right',width:'5rem',phone:'state',cell:r=>typeof r.enabled === 'boolean'
         ? <Switch aria-label={r.name} checked={r.enabled} disabled={busy} onCheckedChange={enabled => void toggleRule(r, enabled)} />

@@ -3,7 +3,7 @@ import { directoryControls, directoryReviews, refusedListRead, reviewImportOptio
 
 export async function checkDailyWorkspaces(browser, origin) {
   await checkDailyChanges(browser, origin);
-  for (const name of ['stages', 'create', 'directory', 'today', 'notices', 'theme', 'pairs', 'money', 'retry', 'bulk', 'templates', 'editor', 'enrollment', 'forecast', 'shortcuts', 'template', 'calendar']) {
+  for (const name of ['stages', 'create', 'directory', 'today', 'notices', 'theme', 'pairs', 'sharing', 'money', 'retry', 'bulk', 'templates', 'editor', 'enrollment', 'forecast', 'shortcuts', 'template', 'calendar']) {
     await checkReview(browser, origin, name);
   }
   const companyPath = '/records/company/01944444-1000-7000-8000-000000000001';
@@ -24,6 +24,15 @@ export async function checkDailyWorkspaces(browser, origin) {
     await page.getByRole('link', {name:'Back to Today'}).click();
     await page.waitForURL(origin + '/today');
     await open('/today');
+    const todo = page.getByRole('region', { name: 'To do', exact: true });
+    const dealTitle = 'Pacific Craft 2027 Annual Private Label Renewal';
+    const overdueDeal = todo.getByRole('link', { name: dealTitle, exact: true });
+    await overdueDeal.waitFor();
+    assert.equal(await overdueDeal.getAttribute('href'), '/records/deal/01944444-3000-7000-8000-000000000002');
+    const dealRow = todo.locator('.crm-work-row').filter({ has: page.getByRole('link', { name: dealTitle, exact: true }) });
+    assert.equal(await dealRow.count(), 1);
+    assert.equal(await dealRow.getByRole('button', { name: /^Complete task/ }).count(), 0);
+    await todo.getByRole('button', { name: 'Complete task Confirm revised pallet schedule with Devon Patel before Friday close' }).waitFor();
     await button('View setup').click();
     await heading('After that').waitFor();
     assert.equal(await heading('Suggestions').count(), 0);
@@ -77,6 +86,13 @@ export async function checkDailyWorkspaces(browser, origin) {
       await page.setViewportSize({ width, height: 920 });
       await open('/pipeline');
       await page.getByRole('tab', { name: 'List', exact: true }).click();
+      if (width === 390) {
+        const list = page.getByRole('table', { name: 'Pipeline deals' });
+        const stage = list.getByRole('row').filter({ has: page.locator('.crm-stage-total', { hasText: 'Qualification' }) });
+        await stage.waitFor();
+        assert.doesNotMatch(await stage.innerText(), /Next step|Due|In this stage|Owner/);
+        assert.match(await list.getByRole('row').filter({ hasText: 'First order' }).first().innerText(), /Next step/);
+      }
       await button(/^Preview Pacific Craft/).click();
       await page.getByRole('link', { name: 'Open deal', exact: true }).last().waitFor();
       await button('Won or lost').click();
@@ -102,7 +118,17 @@ export async function checkDailyWorkspaces(browser, origin) {
 
       await open(companyPath);
       await button('Assistant').click();
-      await page.getByRole('textbox', { name: 'Ask the Assistant', exact: true }).waitFor();
+      const ask = page.getByRole('textbox', { name: 'Ask the Assistant', exact: true });
+      await ask.fill('What do I need to know before I approve?');
+      await ask.press('Enter');
+      const hint = page.getByText(/Ask again to review a change/);
+      await hint.waitFor();
+      await hint.evaluate(el => el.scrollIntoView({ block: 'nearest' }));
+      const top = (await ask.boundingBox()).y;
+      for (const text of [page.getByText('Proposed task', { exact: true }), page.getByText('The target changed.'), hint]) {
+        const box = await text.boundingBox();
+        assert.ok(box.y >= 0 && box.y + box.height <= top, 'Proposal and warning clear the Ask field');
+      }
       const history = page.locator('table[aria-label="History"] tbody tr').first();
       assert.equal(await history.evaluate(element => getComputedStyle(element).display), width === 390 ? 'grid' : 'table-row');
 
@@ -649,9 +675,17 @@ export async function checkReview(browser, origin, name) {
         board.columns.map(column => column.stage.name));
       await button('New pipeline').click();
       await page.getByPlaceholder('Enterprise New Business').fill('販売チーム');
-      assert.ok(await page.getByLabel('Slug', {exact:true}).isVisible());
-      await page.getByLabel('Slug', {exact:true}).fill('sales_team');
+      assert.ok(await page.getByLabel('Short name', {exact:true}).isVisible());
+      await page.getByLabel('Short name', {exact:true}).fill('sales_team');
       await page.getByText('US dollar (USD)',{exact:true}).first().waitFor();
+      await page.locator('a[href="/today"]:visible').first().click();
+      const leave = page.getByRole('dialog',{name:'Leave without saving?'});
+      await leave.waitFor();
+      await page.setViewportSize({width:390,height:844});
+      await leave.getByText('Your unsaved changes will be lost if you leave this page.').waitFor();
+      await leave.getByRole('button',{name:'Leave',exact:true}).waitFor();
+      await leave.getByRole('button',{name:'Stay',exact:true}).click();
+      assert.equal(await page.getByLabel('Short name', {exact:true}).inputValue(), 'sales_team');
     }
     if (name === 'create') {
       await page.goto(origin + '/pipeline');
@@ -716,9 +750,19 @@ export async function checkReview(browser, origin, name) {
       await page.getByRole('heading', {name:/Marcus Lin/}).waitFor();
       await page.keyboard.press('Escape');
       await button('Review quote').click();
-      const quote = page.locator('article.crm-work-item');
+      const articles = page.locator('article.crm-work-item');
+      const quote = articles.filter({visible:true});
       await quote.getByText('Sample data. No email will be sent.', {exact:false}).waitFor();
       assert.equal(await quote.count(), 1);
+      await quote.getByText('Quote 2, $48,000', {exact:true}).waitFor();
+      assert.equal(await articles.filter({hasText:'Sample data. No email will be sent.'}).count(), 1);
+      // Next can retain the previous Today summary while the review panel is open.
+      const retained = articles.filter({visible:false});
+      assert.ok(await retained.count() <= 1);
+      for (const row of await retained.all()) {
+        assert.equal(await row.locator('.crm-work-row').count(), 1);
+        assert.match(await row.textContent(), /Quote 2, \$48,000.*Northstar Roasters.*Review quote/s);
+      }
       await page.keyboard.press('Escape');
       await button('More Today actions').click();
       const actions = page.getByRole('heading', {name:'Today actions'});
@@ -801,9 +845,9 @@ export async function checkReview(browser, origin, name) {
       await button('Back').click();
       await page.getByRole('dialog').last().getByText('Edit steps', {exact:true}).click();
       await page.getByLabel('Step 1 subject').waitFor();
-      await page.getByRole('dialog').last().getByText('For developers', {exact:true}).click();
       await page.getByLabel('Sequence identifier').fill('');
-      await page.getByRole('dialog').last().getByText('For developers', {exact:true}).click();
+      await page.getByRole('dialog').last().getByText('Edit steps', {exact:true}).click();
+      assert.equal(await page.getByLabel('Sequence identifier').isVisible(), false);
       await button('Preview sequence').click();
       await page.getByText('Enter a sequence identifier.', {exact:true}).waitFor();
       await page.getByLabel('Sequence identifier').waitFor();
@@ -864,6 +908,13 @@ export async function checkReview(browser, origin, name) {
       assert.ok(await apply.isDisabled());
       assert.deepEqual(writes, Array(3).fill({owner_id:null}));
       assert.ok(await button('Cancel').isVisible());
+    }
+    if (name === 'sharing') {
+      await page.goto(origin + '/records/deal/01944444-3000-7000-8000-000000000001');
+      await page.getByRole('tab', {name:'Buyer room'}).click();
+      await page.getByText('Quote 2 · Pending approval · $48,000', {exact:true}).waitFor();
+      await page.getByText('Already sent · Quote 1 · $44,000', {exact:true}).waitFor();
+      await page.getByText('Wait for approval before sharing. Anyone with the link may see this version now.', {exact:true}).waitFor();
     }
     if (name === 'money' || name === 'calendar') {
       await page.route('**/objects/deal/query', async r => {

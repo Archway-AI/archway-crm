@@ -595,7 +595,8 @@ export function EnrichmentProvidersPanel({
         </Card>
       </form>
 
-      <Card style={{maxWidth:450}}>
+      <Card>
+        <CardHeader><CardTitle>Search index</CardTitle></CardHeader>
         <form onSubmit={reindexEmbeddings} aria-label="Search index" style={{padding:'12px 16px',gap:10}}>
           <div>
             <div style={{fontWeight:500}}>Company and deal search</div>

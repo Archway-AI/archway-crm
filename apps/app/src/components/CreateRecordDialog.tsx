@@ -593,7 +593,7 @@ export function CreateRecordDialog({
                       onChange={(e) => setCompanyName(e.target.value)}
                     />
                   </div>
-                  <div className="crm-form-field">
+                  <div className="crm-form-field" style={{gridColumn:"1 / -1"}}>
                     <label htmlFor={`${fieldId}-company-domain`} className="crm-form-label">Website</label>
                     <input
                       id={`${fieldId}-company-domain`}
@@ -669,7 +669,7 @@ export function CreateRecordDialog({
                   />
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-deal-company`} className="crm-form-label">Company</label>
                     <CrmSelect
@@ -855,7 +855,7 @@ export function CreateRecordDialog({
 
         <label className="crm-checkbox-label">
           <Checkbox checked={openAfterCreate} onCheckedChange={e => setOpenAfterCreate(e === true)} />
-          Open after saving
+          <span>Open after saving</span>
         </label>
     </RecordPanel>
   );

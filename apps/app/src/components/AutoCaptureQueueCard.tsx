@@ -1,5 +1,7 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
 import { Initials } from './Initials';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { SidePanel, Button, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
@@ -90,6 +92,7 @@ export function AutoCaptureQueueCard({
   initialSuggestions?: Array<Record<string, unknown>>;
   initialPendingCount?: number;
 }) {
+  const access = useDirectoryAccess();
   const hasInitial = Array.isArray(initialSuggestions);
   const initialKey = hasInitial
     ? stableInitialJsonKey('capture/suggestions', {
@@ -129,6 +132,7 @@ export function AutoCaptureQueueCard({
   }, []);
 
   const run = useCallback(async (key: string, work: () => Promise<string | null>) => {
+    if (key !== 'load' && !access.canWrite()) return;
     setBusy(key);
     setError(null);
     setNotice(null);
@@ -139,7 +143,7 @@ export function AutoCaptureQueueCard({
     } finally {
       setBusy(null);
     }
-  }, []);
+  }, [access.canWrite]);
 
   const reload = useCallback(() => run('load', () => load().then(() => null)), [load, run]);
 
@@ -230,15 +234,16 @@ export function AutoCaptureQueueCard({
       {notice && <p role="status">{notice}</p>}
       {(open ?? expanded) && <SidePanel title="Suggested contacts" onClose={() => changeOpen(false)} footer={
         <div className="crm-panel-buttons">
-          {highConfidence > 0 && <Button variant="ink" disabled={busy !== null} onClick={() => void acceptBatch()}>
+          {highConfidence > 0 && <Button variant="ink" disabled={access.paused || busy !== null} onClick={() => void acceptBatch()}>
             {busy === 'batch' ? 'Accepting…' : 'Review strong matches'}
           </Button>}
           <Button variant="secondary" disabled={busy !== null} onClick={() => changeOpen(false)}>Close</Button>
         </div>}>
+        {access.recovery}
         {error && <p role="alert">{error} <button onClick={() => void reload()}>Try again</button></p>}
         {notice && <p role="status">{notice}</p>}
         {items?.length === 0 && <p>No suggestions waiting. Scan for new contacts.</p>}
-        {!current && <Button variant="secondary" disabled={!!busy} onClick={() => void scan()}>Scan</Button>}
+        {!current && <Button variant="secondary" disabled={access.paused || !!busy} onClick={() => void scan()}>Scan</Button>}
         {current && <section className="crm-record-form">
           <div>
             <h3>{[suggestionName(current), current.companyName].filter(Boolean).join(' · ')}</h3>
@@ -254,7 +259,7 @@ export function AutoCaptureQueueCard({
             <PopoverContent className="crm-view-options">
               {current?.snippet && <blockquote>{current.snippet}</blockquote>}
               {current && <span>{[current.jobTitle, current.domain].filter(Boolean).join(' · ')}</span>}
-              <Button variant="secondary" disabled={!!busy} onClick={() => void scan()}>Scan</Button>
+              <Button variant="secondary" disabled={access.paused || !!busy} onClick={() => void scan()}>Scan</Button>
               {items && items.length > 1 && <>
                 <Button variant="secondary" disabled={!!busy || index < 1} onClick={() => setPosition(index - 1)}>Previous</Button>
                 <span>{index + 1} of {items.length} loaded</span>
@@ -262,8 +267,8 @@ export function AutoCaptureQueueCard({
               </>}
             </PopoverContent>
           </Popover>
-          <Button variant="secondary" disabled={!!busy} onClick={() => void decide(current, 'accept')}>Add {suggestionName(current)}</Button>
-          <Button variant="secondary" disabled={!!busy} onClick={() => void decide(current, 'dismiss')}>Dismiss suggestion</Button>
+          <Button variant="secondary" disabled={access.paused || !!busy} onClick={() => void decide(current, 'accept')}>Add {suggestionName(current)}</Button>
+          <Button variant="secondary" disabled={access.paused || !!busy} onClick={() => void decide(current, 'dismiss')}>Dismiss suggestion</Button>
           {strong.length > 0 && <div role="note"><strong className="text-sm font-medium">Strong matches use 80% or more.</strong><p className="crm-help">
             {strong.map(suggestionName).join(', ')}. Accepting may merge contact details.</p></div>}
           {strong.length > 0 ? <p className="crm-muted">This includes suggestions beyond the ones on screen.</p>

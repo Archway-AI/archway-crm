@@ -325,7 +325,7 @@ function QuarantineSection() {
   const known = items && items.every(item=>Number.isFinite(Date.parse(item.occurredAt))) &&
     (items.length<50 || thisWeek!==items.length);
   return (
-    <section className="crm-card crm-settings-rows" aria-label="Excluded activity">
+    <section className="crm-card crm-settings-rows crm-quarantine" aria-label="Excluded activity">
       <div><span>Left out lately<small>{known ? thisWeek : 'Not known'} this week</small></span></div>
       <PanelStatus loading={!items} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {items?.length === 0 && <p>No emails or meetings have been excluded.</p>}
@@ -691,7 +691,7 @@ export function FormulaFields() {
                 </div>
                 <ConfirmButton label="Delete" subject={field.label} disabled={busy !== null} onConfirm={() => void remove(field)} />
               </div>
-              <code className="crm-mono" style={{ fontSize: '0.75rem' }}>{field.slug} = {field.expression}</code>
+              <Disclosure summary="For developers"><code className="crm-mono">{field.slug} = {field.expression}</code></Disclosure>
             </li>
           ))}
         </ul>

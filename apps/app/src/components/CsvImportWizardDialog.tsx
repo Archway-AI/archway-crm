@@ -1,5 +1,7 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
 import { TriangleAlert, Upload } from 'lucide-react';
 import { DirectoryTask } from './DirectoryTask';
 import { useMemo, useRef, useState } from 'react';
@@ -46,6 +48,7 @@ export function CsvImportWizardDialog({
   onClose: () => void;
   onImported: (summary: string) => void;
 }) {
+  const access = useDirectoryAccess();
   const [fileName, setFileName] = useState('');
   const fileRef = useRef<HTMLInputElement | null>(null);
   const [source, setSource] = useState<CsvImportSource>('generic');
@@ -143,7 +146,7 @@ export function CsvImportWizardDialog({
   };
 
   const handleImport = async () => {
-    if (submitted.current || !count) return;
+    if (!access.canWrite() || submitted.current || !count) return;
     submitted.current = true;
     const failed: ImportFailure[] = [];
     if (objectSlug === 'person' && importMode === 'gtm_router') {
@@ -162,6 +165,10 @@ export function CsvImportWizardDialog({
       let draftsQueued = 0;
       try {
         for (const [index, payload] of batchRows.entries()) {
+          if (!access.canWrite()) {
+            failed.push({ row: submittedRows[index]!, reason: 'Permissions unavailable' });
+            continue;
+          }
           const res = await fetch('/api/crm/gtm/capture', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -484,13 +491,14 @@ export function CsvImportWizardDialog({
           }}>Import another file</Button>}
           {step === 1 && next}
           {!submitted.current && step === 3 && <>{back}
-            <Button variant="ink" disabled={!count || ambiguous} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
+            <Button variant="ink" disabled={access.paused || !count || ambiguous} onClick={handleImport}>{gtmBatch ? `Route ${count} ${count === 1 ? 'lead' : 'leads'}` : `Import ${count} ${count === 1 ? 'row' : 'rows'}`}</Button>
           </>}
           {!result && step !== 2 && cancel}
           {importing && <span role="status">Importing…</span>}
         </div>
         <Dialog open={discardOpen} onOpenChange={setDiscardOpen}>
           <DialogContent onEscapeKeyDown={event => event.stopPropagation()}>
+            {access.recovery}
             <DialogTitle>Discard this import?</DialogTitle>
             <DialogDescription>The file and column choices will be lost. No new records will be imported.</DialogDescription>
             <dl className="crm-plain-facts">

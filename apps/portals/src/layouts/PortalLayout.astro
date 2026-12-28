@@ -62,7 +62,7 @@ const accentStyle = safeAccent ? `--accent:${safeAccent};--accent-hover:${safeAc
 
       {!embed && (
         <footer class="portal-footer">
-          <span>{footerCopy}</span>
+          <span>{footerCopy}{safeSupportEmail && !/[.!?]$/.test(footerCopy) ? '.' : ''}</span>
           {safeSupportEmail ? (
             <a href={`mailto:${safeSupportEmail}`} style="color: inherit;">
               Need help? {safeSupportEmail}

@@ -141,7 +141,7 @@ export function ImapCaldavConnectorCard({ onClose, onConnected }: { onClose:()=>
           </div>
         </div>
       )}
-        <div className="crm-pairs" style={{ alignItems: 'start' }}>
+        <div className="crm-setting-stack" style={{ alignItems: 'start' }}>
           <Field label="Email address" type="email" autoComplete="email" placeholder="rep@example.com" {...bind('emailAddress')} />
           <Field
             label="Username"
@@ -168,7 +168,7 @@ export function ImapCaldavConnectorCard({ onClose, onConnected }: { onClose:()=>
 
         <Field label="Calendar address" type="url" placeholder="https://caldav.example.com" {...bind('caldavUrl')} />
         <small className="crm-dim">Optional</small>
-        <div className="crm-pairs">
+        <div className="crm-setting-stack">
           <div className="crm-form-field">
             <label htmlFor="imap-privacy-tier" className="crm-form-label">Save from each message</label>
             <CrmSelect

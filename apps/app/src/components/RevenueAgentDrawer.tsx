@@ -445,84 +445,86 @@ export function RevenueAgentDrawer({
 
   return (
     <section className="crm-section crm-agent-drawer" aria-label="Assistant">
-      <div className="sr-only">
-        <span className="crm-pill crm-pill-agent" style={WRAP_TEXT}>
-          <MessageSquare size={12} aria-hidden="true" style={{ flexShrink: 0 }} /> {agentScopeLabel(pathname, recordObjectSlug, recordTitle)}
-        </span>
-      </div>
+      <div className="crm-section crm-agent-thread">
+        <div className="sr-only">
+          <span className="crm-pill crm-pill-agent" style={WRAP_TEXT}>
+            <MessageSquare size={12} aria-hidden="true" style={{ flexShrink: 0 }} /> {agentScopeLabel(pathname, recordObjectSlug, recordTitle)}
+          </span>
+        </div>
 
-      <div aria-live="polite" aria-busy={busy} style={{ display: 'grid', ...ONE_COLUMN, gap: '0.75rem' }}>
-        {error && <div className="crm-gate-callout" role="alert">{error}
-          <button className="crm-btn" disabled={!question.trim()} onClick={()=>void ask(question)}>Try again</button>
-        </div>}
-        {asking && (
-          <div className="crm-section" style={ONE_COLUMN}>
-            <strong style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{asking}</strong>
-            <span className="crm-muted">Reading your CRM records...</span>
-          </div>
-        )}
-
-        {session && (
-          <article className="crm-section" style={ONE_COLUMN}>
-            <span className="crm-question" style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{session.question}</span>
-            {session.answer ? <AgentAnswer markdown={session.answer} /> : <p className="crm-muted" style={{ margin: 0 }}>The agent returned no answer.</p>}
-            <CitationChips citations={session.citations} />
-          </article>
-        )}
-
-      <div className="grid gap-2" role="group" aria-label="Suggested questions">
-        <small className="crm-dim">Ask next</small>
-        {(session && recordObjectSlug === 'company' ? ['What did they order before?', 'Draft a reply to the last message'] : buildContextualStarters(pathname, recordTitle)).map((starter) => (
-          <button key={starter} type="button" className="crm-btn crm-btn-sm" style={WRAP_TEXT} disabled={busy} onClick={() => void ask(starter)}>
-            {starter}
-          </button>
-        ))}
-      </div>
-
-        {session && session.actions.length > 0 && (
-          <section className="crm-section" aria-label="Proposed Actions">
-            {session.actions.map((action) => (
-              <ProposedActionCard
-                key={action.id}
-                action={action}
-                review={reviewProposal(action, {id:session.id,citations:session.citations, recordId, recordTitle, recordObjectSlug, sessionRecord:session.sessionRecord, sessionOnly:true})}
-                state={actionStates[`${session.id}:${action.id}`] ?? (action.receipt ? { phase: 'done', receipt: action.receipt } : undefined)}
-                onRun={(mode) => void runAction(session.id, action, mode)}
-              />
-            ))}
-          </section>
-        )}
-      </div>
-
-      <Disclosure open={historyFailed || undefined} summary="More">
-        {session && <p className="crm-muted">{aiEngineLabel(session.aiMeta)}{session.aiMeta.latencyMs != null && ' · '+Math.round(session.aiMeta.latencyMs)+' ms'}</p>}
-        <strong><History size={13} aria-hidden="true" style={{display:'inline'}} /> Recent Questions</strong>
-        <div style={{ display: 'grid', ...ONE_COLUMN, gap: '0.375rem', marginTop: '0.5rem' }}>
-          {historyFailed ? (
-            <div style={WRAP_ROW}>
-              <span className="crm-muted">Could not load recent questions.</span>
-              <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadHistory()}>Try again</button>
+        <div aria-live="polite" aria-busy={busy} style={{ display: 'grid', ...ONE_COLUMN, gap: '0.75rem' }}>
+          {error && <div className="crm-gate-callout" role="alert">{error}
+            <button className="crm-btn" disabled={!question.trim()} onClick={()=>void ask(question)}>Try again</button>
+          </div>}
+          {asking && (
+            <div className="crm-section" style={ONE_COLUMN}>
+              <strong style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{asking}</strong>
+              <span className="crm-muted">Reading your CRM records...</span>
             </div>
-          ) : !history ? (
-            <span className="crm-muted">Loading recent questions...</span>
-          ) : history.length === 0 ? (
-            <span className="crm-muted">Questions you ask appear here.</span>
-          ) : (
-            history.map((past, i) => (
-              <button
-                key={past.id || i}
-                type="button"
-                className="crm-btn crm-btn-sm"
-                style={{ justifyContent: 'space-between', gap: '0.75rem', minWidth: 0 }}
-                onClick={() => openPastSession(past)}
-              >
-                <span style={{ minWidth: 0, textAlign: 'left', overflowWrap: 'anywhere' }}>{past.question}</span>
-                <span className="crm-dim" style={{ flexShrink: 0 }}>{formatRelativeTime(past.createdAt)}</span>
+          )}
+
+          {session && (
+            <article className="crm-section" style={ONE_COLUMN}>
+              <span className="crm-question" style={{ fontSize: '0.875rem', overflowWrap: 'anywhere' }}>{session.question}</span>
+              {session.answer ? <AgentAnswer markdown={session.answer} /> : <p className="crm-muted" style={{ margin: 0 }}>The agent returned no answer.</p>}
+              <CitationChips citations={session.citations} />
+            </article>
+          )}
+
+          <div className="grid gap-2" role="group" aria-label="Suggested questions">
+            <small className="crm-dim">Ask next</small>
+            {(session && recordObjectSlug === 'company' ? ['What did they order before?', 'Draft a reply to the last message'] : buildContextualStarters(pathname, recordTitle)).map((starter) => (
+              <button key={starter} type="button" className="crm-btn crm-btn-sm" style={WRAP_TEXT} disabled={busy} onClick={() => void ask(starter)}>
+                {starter}
               </button>
-            ))
+            ))}
+          </div>
+
+          {session && session.actions.length > 0 && (
+            <section className="crm-section" aria-label="Proposed Actions">
+              {session.actions.map((action) => (
+                <ProposedActionCard
+                  key={action.id}
+                  action={action}
+                  review={reviewProposal(action, {id:session.id,citations:session.citations, recordId, recordTitle, recordObjectSlug, sessionRecord:session.sessionRecord, sessionOnly:true})}
+                  state={actionStates[`${session.id}:${action.id}`] ?? (action.receipt ? { phase: 'done', receipt: action.receipt } : undefined)}
+                  onRun={(mode) => void runAction(session.id, action, mode)}
+                />
+              ))}
+            </section>
           )}
         </div>
-      </Disclosure>
+
+        <Disclosure open={historyFailed || undefined} summary="More">
+          {session && <p className="crm-muted">{aiEngineLabel(session.aiMeta)}{session.aiMeta.latencyMs != null && ' · '+Math.round(session.aiMeta.latencyMs)+' ms'}</p>}
+          <strong><History size={13} aria-hidden="true" style={{display:'inline'}} /> Recent Questions</strong>
+          <div style={{ display: 'grid', ...ONE_COLUMN, gap: '0.375rem', marginTop: '0.5rem' }}>
+            {historyFailed ? (
+              <div style={WRAP_ROW}>
+                <span className="crm-muted">Could not load recent questions.</span>
+                <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadHistory()}>Try again</button>
+              </div>
+            ) : !history ? (
+              <span className="crm-muted">Loading recent questions...</span>
+            ) : history.length === 0 ? (
+              <span className="crm-muted">Questions you ask appear here.</span>
+            ) : (
+              history.map((past, i) => (
+                <button
+                  key={past.id || i}
+                  type="button"
+                  className="crm-btn crm-btn-sm"
+                  style={{ justifyContent: 'space-between', gap: '0.75rem', minWidth: 0 }}
+                  onClick={() => openPastSession(past)}
+                >
+                  <span style={{ minWidth: 0, textAlign: 'left', overflowWrap: 'anywhere' }}>{past.question}</span>
+                  <span className="crm-dim" style={{ flexShrink: 0 }}>{formatRelativeTime(past.createdAt)}</span>
+                </button>
+              ))
+            )}
+          </div>
+        </Disclosure>
+      </div>
       <form className="crm-question-field" onSubmit={handleSubmit} style={{ display: 'flex', gap: '0.5rem', minWidth: 0 }}>
         <input
           aria-label="Ask the Assistant"

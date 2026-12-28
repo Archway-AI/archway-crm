@@ -113,6 +113,8 @@ interface MintedTrackerResult {
 }
 
 interface MintedBookingResult {
+  host?: string;
+  durationMinutes?: number;
   slug: string;
   title: string;
   portalUrl: string;
@@ -147,7 +149,7 @@ export function numberOrDefault(raw:string, fallback:number) {
   return raw.trim() && Number.isFinite(Number(raw)) ? Number(raw) : fallback;
 }
 
-const sections = ['Web forms','Booking','Estimates','Visitor tracking','Buyer pages look','Scoring','Setup'];
+const sections = ['Web forms','Booking','Estimates','Visitor tracking','Buyer links','Buyer pages look','Scoring','Setup'];
 
 export function cutoffError(high: number, medium: number) {
   return medium > high - 5 ? 'Set the medium score at least five points below the high score.' : null;
@@ -272,6 +274,7 @@ function FormSettings({reset}:{reset:()=>void}) {
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
 
   const [pipelines, setPipelines] = useState<PipelineOptionRow[]>([]);
+  const [buyerCount,setBuyerCount] = useState<number>();
   const [portals, setPortals] = useState<PortalTokenRow[]>([]);
   const [portalsBaseUrl, setPortalsBaseUrl] = useState('https://portals.crm.archwayai.com');
   const [apiBaseUrl, setApiBaseUrl] = useState('https://api.crm.archwayai.com');
@@ -279,6 +282,7 @@ function FormSettings({reset}:{reset:()=>void}) {
   const [minting, setMinting] = useState(false);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const invalidRedirect = Boolean(redirectUrl.trim() && !redirectUrl.trim().startsWith('https://'));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [minted, setMinted] = useState<MintedFormResult | null>(null);
   const [embedTab, setEmbedTab] = useState<EmbedTab>('direct');
@@ -447,7 +451,7 @@ function FormSettings({reset}:{reset:()=>void}) {
     const origins = parseAllowedOrigins(allowedOrigins);
     const cleanRedirect = redirectUrl.trim();
     const cleanBookingUrl = offerMeeting ? bookingHandoffUrl.trim() : '';
-    if (cleanRedirect && !cleanRedirect.startsWith('https://')) {
+    if (invalidRedirect) {
       if (formOptions.current) formOptions.current.open = true;
       setErrorMsg('Post-submit redirect URL must start with https://');
       setMinting(false);
@@ -581,6 +585,8 @@ function FormSettings({reset}:{reset:()=>void}) {
       setDirty(false);
       setMintedBooking({
         slug: cleanSlug,
+        host: bookHostOwner.trim() ? hosts.get(bookHostOwner.trim()) : 'You',
+        durationMinutes: durationMin,
         title: bookTitle.trim() || 'Book a Discovery Call',
         previewOnly: 'previewMode' in json && json.previewMode === true,
         portalUrl: json.portal_url,
@@ -998,7 +1004,7 @@ function FormSettings({reset}:{reset:()=>void}) {
             {id:'name',label:'Line the buyer can pick',width:'62%',phone:'primary',cell:row=>row.name},
             {id:'price',label:'Price',align:'right',phone:'value',cell:row=>(row.unit_price_cents/100).toLocaleString('en-US',{style:'currency',currency:'USD'})},
             {id:'billing',label:'Billed',phone:'secondary',cell:row=>row.billing_interval === 'monthly' ? 'Monthly' : 'One time'},
-            {id:'included',label:'Starts at',align:'right',phone:'state',cell:row=>row.included_by_default ? row.default_qty : 0},
+            {id:'included',label:'Starts at',align:'right',phone:'extra',cell:row=>row.included_by_default ? row.default_qty : 0},
           ]} />;
   const portalSection = (row: PortalTokenRow) => {
     if (row.kind === 'booking_link') return 1;
@@ -1009,9 +1015,10 @@ function FormSettings({reset}:{reset:()=>void}) {
   const sample = portals.find(row => portalSection(row) === 0 && stateFor(row) === 'Live')?.config_json;
   const counts = loading || unavailable ? undefined : [0,1,2,3].map(tab =>
     portals.filter(row => portalSection(row) === tab).length);
+  if (counts && buyerCount !== undefined) counts.push(buyerCount);
   const selected = portals.filter(row => portalSection(row) === index && (filter === 'All' || stateFor(row) === filter));
   const saving = minting || mintingBooking || mintingEst || mintingTracker || savingBranding || savingGtmRules;
-  const editor = editing || index === 4 || index === 5;
+  const editor = editing || section === 'Buyer pages look' || section === 'Scoring';
   const change = (next:string) => {
     if (dirty) void loadData();
     setMintedEst(null);
@@ -1027,14 +1034,14 @@ function FormSettings({reset}:{reset:()=>void}) {
     <PageActions title="Forms">
       {index === 2 && mintedEst && !dirty ? (
         <Button variant="ink" onClick={() => { setMintedEst(null); setNotice(null); }}>New estimate page</Button>
-      ) : editor && index===5 ? back : editor && index!==1 ? <>
+      ) : editor && section === 'Scoring' ? back : editor && index!==1 ? <>
         {index === 0
           ? <Button variant="secondary" onClick={() => setPreviewForm(true)}>Open the page</Button>
           : index !== 2 && index !== 3 && back}
         {index!==2 && <Button variant="ink" type="submit" form="form-settings" disabled={saving || loading}>{saving?'Saving…':'Save'}</Button>}
       </> : !editing && create && <Button variant="ink" onClick={()=>setEditing(true)}>{create}</Button>}
     </PageActions>
-    {(!editing || index!==0) && <SectionTabs label="Forms" items={index >= 5 ? sections : sections.slice(0, 5)} counts={counts} value={section} select={change}/>}
+    {(!editing || index!==0) && <SectionTabs label="Forms" items={index >= 6 ? sections : sections.slice(0,6)} counts={counts} value={section} select={change}/>}
     {notice && <p role="status">{notice}</p>}
     {errorMsg && <p role="alert">{errorMsg}</p>}
     {unavailable && <p role="alert">Could not load public links. <Button variant="secondary" onClick={()=>void loadData()}>Try again</Button></p>}
@@ -1274,9 +1281,15 @@ function FormSettings({reset}:{reset:()=>void}) {
                 className="crm-input"
                 type="url"
                 placeholder="https://yoursite.com/thank-you"
+                aria-invalid={invalidRedirect}
+                aria-describedby={invalidRedirect ? 'wf-redirect-error' : undefined}
                 value={redirectUrl}
-                onChange={(e) => setRedirectUrl(e.target.value)}
+                onChange={(e) => {
+                  setRedirectUrl(e.target.value);
+                  if (errorMsg === 'Post-submit redirect URL must start with https://') setErrorMsg(null);
+                }}
               />
+              {invalidRedirect && <small id="wf-redirect-error" className="crm-help">Start this address with https://</small>}
             </div>
           </div>
           {back}
@@ -1361,7 +1374,12 @@ function FormSettings({reset}:{reset:()=>void}) {
           <SidePanel title="Booking address" onClose={() => {setMintedBooking(null);change(section);}}
             footer={<Button variant="secondary" onClick={()=>{setMintedBooking(null);change(section);}}>Done</Button>}>
             <p>{mintedBooking.previewOnly?'Preview only. No booking page was published.':'Copy this address before closing. You cannot retrieve it later.'}</p>
-            <label>Page address<input className="crm-input" readOnly value={mintedBooking.portalUrl} onFocus={event => event.target.select()} /></label>
+            <dl className="crm-plain-facts">
+              <dt>Booking</dt><dd>{mintedBooking.title}</dd>
+              <dt>Host</dt><dd>{mintedBooking.host || 'Not known'}</dd>
+              <dt>Length</dt><dd>{mintedBooking.durationMinutes ? mintedBooking.durationMinutes + ' minutes' : 'Not known'}</dd>
+            </dl>
+            <label>Page address<textarea className="crm-textarea" rows={3} readOnly value={mintedBooking.portalUrl} onFocus={event => event.target.select()} /></label>
           <div
             style={{
               border: '1px solid var(--ds-line)',
@@ -1631,7 +1649,7 @@ function FormSettings({reset}:{reset:()=>void}) {
           </div></SidePanel>
         )}
 </>}
-{index === 4 && <>
+{section === 'Buyer pages look' && <>
       <p className="crm-help">Changes apply immediately to active quotes, forms and booking pages.</p>
       <div className="crm-brand-review">
         <form id="form-settings" onSubmit={handleSaveBranding} className="crm-setting-stack">
@@ -1669,11 +1687,11 @@ function FormSettings({reset}:{reset:()=>void}) {
           </span>
           {previewMode === 'hosted' && <footer>
             {brandFooter.trim() || brandName.trim() || 'Archway CRM'}
-            {brandSupportEmail.trim() && ' Need help? ' + brandSupportEmail.trim()}
+            {brandSupportEmail.trim() && ' · Need help? ' + brandSupportEmail.trim()}
           </footer>}
         </section>
 </div></>}
-{index === 5 && <>
+{section === 'Scoring' && <>
         <form id="form-settings" onSubmit={handleSaveGtmRules} className="crm-setting-stack crm-card" style={{maxWidth:450,gap:10}}>
           <h2>Score incoming leads</h2>
           <div className="crm-paired-fields">
@@ -1789,8 +1807,8 @@ function FormSettings({reset}:{reset:()=>void}) {
         </form>
 </>}
     </div>}
-    {index===6 && <>
-      <BuyerLinks />
+    {section === 'Buyer links' && <BuyerLinks onCount={setBuyerCount} />}
+    {section === 'Setup' && <>
       <section className="crm-settings-rows">
         <strong id="starter-packs">Starter packs</strong>
         {starterPacks.map(pack => (
@@ -1808,10 +1826,10 @@ function FormSettings({reset}:{reset:()=>void}) {
       </section>
       <GtmGitOpsPanel apiBaseUrl={apiBaseUrl} portalsBaseUrl={portalsBaseUrl} />
     </>}
-    {!editing && index < 5 && <details key={section} className="crm-form-tools">
+    {!editing && index < 6 && <details key={section} className="crm-form-tools">
       <summary>More</summary>
       <div className="crm-panel-buttons">
-        {index === 4 && <>
+        {section === 'Buyer pages look' && <>
           <label>Pick brand accent color <input type="color"
             value={/^#[0-9a-f]{6}$/i.test(brandAccent) ? brandAccent : '#0f766e'}
             onChange={e => { setBrandAccent(e.target.value); setDirty(true); }} /></label>
@@ -1820,7 +1838,7 @@ function FormSettings({reset}:{reset:()=>void}) {
         </>}
         {index < 4 && !unavailable && <CrmSelect ariaLabel="Filter by state" value={filter} onChange={setFilter}
           options={['All','Live','Revoked','Expired'].map(value=>({value,label:value==='All'?'All states':value}))}/>}
-        {sections.slice(5).map(tool => <Button key={tool} variant="secondary" onClick={() => {
+        {sections.slice(6).map(tool => <Button key={tool} variant="secondary" onClick={() => {
           if (mayLeaveDraft()) change(tool);
         }}>{tool}</Button>)}
       </div>

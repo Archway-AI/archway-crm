@@ -261,7 +261,7 @@ export async function saveSignIn(payload: SsoProviderUpsert, confirm: (question:
   const { display_name: displayName, slug, domains } = payload;
   const approved = await confirm([
     'Review company sign-in?',
-    displayName + ' (' + slug + ') · ' + payload.protocol.toUpperCase(),
+    displayName + ' (' + slug + ') · ' + (payload.protocol === 'oidc' ? 'OpenID Connect' : 'SAML'),
     'Default role · ' + formatHumanLabel(payload.default_role),
     'Verified domains · ' + (domains.join(', ') || 'None specified'),
     'Issuer · ' + payload.issuer_url,
@@ -1044,6 +1044,8 @@ export function EnterpriseAdminPanel({
       return `Revoked SCIM token "${token.label}".`;
     });
 
+  const teamLabel = (team: (typeof teams)[number]) =>
+    teams.some(other => other.id !== team.id && other.name === team.name) ? team.name + ' · ' + team.slug : team.name;
   const teamAssignOptions = useMemo<readonly CrmSelectOption[]>(
     () => [
       { value: '', label: 'No team assignment' },
@@ -1054,14 +1056,15 @@ export function EnterpriseAdminPanel({
 
   const teamNameById = (teamId: string | null): string => {
     if (!teamId) return 'Unassigned';
-    return teams.find((t) => t.id === teamId)?.name ?? 'Unknown team (' + teamId + ')';
+    const team = teams.find(t => t.id === teamId);
+    return team ? teamLabel(team) : 'Unknown team (' + teamId + ')';
   };
 
   const personName = (id:string) => accountLabel(id, scimUsers);
   const destination = (rule:TerritoryRuleItem) => [
     rule.assign_team_id && teamNameById(rule.assign_team_id),
     rule.assign_owner_id ? personName(rule.assign_owner_id) :
-      rule.round_robin_actors.length ? rule.round_robin_actors.map(personName).join(', ') + ' in turn' : '',
+      rule.round_robin_actors.length ? 'In turn · ' + rule.round_robin_actors.map(personName).join(', ') : '',
   ].filter(Boolean).join(' · ') || 'Not assigned';
   const toggleRule = (rule:TerritoryRuleItem) => {
     if (!window.confirm(rule.enabled ? 'Pause ' + rule.name + '? New leads will skip this rule.' :
@@ -1132,6 +1135,8 @@ export function EnterpriseAdminPanel({
                     value={teamDraft.name}
                     onChange={(e) => setTeamDraft((prev) => ({ ...prev, name: e.target.value }))}
                   />
+                  {teams.filter(t => t.id !== editingTeam?.id && t.name === teamDraft.name.trim()).map(t =>
+                    <small key={t.id}>Existing team · {t.slug}. Check the short name in More before saving.</small>)}
                 </Field>
                 <Field label="Manager" htmlFor="ea-team-manager-list">
                   <CrmSelect id="ea-team-manager-list" ariaLabel="Manager" value={teamDraft.manager_actor_id}
@@ -1236,7 +1241,7 @@ export function EnterpriseAdminPanel({
 
             </SettingsPanel>}
             {teamsLoaded && (teams.length ? <DataTable label="Teams" rows={teams} rowId={t=>t.slug} columns={[
-              {id:'team',label:'Team',width:'41%',phone:'primary',cell:t=><span title={t.name}>{t.name}</span>},
+              {id:'team',label:'Team',width:'41%',phone:'primary',cell:t=><span title={t.name}>{teamLabel(t)}</span>},
               {id:'lead',label:'Lead',width:'19%',phone:'secondary',cell:t=>{
                 if (!t.manager_actor_id) return 'Not assigned';
                 const name = personName(t.manager_actor_id);
@@ -1524,6 +1529,10 @@ export function EnterpriseAdminPanel({
                   simResult.assign_team_id && teamNameById(simResult.assign_team_id),
                 ].filter(Boolean).join(', ') || 'no one'}.
               </span> : 'No enabled rule matched this record.'}
+              {simResult.matched_rule && !territories.some(rule => rule.name === simResult.matched_rule?.name) &&
+                <small>The matched rule is missing from this list. Refresh to check the routing setup.</small>}
+              {simResult.assign_team_id && !teams.some(team => team.id === simResult.assign_team_id) &&
+                <small>The assigned team could not be verified.</small>}
               {simResult.next_round_robin_cursor !== null && <small>Next rotation position {simResult.next_round_robin_cursor}</small>}
             </div>}
             </CardContent>
@@ -1682,7 +1691,7 @@ export function EnterpriseAdminPanel({
                   </label>
                 </div>
                 <Button type="submit" variant="ink" disabled={busy !== null}>
-                  {busy === 'create_sso' ? 'Saving...' : 'Review sign-in'}
+                  {busy === 'create_sso' && !dialog ? 'Saving...' : 'Review sign-in'}
                 </Button>
               </div>
             </form>}
@@ -1699,7 +1708,7 @@ export function EnterpriseAdminPanel({
                           {p.enabled ? 'Enabled' : 'Disabled'}
                         </span>
                         <span className="crm-pill">Role: {formatHumanLabel(p.default_role)}</span>
-                        {p.jit_provisioning && <span className="crm-pill">JIT</span>}
+                        <span>{p.jit_provisioning ? 'Add people at first sign-in' : 'Existing people only'}</span>
                       </div>
                       <ConfirmButton
                         label="Remove"
@@ -1732,7 +1741,7 @@ export function EnterpriseAdminPanel({
           <Card className="crm-identity-card">
             <CardHeader><CardTitle>Add and remove people by itself</CardTitle><CardDescription>From your identity service (SCIM)</CardDescription></CardHeader>
             <div className="crm-identity-row">
-              <span>Access key<small>{!known.keys ? 'Status unavailable' : scimTokens.length ? scimTokens.length+' keys' : 'None made'}</small></span>
+              <span>Access key<small>{!known.keys ? 'Status unavailable' : scimTokens.length ? scimTokens.length+' keys' : mintedToken ? 'Key created. Refresh to check the list.' : 'None made'}</small></span>
               <Button variant="secondary" aria-expanded={showKey} onClick={() => setShowKey(!showKey)}>{showKey ? 'Close' : 'Make a key'}</Button>
             </div>
               {scimUsers.length ? <DataTable label="Provisioned SCIM users" rows={scimUsers}

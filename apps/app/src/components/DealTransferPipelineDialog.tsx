@@ -357,9 +357,10 @@ export function DealTransferPipelineDialog({
   const stageHasRequiredRoles = (selectedStage?.stage_gate.required_link_roles.length ?? 0) > 0;
 
   return (
-    <RecordPanel title={`Transfer ${dealTitle}`} submit="Transfer deal" busy={submitting}
+    <RecordPanel title="Transfer deal" submit="Transfer deal" busy={submitting}
       blocked={!canSubmit} onSubmit={handleSubmit} onClose={onClose}>
             <dl className="crm-plain-facts">
+              <dt>Deal</dt><dd style={{overflowWrap:"anywhere"}}>{dealTitle}</dd>
               <dt>Current pipeline</dt><dd>{currentPipeline?.name || 'Name unavailable'}</dd>
               <dt>Stage</dt><dd>{currentStage?.name || 'Name unavailable'}</dd>
             </dl>

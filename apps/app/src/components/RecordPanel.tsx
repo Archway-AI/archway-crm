@@ -1,5 +1,7 @@
 'use client';
 
+import { useDirectoryAccess } from './TitleTools';
+
 import { Button, SidePanel } from '@archwayai/ui/ui';
 import { useDraftNavigation } from '@/lib/draft-navigation';
 import { useId, useState, type FormEventHandler, type ReactNode } from 'react';
@@ -22,6 +24,7 @@ export function RecordPanel({ submitVariant = 'ink', inlineActions, title, subti
   onSubmit: FormEventHandler<HTMLFormElement>;
   onClose: () => void;
 }) {
+  const access = useDirectoryAccess();
   const formId = useId();
   const [touched, setDirty] = useState(false);
   const dirty = changed ?? (touched || !!footerChanged);
@@ -33,7 +36,7 @@ export function RecordPanel({ submitVariant = 'ink', inlineActions, title, subti
 
   const actions = (
       <div className="crm-panel-buttons" style={{width: '100%'}}>
-        <Button type="submit" form={formId} variant={submitVariant} disabled={busy || blocked}>{busy ? 'Saving…' : submit}</Button>
+        <Button type="submit" form={formId} variant={submitVariant} disabled={access.paused || busy || blocked}>{busy ? 'Saving…' : submit}</Button>
         {footerControl && <div>{footerControl}</div>}
         {cancelLabel!=="" && <Button type="button" variant={cancelLabel === 'Discard' ? 'ghost' : 'secondary'}
           style={cancelLabel === 'Discard' ? {marginInlineStart:'auto'} : undefined} disabled={busy} onClick={close}>{editing && dirty ? 'Discard' : cancelLabel ?? 'Cancel'}</Button>}
@@ -41,7 +44,11 @@ export function RecordPanel({ submitVariant = 'ink', inlineActions, title, subti
   );
   return (
     <SidePanel title={title} subtitle={subtitle} onClose={close} footer={inlineActions ? undefined : actions}>
-      <form id={formId} className="crm-record-form" onSubmit={onSubmit} onChange={() => setDirty(true)}
+      {access.recovery}
+      <form id={formId} className="crm-record-form" onSubmit={event => {
+        if (access.canWrite()) onSubmit(event);
+        else event.preventDefault();
+      }} onChange={() => setDirty(true)}
         onClick={event => {
           const target = event.target as HTMLElement;
           if (target.closest('[role=option], [aria-pressed]')) setDirty(true);

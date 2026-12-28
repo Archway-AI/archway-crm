@@ -90,6 +90,7 @@ function parsePreps(json: JsonObject): MeetingPrep[] {
 const COMPACT_BOOKINGS = 3;
 
 export interface MeetingPrepPanelProps {
+  companyName?: string;
   bookings?: Array<Record<string, unknown>>;
   bookingId?: string;
   objectSlug?: string;
@@ -98,7 +99,7 @@ export interface MeetingPrepPanelProps {
   initialPreps?: Array<Record<string, unknown>>;
 }
 
-export function MeetingPrepPanel({ bookings = [], bookingId, objectSlug, recordId, compact = false, initialPreps }: MeetingPrepPanelProps) {
+export function MeetingPrepPanel({ companyName, bookings = [], bookingId, objectSlug, recordId, compact = false, initialPreps }: MeetingPrepPanelProps) {
   const record = objectSlug && recordId ? { object_slug: objectSlug, record_id: recordId } : null;
   const initialJson = useMemo(
     () => (Array.isArray(initialPreps) ? ({ preps: initialPreps } as JsonObject) : null),
@@ -158,6 +159,7 @@ export function MeetingPrepPanel({ bookings = [], bookingId, objectSlug, recordI
       if (!channel) throw new Error('Check the Slack channel in Mail and services before sending.');
       if (!await review('Send to Slack')([
         'Send the brief to Slack?', 'Send the meeting brief to '+channelDestination(channel)+'. It includes the following details.', 'Meeting · '+prep.title,
+        ...(companyName ? ['Company · '+companyName] : []),
         'Attendees · '+(prep.attendees.map(a=>a.name).join(', ') || 'Not listed'),
         'Brief · '+prep.brief, ...prep.talkingPoints.map(point=>'Talking point · '+point),
         ...prep.risks.map(risk=>'Risk · '+risk),
@@ -400,8 +402,6 @@ export function MeetingPrepBrief({
         </div>
       )}
 
-      {prep.brief && !prep.risks.includes(prep.brief) && <AgentAnswer markdown={prep.brief} />}
-
       {prep.talkingPoints.length > 0 && (
         <fieldset style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }}>
           <legend className="crm-brief-label" style={{ padding: 0, marginBottom: '0.375rem' }}>Ask</legend>
@@ -415,6 +415,8 @@ export function MeetingPrepBrief({
           </div>
         </fieldset>
       )}
+
+      {prep.brief && !prep.risks.includes(prep.brief) && <AgentAnswer markdown={prep.brief} />}
 
       {prep.sources.length > 0 && (
         <div style={WRAP_ROW} role="group" aria-label="Sources">

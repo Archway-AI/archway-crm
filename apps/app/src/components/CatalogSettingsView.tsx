@@ -566,8 +566,8 @@ export function CatalogSettingsView({
         {tab === 'products' && (products.length ? <DataTable label="Products" rows={products} rowId={p=>p.id} columns={[
           {id:'name',label:'Product',width:'35%',phone:'primary',cell:p=><SettingsName name={p.name} />},
           {id:'code',label:'Code',phone:'secondary',cell:p=>p.sku},
-          {id:'billing',label:'Billing',cell:p=>p.billing_interval === 'one_time' ? 'One time' : formatHumanLabel(p.billing_interval)},
-          {id:'tier',label:'Volume price',cell:p=>p.volume_tiers_json?.map(t=>t.min_qty+' or more, '+t.discount_bps/100+'% off').join(', ') || 'None'},
+          {id:'billing',label:'Billing', phone:'extra',cell:p=>p.billing_interval === 'one_time' ? 'One time' : formatHumanLabel(p.billing_interval)},
+          {id:'tier',label:'Volume price', phone:'extra',cell:p=>p.volume_tiers_json?.map(t=>t.min_qty+' or more, '+t.discount_bps/100+'% off').join(', ') || 'None'},
           {id:'price',label:'List price',phone:'value',align:'right',cell:p=>Number.isFinite(p.default_unit_price_cents) ? formatCurrencyCents(p.default_unit_price_cents,p.currency,true)+' '+p.currency : '—'},
         ]}/> : <p>No products yet</p>)}
         {tab === 'price_books' && (priceBooks.length ? <DataTable label="Price lists" rows={priceBooks} rowId={p=>p.id} columns={[
@@ -575,13 +575,13 @@ export function CatalogSettingsView({
           {id:'slug',label:'Short name',phone:'secondary',cell:p=><span style={{display:'block',whiteSpace:'normal',overflowWrap:'anywhere'}}>{p.slug ? p.slug.replaceAll('_','-') : '—'}</span>},
           {id:'currency',label:'Currency',phone:'state',cell:p=>p.currency},
           {id:'discount',label:'Off list price',phone:'value',align:'right',cell:p=>p.default_discount_bps/100+'%'},
-          {id:'default',label:'State',cell:p=>p.is_default ? <span className="crm-state">Default</span> : '—'},
+          {id:'default',label:'State', phone:'extra',cell:p=>p.is_default ? <span className="crm-state">Default</span> : '—'},
         ]}/> : <p>No price lists yet</p>)}
         {tab === 'fx_rates' && (fxRates.length ? <DataTable label="Exchange rates" rows={fxRates} rowId={r=>r.id} columns={[
           {id:'from',label:'From',phone:'primary',cell:r=>r.from_currency},
-          {id:'to',label:'To',phone:'secondary',cell:r=>r.to_currency},
+          {id:'to',label:'To',phone:'extra',cell:r=>r.to_currency},
           {id:'rate',label:'Rate',phone:'value',align:'right',cell:r=>r.rate_micros == null ? 'Unknown' : (r.rate_micros/1000000).toLocaleString("en-US",{minimumFractionDigits:4,maximumFractionDigits:6})},
-          {id:'date',label:'Since',align:'right',cell:r=>r.as_of_date ? formatShortDate(r.as_of_date) : 'Unknown'},
+          {id:'date',label:'Since', phone:'extra',align:'right',cell:r=>r.as_of_date ? formatShortDate(r.as_of_date) : 'Unknown'},
         ]}/> : <p>No exchange rates yet</p>)}
         <p className="crm-dim">{tab === 'fx_rates' ? 'A new rate replaces the rate for that pair as soon as you save.' : tab === 'products' ? 'These prices are used in quotes. Store prices are set in Commerce.' : 'New prices apply to new quotes.'} Saved quotes keep their prices.</p>
       </> : null}
@@ -725,7 +725,7 @@ export function CatalogSettingsView({
                   />
                 </div>
                 <div className="crm-form-field">
-                  <label htmlFor="pb-discount" className="crm-form-label">Off list price</label>
+                  <label htmlFor="pb-discount" className="crm-form-label">Off list price (%)</label>
                   <input
                     id="pb-discount"
                     aria-describedby="pb-discount-hint"

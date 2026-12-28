@@ -46,9 +46,9 @@ export function Changes({history, currency, activities}: {history: Entry[]; curr
       rowLabel={row => `Details for ${row.label}`}
       columns={[
         {id:'change', width:'40%', label:'Change', phone:'primary', cell:row => row.label},
-        {id:'before', label:'Before', phone:'secondary', cell:row => row.before},
-        {id:'after', label:'After', phone:'value', cell:row => row.after},
-        {id:'by', label:'By', cell:row => actorLabel(row.event).replace(/^(Person|Flow) · /, '')},
+        {id:'before', label:'Before', phone:'extra', cell:row => row.before},
+        {id:'after', label:'After', phone:'extra', cell:row => row.after},
+        {id:'by', label:'By', phone:'extra', cell:row => actorLabel(row.event).replace(/^Person · /, '')},
         {id:'when', label:'When', phone:'state', align:'right', cell:row => eventTime(row.event.occurred_at)},
       ]}
     />

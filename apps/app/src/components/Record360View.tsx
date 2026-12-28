@@ -1317,6 +1317,8 @@ export function Record360View({
               <p className="crm-muted" style={{overflowWrap:'anywhere'}}>
                 Recipient · {typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim()
                   ? quoteRecipient(related.people, pendingQuote.recipient_email) : 'Not known'}
+                <br/>{initialContext.source === 'preview' ? 'Sample data. No email will be sent.'
+                  : typeof pendingQuote.recipient_email === 'string' && pendingQuote.recipient_email.trim() ? 'Approval sends the quote by email.' : 'A recipient is required to send this quote.'}
               </p>
               <Link className="crm-btn" href={`/today?reviewQuote=${encodeURIComponent(String(pendingQuote.id))}`}>
                 Review quote
@@ -1588,16 +1590,17 @@ export function Record360View({
           {tab === 'documents' && (
             <div style={{ display: 'grid', gap: '0.875rem' }}>
 
+              <p className="crm-help">Buyer visibility is read-only here. Yes means the file is shared in the buyer room.</p>
               <DataTable label="Files" compactColumns={['title','kind','visibility']} rows={documents} rowId={doc => String(doc.id)}
                 message="Upload a file or add an HTTPS link."
                 columns={[
-                  {id:'title', label:'File', width:'40%', phone:'primary', cell:doc => <span tabIndex={0} className="crm-table-name" title={String(doc.title)}><span>{String(doc.title)}</span></span>,
-                    detail:doc => doc.byte_size == null ? '' : Number(doc.byte_size) >= 1024 ** 2
-                      ? (Number(doc.byte_size) / 1024 ** 2).toFixed(1) + ' MiB' : Math.ceil(Number(doc.byte_size) / 1024) + ' KiB'},
+                  {id:'title', label:'File', width:'40%', phone:'primary', cell:doc => <span tabIndex={0} className="crm-table-name" title={String(doc.title)}><span>{String(doc.title)}</span>
+                    {doc.byte_size != null && <small className="crm-dim block">{Number(doc.byte_size) >= 1024 ** 2
+                      ? (Number(doc.byte_size) / 1024 ** 2).toFixed(1) + ' MiB' : Math.ceil(Number(doc.byte_size) / 1024) + ' KiB'}</small>}</span>},
                   {id:'kind', label:'Kind', width:'15.5%', phone:'secondary', cell:doc => DOC_KIND_LABELS[String(doc.doc_kind)] ?? formatHumanLabel(String(doc.doc_kind ?? ''))},
-                  {id:'visibility', label:'Buyer can see it', width:'14.5%', phone:'state', cell:doc =>
+                  {id:'visibility', label:'Buyer can see it', width:'14.5%', phone:'extra', cell:doc =>
                     doc.share_with_buyer_portal == null ? 'Visibility unknown' : doc.share_with_buyer_portal ? 'Yes' : 'No'},
-                  {id:'date', label:'Added', phone:'value', cell:doc => [formatWorkDate(doc.created_at), doc.created_by_name].filter(Boolean).join(', ')},
+                  {id:'date', label:'Added', phone:'extra', cell:doc => [formatWorkDate(doc.created_at), doc.created_by_name].filter(Boolean).join(', ')},
                 ]}
                 rowActions={doc => {
                   const address = String(doc.storage_ref ?? '').trim();
@@ -1709,6 +1712,7 @@ export function Record360View({
 
           {tab === 'tasks' && (
             <div className="crm-list-controls">
+              <span className="crm-help">{tasks.filter(task => task.status !== 'completed').length} unfinished of {tasks.length}</span>
               <DataTable label="Tasks" compactColumns={['task','owner','due']} rows={tasks} rowId={task => String(task.id)}
                 message="Add a task for this record."
                 columns={[
@@ -1723,7 +1727,9 @@ export function Record360View({
                     </label>;
                   }},
                   {id:'owner', label:'Owner', width:'16%', phone:'secondary', cell:task => <><Initials name={recordOwnerLabel(task.assignee_id, task.assignee_name)}/>{recordOwnerLabel(task.assignee_id, task.assignee_name)}</>},
-                  {id:'due', label:'Due', phone:'state', cell:task => formatWorkDate(task.due_at)},
+                  {id:'due', label:'Due', phone:'state', cell:task => task.status !== 'completed' && typeof task.due_at === 'string' && Date.parse(task.due_at) < Date.now()
+                    ? <span className="crm-job-failed">Overdue · {formatWorkDate(task.due_at)}</span>
+                    : formatWorkDate(task.due_at)},
                 ]}/>
               <form onSubmit={handleAddTask} className="crm-record-task-entry">
                 <input
@@ -2121,6 +2127,7 @@ export function Record360View({
           {!isCustom && isSectionVisible('meeting_prep') && (
             <div className="crm-inspector-section">
               <MeetingPrepPanel
+                companyName={slug === 'company' ? title : undefined}
                 objectSlug={slug}
                 recordId={recordId}
                 compact={true}
