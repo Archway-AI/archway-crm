@@ -188,6 +188,7 @@ jobs:
           node-version: '24'
           pnpm-version: '10'
           install: 'false'
+          cache: 'false'
       - name: Check Console resource agreement in Compose
         run: node scripts/check-compose-resource.mjs
       - name: Exercise the documented self-hosted installation
