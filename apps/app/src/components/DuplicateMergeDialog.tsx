@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { ArrowLeftRight, CheckCircle2, GitMerge, RefreshCw, X } from 'lucide-react';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
@@ -329,8 +330,8 @@ export function DuplicateMergeDialog({
                         </thead>
                         <tbody>
                           {fields.map((f) => {
-                            const wVal = displayVal(winnerRec[f.key], f.kind);
-                            const lVal = displayVal(loserRec[f.key], f.kind);
+                            const wVal = f.key === 'owner_id' ? ownerDisplay(winnerRec).label : displayVal(winnerRec[f.key], f.kind);
+                            const lVal = f.key === 'owner_id' ? ownerDisplay(loserRec).label : displayVal(loserRec[f.key], f.kind);
                             const differs = String(winnerRec[f.key] ?? '') !== String(loserRec[f.key] ?? '');
                             const choice = fieldChoices[f.key] ?? 'winner';
                             const isMoney = f.kind === 'money';

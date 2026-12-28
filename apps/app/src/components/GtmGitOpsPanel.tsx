@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useState } from 'react';
-import { Check, Code2, Copy, Download, ExternalLink, FileCode2, GitCompare, Play, Rocket, Upload } from 'lucide-react';
+import { AlertTriangle, Check, Code2, Copy, Download, ExternalLink, FileCode2, GitCompare, Play, Rocket, Upload } from 'lucide-react';
 
 interface SimulatedJourneyStep {
   step: number;
@@ -12,6 +12,7 @@ interface SimulatedJourneyStep {
 }
 
 interface SimulatedJourneyResult {
+  previewMode?: boolean;
   person_id: string;
   company_name: string;
   origin_bucket: string;
@@ -95,7 +96,13 @@ export function GtmGitOpsPanel({
         return;
       }
       setSimResult(json);
-      setNotice(`Verified 3-step live buyer journey for ${json.company_name}. Promoted to ${json.motion_lane} lane (${json.score}/100) and queued draft on /today.`);
+      if (json.previewMode) {
+        setNotice('Preview only. No draft or alert was sent.');
+      } else if (json.steps.some(step => step.status === 'failed')) {
+        setErrorMsg('Journey saved with a failed step. Review the result below before running another simulation.');
+      } else {
+        setNotice(`Simulated journey for ${json.company_name} reached ${json.motion_lane} lane (${json.score}/100). Draft queued on /today.`);
+      }
     } catch {
       setErrorMsg('Network error running live buyer journey test.');
     } finally {
@@ -385,7 +392,9 @@ jobs:
                     fontSize: '0.75rem',
                   }}
                 >
-                  <Check size={13} style={{ color: 'var(--ds-success)', flexShrink: 0, marginTop: '0.125rem' }} />
+                  {s.status === 'failed'
+                    ? <AlertTriangle aria-label="Failed" size={13} style={{ flexShrink: 0 }} />
+                    : <Check size={13} style={{ color: 'var(--ds-success)', flexShrink: 0, marginTop: '0.125rem' }} />}
                   <div style={{ minWidth: 0 }}>
                     <strong>
                       {s.step}. {s.title}

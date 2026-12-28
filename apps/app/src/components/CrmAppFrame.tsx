@@ -2,7 +2,9 @@
 
 import dynamic from 'next/dynamic';
 import NextLink from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { ConsoleSignIn } from '@/components/ConsoleSignIn';
+import { consoleSignInPrompt } from '@/lib/sign-in';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   AppFrame,
   type FrameAccount,
@@ -146,6 +148,8 @@ export function CrmAppFrame({
   children: ReactNode;
 }) {
   const pathname = usePathname() || '/today';
+  const search = useSearchParams();
+  const signIn = consoleSignInPrompt(pathname, search.toString());
   const router = useRouter();
   const signOutRef = useRef<HTMLFormElement>(null);
   const frameHostRef = useRef<HTMLDivElement>(null);
@@ -157,8 +161,22 @@ export function CrmAppFrame({
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [goChordActive, setGoChordActive] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
+  const [quickAskOpen, setQuickAskOpen] = useState(false);
+  const supportsQuickAsk = !['/ask', '/inbox', '/catalog', '/governance'].some(prefix => pathname.startsWith(prefix));
+  const toggleQuickAsk = useCallback(() => {
+    if (!supportsQuickAsk || window.matchMedia('(max-width: 768px)').matches) {
+      setAssistantOpen(true);
+      return;
+    }
+    setAssistantOpen(false);
+    setQuickAskOpen(open => !open);
+  }, [supportsQuickAsk]);
   const [favorites, setFavorites] = useState<FavoriteRecordItem[]>([]);
   const [recentChats, setRecentChats] = useState<RecentChatItem[]>([]);
+  useEffect(() => {
+    if (assistantOpen) setQuickAskOpen(false);
+  }, [assistantOpen]);
+
   const [pendingAskQuestion, setPendingAskQuestion] = useState<string | null>(null);
   const [askScopeOverride, setAskScopeOverride] = useState<{
     recordObjectSlug?: string;
@@ -244,6 +262,11 @@ export function CrmAppFrame({
         return;
       }
 
+      if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+        e.preventDefault();
+        if (!e.repeat) toggleQuickAsk();
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
       if (isTypingTarget(e.target)) return;
 
@@ -302,7 +325,7 @@ export function CrmAppFrame({
     return () => {
       window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [armGoChord, clearGoChord, defaultCreateSlug, openCreateDialog, pathname, router]);
+  }, [toggleQuickAsk, armGoChord, clearGoChord, defaultCreateSlug, openCreateDialog, pathname, router]);
 
   useEffect(() => {
     const onAskAgent = (e: Event) => {
@@ -328,6 +351,7 @@ export function CrmAppFrame({
 
   useEffect(() => {
     setAskScopeOverride(null);
+    setQuickAskOpen(false);
     clearGoChord();
   }, [clearGoChord, pathname]);
 
@@ -535,6 +559,7 @@ export function CrmAppFrame({
           label: 'Ask Archway (⌘J)',
           onSelect: () => setAssistantOpen(true),
         },
+        ...(supportsQuickAsk ? [{ label: 'Quick question (⌘/)', onSelect: toggleQuickAsk }] : []),
         {
           label: 'Keyboard shortcuts (?)',
           onSelect: () => setShortcutsOpen(true),
@@ -542,11 +567,11 @@ export function CrmAppFrame({
         ...(consoleConfigured && signedIn
           ? [{ label: 'Sign out', onSelect: () => signOutRef.current?.requestSubmit() }]
           : consoleConfigured
-            ? [{ label: 'Sign in with Console', href: `/api/auth/sign-in?returnTo=${encodeURIComponent(pathname)}` }]
+            ? [{ label: 'Sign in with Archway Console', href: signIn.href }]
             : []),
       ],
     }),
-    [accountName, consoleConfigured, dataSource, mode, pathname, signedIn, toggleMode],
+    [supportsQuickAsk, toggleQuickAsk, accountName, consoleConfigured, dataSource, mode, signIn.href, signedIn, toggleMode],
   );
 
   const routeRecordScope = useMemo(() => {
@@ -600,6 +625,9 @@ export function CrmAppFrame({
     ],
   );
 
+  // A failed switch can leave a previous session in place. Still explain the failure.
+  if (consoleConfigured && signIn.message) return <ConsoleSignIn />;
+
   return (
     <div ref={frameHostRef} style={{ display: 'contents' }}>
       <AppFrame
@@ -621,12 +649,10 @@ export function CrmAppFrame({
       >
         <div className="crm-frame-body">
           {children}
-          {!pathname.startsWith('/ask') &&
-            !pathname.startsWith('/inbox') &&
-            !pathname.startsWith('/catalog') &&
-            !pathname.startsWith('/governance') &&
-            !assistantOpen && (
+          {supportsQuickAsk && !assistantOpen && (
               <ContextualAskBar
+                expanded={quickAskOpen}
+                setExpanded={setQuickAskOpen}
                 pathname={pathname}
                 recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
                 recordId={effectiveScope?.recordId ?? null}

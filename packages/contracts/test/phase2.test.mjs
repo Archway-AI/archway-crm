@@ -45,6 +45,7 @@ test('verifyConsoleJwt verifies RS256 at+jwt against JWKS and maps Console roles
       iss: 'https://console.archwayai.com',
       aud: 'https://api.crm.archwayai.com',
       sub: 'usr_alice',
+      name: 'Alice Green',
       org_id: 'org_archway',
       org_role: 'editor',
       actor_kind: 'person',
@@ -66,6 +67,7 @@ test('verifyConsoleJwt verifies RS256 at+jwt against JWKS and maps Console roles
   if (verified.ok) {
     assert.equal(verified.orgId, 'org_archway');
     assert.equal(verified.subject, 'usr_alice');
+    assert.equal(verified.name, 'Alice Green');
     assert.equal(verified.crmRole, 'rep');
   }
 

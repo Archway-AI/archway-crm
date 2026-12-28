@@ -1955,7 +1955,7 @@ select.crm-input {
   }
 }
 
-/* Wave B/D: Compact Corner Contextual Ask Launcher + Expandable Docked Bar */
+/* Contextual questions */
 .crm-context-ask-shell {
   position: fixed;
   right: 1.25rem;
@@ -1970,31 +1970,6 @@ select.crm-input {
 
 .crm-context-ask-shell > * {
   pointer-events: auto;
-}
-
-.crm-context-ask-launcher {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  height: 2.375rem;
-  padding: 0 0.875rem;
-  border: 1px solid color-mix(in srgb, var(--ds-brand) 32%, var(--crm-line-control));
-  border-radius: 999px;
-  background-color: color-mix(in srgb, var(--ds-card) 96%, transparent);
-  backdrop-filter: blur(10px);
-  color: var(--ds-foreground);
-  font-family: inherit;
-  font-size: 0.8125rem;
-  font-weight: 500;
-  box-shadow: var(--ds-shadow-float);
-  cursor: pointer;
-  transition: transform 120ms ease, border-color 120ms ease, background-color 120ms ease;
-}
-
-.crm-context-ask-launcher:hover {
-  transform: translateY(-1px);
-  border-color: var(--ds-brand);
-  background-color: var(--ds-card);
 }
 
 .crm-context-ask-panel {

@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  dealOutcomeReturnStrokeSchema,
+  gtmCaptureRequestSchema,
+  gtmOriginBucketSchema,
   parseCsvRecords,
   parseNaturalLanguageFilter,
 } from '@archwayai/crm-contracts';
@@ -57,6 +60,10 @@ function evalPreviewFilter(rows: Array<Record<string, unknown>>, node: Record<st
     return true;
   };
   return rows.filter((r) => match(r, node));
+}
+
+function previewError(status: number, code: string, message: string) {
+  return NextResponse.json({ ok: false, previewMode: true, error: { code, message } }, { status });
 }
 
 async function handleProxy(req: NextRequest, context: { params: Promise<{ path: string[] }> }) {
@@ -964,6 +971,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({
       ok: true,
       previewMode: true,
+      outbound_simulated: true,
       runs,
       health: {
         total: 2,
@@ -985,6 +993,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       {
         ok: true,
         previewMode: true,
+        outbound_simulated: true,
         cadence_slug: slug,
         enrolled_count: personIds.length,
         skipped_count: 0,
@@ -1010,6 +1019,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       {
         ok: true,
         previewMode: true,
+        outbound_simulated: true,
         run: {
           id: `cad-run-${Date.now()}`,
           cadence_slug: String(parsedBody.cadence_slug ?? 'sequence'),
@@ -1028,7 +1038,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
 
   const advanceCadMatch = joined.match(/^cadences\/([^/]+)\/advance$/);
   if (advanceCadMatch && req.method === 'POST') {
-    return NextResponse.json({ ok: true, previewMode: true, status: 'advanced', runId: advanceCadMatch[1] });
+    return NextResponse.json({ ok: true, previewMode: true, outbound_simulated: true, status: 'advanced', runId: advanceCadMatch[1] });
   }
 
   if (joined === 'playbooks' && req.method === 'GET') {
@@ -1887,6 +1897,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({
       ok: true,
       previewMode: true,
+      outbound_simulated: true,
       run: {
         id: runId,
         status,
@@ -1949,6 +1960,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({
       ok: true,
       previewMode: true,
+      outbound_simulated: true,
       templates: [
         {
           id: '01890000-0000-7000-8000-000000000801',
@@ -1989,6 +2001,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       {
         ok: true,
         previewMode: true,
+        outbound_simulated: true,
         template: {
           id: `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`,
           slug: String(parsedBody.slug ?? 'custom_sequence'),
@@ -2592,12 +2605,17 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'gtm/capture' && req.method === 'POST') {
-    const bucket = String(parsedBody.origin_bucket ?? 'linkedin_post_engager');
+    const capture = gtmCaptureRequestSchema.safeParse(parsedBody);
+    if (!capture.success) return previewError(422, 'INVALID_REQUEST', capture.error.message);
+    if (!capture.data.person && !capture.data.company) {
+      return previewError(422, 'INVALID_CAPTURE', 'GTM capture payload must include at least a person or company');
+    }
     return NextResponse.json(
       {
         ok: true,
         previewMode: true,
-        origin_bucket: bucket,
+        outbound_simulated: true,
+        origin_bucket: capture.data.origin_bucket,
         origin_locked: false,
         router: {
           fit_score: 41,
@@ -2608,7 +2626,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           previous_motion_lane: 'LOW',
           promoted: true,
         },
-        proposal_queued: true,
+        proposal_queued: false,
+        notification_status: 'skipped',
       },
       { status: 201 },
     );
@@ -2757,6 +2776,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       {
         ok: true,
         previewMode: true,
+        outbound_simulated: true,
         person_id: '01944444-0000-7000-8000-000000000101',
         company_id: '01944444-0000-7000-8000-000000000001',
         email: 'jordan.rivera@acme-demo.io',
@@ -2767,8 +2787,9 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         motion_lane: 'HIGH',
         promoted: true,
         score: 91,
-        proposal_queued: true,
-        webhook_emitted: true,
+        proposal_queued: false,
+        webhook_emitted: false,
+        notification_status: 'skipped',
         record_url: '/records/person/01944444-0000-7000-8000-000000000101',
         steps: [
           {
@@ -2787,7 +2808,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
             step: 3,
             title: 'Queue Today draft and speed-to-lead alert',
             status: 'passed',
-            detail: 'Queued human-approval outreach draft on /today and emitted crm_lead_routed webhook.',
+            detail: 'Preview of the /today draft and simulated crm_lead_scored_v1 notification.',
           },
         ],
       },
@@ -2797,19 +2818,41 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
 
   const dealOutcomeMatch = joined.match(/^deals\/([^/]+)\/outcome$/);
   if (dealOutcomeMatch && req.method === 'POST') {
+    const result = dealOutcomeReturnStrokeSchema.safeParse(parsedBody);
+    if (!result.success) return previewError(422, 'INVALID_REQUEST', result.error.message);
+    const input = result.data;
+    const deal = DEMO_DEALS.find(d => d.id === dealOutcomeMatch[1]);
+    if (!deal) return previewError(404, 'RECORD_NOT_FOUND', 'Deal not found in preview.');
+    // Match forecastOutcome in crm-db, including the precedence of an explicit loss.
+    const outcome = deal.status === 'lost' ? 'lost' :
+      deal.status === 'won' || deal.forecast_category === 'closed' ? 'won' : 'open';
+    if (outcome !== input.deal_outcome) {
+      return previewError(409, 'DEAL_OUTCOME_MISMATCH',
+        `Move the deal to a ${input.deal_outcome} stage before recording this outcome.`);
+    }
+
+    const person = DEMO_PEOPLE.find(p => p.id === deal.primary_person_id);
+    const company = DEMO_COMPANIES.find(c => c.id === deal.company_id);
+    const fields = [deal, person, company].map(r => (r?.custom_fields ?? {}) as Record<string, unknown>);
+    const locked = fields.map(f => f.origin_bucket).find((v): v is string => typeof v === 'string' && !!v.trim());
+    const origin = gtmOriginBucketSchema.safeParse(locked?.trim().toLowerCase() ?? input.origin_bucket);
+    const firstSeen = fields[1]?.first_seen_at ?? fields[2]?.first_seen_at ?? fields[0]?.first_seen_at ??
+      person?.created_at ?? deal.created_at;
+    const recordedAt = input.closed_at?.trim() || new Date().toISOString();
+    const elapsed = Date.parse(recordedAt) - Date.parse(String(firstSeen));
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      deal_id: dealOutcomeMatch[1],
+      deal_id: deal.id,
       return_stroke: {
-        deal_outcome: parsedBody.deal_outcome === 'won' ? 'won' : 'lost',
-        reason_for_loss: typeof parsedBody.reason_for_loss === 'string' ? parsedBody.reason_for_loss : null,
-        win_reason: typeof parsedBody.win_reason === 'string' ? parsedBody.win_reason : null,
-        origin_bucket: typeof parsedBody.origin_bucket === 'string' && parsedBody.origin_bucket ? parsedBody.origin_bucket : 'website_form',
-        origin_locked: false,
-        competitor: typeof parsedBody.competitor === 'string' && parsedBody.competitor ? parsedBody.competitor : null,
-        time_in_motion_days: typeof parsedBody.time_in_motion_days === 'number' ? parsedBody.time_in_motion_days : 21,
-        recorded_at: new Date().toISOString(),
+        deal_outcome: input.deal_outcome,
+        reason_for_loss: input.reason_for_loss?.trim() || null,
+        win_reason: input.win_reason?.trim() || null,
+        origin_bucket: origin.success ? origin.data : 'other',
+        origin_locked: Boolean(locked),
+        competitor: input.competitor?.trim() || null,
+        time_in_motion_days: input.time_in_motion_days ?? (elapsed > 0 ? Math.round(elapsed / 86_400_000) : 0),
+        recorded_at: recordedAt,
       },
     });
   }

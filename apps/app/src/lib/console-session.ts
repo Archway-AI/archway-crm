@@ -19,6 +19,15 @@ export interface ConsoleSession {
   readonly actor: VerifiedConsoleActor;
 }
 
+export function crmAccountName(actor: Pick<VerifiedConsoleActor, 'subject' | 'name'>): string {
+  const name = actor.name?.replace(/[\p{Cf}\p{Cc}]/gu, '').trim();
+  if (!name || name.toLowerCase() === actor.subject.trim().toLowerCase()
+    || /^(?:console:|(?:usr|user|actor|acct|sub|org)[_:])\S+$/i.test(name)
+    || /^\d+$|^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(name)
+    || /^(?=.*[\d_])[a-z\d_-]{24,}$/i.test(name)) return 'Your account';
+  return name;
+}
+
 function shortHash(val: string | Buffer): string {
   return createHash('sha256').update(val).digest('base64url').slice(0, 10);
 }
@@ -95,17 +104,57 @@ export function getCookieNames(cfg: ConsoleSignInConfig) {
   };
 }
 
+export function crmReturnPath(path: string | null): string {
+  if (!path || path.length > 1536 || !path.startsWith('/') || /[\\\u0000-\u001f\u007f]/.test(path)) return '/today';
+  try {
+    const url = new URL(path, 'https://crm.invalid');
+    if (url.origin !== 'https://crm.invalid' || url.pathname.startsWith('//') || /%2f|%5c/i.test(url.pathname)
+      || url.pathname === '/api' || url.pathname.startsWith('/api/')) return '/today';
+    for (const key of ['auth', 'code', 'state', '_rsc']) url.searchParams.delete(key);
+    return url.pathname + url.search;
+  } catch {
+    return '/today';
+  }
+}
+
+function organizationMismatch(): Response {
+  return new Response('Choose the requested organization in Console and open CRM again.', {
+    status: 403,
+    headers: { 'Cache-Control': 'no-store', 'Content-Type': 'text/plain; charset=utf-8' },
+  });
+}
+
+// The link selects a destination, never a tenant. Recheck the verified session on the way back.
+export function consolePageGate(page: URL, sessionOrgId?: string): Response | undefined {
+  const orgs = page.searchParams.getAll('org_id');
+  if (!orgs.length) return;
+  const [org] = orgs;
+  if (orgs.length !== 1 || !org?.trim() || org.length > 128) {
+    return new Response('Open a new organization link from Console.', { status: 400 });
+  }
+  if (org === sessionOrgId) return;
+  if (page.searchParams.get('crm_reauth') === '1') return organizationMismatch();
+
+  const back = new URL(page);
+  back.searchParams.set('crm_reauth', '1');
+  const returnTo = crmReturnPath(back.pathname + back.search);
+  const signIn = new URL('/api/auth/sign-in', page);
+  signIn.search = new URLSearchParams({ org_id: org, returnTo }).toString();
+  return new Response(null, { status: 302, headers: { Location: signIn.href, 'Cache-Control': 'no-store' } });
+}
+
 export function startConsolePkceSignIn(request: Request, cfg: ConsoleSignInConfig): Response {
   const names = getCookieNames(cfg);
   const key = deriveKey(cfg.cookieKeys[0]!);
-  const returnToRaw = new URL(request.url).searchParams.get('returnTo') ?? '/today';
-  const returnTo = /^\/(?!\/)/.test(returnToRaw) ? returnToRaw : '/today';
+  const query = new URL(request.url).searchParams;
+  const returnTo = crmReturnPath(query.get('returnTo'));
+  const expectedOrgId = query.get('org_id') || undefined;
 
   const state = randomBytes(32).toString('base64url');
   const codeVerifier = randomBytes(32).toString('base64url');
   const codeChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
   const pendingName = `${names.pendingPrefix}${shortHash(state)}`;
-  const pendingVal = seal(key, pendingName, { codeVerifier, returnTo, expiresAtMs: Date.now() + 600_000 });
+  const pendingVal = seal(key, pendingName, { codeVerifier, returnTo, expectedOrgId, expiresAtMs: Date.now() + 600_000 });
 
   const authorize = new URL(`${cfg.consoleUrl}/api/auth/oauth2/authorize`);
   authorize.searchParams.set('response_type', 'code');
@@ -147,7 +196,7 @@ export async function completeConsolePkceCallback(request: Request, cfg: Console
 
   const pendingName = `${names.pendingPrefix}${shortHash(state)}`;
   const rawPending = cookies.get(pendingName);
-  const pending = rawPending ? open<{ codeVerifier: string; returnTo: string; expiresAtMs: number }>(keys, pendingName, rawPending) : null;
+  const pending = rawPending ? open<{ codeVerifier: string; returnTo: string; expectedOrgId?: string; expiresAtMs: number }>(keys, pendingName, rawPending) : null;
   if (!pending || pending.expiresAtMs <= Date.now()) {
     return new Response(null, { status: 302, headers: { Location: '/today?auth=expired' } });
   }
@@ -177,9 +226,12 @@ export async function completeConsolePkceCallback(request: Request, cfg: Console
   });
   if (!verified.ok) return new Response(null, { status: 302, headers: { Location: '/today?auth=refused' } });
 
+  if (pending.expectedOrgId && pending.expectedOrgId !== verified.orgId) {
+    return organizationMismatch();
+  }
   const sealed = seal(keys[0]!, names.sessionCookie, { accessToken: tokJson.access_token });
   const ttlSec = Math.max(60, Math.floor((verified.expiresAtMs - Date.now()) / 1000));
-  const headers = new Headers({ Location: pending.returnTo, 'Cache-Control': 'no-store' });
+  const headers = new Headers({ Location: crmReturnPath(pending.returnTo), 'Cache-Control': 'no-store' });
   headers.append('Set-Cookie', `${pendingName}=${names.attrs}; Max-Age=0`);
   headers.append('Set-Cookie', `${names.sessionCookie}=${sealed}${names.attrs}; Max-Age=${ttlSec}`);
   return new Response(null, { status: 302, headers });

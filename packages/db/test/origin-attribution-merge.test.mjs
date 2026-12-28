@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { testExactOwnerAmounts, testOwnerReassignment } from './owner-reassignment.mjs';
 import { after, before, describe, it } from 'node:test';
 import {
   applyCrmMigrations,
@@ -146,7 +147,7 @@ describe('preserveImmutableOriginInCustomFields monotonic attribution merge (P2-
   });
 });
 
-describe('CrmRepository.updateRecord monotonic capture history on live Postgres 18 (P2-06)', { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
+describe('CrmRepository.updateRecord concurrent edits on live Postgres 18', { skip: !ADMIN_URL && !REQUIRE_PG }, () => {
   const scratch = `crm_p206_${process.pid}_${Date.now()}`;
   const appPassword = 'crm_p206_test_password_2026';
   const ORG = 'org_p206_monotonic';
@@ -177,6 +178,9 @@ describe('CrmRepository.updateRecord monotonic capture history on live Postgres 
     await serverPool?.query(`DROP ROLE IF EXISTS ${scratch}`);
     await serverPool?.end();
   });
+
+  testOwnerReassignment(() => repo, actor);
+  testExactOwnerAmounts(() => repo, actor);
 
   it('never lets a stale preloadedExisting updateRecord overwrite a concurrently committed 2-event history on person, company, or deal', async () => {
     const e1 = ev('linkedin_dm', 'clipper_linkedin_person', '2026-12-01T10:00:00.000Z', 52);

@@ -36,10 +36,10 @@ interface AlertPreset {
 const TEAM_ALERT_PRESETS: readonly AlertPreset[] = [
   {
     id: 'hot_leads',
-    label: 'Grade A Web Leads',
-    tagline: 'Instant alert whenever a website lead or demo form routes into your pipeline.',
+    label: 'Inbound leads and scores',
+    tagline: 'Get assignments, bookings and high-intent scores, including labeled simulations.',
     defaultName: 'Slack #inbound-leads (Web Forms)',
-    events: ['crm_lead_routed', 'crm_booking_created'],
+    events: ['crm_lead_routed', 'crm_lead_scored_v1', 'crm_booking_created'],
   },
   {
     id: 'intent_spikes',

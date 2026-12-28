@@ -10,7 +10,7 @@ const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 
 describe('sql/setup-app-role.sql table coverage and idempotency', () => {
-  it('covers every crm_* table across migrations 0001-0008 dynamically and explicitly, preserves append-only tables, and grants sequences', () => {
+  it('covers every crm_* table across all numbered migrations dynamically and explicitly, preserves append-only tables, and grants sequences', () => {
     const migrationFiles = readdirSync(SQL_DIR)
       .filter((f) => /^\d{4}_.+\.sql$/.test(f))
       .sort();
@@ -38,7 +38,7 @@ describe('sql/setup-app-role.sql table coverage and idempotency', () => {
 
     const setupSql = readFileSync(path.join(SQL_DIR, 'setup-app-role.sql'), 'utf8');
 
-    // Explicit coverage of every table created across 0001-0008
+    // Explicit coverage of every table created across all numbered migrations
     for (const table of migrationTables) {
       assert.ok(
         setupSql.includes(`'${table}'`),
@@ -46,7 +46,7 @@ describe('sql/setup-app-role.sql table coverage and idempotency', () => {
       );
     }
 
-    // Dynamic discovery of all public.crm_* tables (so running before OR after 0001-0008 is idempotent)
+    // Dynamic discovery of all public.crm_* tables (so running before or after migrations is idempotent)
     assert.match(setupSql, /FROM\s+pg_catalog\.pg_class/i);
     assert.match(setupSql, /c\.relname\s+LIKE\s+'crm\\_\%'\s+ESCAPE\s+'\\'/i);
 
@@ -60,7 +60,7 @@ describe('sql/setup-app-role.sql table coverage and idempotency', () => {
   });
 
   it(
-    'is idempotent when executed both before and after migrations 0001-0008 against live Postgres',
+    'is idempotent when executed both before and after all numbered migrations against live Postgres',
     { skip: !ADMIN_URL && !REQUIRE_PG },
     async () => {
       if (!ADMIN_URL) throw new Error('CRM_TEST_DATABASE_URL is required when CRM_REQUIRE_PG=1');
@@ -85,7 +85,7 @@ describe('sql/setup-app-role.sql table coverage and idempotency', () => {
           preClient.release();
         }
 
-        // 2. Run migrations 0001-0008 AND setup-app-role.sql AFTER migrations
+        // 2. Run all numbered migrations AND setup-app-role.sql AFTER migrations
         await applyCrmMigrations(adminPool, { appRole: 'crm_app', appPassword });
 
         // 3. Re-run setup-app-role.sql a second time to verify post-migration idempotency
@@ -120,6 +120,14 @@ describe('sql/setup-app-role.sql table coverage and idempotency', () => {
             assert.equal(typeof res.rows[0]?.c, 'number');
           }
         });
+
+        const claims = await appPool.query(
+          `SELECT has_column_privilege('crm_cadence_dispatch_claims', 'run_id', 'INSERT') AS can_claim,
+                  has_column_privilege('crm_cadence_dispatch_claims', 'receipt_id', 'UPDATE') AS can_ack,
+                  has_column_privilege('crm_cadence_dispatch_claims', 'run_id', 'UPDATE') AS can_reassign,
+                  has_table_privilege('crm_cadence_dispatch_claims', 'DELETE') AS can_delete`,
+        );
+        assert.deepEqual(claims.rows[0], { can_claim: true, can_ack: true, can_reassign: false, can_delete: false });
 
         // 5. Verify crm_app does NOT hold UPDATE or DELETE privileges on append-only tables
         const privRes = await adminPool.query(

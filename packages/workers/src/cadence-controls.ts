@@ -1,3 +1,4 @@
+import { publicCadenceRun } from './cadence-view.js';
 import type { Pool } from 'pg';
 import { CrmDomainError, withOrgTx, type ActorContext } from '@archwayai/crm-db';
 
@@ -68,7 +69,7 @@ export async function transitionRepCadenceRun(
          RETURNING *`,
         [cadenceRunId, status],
       );
-      return resumed.rows[0]!;
+      return publicCadenceRun(resumed.rows[0]!);
     }
 
     const verb = action === 'pause' ? 'Paused' : 'Cancelled';
@@ -79,7 +80,7 @@ export async function transitionRepCadenceRun(
        RETURNING *`,
       [cadenceRunId, status, opts.reason?.trim() || `${verb} by ${ctx.actorId}`],
     );
-    return stopped.rows[0]!;
+    return publicCadenceRun(stopped.rows[0]!);
   });
 }
 

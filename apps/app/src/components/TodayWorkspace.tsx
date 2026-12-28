@@ -130,19 +130,19 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       });
       const json = (await res.json().catch(() => null)) as { ok?: boolean; sweep?: GtmSweepView; error?: { message?: string } } | null;
       if (!res.ok || !json?.ok || !json.sweep) {
-        setErrorBanner(json?.error?.message ?? 'Could not run Morning GTM Command Sweep.');
+        setErrorBanner(json?.error?.message ?? 'Could not review today’s pipeline.');
         return;
       }
       setSweepResult(json.sweep);
       if (json.sweep.queued.total_queued > 0) {
         setStatusBanner({
           tone: 'success',
-          text: `Morning GTM Sweep queued ${json.sweep.queued.total_queued} human-approval draft${json.sweep.queued.total_queued === 1 ? '' : 's'} onto /today.`,
+          text: `Added ${json.sweep.queued.total_queued} draft${json.sweep.queued.total_queued === 1 ? '' : 's'} for your review.`,
         });
         router.refresh();
       }
     } catch {
-      setErrorBanner('Network error running Morning GTM Command Sweep.');
+      setErrorBanner('Could not reach CRM. Try running the review again.');
     } finally {
       setRunningSweep(false);
     }
@@ -613,7 +613,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         <div className="crm-subtle-banner">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
             <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
-            <span>Sample workspace active. Connect your CRM backend to load live records.</span>
+            <span>You’re viewing sample data. Connect your workspace to see live records.</span>
           </span>
         </div>
       )}
@@ -681,16 +681,15 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         </div>
       )}
 
-      {/* Wave U: Morning GTM Command Sweep Strip */}
-      <section className="crm-card" aria-label="Morning GTM Command" style={{ gap: '0.625rem' }}>
+      <section className="crm-card" aria-label="Daily pipeline review" style={{ gap: '0.625rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 18rem' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-              <strong style={{ fontSize: '0.875rem' }}>Morning GTM Command</strong>
-              <span className="crm-pill crm-pill-agent">Human-Approved</span>
+              <strong style={{ fontSize: '0.875rem' }}>Daily pipeline review</strong>
+              <span className="crm-pill crm-pill-agent">You approve drafts</span>
             </div>
             <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-              Checks revivals, buying committee gaps, knowledge drift, and sequences, then queues drafts for your approval.
+              Find deals to revisit, missing contacts, outdated notes and outreach that needs attention.
             </span>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
@@ -700,7 +699,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               disabled={runningSweep}
               onClick={() => void handleRunCommandSweep()}
             >
-              <Play size={12} /> {runningSweep ? 'Sweeping GTM Stack...' : 'Run Morning GTM Sweep'}
+              <Play size={12} /> {runningSweep ? 'Reviewing…' : 'Run review'}
             </button>
             <Link href="/reports" className="crm-btn crm-btn-sm">Reports</Link>
             <Link href="/catalog?tab=knowledge" className="crm-btn crm-btn-sm">Knowledge</Link>
@@ -712,19 +711,19 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           <div style={{ display: 'grid', gap: '0.5rem' }}>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.5rem' }}>
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Revivals Ready</span>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Ready to revisit</span>
                 <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.revivals_ready_now > 0 ? 'var(--ds-brand)' : undefined }}>
                   {sweepResult.counts.revivals_ready_now}
                 </strong>
               </div>
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Single-Threaded</span>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>One contact</span>
                 <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.single_threaded_deals > 0 ? 'var(--ds-warning)' : 'var(--ds-success)' }}>
                   {sweepResult.counts.single_threaded_deals}
                 </strong>
               </div>
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Knowledge Drift</span>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Notes to update</span>
                 <strong className="crm-num" style={{ fontSize: '1rem' }}>
                   {sweepResult.counts.dreaming_has_drift ? `+${sweepResult.counts.dreaming_lines_added} lines` : 'Synced'}
                 </strong>
@@ -795,7 +794,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             className="crm-btn crm-btn-primary crm-btn-sm"
             onClick={() => setReviewDrawerOpen(true)}
           >
-            Review all in split pane
+            Review items
           </button>
         </div>
       )}
@@ -819,7 +818,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           <span className="crm-kpi-sub">Probability-weighted</span>
         </div>
         <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Rotting deals</span>
+          <span className="crm-kpi-label">Stalled deals</span>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
             <span
               className="crm-kpi-value"
@@ -832,7 +831,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
             )}
           </div>
           <span className="crm-kpi-sub">
-            {rottingDeals.length > 0 ? 'Exceeds configured stage SLA' : 'All deals inside SLA'}
+            {rottingDeals.length > 0 ? 'Past the time limit for this stage' : 'All deals on track'}
           </span>
         </div>
         <div className="crm-kpi-card">
@@ -1130,7 +1129,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
               {rottingDeals.length > 0 && (
                 <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', minWidth: 0, marginTop: quotes.length > 0 ? '0.25rem' : 0 }}>
                   <div className="crm-section-head">
-                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Rotting deals watch</h3>
+                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Deals needing follow-up</h3>
                     <span className="crm-dim">Past configured stage SLA</span>
                   </div>
                   {rottingDeals.map((deal) => {

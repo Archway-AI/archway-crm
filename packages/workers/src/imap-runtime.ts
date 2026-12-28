@@ -185,6 +185,13 @@ export async function syncSealedImapMailbox(
   );
 }
 
+// Resolve the binding first so a cadence can check for new stops immediately before handoff.
+export async function prepareSealedImapSmtpSend(deps: SealedImapMailboxDeps, input: SealedBindingInput) {
+  const creds = await requireCredentials(deps, input);
+  return (message: RepOutboundEmailInput) =>
+    withoutSecretsInErrors(creds, async () => openMailbox(deps, creds).send(message));
+}
+
 /**
  * Transport only. The caller owns the Action Ledger warrant, recipient consent, daily send cap and
  * durable idempotency: the adapter's own duplicate-send guard lasts for this one call.
@@ -193,8 +200,8 @@ export async function sendViaSealedImapSmtp(
   deps: SealedImapMailboxDeps,
   input: SealedBindingInput & { message: RepOutboundEmailInput },
 ): Promise<RepOutboundResult> {
-  const creds = await requireCredentials(deps, input);
-  return withoutSecretsInErrors(creds, async () => openMailbox(deps, creds).send(input.message));
+  const send = await prepareSealedImapSmtpSend(deps, input);
+  return send(input.message);
 }
 
 /** Throws instead of returning `[]` when free-busy is unknown, because `[]` means fully available. */

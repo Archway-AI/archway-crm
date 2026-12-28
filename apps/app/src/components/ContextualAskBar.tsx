@@ -58,13 +58,16 @@ export function ContextualAskBar({
   recordObjectSlug,
   recordId,
   onExecutedAction,
+  expanded,
+  setExpanded,
 }: {
   pathname: string;
   recordObjectSlug: string | null;
   recordId: string | null;
   onExecutedAction?: () => void;
+  expanded: boolean;
+  setExpanded: (value: boolean) => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
   const [input, setInput] = useState('');
   const [open, setOpen] = useState(false);
   const [showStarters, setShowStarters] = useState(false);
@@ -88,19 +91,11 @@ export function ContextualAskBar({
   }, [pathname]);
 
   useEffect(() => {
-    const onShortcut = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === '/') {
-        e.preventDefault();
-        setExpanded((prev) => {
-          const next = !prev;
-          if (next) window.requestAnimationFrame(() => inputRef.current?.focus());
-          return next;
-        });
-      }
-    };
-    window.addEventListener('keydown', onShortcut);
-    return () => window.removeEventListener('keydown', onShortcut);
-  }, []);
+    if (expanded) {
+      const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+      return () => window.cancelAnimationFrame(frame);
+    }
+  }, [expanded]);
 
   const runPrompt = useCallback(
     async (question: string) => {
@@ -229,25 +224,7 @@ export function ContextualAskBar({
     });
   };
 
-  if (!expanded) {
-    return (
-      <div className="crm-context-ask-shell" aria-label="Contextual Ask Archway">
-        <button
-          type="button"
-          className="crm-context-ask-launcher"
-          onClick={() => {
-            setExpanded(true);
-            setShowStarters(!session);
-            window.requestAnimationFrame(() => inputRef.current?.focus());
-          }}
-        >
-          <MessageSquare size={14} style={{ color: 'var(--ds-brand)' }} aria-hidden="true" />
-          <span>Ask Archway</span>
-          <span className="crm-kbd">⌘/</span>
-        </button>
-      </div>
-    );
-  }
+  if (!expanded) return null;
 
   return (
     <div className="crm-context-ask-shell" aria-label="Contextual Ask Archway">

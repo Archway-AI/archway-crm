@@ -18,6 +18,7 @@ export interface VerifiedConsoleActor {
   ok: true;
   actorKind: 'person';
   subject: string;
+  name?: string;
   orgId: string;
   orgRole: string;
   crmRole: 'admin' | 'rep' | 'read_only';
@@ -187,6 +188,8 @@ export async function verifyConsoleJwt(
       ok: true,
       actorKind: 'person',
       subject: payload.sub,
+      ...(typeof payload.name === 'string' && payload.name.trim() && payload.name.trim() !== payload.sub
+        ? { name: payload.name.trim() } : {}),
       orgId: payload.org_id,
       orgRole: payload.org_role,
       crmRole,

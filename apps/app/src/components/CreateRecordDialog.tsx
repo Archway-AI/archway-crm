@@ -663,7 +663,7 @@ export function CreateRecordDialog({
                       id={`${fieldId}-company-arr`}
                       type="number"
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num"
                       placeholder="450000"
                       value={companyArr}
@@ -735,7 +735,7 @@ export function CreateRecordDialog({
                       id={`${fieldId}-deal-amount`}
                       type="number"
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num"
                       placeholder="48000"
                       value={dealAmount}
@@ -865,6 +865,8 @@ export function CreateRecordDialog({
                           <input
                             id={inputId}
                             type={field.field_type === 'date' ? 'date' : field.field_type === 'number' || field.field_type === 'money' ? 'number' : 'text'}
+                            min={field.field_type === 'money' ? '0' : undefined}
+                            step={field.field_type === 'money' ? '0.01' : undefined}
                             className={`crm-input ${field.field_type === 'money' || field.field_type === 'number' || field.field_type === 'date' ? 'crm-num' : ''}`}
                             value={val}
                             onChange={(e) => setVal(e.target.value)}

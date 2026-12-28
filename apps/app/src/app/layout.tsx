@@ -2,8 +2,9 @@ import type { Metadata } from 'next';
 import { Geist_Mono, Instrument_Sans } from 'next/font/google';
 import type { FrameConsole } from '@archwayai/ui/frame';
 import type { ReactNode } from 'react';
+import { ConsoleSignIn } from '@/components/ConsoleSignIn';
 import { CrmAppFrame } from '@/components/CrmAppFrame';
-import { fetchConsoleFrame } from '@/lib/console-session';
+import { crmAccountName, fetchConsoleFrame } from '@/lib/console-session';
 import { fetchShellSummary, getRequestConsoleAuth } from '@/lib/crm-api';
 import './globals.css';
 
@@ -23,7 +24,7 @@ const geistMono = Geist_Mono({
 
 export const metadata: Metadata = {
   title: 'Archway CRM',
-  description: 'Calm, agent-first B2B CRM with Action Ledger approvals.',
+  description: 'Manage accounts, track deals and review your team’s next steps.',
 };
 
 export const dynamic = 'force-dynamic';
@@ -32,7 +33,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const auth = await getRequestConsoleAuth();
   const consoleConfigured = auth.consoleConfigured;
   const signedIn = Boolean(auth.session);
-  const accountName = auth.session?.actor.subject;
+  const accountName = auth.session ? crmAccountName(auth.session.actor) : undefined;
   const requiresSignIn = consoleConfigured && !signedIn && !auth.allowStandaloneFallback;
   const [consoleState, shell] = await Promise.all([
     consoleConfigured
@@ -62,68 +63,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
     >
       <body>
         {requiresSignIn ? (
-          <main
-            style={{
-              minHeight: '100dvh',
-              display: 'grid',
-              placeItems: 'center',
-              padding: '2rem 1.25rem',
-              backgroundColor: 'var(--ds-ground)',
-              color: 'var(--ds-foreground)',
-            }}
-          >
-            <section
-              className="crm-card"
-              style={{
-                width: '100%',
-                maxWidth: '26.5rem',
-                padding: '2rem',
-                display: 'grid',
-                gap: '1.125rem',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem' }}>
-                <span
-                  aria-hidden="true"
-                  style={{
-                    width: '2rem',
-                    height: '2rem',
-                    borderRadius: '8px',
-                    backgroundColor: 'var(--ds-brand)',
-                    color: 'var(--ds-on-brand)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    fontWeight: 700,
-                    fontSize: '0.9375rem',
-                    letterSpacing: '-0.02em',
-                  }}
-                >
-                  A
-                </span>
-                <div style={{ display: 'grid', lineHeight: 1.2 }}>
-                  <span style={{ fontWeight: 600, fontSize: '0.9375rem' }}>Archway CRM</span>
-                </div>
-              </div>
-
-              <div style={{ display: 'grid', gap: '0.375rem' }}>
-                <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
-                  Sign in to continue
-                </h1>
-                <p className="crm-muted" style={{ margin: 0, fontSize: '0.875rem', lineHeight: 1.55 }}>
-                  Use your Archway Console account to open your organization&apos;s CRM.
-                </p>
-              </div>
-
-              <a
-                href="/api/auth/sign-in?returnTo=/today"
-                className="crm-btn crm-btn-primary"
-                style={{ width: '100%', textDecoration: 'none', minHeight: '2.5rem' }}
-              >
-                Sign in with Archway Console
-              </a>
-            </section>
-          </main>
+          <ConsoleSignIn />
         ) : (
           <CrmAppFrame
             pendingDecisions={shell.pendingDecisionsCount}

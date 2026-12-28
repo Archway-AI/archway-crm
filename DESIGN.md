@@ -1,6 +1,10 @@
 # Archway CRM — Design System & Surface Specification
 
-Archway CRM follows **Archway New v3** (`@archwayai/ui@0.12.0`, `data-ds-surface="app"`, `data-ds-theme="archway"`, `data-ds-preset="teal"`).
+Archway CRM follows **Archway New v3** (`@archwayai/ui@0.14.0`, `data-ds-surface="app"`, `data-ds-theme="archway"`, `data-ds-preset="teal"`).
+
+## Console sign-in
+
+The account menu shows the person's name or “Your account”. “Sign in with Archway Console” returns to the current CRM page and keeps the selected tab. The page explains sign-in failures. If a link names another organization, CRM tries sign-in once and stops if Console still returns a different organization.
 
 ## Product Philosophy: The Calm 4-Screen Daily Driver
 

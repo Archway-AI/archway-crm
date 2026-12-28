@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -188,15 +189,6 @@ function entityMonogram(label: string): string {
   return first.slice(0, 2).toUpperCase() || '??';
 }
 
-function formatTeammateName(ownerId: string | null | undefined): string {
-  const raw = String(ownerId ?? '').trim();
-  if (!raw) return 'Unassigned';
-  if (/^[a-z0-9.-]+$/i.test(raw)) {
-    return raw.charAt(0).toUpperCase() + raw.slice(1);
-  }
-  return formatHumanLabel(raw);
-}
-
 function EntityAvatar({
   label,
   round = false,
@@ -230,12 +222,11 @@ function EntityAvatar({
   );
 }
 
-function TeammatePill({ ownerId }: { ownerId: string | null | undefined }) {
-  const raw = String(ownerId ?? '').trim();
-  if (!raw) {
+function TeammatePill({ row }: { row: Record<string, unknown> }) {
+  const { label: name } = ownerDisplay(row);
+  if (name === 'Unassigned') {
     return <span className="crm-dim">Unassigned</span>;
   }
-  const name = formatTeammateName(raw);
   const colors = avatarColors(name);
   return (
     <span
@@ -1416,13 +1407,13 @@ export function DirectoryView({
       .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
       .map(([value, groupRows]) => ({
         value,
-        label: !value
-          ? activeGroupField.key === 'owner_id'
-            ? 'Unassigned'
-            : `No ${activeGroupField.label.toLowerCase()}`
-          : activeGroupField.humanize
-            ? formatHumanLabel(value)
-            : value,
+        label: activeGroupField.key === 'owner_id'
+          ? ownerDisplay(groupRows[0] ?? {}).label
+          : !value
+            ? `No ${activeGroupField.label.toLowerCase()}`
+            : activeGroupField.humanize
+              ? formatHumanLabel(value)
+              : value,
         rows: groupRows,
       }));
   }, [activeGroupField, sortedRows]);
@@ -2586,9 +2577,9 @@ export function DirectoryView({
           case 'owner_id':
             return (
               <td key={col.key} style={{ textAlign: 'right' }}>
-                {renderInlineText('owner_id', ownerId || '—', {
+                {renderInlineText('owner_id', ownerDisplay(row).label, {
                   initial: ownerId,
-                  displayNode: <TeammatePill ownerId={ownerId} />,
+                  displayNode: <TeammatePill row={row} />,
                 })}
               </td>
             );
@@ -2713,9 +2704,9 @@ export function DirectoryView({
           case 'owner_id':
             return (
               <td key={col.key} style={{ textAlign: 'right' }}>
-                {renderInlineText('owner_id', ownerId || '—', {
+                {renderInlineText('owner_id', ownerDisplay(row).label, {
                   initial: ownerId,
-                  displayNode: <TeammatePill ownerId={ownerId} />,
+                  displayNode: <TeammatePill row={row} />,
                 })}
               </td>
             );
@@ -2794,9 +2785,9 @@ export function DirectoryView({
           case 'owner_id':
             return (
               <td key={col.key} style={{ textAlign: 'right' }}>
-                {renderInlineText('owner_id', ownerId || '—', {
+                {renderInlineText('owner_id', ownerDisplay(row).label, {
                   initial: ownerId,
-                  displayNode: <TeammatePill ownerId={ownerId} />,
+                  displayNode: <TeammatePill row={row} />,
                 })}
               </td>
             );
@@ -2841,9 +2832,9 @@ export function DirectoryView({
       if (col.key === 'owner_id') {
         return (
           <td key={col.key} style={{ textAlign: 'right' }}>
-            {renderInlineText('owner_id', ownerId || '—', {
+            {renderInlineText('owner_id', ownerDisplay(row).label, {
               initial: ownerId,
-              displayNode: <TeammatePill ownerId={ownerId} />,
+              displayNode: <TeammatePill row={row} />,
             })}
           </td>
         );
@@ -4879,7 +4870,7 @@ export function DirectoryView({
                             </dd>
                             <dt>Connected to</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <TeammatePill row={previewRow} />
                             </dd>
                             {Boolean(previewRow.created_at) && (
                               <>
@@ -4913,7 +4904,7 @@ export function DirectoryView({
                             </dd>
                             <dt>Connected to</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <TeammatePill row={previewRow} />
                             </dd>
                             {Boolean(previewRow.last_contacted_at) && (
                               <>
@@ -4986,7 +4977,7 @@ export function DirectoryView({
                             )}
                             <dt>Owner</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <TeammatePill row={previewRow} />
                             </dd>
                           </>
                         )}
@@ -5025,7 +5016,7 @@ export function DirectoryView({
                             })}
                             <dt>Owner</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <TeammatePill row={previewRow} />
                             </dd>
                           </>
                         )}

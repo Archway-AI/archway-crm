@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -1891,6 +1891,27 @@ export class CrmV24Repository {
       updated_by: String(r.updated_by),
       updated_at: new Date(String(r.updated_at)).toISOString(),
     };
+  }
+
+  // Serialize competing creates on this rule. A rollback releases the same turn.
+  async takeTerritoryTurnTx(
+    client: PoolClient,
+    ctx: ActorContext,
+    rule: TerritoryRuleRow,
+  ): Promise<TerritoryRuleRow> {
+    const result = await client.query<{ cursor: number }>(
+      `UPDATE public.crm_territory_rules
+       SET round_robin_cursor = round_robin_cursor + 1, updated_at = now()
+       WHERE org_id = $1 AND id = $2::uuid AND enabled AND object_slug = $3
+         AND assign_owner_id IS NULL AND assign_team_id IS NOT DISTINCT FROM $4::uuid
+         AND round_robin_actors_json = $5::jsonb AND conditions_json = $6::jsonb
+       RETURNING round_robin_cursor - 1 AS cursor`,
+      [ctx.orgId, rule.id, rule.object_slug, rule.assign_team_id,
+        JSON.stringify(rule.round_robin_actors), JSON.stringify(rule.conditions)],
+    );
+    const turn = result.rows[0];
+    if (!turn) throw new CrmDomainError(409, 'TERRITORY_CHANGED', 'The territory assignment changed. Retry the request.');
+    return { ...rule, round_robin_cursor: turn.cursor };
   }
 
   async advanceTerritoryCursor(ctx: ActorContext, ruleId: string, nextCursor: number): Promise<void> {

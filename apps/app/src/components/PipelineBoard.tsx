@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -1465,7 +1466,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     const hasAmount =
                       deal.amount_cents !== null && deal.amount_cents !== undefined && amountCents > 0;
                     const closeDate = deal.close_date ? String(deal.close_date) : null;
-                    const ownerLabel = deal.owner_id ? String(deal.owner_id).trim() : 'Unassigned';
+                    const { label: ownerLabel } = ownerDisplay(deal);
                     const daysInStage = Number(deal.days_in_stage ?? 0);
                     const linkedCount = Number(deal.linked_count ?? 0);
                     const health = computeDealHealthScore({
@@ -1754,7 +1755,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                     ) : (
                       (forecast?.reps ?? []).map((rep) => (
                         <tr key={rep.owner_id}>
-                          <td style={{ fontWeight: 600 }}>{rep.owner_id}</td>
+                          <td style={{ fontWeight: 600 }}>{ownerDisplay(rep).label}</td>
                           <td className="crm-num" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>{rep.deal_count}</td>
                           <td className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                             {formatCurrencyCents(rep.quota_cents, forecast?.currency ?? 'USD')}
@@ -1959,7 +1960,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             const daysInStage = Number(selectedDeal.days_in_stage ?? 0);
             const rottingSla = currentCol?.stage.rotting_days ? Number(currentCol.stage.rotting_days) : null;
             const isRotting = Boolean(selectedDeal.is_rotting);
-            const ownerLabel = selectedDeal.owner_id ? String(selectedDeal.owner_id).trim() : 'unassigned';
+            const { label: ownerLabel, sentence: ownerSentence } = ownerDisplay(selectedDeal);
             const linkedCount = Number(selectedDeal.linked_count ?? 0);
             const avatar = brandAvatarMeta(companyName !== 'Unlinked company' ? companyName : dealTitle);
             const stageName = stageNameOf(stageSlug);
@@ -1990,7 +1991,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
             const slaPhrase = isRotting
               ? `At ${daysInStage} days in ${stageName}${rottingSla ? ` (past the ${rottingSla}-day stage SLA)` : ''}, this deal is flagged as rotting and needs immediate re-engagement.`
               : `Momentum is healthy at ${daysInStage} ${daysInStage === 1 ? 'day' : 'days'} in ${stageName}${rottingSla ? ` (inside the ${rottingSla}-day SLA)` : ''}.`;
-            const narrativeSummary = `${dealTitle} (${amountText}) with ${companyName} is currently in ${stageName} (${probPct}% probability), owned by ${ownerLabel} with ${stakeholderPhrase}. ${closePhrase}. ${slaPhrase}`;
+            const narrativeSummary = `${dealTitle} (${amountText}) with ${companyName} is currently in ${stageName} (${probPct}% probability) with ${stakeholderPhrase}.${ownerSentence} ${closePhrase}. ${slaPhrase}`;
 
             return (
               <section className="crm-pipeline-split-detail" aria-label={`Overview for ${dealTitle}`}>

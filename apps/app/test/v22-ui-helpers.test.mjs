@@ -217,7 +217,7 @@ describe('server rendering', () => {
 
   it('renders the auto-capture loading state', () => {
     const html = renderToStaticMarkup(createElement(AutoCaptureQueueCard, { compact: true }));
-    assert.match(html, /Zero-Entry Auto-Capture/);
+    assert.match(html, /Suggested contacts/);
     assert.match(html, /Loading suggestions/);
   });
 

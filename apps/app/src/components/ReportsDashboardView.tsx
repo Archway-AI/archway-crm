@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BarChart3, Camera, Check, Clock, Copy, Download, ExternalLink, FileSpreadsheet, GitBranch, Radar, RefreshCw, Repeat, Send, ShieldCheck, Target, TrendingUp, Users, FileText, SlidersHorizontal, ListPlus } from 'lucide-react';
@@ -136,6 +137,8 @@ interface RenewalRadarData {
 }
 
 interface OriginBucketsData {
+  currency?: string;
+  missing_fx_pairs?: string[];
   generated_at: string;
   motion_lanes: {
     high_count: number;
@@ -193,6 +196,8 @@ interface OriginBucketsData {
 }
 
 interface RevivalRadarData {
+  currency?: string;
+  missing_fx_pairs?: string[];
   generated_at: string;
   total_revivable_deals: number;
   total_revivable_pipeline_cents: number;
@@ -292,6 +297,8 @@ interface ExecutiveDigestPayload {
   gtm_command_center?: {
     high_lane_share_pct: number;
     top_origin_bucket: string | null;
+    revivable_pipeline_currency?: string;
+    missing_fx_pairs?: string[];
     revivable_pipeline_cents: number;
     ready_revivals: number;
     single_threaded_deals: number;
@@ -305,6 +312,74 @@ interface ExecutiveDigestPayload {
 
 const QUARTERS = ['2026-Q4', '2027-Q1', '2027-Q2', '2027-Q3', '2027-Q4'] as const;
 const QUARTER_OPTIONS: readonly CrmSelectOption[] = QUARTERS.map((q) => ({ value: q, label: q }));
+
+/**
+ * Resolves the currency used for revivable pipeline amounts without inheriting the
+ * quarterly forecast currency, because attribution and revival totals convert to USD.
+ */
+export function resolveRevivalCurrency(
+  source?: { revivable_pipeline_currency?: string | null; currency?: string | null } | null,
+): string {
+  const raw = source?.revivable_pipeline_currency ?? source?.currency ?? '';
+  const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  return normalized || 'USD';
+}
+
+/**
+ * Formats a concise, deduplicated missing-FX disclosure for Reports views.
+ */
+export function formatMissingFxNotice(
+  missingPairs?: readonly string[] | null,
+  scope: 'origin' | 'revival' | 'digest' = 'revival',
+): string | null {
+  if (!Array.isArray(missingPairs) || missingPairs.length === 0) return null;
+  const cleaned = Array.from(
+    new Set(
+      missingPairs
+        .map((pair) => (typeof pair === 'string' ? pair.trim() : ''))
+        .filter((pair) => pair.length > 0),
+    ),
+  ).sort();
+  if (cleaned.length === 0) return null;
+  const list = cleaned.join(', ');
+  if (scope === 'digest') return `Missing FX: ${list}`;
+  if (scope === 'origin') {
+    return `Won revenue totals exclude deals with missing exchange rates for ${list}. Add FX rates in Catalog & Settings for complete totals.`;
+  }
+  return `Revivable pipeline totals exclude closed-lost deals with missing exchange rates for ${list}. Add FX rates in Catalog & Settings to include them.`;
+}
+
+export function ExecutiveDigestCommandPills({
+  digest,
+}: {
+  digest: Pick<ExecutiveDigestPayload, 'currency' | 'gtm_command_center'>;
+}) {
+  const gtm = digest.gtm_command_center;
+  if (!gtm) return null;
+  const digestRevivalCurrency = resolveRevivalCurrency(gtm);
+  const digestMissingFx = formatMissingFxNotice(gtm.missing_fx_pairs, 'digest');
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
+      <span className="crm-pill crm-pill-agent">GTM Command Center</span>
+      {gtm.top_origin_bucket && (
+        <span className="crm-pill">Top Origin: {gtm.top_origin_bucket}</span>
+      )}
+      {digestMissingFx && (
+        <span className="crm-pill crm-pill-warn">{digestMissingFx}</span>
+      )}
+      <span className="crm-pill">HIGH Lane: {gtm.high_lane_share_pct}%</span>
+      <span className="crm-pill crm-pill-ok">
+        Revivals Ready: {gtm.ready_revivals} ({formatCurrencyCents(gtm.revivable_pipeline_cents, digestRevivalCurrency)})
+      </span>
+      <span className={`crm-pill ${gtm.single_threaded_deals > 0 ? 'crm-pill-warn' : ''}`}>
+        Single-Threaded: {gtm.single_threaded_deals} ({formatCurrencyCents(gtm.threading_at_risk_cents, digest.currency)})
+      </span>
+      <span className="crm-pill">
+        Dreaming: {gtm.dreaming_has_drift ? 'Update ready' : 'Synced'}
+      </span>
+    </div>
+  );
+}
 
 function parseBoardStages(boardObj: Record<string, unknown> | null | undefined): StageSummary[] {
   if (!boardObj) return [];
@@ -556,7 +631,12 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         at_risk_deals: [],
         gtm_command_center: {
           high_lane_share_pct: originBuckets?.motion_lanes.high_share_pct ?? 0,
-          top_origin_bucket: originBuckets?.buckets[0]?.label ?? null,
+          top_origin_bucket:
+            (originBuckets?.missing_fx_pairs?.length ?? 0) > 0
+              ? null
+              : originBuckets?.buckets[0]?.label ?? null,
+          revivable_pipeline_currency: resolveRevivalCurrency(revivalRadar),
+          missing_fx_pairs: originBuckets?.missing_fx_pairs ?? revivalRadar?.missing_fx_pairs ?? [],
           revivable_pipeline_cents: revivalRadar?.total_revivable_pipeline_cents ?? 0,
           ready_revivals: revivalRadar?.counts.ready_now ?? 0,
           single_threaded_deals: threadingGaps?.single_threaded_count ?? 0,
@@ -775,24 +855,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             </div>
           </div>
 
-          {digest.gtm_command_center && (
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-              <span className="crm-pill crm-pill-agent">GTM Command Center</span>
-              {digest.gtm_command_center.top_origin_bucket && (
-                <span className="crm-pill">Top Origin: {digest.gtm_command_center.top_origin_bucket}</span>
-              )}
-              <span className="crm-pill">HIGH Lane: {digest.gtm_command_center.high_lane_share_pct}%</span>
-              <span className="crm-pill crm-pill-ok">
-                Revivals Ready: {digest.gtm_command_center.ready_revivals} ({formatCurrencyCents(digest.gtm_command_center.revivable_pipeline_cents, digest.currency)})
-              </span>
-              <span className={`crm-pill ${digest.gtm_command_center.single_threaded_deals > 0 ? 'crm-pill-warn' : ''}`}>
-                Single-Threaded: {digest.gtm_command_center.single_threaded_deals} ({formatCurrencyCents(digest.gtm_command_center.threading_at_risk_cents, digest.currency)})
-              </span>
-              <span className="crm-pill">
-                Dreaming: {digest.gtm_command_center.dreaming_has_drift ? 'Update ready' : 'Synced'}
-              </span>
-            </div>
-          )}
+          <ExecutiveDigestCommandPills digest={digest} />
 
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.75rem' }}>
             <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.4375rem', alignContent: 'start' }}>
@@ -990,7 +1053,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 return (
                   <div key={rep.owner_id} style={{ display: 'grid', gap: '0.1875rem' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.8125rem' }}>
-                      <strong className="crm-mono">{rep.owner_id}</strong>
+                      <strong className="crm-mono">{ownerDisplay(rep).label}</strong>
                       <span className="crm-num">
                         {formatCurrencyCents(commitTotal)} / {rep.quota_cents > 0 ? formatCurrencyCents(rep.quota_cents) : 'No quota'} ({pct}%)
                       </span>
@@ -1322,10 +1385,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       {row.won_deals_count + row.lost_deals_count > 0 ? `${Math.round(row.win_rate_bps / 100)}%` : '—'}
                     </td>
                     <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600 }}>
-                      {formatCurrencyCents(row.won_revenue_cents)}
+                      {formatCurrencyCents(row.won_revenue_cents, originBuckets.currency ?? 'USD')}
                     </td>
                     <td className="crm-num" style={{ textAlign: 'right', color: 'var(--ds-brand)' }}>
-                      {row.leads_count > 0 ? formatCurrencyCents(row.revenue_per_lead_cents) : '—'}
+                      {row.leads_count > 0 ? formatCurrencyCents(row.revenue_per_lead_cents, originBuckets.currency ?? 'USD') : '—'}
                     </td>
                     <td className="crm-num crm-dim" style={{ textAlign: 'right' }}>
                       {row.avg_won_days_in_motion !== null
@@ -1366,7 +1429,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
                   </div>
                   <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                    {formatCurrencyCents(item.amount_cents)}, {item.time_in_motion_days}d in motion
+                    {formatCurrencyCents(item.amount_cents, originBuckets.currency ?? 'USD')}, {item.time_in_motion_days}d in motion
                   </span>
                 </div>
                 <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--ds-ink-2)' }}>
@@ -1502,15 +1565,31 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             <span className="crm-muted" style={{ fontSize: '0.75rem' }}>Upcoming quarters</span>
           </div>
           <div style={{ padding: '0.75rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.1875rem' }}>
-            <span className="crm-dim">Revivable Pipeline</span>
+            <span className="crm-dim">Revivable Pipeline ({resolveRevivalCurrency(revivalRadar)})</span>
             <strong className="crm-num" style={{ fontSize: '1.125rem', color: 'var(--ds-success)' }}>
-              {formatCurrencyCents(revivalRadar?.total_revivable_pipeline_cents ?? 0)}
+              {formatCurrencyCents(revivalRadar?.total_revivable_pipeline_cents ?? 0, resolveRevivalCurrency(revivalRadar))}
             </strong>
             <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
               {revivalRadar?.total_revivable_deals ?? 0} closed-lost accounts
             </span>
           </div>
         </div>
+
+        {(() => {
+          const revivalMissingFx = formatMissingFxNotice(revivalRadar?.missing_fx_pairs, 'revival');
+          if (!revivalMissingFx) return null;
+          return (
+            <div
+              className="crm-subtle-banner"
+              role="status"
+              style={{ backgroundColor: 'var(--ds-warning-soft)', color: 'var(--ds-warning)' }}
+            >
+              <div>
+                <strong>Incomplete FX coverage.</strong> {revivalMissingFx}
+              </div>
+            </div>
+          );
+        })()}
 
         {!revivalRadar || revivalRadar.items.length === 0 ? (
           <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
@@ -1555,7 +1634,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                   </div>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
                     <strong className="crm-num" style={{ fontSize: '0.875rem' }}>
-                      {formatCurrencyCents(item.amount_cents)}
+                      {formatCurrencyCents(item.amount_cents, resolveRevivalCurrency(revivalRadar))}
                     </strong>
                     <button
                       type="button"
@@ -1836,7 +1915,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     </span>
                   </div>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', flexShrink: 0 }}>
-                    {item.owner_id && <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{item.owner_id}</span>}
+                    {item.owner_id && <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{ownerDisplay(item).label}</span>}
                     <strong className="crm-num" style={{ fontSize: '0.875rem' }}>
                       {formatCurrencyCents(item.arr_cents)}
                     </strong>

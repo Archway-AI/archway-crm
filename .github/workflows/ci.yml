@@ -176,3 +176,21 @@ jobs:
           WORKSPACE_RESULT: ${{ needs.workspace.result }}
           APP_RESULT: ${{ needs.next-app.result }}
         run: test "$WORKSPACE_RESULT" = success && test "$APP_RESULT" = success
+
+  standalone:
+    name: Bootstrap and read seeded records without Console
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'false'
+      - name: Exercise the documented self-hosted installation
+        run: |
+          set -euo pipefail
+          export CRM_ENV_FILE="$RUNNER_TEMP/crm.env"
+          ./deploy/single-host/up.sh --seed
+          node --env-file="$CRM_ENV_FILE" scripts/smoke-standalone.mjs

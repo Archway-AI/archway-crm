@@ -4,6 +4,7 @@ import {
   type ConfigPlan,
 } from '@archwayai/crm-config';
 import {
+  gtmOriginBucketSchema,
   normalizeDomain,
   normalizeEmail,
   type CdpCohortSyncRequest,
@@ -54,6 +55,13 @@ export type ReviseUpdate = (
   patch: Record<string, unknown>,
 ) => Record<string, unknown>;
 
+// Only database work belongs here. The owning transaction must finish before publication.
+export type BeforeRecordCommit<T = Record<string, unknown>> = (
+  client: PoolClient,
+  record: T,
+  previous?: Record<string, unknown>,
+) => Promise<void>;
+
 export class CrmDomainError extends Error {
   readonly status: number;
   readonly code: string;
@@ -68,21 +76,7 @@ export class CrmDomainError extends Error {
   }
 }
 
-const RECOGNIZED_ORIGIN_BUCKETS = new Set([
-  'linkedin_profile_viewer',
-  'linkedin_post_engager',
-  'linkedin_connection',
-  'linkedin_dm',
-  'linkedin_company_page',
-  'website_intent',
-  'website_form',
-  'pricing_estimator',
-  'mcp_install',
-  'cold_outbound',
-  'gmail_thread',
-  'referral',
-  'other',
-]);
+const RECOGNIZED_ORIGIN_BUCKETS = new Set<string>(gtmOriginBucketSchema.options);
 
 const RECOGNIZED_ORIGIN_BUCKETS_SQL = `ARRAY[${[...RECOGNIZED_ORIGIN_BUCKETS].map((b) => `'${b}'`).join(', ')}]`;
 
@@ -351,11 +345,23 @@ function buildImmutableCustomFieldsUpdateSql(paramRef: string): string {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// PostgreSQL bigint cents need a decimal string when a JSON number would lose precision.
+function exactCents(value: unknown): number | string {
+  const cents = Number(value);
+  if (typeof value === 'string' && !Number.isSafeInteger(cents) && /^[+-]?\d+$/.test(value.trim())) {
+    return BigInt(value).toString();
+  }
+  return cents;
+}
+
 function hydrateNumericCols(row: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...row };
   for (const key of ['amount_cents', 'arr_cents', 'total_cents', 'unit_price_cents', 'line_total_cents', 'probability_bps', 'discount_bps', 'relationship_score', 'version_num']) {
     const val = out[key];
-    if (typeof val === 'string' && /^-?\d+$/.test(val)) {
+    if (typeof val !== 'string') continue;
+    if ((key === 'amount_cents' || key === 'arr_cents') && /^[+-]?\d+$/.test(val.trim())) {
+      out[key] = exactCents(val);
+    } else if (/^-?\d+$/.test(val)) {
       out[key] = Number(val);
     }
   }
@@ -1208,13 +1214,19 @@ export class CrmRepository {
     ctx: ActorContext,
     objectSlug: string,
     data: Record<string, unknown>,
-    opts: { hasApprovalWarrant?: boolean } = {},
+    opts: {
+      hasApprovalWarrant?: boolean;
+      resolveOwner?: (client: PoolClient) => Promise<string>;
+      beforeCommit?: BeforeRecordCommit;
+    } = {},
   ): Promise<Record<string, unknown>> {
     // 1-RTT writable CTE fast path when schema metadata is cached and the standard object
     // has no custom required fields or validation rules: executes BEGIN + set_config +
     // INSERT record + INSERT crm_audit_events + COMMIT in ONE pipelined TCP round-trip.
     const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
     const canFastInsert =
+      !opts.resolveOwner &&
+      !opts.beforeCommit &&
       cachedMeta &&
       cachedMeta.kind === 'standard' &&
       cachedMeta.validationRules.length === 0 &&
@@ -1226,7 +1238,9 @@ export class CrmRepository {
           (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
         SELECT $1, $2, ins.id, 'record.created', $3, $4, $5, $6,
                COALESCE((
-                 SELECT jsonb_object_agg(k, jsonb_build_object('before', null, 'after', v))
+                 SELECT jsonb_object_agg(k, jsonb_build_object('before', null, 'after',
+                   CASE WHEN k IN ('arr_cents', 'amount_cents') AND v > '9007199254740991'::jsonb
+                     THEN to_jsonb(v::text) ELSE v END))
                  FROM jsonb_each(to_jsonb(ins)) AS kv(k, v)
                  WHERE k NOT IN ('created_at', 'updated_at')
                ), '{}'::jsonb)
@@ -1332,7 +1346,7 @@ export class CrmRepository {
             pipelineSlug,
             stageSlug,
             String(data.status ?? 'open'),
-            Number(data.amount_cents ?? 0),
+            exactCents(data.amount_cents ?? 0),
             String(data.currency ?? 'USD'),
             Number(data.probability_bps ?? 2500),
             data.close_date ?? null,
@@ -1350,7 +1364,10 @@ export class CrmRepository {
     }
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      return this.createRecordTx(client, ctx, objectSlug, data, opts);
+      const fields = opts.resolveOwner ? { ...data, owner_id: await opts.resolveOwner(client) } : data;
+      const record = await this.createRecordTx(client, ctx, objectSlug, fields, opts);
+      await opts.beforeCommit?.(client, record);
+      return record;
     });
   }
 
@@ -1442,7 +1459,7 @@ export class CrmRepository {
           pipelineSlug,
           stageSlug,
           String(data.status ?? 'open'),
-          Number(data.amount_cents ?? 0),
+          exactCents(data.amount_cents ?? 0),
           String(data.currency ?? 'USD'),
           Number(data.probability_bps ?? 2500),
           data.close_date ?? null,
@@ -1498,12 +1515,12 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
     patch: Record<string, unknown>,
-    opts: { hasApprovalWarrant?: boolean; preloadedExisting?: Record<string, unknown> } = {},
+    opts: { hasApprovalWarrant?: boolean; preloadedExisting?: Record<string, unknown>; beforeCommit?: BeforeRecordCommit } = {},
   ): Promise<Record<string, unknown>> {
     // 1-RTT writable CTE fast path when the caller already verified & loaded the existing
     // record (e.g. PATCH /v1/objects/:slug/records/:id), metadata is cached, and no object
     // validation or stage-gate lookup is needed.
-    const existing = opts.preloadedExisting;
+    const existing = opts.preloadedExisting && hydrateNumericCols(opts.preloadedExisting);
     const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
     const stageChanged =
       objectSlug === 'deal' &&
@@ -1514,6 +1531,7 @@ export class CrmRepository {
     // Any update modifying custom_fields must acquire a FOR NO KEY UPDATE row lock inside
     // updateRecordTx so attribution history and counters merge monotonically from the locked row.
     const canFastUpdate =
+      !opts.beforeCommit &&
       existing &&
       !hasCustomFieldsPatch &&
       cachedMeta &&
@@ -1523,6 +1541,8 @@ export class CrmRepository {
       !stageChanged;
 
     if (canFastUpdate) {
+      // A transfer after preload invalidates both the merged owner and the audit diff.
+      // If the owner changed, skip the write and re-read under lock in updateRecordTx.
       const id = String(existing.id);
       if (objectSlug === 'deal') {
         const merged: Record<string, unknown> = hydrateNumericCols({
@@ -1541,7 +1561,8 @@ export class CrmRepository {
                loss_reason_code = $10, company_id = $11, primary_person_id = $12,
                owner_id = $13, team_id = $14, visibility_scope = $15,
                custom_fields = ${buildImmutableCustomFieldsUpdateSql('$16')}, updated_at = now()
-             WHERE id = $1
+             WHERE id = $1 AND archived_at IS NULL AND pipeline_slug = $3 AND stage_slug = $4
+               AND owner_id IS NOT DISTINCT FROM $23
              RETURNING *
            ),
            aud AS (
@@ -1557,7 +1578,7 @@ export class CrmRepository {
             String(merged.pipeline_slug),
             String(merged.stage_slug),
             String(merged.status),
-            Number(merged.amount_cents),
+            exactCents(merged.amount_cents),
             String(merged.currency),
             Number(merged.probability_bps),
             merged.close_date ?? null,
@@ -1574,6 +1595,7 @@ export class CrmRepository {
             ctx.actorId,
             ctx.ledgerReceiptId ?? null,
             JSON.stringify(diff),
+            existing.owner_id ?? null,
           ],
         );
         if (res.rows[0]) return res.rows[0];
@@ -1584,12 +1606,12 @@ export class CrmRepository {
           patch.domain_norm !== undefined || patch.domain !== undefined
             ? normalizeDomain(patch.domain_norm ?? patch.domain)
             : existing.domain_norm;
-        const merged: Record<string, unknown> = {
+        const merged = hydrateNumericCols({
           ...existing,
           ...patch,
           domain_norm: domainNorm,
           custom_fields: existing.custom_fields,
-        };
+        });
         const diff = computeFieldDiff(existing, merged);
         const res = await withOrgWriteQuery<Record<string, unknown>>(
           this.pool,
@@ -1599,7 +1621,8 @@ export class CrmRepository {
                name = $2, domain_norm = $3, industry = $4, arr_cents = $5,
                owner_id = $6, team_id = $7, visibility_scope = $8, lifecycle_stage = $9,
                custom_fields = ${buildImmutableCustomFieldsUpdateSql('$10')}, currency = $11, updated_at = now()
-             WHERE id = $1 RETURNING *
+             WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $18
+             RETURNING *
            ),
            aud AS (
              INSERT INTO public.crm_audit_events
@@ -1626,6 +1649,7 @@ export class CrmRepository {
             ctx.actorId,
             ctx.ledgerReceiptId ?? null,
             JSON.stringify(diff),
+            existing.owner_id ?? null,
           ],
         );
         if (res.rows[0]) return res.rows[0];
@@ -1651,7 +1675,8 @@ export class CrmRepository {
                first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
                company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
                relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
-             WHERE id = $1 RETURNING *
+             WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $19
+             RETURNING *
            ),
            aud AS (
              INSERT INTO public.crm_audit_events
@@ -1679,6 +1704,7 @@ export class CrmRepository {
             ctx.actorId,
             ctx.ledgerReceiptId ?? null,
             JSON.stringify(diff),
+            existing.owner_id ?? null,
           ],
         );
         if (res.rows[0]) return res.rows[0];
@@ -1689,6 +1715,7 @@ export class CrmRepository {
       // Never trust an unlocked preloadedExisting inside updateRecordTx; let it acquire FOR NO KEY UPDATE.
       return this.updateRecordTx(client, ctx, objectSlug, recordId, patch, {
         hasApprovalWarrant: opts.hasApprovalWarrant,
+        beforeCommit: opts.beforeCommit,
       });
     });
   }
@@ -1724,7 +1751,7 @@ export class CrmRepository {
     objectSlug: string,
     recordId: string,
     patch: Record<string, unknown>,
-    opts: { hasApprovalWarrant?: boolean; lockedExisting?: Record<string, unknown> } = {},
+    opts: { hasApprovalWarrant?: boolean; lockedExisting?: Record<string, unknown>; beforeCommit?: BeforeRecordCommit } = {},
   ): Promise<Record<string, unknown>> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
@@ -1807,7 +1834,7 @@ export class CrmRepository {
           String(merged.pipeline_slug),
           String(merged.stage_slug),
           String(merged.status),
-          Number(merged.amount_cents),
+          exactCents(merged.amount_cents),
           String(merged.currency),
           Number(merged.probability_bps),
           merged.close_date ?? null,
@@ -1828,8 +1855,9 @@ export class CrmRepository {
         'deal',
         id,
         stageChanged ? 'deal.stage_changed' : 'record.updated',
-        computeFieldDiff(existing, updated),
+        computeFieldDiff(existing, hydrateNumericCols(updated)),
       );
+      await opts.beforeCommit?.(client, updated, existing);
       return updated;
     }
 
@@ -1869,7 +1897,8 @@ export class CrmRepository {
         ],
       );
       const updated = res.rows[0]!;
-      await appendAuditEvent(client, ctx, 'company', id, 'record.updated', computeFieldDiff(existing, updated));
+      await appendAuditEvent(client, ctx, 'company', id, 'record.updated', computeFieldDiff(existing, hydrateNumericCols(updated)));
+      await opts.beforeCommit?.(client, updated, existing);
       return updated;
     }
 
@@ -1911,6 +1940,7 @@ export class CrmRepository {
       );
       const updated = res.rows[0]!;
       await appendAuditEvent(client, ctx, 'person', id, 'record.updated', computeFieldDiff(existing, updated));
+      await opts.beforeCommit?.(client, updated, existing);
       return updated;
     }
 
@@ -1943,6 +1973,7 @@ export class CrmRepository {
       const updated = res.rows[0]!;
       await syncCustomFieldIndexes(client, ctx.orgId, meta, id, nextVals);
       await appendAuditEvent(client, ctx, objectSlug, id, 'record.updated', computeFieldDiff(curVals, nextVals));
+      await opts.beforeCommit?.(client, updated, existing);
       return updated;
     }
 
@@ -1953,6 +1984,7 @@ export class CrmRepository {
     ctx: ActorContext,
     objectSlug: string,
     recordId: string,
+    beforeCommit?: BeforeRecordCommit<{ id: string; object_slug: string; archived_at: string }>,
   ): Promise<{ id: string; object_slug: string; archived_at: string }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
@@ -1977,7 +2009,9 @@ export class CrmRepository {
       await appendAuditEvent(client, ctx, objectSlug, id, 'record.archived', {
         archived_at: { before: null, after: archivedAt },
       });
-      return { id, object_slug: objectSlug, archived_at: String(archivedAt) };
+      const archived = { id, object_slug: objectSlug, archived_at: String(archivedAt) };
+      await beforeCommit?.(client, archived);
+      return archived;
     });
   }
 
@@ -4085,6 +4119,14 @@ export class CrmRepository {
           ? `SELECT * FROM public.crm_custom_records WHERE object_id = $3::uuid AND id = $2::uuid AND archived_at IS NULL`
           : `SELECT * FROM public.${meta.storageTable} WHERE id = $2::uuid AND archived_at IS NULL`;
 
+      // Keep bigint cents exact through the driver's JSON parse. hydrateNumericCols restores safe numbers.
+      const recordJson =
+        meta.storageTable === 'crm_companies'
+          ? "to_jsonb(target_rec) || jsonb_build_object('arr_cents', target_rec.arr_cents::text)"
+          : meta.storageTable === 'crm_deals'
+            ? "to_jsonb(target_rec) || jsonb_build_object('amount_cents', target_rec.amount_cents::text)"
+            : 'row_to_json(target_rec)';
+
       const relatedSql =
         objectSlug === 'company'
           ? `'company', NULL,
@@ -4162,7 +4204,7 @@ export class CrmRepository {
 
       return `WITH target_rec AS (${recordSql})
          SELECT jsonb_build_object(
-           'record', (SELECT row_to_json(target_rec) FROM target_rec LIMIT 1),
+           'record', (SELECT ${recordJson} FROM target_rec LIMIT 1),
            'objDef', (
              SELECT row_to_json(o) FROM (
                SELECT id, slug, singular_name, plural_name, kind, storage_table, validation_rules_json
@@ -4938,7 +4980,9 @@ export class CrmRepository {
    */
   async routeInboundLead(
     ctx: ActorContext,
-    input: InboundLeadRouteRequest,
+    // Public volume estimates inform territory matching only. Persisting one as
+    // company ARR would change customer status and commercial cadence eligibility.
+    input: InboundLeadRouteRequest & { estimated_annual_cents?: number },
   ): Promise<{
     assignedOwnerId: string;
     assignedTeamId: string | null;
@@ -5024,7 +5068,7 @@ export class CrmRepository {
             field === 'industry'
               ? input.industry
               : field === 'arr_cents'
-                ? input.arr_cents
+                ? input.arr_cents ?? input.estimated_annual_cents
                 : field === 'domain_norm'
                   ? domainNorm
                   : undefined;
@@ -5066,11 +5110,13 @@ export class CrmRepository {
       const routeCtx: ActorContext = { ...ctx, sourceKind: 'flow' };
 
       // 5. Atomic upsert of Company + Person (+ optional Deal)
+      // Omit absent ARR so the locked merge keeps any renewal committed after matching.
+      const reportedRevenue = input.arr_cents === undefined ? {} : { arr_cents: input.arr_cents };
       let company: Record<string, unknown>;
       if (matchedCompany) {
         company = await this.updateRecordTx(client, routeCtx, 'company', String(matchedCompany.id), {
           industry: input.industry ?? matchedCompany.industry,
-          arr_cents: input.arr_cents ?? matchedCompany.arr_cents,
+          ...reportedRevenue,
           owner_id: matchedCompany.owner_id ?? assignedOwnerId,
           team_id: matchedCompany.team_id ?? assignedTeamId,
         });
@@ -5078,7 +5124,7 @@ export class CrmRepository {
         const up = await this.upsertByUniqueFieldTx(client, routeCtx, 'company', 'domain_norm', domainNorm, {
           name: input.company_name ?? domainNorm.split('.')[0]!.replace(/^./, (c) => c.toUpperCase()),
           industry: input.industry ?? null,
-          arr_cents: input.arr_cents ?? null,
+          ...reportedRevenue,
           owner_id: assignedOwnerId,
           team_id: assignedTeamId,
         });
@@ -5087,7 +5133,7 @@ export class CrmRepository {
         company = await this.createRecordTx(client, routeCtx, 'company', {
           name: input.company_name ?? `${input.first_name ?? 'Inbound'} Account`,
           industry: input.industry ?? null,
-          arr_cents: input.arr_cents ?? null,
+          ...reportedRevenue,
           owner_id: assignedOwnerId,
           team_id: assignedTeamId,
         });

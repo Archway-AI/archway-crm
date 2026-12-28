@@ -74,4 +74,24 @@ describe('Wave S Living Account GTM Journey & Signal Brief', () => {
     assert.equal(journey.return_stroke?.competitor, 'HubSpot');
     assert.equal(journey.return_stroke?.time_in_motion_days, 46);
   });
+
+  it('keeps an undated primary contact origin separate from dated company attribution', () => {
+    const journey = buildAccountGtmJourney({
+      objectSlug: 'deal',
+      record: { id: 'deal', created_at: '2026-04-03T00:00:00Z' },
+      relatedPerson: { custom_fields: { origin_bucket: 'website_form' } },
+      relatedCompany: { custom_fields: { origin_bucket: 'referral', origin_captured_at: '2026-01-01T00:00:00Z' } },
+    });
+    assert.equal(journey.origin_bucket, 'website_form');
+    assert.equal(journey.origin_captured_at, null);
+    assert.equal(journey.first_seen_at, null);
+  });
+
+  it('falls back to record creation for first seen when no origin or observation exists', () => {
+    const created = '2026-04-03T00:00:00Z';
+    const journey = buildAccountGtmJourney({ objectSlug: 'deal', record: { id: 'deal', created_at: created } });
+    assert.equal(journey.origin_bucket, null);
+    assert.equal(journey.origin_captured_at, null);
+    assert.equal(journey.first_seen_at, created);
+  });
 });

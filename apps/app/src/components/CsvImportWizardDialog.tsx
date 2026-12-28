@@ -27,6 +27,8 @@ const BATCH_ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'linkedin_connection', label: 'LinkedIn New Connection' },
   { value: 'linkedin_dm', label: 'LinkedIn Inbound DM' },
   { value: 'linkedin_company_page', label: 'LinkedIn Company Page' },
+  { value: 'newsletter_sub', label: 'Newsletter signup' },
+  { value: 'demo_or_early_access', label: 'Demo or early access request' },
   { value: 'website_form', label: 'Website Lead Form / Webinar' },
   { value: 'referral', label: 'Referral / Partner List' },
   { value: 'cold_outbound', label: 'Outbound Sequence List' },

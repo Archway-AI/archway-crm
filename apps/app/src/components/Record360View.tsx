@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -72,7 +73,7 @@ import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
-import { DealOutcomeDialog } from './DealOutcomeDialog';
+import { DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -328,7 +329,7 @@ function buildRecordNarrative({
           .slice(0, 3)
           .map((p) => `${p.label}: ${p.value}`)
           .join(', ')}).`
-      : `${title} is ${indefiniteArticle(objectLabel)} ${objectLabel} record owned by ${String(record.owner_id ?? 'Unassigned')}.`;
+      : `${title} is ${indefiniteArticle(objectLabel)} ${objectLabel} record.${ownerDisplay(record).sentence}`;
 
   const linksPart =
     links.length > 0
@@ -370,6 +371,7 @@ export function Record360View({
   };
   const [linkOpen, setLinkOpen] = useState(false);
   const [outcomeOpen, setOutcomeOpen] = useState(false);
+  const closedDealOutcome = slug === 'deal' ? resolveClosedDealOutcome(record) : null;
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [crudNotice, setCrudNotice] = useState<string | null>(null);
@@ -1042,7 +1044,7 @@ export function Record360View({
             value: formatShortDate(record.close_date ? String(record.close_date) : null),
             valueClass: 'crm-num',
           },
-          { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+          { label: 'Owner', value: ownerDisplay(record).label },
         ]
       : slug === 'person'
         ? [
@@ -1084,7 +1086,7 @@ export function Record360View({
                 valueClass: 'crm-num',
               },
               { label: 'Lifecycle', value: formatHumanLabel(String(record.lifecycle_stage ?? 'prospect')) },
-              { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+              { label: 'Owner', value: ownerDisplay(record).label },
             ]
           : [
               ...customPropRows.slice(0, 3).map((row) => ({
@@ -1092,10 +1094,10 @@ export function Record360View({
                 node: row.value,
                 valueClass: row.valueClass,
               })),
-              { label: 'Owner', value: String(record.owner_id ?? 'Unassigned') },
+              { label: 'Owner', value: ownerDisplay(record).label },
             ];
 
-  const primaryProps: DetailPropRow[] = [{ key: 'owner', label: 'Owner', value: String(record.owner_id ?? 'Unassigned') }];
+  const primaryProps: DetailPropRow[] = [{ key: 'owner', label: 'Owner', value: ownerDisplay(record).label }];
   const secondaryProps: DetailPropRow[] = [];
 
   if (slug === 'deal') {
@@ -1380,7 +1382,16 @@ export function Record360View({
               <button
                 type="button"
                 className="crm-btn crm-btn-sm"
-                onClick={() => setOutcomeOpen(true)}
+                disabled={closedDealOutcome === null}
+                aria-disabled={closedDealOutcome === null ? 'true' : undefined}
+                title={
+                  closedDealOutcome === null
+                    ? 'Move this deal to a Closed Won or Closed Lost stage before logging outcome feedback.'
+                    : `Log ${closedDealOutcome === 'won' ? 'Closed Won' : 'Closed Lost'} outcome feedback`
+                }
+                onClick={() => {
+                  if (closedDealOutcome !== null) setOutcomeOpen(true);
+                }}
               >
                 <Flag size={13} /> Log Outcome
               </button>
@@ -3011,11 +3022,8 @@ export function Record360View({
           open={outcomeOpen}
           dealId={recordId}
           dealTitle={title}
-          defaultOutcome={
-            String(record.status ?? '') === 'won' || String(record.stage_slug ?? '') === 'closed_won'
-              ? 'won'
-              : 'lost'
-          }
+          defaultOutcome={closedDealOutcome ?? 'lost'}
+          closedOutcome={closedDealOutcome}
           existingCustomFields={(record.custom_fields as Record<string, unknown> | undefined) ?? undefined}
           onClose={() => setOutcomeOpen(false)}
           onRecorded={(res) => {

@@ -18,6 +18,8 @@ export const VALID_ORIGIN_BUCKETS = new Set([
   'linkedin_dm',
   'linkedin_company_page',
   'website_intent',
+  'newsletter_sub',
+  'demo_or_early_access',
   'website_form',
   'pricing_estimator',
   'mcp_install',

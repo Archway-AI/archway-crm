@@ -109,6 +109,7 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening SQL invariant
     assert.match(setupRoleSql, /has_database_privilege\('public', current_database\(\), 'TEMP'\)/);
     assert.match(setupRoleSql, /has_database_privilege\(app_role, current_database\(\), 'TEMP'\)/);
     assert.match(setupRoleSql, /REVOKE ALL ON FUNCTION public\.crm_discover_active_orgs\(integer\) FROM PUBLIC/);
+    assert.match(setupRoleSql, /REVOKE ALL ON FUNCTION public\.crm_connections_due_orgs\(text\) FROM PUBLIC/);
   });
 
   it('requires every SECURITY DEFINER function in migrations after 0020 to pin pg_catalog, pg_temp', () => {
@@ -188,13 +189,13 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
       [scratch],
     );
 
-    const definers = res.rows.filter((r) => r.prosecdef);
-    assert.equal(definers.length, 1, `expected 1 SECURITY DEFINER function, found: ${definers.map((r) => r.sig).join(', ')}`);
-    assert.equal(definers[0].sig, 'crm_discover_active_orgs(integer)');
+    const expectedDefiners = ['crm_connections_due_orgs(text)', 'crm_discover_active_orgs(integer)'];
+    const definers = res.rows.filter((r) => r.prosecdef).map((r) => r.sig).sort();
+    assert.deepEqual(definers, expectedDefiners);
 
     const byName = new Map(res.rows.map((r) => [r.sig, r]));
     for (const sig of [
-      'crm_discover_active_orgs(integer)',
+      ...expectedDefiners,
       'crm_reject_immutable_change()',
       'crm_cosine_similarity(real[],real[])',
     ]) {
@@ -207,7 +208,7 @@ describe('PostgreSQL SECURITY DEFINER search_path & TEMP hardening on live Postg
       assert.equal(row.pub_exec, false, `${sig} must revoke EXECUTE from PUBLIC`);
     }
 
-    assert.equal(byName.get('crm_discover_active_orgs(integer)').app_exec, true);
+    for (const sig of expectedDefiners) assert.equal(byName.get(sig).app_exec, true, sig);
     assert.equal(byName.get('crm_cosine_similarity(real[],real[])').app_exec, true);
     assert.equal(byName.get('crm_reject_immutable_change()').app_exec, false);
   });

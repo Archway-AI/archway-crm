@@ -1907,9 +1907,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
         post: {
           tags: ['GTM Router'],
           security: bearerSecurity,
-          summary: 'Record closed-deal outcome return stroke',
+          summary: 'Record feedback for the current closed deal outcome',
           parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-          responses: okResponse('Deal outcome'),
+          responses: { ...okResponse('Deal outcome'), '409': { description: 'The recorded outcome conflicts with the deal. Move it to the matching closed stage first.' } },
         },
       },
       '/v1/gtm/capture': {

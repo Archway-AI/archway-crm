@@ -38,11 +38,13 @@ DECLARE
     'crm_portal_tokens',
     'crm_bookings',
     'crm_cadence_runs',
+    'crm_cadence_dispatch_claims',
     'crm_pipeline_snapshots',
     'crm_org_quotas',
     'crm_agent_proposals',
     'crm_webhook_subscriptions',
     'crm_webhook_deliveries',
+    'crm_connections_outbox',
     'crm_agent_principals',
     'crm_rep_quotas',
     'crm_deal_attribution_touches',
@@ -162,7 +164,9 @@ BEGIN
     ORDER BY c.relname
   LOOP
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC, %I', table_name, app_role);
-    IF table_name = ANY (append_only_tables) THEN
+    IF table_name = 'crm_cadence_dispatch_claims' THEN
+      EXECUTE format('GRANT SELECT, INSERT (org_id, run_id, step_index, transport), UPDATE (receipt_id, acknowledged_at) ON TABLE public.%I TO %I', table_name, app_role);
+    ELSIF table_name = ANY (append_only_tables) THEN
       EXECUTE format('GRANT SELECT, INSERT ON TABLE public.%I TO %I', table_name, app_role);
     ELSE
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.%I TO %I', table_name, app_role);
@@ -181,6 +185,10 @@ BEGIN
   IF to_regprocedure('public.crm_discover_active_orgs(integer)') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_discover_active_orgs(integer) FROM PUBLIC';
     EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_discover_active_orgs(integer) TO %I', app_role);
+  END IF;
+  IF to_regprocedure('public.crm_connections_due_orgs(text)') IS NOT NULL THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.crm_connections_due_orgs(text) FROM PUBLIC';
+    EXECUTE format('GRANT EXECUTE ON FUNCTION public.crm_connections_due_orgs(text) TO %I', app_role);
   END IF;
   IF to_regprocedure('public.crm_reject_immutable_change()') IS NOT NULL THEN
     EXECUTE 'REVOKE ALL ON FUNCTION public.crm_reject_immutable_change() FROM PUBLIC';

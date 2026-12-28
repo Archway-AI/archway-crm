@@ -185,13 +185,13 @@ export function AutoCaptureQueueCard({
       <section
         className="crm-capture-strip"
         style={{ overflowWrap: 'anywhere' }}
-        aria-label="Zero-Entry Auto-Capture"
+        aria-label="Suggested contacts"
         aria-busy={busy !== null}
       >
         <div className="crm-capture-strip-row">
           <div style={{ ...WRAP_ROW, gap: '0.5rem', flex: '1 1 16rem' }}>
             <UserPlus size={14} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} aria-hidden="true" />
-            <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Zero-Entry Auto-Capture</strong>
+            <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Suggested contacts</strong>
             {items ? (
               <span className={`crm-pill crm-num ${pendingCount > 0 ? 'crm-pill-ok' : ''}`}>
                 {pendingCount} pending
@@ -269,12 +269,12 @@ export function AutoCaptureQueueCard({
     <section
       className="crm-card"
       style={{ gridTemplateColumns: 'minmax(0, 1fr)', overflowWrap: 'anywhere' }}
-      aria-label="Zero-Entry Auto-Capture"
+      aria-label="Suggested contacts"
       aria-busy={busy !== null}
     >
       <div style={{ ...WRAP_ROW, justifyContent: 'space-between' }}>
         <h2 style={{ ...WRAP_ROW, margin: 0, fontSize: '1rem', fontWeight: 600 }}>
-          <UserPlus size={16} aria-hidden="true" /> Zero-Entry Auto-Capture
+          <UserPlus size={16} aria-hidden="true" /> Suggested contacts
           {items && <span className="crm-pill crm-num">{pendingCount} pending</span>}
         </h2>
         <div style={WRAP_ROW}>

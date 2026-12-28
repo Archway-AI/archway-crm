@@ -197,6 +197,20 @@ it('rejects a same-count tenant table rename under the writer policy', () => {
   });
 });
 
+it('requires the exact dispatch claim grants and outbox discovery owner contract', () => {
+  const exact = baseline();
+  compare(exact, exact);
+  const key = 'public.crm_cadence_dispatch_claims.receipt_id';
+  const changed = structuredClone(exact);
+  changed.columns[key].effective.push('INSERT');
+  assert.throws(() => compare(changed, changed), /columns.public.crm_cadence_dispatch_claims.receipt_id/);
+  delete changed.columns[key];
+  assert.throws(() => compare(changed, changed), /columns.public.crm_cadence_dispatch_claims.receipt_id/);
+  const missing = structuredClone(exact);
+  missing.routines['public.crm_connections_due_orgs(text)'].prosecdef = false;
+  assert.throws(() => compare(missing, missing), /routines.public.crm_connections_due_orgs/);
+});
+
 it('rejects a leaf partition under the writer policy', () => {
   const mutated = baseline();
   mutated.tables['public.crm_companies'].relispartition = true;
