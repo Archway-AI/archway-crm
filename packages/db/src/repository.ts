@@ -5001,19 +5001,19 @@ export class CrmRepository {
       normalizeDomain(input.domain) ?? (emailDomain && !FREE_MAIL_DOMAINS.has(emailDomain) ? emailDomain : null);
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      // 1. Find exact or high-confidence fuzzy company match
+      // Lock only the selected company before routing so every write uses the same assignment.
       let matchedCompany: Record<string, unknown> | null = null;
       if (domainNorm) {
         const exact = await client.query<Record<string, unknown>>(
-          `SELECT * FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1`,
+          `SELECT * FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1 FOR NO KEY UPDATE`,
           [domainNorm],
         );
-        matchedCompany = exact.rows[0] ?? null;
+        matchedCompany = exact.rows[0] ? hydrateNumericCols(exact.rows[0]) : null;
       }
 
       if (!matchedCompany && input.company_name) {
         const candidates = await client.query<Record<string, unknown>>(
-          `SELECT * FROM public.crm_companies WHERE archived_at IS NULL LIMIT 300`,
+          `SELECT id, name, domain_norm FROM public.crm_companies WHERE archived_at IS NULL LIMIT 300`,
         );
         for (const c of candidates.rows) {
           const score = kernel.scoreDedupe({
@@ -5023,7 +5023,9 @@ export class CrmRepository {
             b_domain: c.domain_norm ? String(c.domain_norm) : null,
           });
           if (score.score_bps >= 8800) {
-            matchedCompany = c;
+            matchedCompany = (await this.getRecordTx(client, ctx, 'company', String(c.id), undefined, {
+              forNoKeyUpdate: true,
+            })).record;
             break;
           }
         }
@@ -5119,7 +5121,7 @@ export class CrmRepository {
           ...reportedRevenue,
           owner_id: matchedCompany.owner_id ?? assignedOwnerId,
           team_id: matchedCompany.team_id ?? assignedTeamId,
-        });
+        }, { lockedExisting: matchedCompany });
       } else if (domainNorm) {
         const up = await this.upsertByUniqueFieldTx(client, routeCtx, 'company', 'domain_norm', domainNorm, {
           name: input.company_name ?? domainNorm.split('.')[0]!.replace(/^./, (c) => c.toUpperCase()),

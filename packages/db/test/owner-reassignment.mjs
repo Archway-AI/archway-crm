@@ -1,8 +1,51 @@
 import assert from 'node:assert/strict';
 import { it } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { runDetachedFromOrgScope } from '../dist/index.js';
 
 export function testOwnerReassignment(getRepo, editor) {
   const manager = { ...editor, actorId: 'manager' };
+  for (const match of ['domain', 'name']) {
+    it(`routes a ${match} match to the owner who committed while intake waited`, async () => {
+      const repo = getRepo();
+      const name = match === 'domain' ? 'Beacon Coffee' : 'Harbor Stationery';
+      const domain = `${match}.example`;
+      const { id } = await repo.createRecord(manager, 'company', {
+        name, domain_norm: domain, owner_id: 'alice', industry: 'Before',
+      });
+      let routing;
+      await repo.updateRecord(manager, 'company', id, { owner_id: 'bob', industry: 'After' }, {
+        beforeCommit: async client => {
+          // A separate inbound request must wait for this transfer on another connection.
+          routing = runDetachedFromOrgScope(() => repo.routeInboundLead(editor, {
+            email: `buyer@${match === 'domain' ? domain : 'alternate.example'}`,
+            company_name: name, source: 'website', create_deal: true,
+          }));
+          const deadline = Date.now() + 5000;
+          for (;;) {
+            const wait = await client.query(
+              'SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1',
+            );
+            if (wait.rowCount) break;
+            assert.ok(Date.now() < deadline, 'intake never waited for the transfer');
+            await Promise.race([delay(10), routing.then(() => assert.fail('intake skipped the locked company'))]);
+          }
+        },
+      });
+      const result = await routing;
+      assert.equal(result.company.id, id);
+      assert.equal(result.assignedOwnerId, 'bob');
+      assert.equal(result.routingReason, 'existing_account_owner');
+      assert.equal(result.company.owner_id, 'bob');
+      assert.equal(result.person.owner_id, 'bob');
+      assert.equal(result.deal.owner_id, 'bob');
+      assert.equal(result.task.assignee_id, 'bob');
+      const { record } = await repo.getRecord(editor, 'company', id);
+      assert.equal(record.owner_id, 'bob');
+      assert.equal(record.industry, 'After');
+    });
+  }
+
   for (const [slug, seed, field] of [
     ['company', { name: 'Example', arr_cents: 4242 }, 'industry'],
     ['person', { first_name: 'Jay' }, 'title'],
