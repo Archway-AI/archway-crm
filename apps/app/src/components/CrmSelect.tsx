@@ -26,6 +26,8 @@ export interface CrmSelectProps {
   value: string;
   onChange: (value: string) => void;
   options: readonly CrmSelectOption[];
+  triggerLabel?: string;
+  prefix?: string;
   placeholder?: string;
   ariaLabel?: string;
   id?: string;
@@ -58,6 +60,8 @@ export function CrmSelect({
   value,
   onChange,
   options,
+  triggerLabel,
+  prefix,
   placeholder = 'Select...',
   ariaLabel,
   id,
@@ -293,8 +297,9 @@ export function CrmSelect({
         onPointerDown={stopPropagation ? (e) => e.stopPropagation() : undefined}
         onKeyDown={handleListKeyDown}
       >
+        {prefix && <span className="crm-select-prefix">{prefix}</span>}
         <span className={`crm-cselect-value ${selectedOption ? '' : 'crm-cselect-placeholder'}`}>
-          {selectedOption ? selectedOption.label : placeholder}
+          {selectedOption ? triggerLabel ?? selectedOption.label : placeholder}
         </span>
         <ChevronDown size={chevronSize} className="crm-cselect-chevron" aria-hidden="true" />
       </button>
@@ -374,7 +379,7 @@ export function CrmSelect({
               )}
             </div>
           </div>,
-          document.body,
+          triggerRef.current?.closest('.aui-side-panel[aria-modal="true"]') ?? document.body,
         )}
     </>
   );

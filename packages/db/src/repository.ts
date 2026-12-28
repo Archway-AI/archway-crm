@@ -4665,7 +4665,8 @@ export class CrmRepository {
     listSlug: string,
     recordId: string,
     entryValues: Record<string, unknown> = {},
-  ): Promise<Record<string, unknown>> {
+    addOnly = false,
+  ): Promise<Record<string, unknown> | null> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const lRes = await client.query<{ id: string; target_object_slug: string }>(
         `SELECT id, target_object_slug FROM public.crm_lists WHERE slug = $1`,
@@ -4680,11 +4681,12 @@ export class CrmRepository {
          VALUES ($1, $2, $3, $4::jsonb, $5)
          ON CONFLICT (org_id, list_id, record_id)
          DO UPDATE SET entry_values_json = EXCLUDED.entry_values_json
+         WHERE NOT $6::boolean
          RETURNING *`,
-        [ctx.orgId, list.id, record.id, JSON.stringify(entryValues), ctx.actorId],
+        [ctx.orgId, list.id, record.id, JSON.stringify(entryValues), ctx.actorId, addOnly],
       );
       this.metadataCache.delete(ctx.orgId);
-      return res.rows[0]!;
+      return res.rows[0] ?? null;
     });
   }
 

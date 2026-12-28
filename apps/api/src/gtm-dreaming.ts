@@ -1,3 +1,4 @@
+import { percent, roundedPercent } from './report-rates.js';
 /**
  * Nightly GTM Knowledge Dreaming Loop & Buying Committee Multi-Threading Gaps (Wave T).
  *
@@ -236,7 +237,7 @@ export function synthesizeGtmDreamingProposal(input: {
     );
   }
   highlights.push(
-    `Motion lane calibration: HIGH lane holds ${ob.motion_lanes.high_share_pct}% of routed leads against the ${ob.motion_lanes.target_high_share_pct}% manual focus target.`,
+    `Motion lane calibration: HIGH lane holds ${percent(ob.motion_lanes.high_share_pct)} of routed leads against the ${ob.motion_lanes.target_high_share_pct}% manual focus target.`,
   );
   if (input.revivalRadar && input.revivalRadar.total_revivable_deals > 0) {
     highlights.push(
@@ -253,7 +254,7 @@ export function synthesizeGtmDreamingProposal(input: {
     topBuckets.length > 0
       ? topBuckets.map(
           (b) =>
-            `- **${b.label}** (\`${b.bucket}\`): ${b.leads_count} leads, ${b.won_deals_count}W/${b.lost_deals_count}L (${Math.round(b.win_rate_bps / 100)}% win rate), ${fmtUsd(b.revenue_per_lead_cents)}/lead${b.avg_won_days_in_motion !== null ? `, ${b.avg_won_days_in_motion}d avg win cycle` : ''}.`,
+            `- **${b.label}** (\`${b.bucket}\`): ${b.leads_count} leads, ${b.won_deals_count}W/${b.lost_deals_count}L (${percent(roundedPercent(b.win_rate_bps))} win rate), ${fmtUsd(b.revenue_per_lead_cents)}/lead${b.avg_won_days_in_motion !== null ? `, ${b.avg_won_days_in_motion}d avg win cycle` : ''}.`,
         )
       : ['- No routed origin buckets recorded yet.'];
 

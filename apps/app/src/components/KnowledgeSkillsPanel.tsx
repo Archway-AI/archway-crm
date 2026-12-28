@@ -1,7 +1,15 @@
 'use client';
 
+import { SettingsLoading, SettingsName } from './SettingsRows';
+import {PageActions} from '@archwayai/ui/frame';
+import {Button, DataTable, SidePanel} from '@archwayai/ui/ui';
+import {SectionTabs, SettingsPanel} from './Settings';
+import {mayLeaveDraft, useDraftNavigation} from '@/lib/draft-navigation';
+import {FilterChips} from '@archwayai/ui/ui';
+import {Card, CardHeader, CardTitle} from '@archwayai/ui/ui';
+
 import { useCallback, useEffect, useRef, useState, type CSSProperties, type FormEvent, type ReactNode } from 'react';
-import { BookOpen, Check, Compass, Copy, Pencil, Plus, Trash2, Play, Eye } from 'lucide-react';
+import { BookOpen, Check, Compass, Copy, Pencil, Plus, MessageSquare, Trash2 } from 'lucide-react';
 import {
   AgentAnswer,
   asObject,
@@ -11,7 +19,7 @@ import {
   errorMessage,
   type JsonObject,
 } from '@/components/RevenueAgentDrawer';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { formatHumanLabel, formatRelativeTime, formatShortDate } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 
@@ -137,12 +145,14 @@ export function PanelHeading({ icon, title, children }: { icon: ReactNode; title
 
 export function PanelStatus({
   loading,
+  label = "Records",
   loadError,
   onReload,
   error,
   notice,
 }: {
   loading: boolean;
+  label?: string;
   loadError: string | null;
   onReload: () => void;
   error?: string | null;
@@ -158,7 +168,7 @@ export function PanelStatus({
       )}
       {error && <div className="crm-gate-callout" role="alert">{error}</div>}
       {notice && <div className="crm-dim" role="status">{notice}</div>}
-      {loading && !loadError && <p className="crm-muted" style={{ margin: 0 }}>Loading...</p>}
+      {loading && !loadError && <SettingsLoading label={label} />}
     </>
   );
 }
@@ -183,14 +193,14 @@ export function Field({ label, htmlFor, children }: { label: string; htmlFor?: s
 }
 
 /** Asks for a second click. Moving focus away cancels. */
-export function ConfirmButton({ label, subject, disabled, onConfirm }: { label: string; subject: string; disabled: boolean; onConfirm: () => void }) {
+export function ConfirmButton({ label, subject, disabled, onConfirm, quiet }: { quiet?: boolean; label: string; subject: string; disabled: boolean; onConfirm: () => void }) {
   const [armed, setArmed] = useState(false);
   const text = armed ? `Confirm ${label.toLowerCase()}` : label;
   return (
     <button
       type="button"
-      className="crm-btn crm-btn-ghost crm-btn-sm"
-      style={armed ? { color: 'var(--ds-danger)' } : undefined}
+      className={quiet && !armed ? "crm-skill-name crm-dim" : "crm-btn crm-btn-sm"}
+      style={armed ? { color: 'var(--ds-danger)' } : {fontSize:13, fontWeight:500}}
       aria-label={`${text}: ${subject}`}
       disabled={disabled}
       onBlur={() => setArmed(false)}
@@ -199,7 +209,7 @@ export function ConfirmButton({ label, subject, disabled, onConfirm }: { label: 
         if (armed) onConfirm();
       }}
     >
-      <Trash2 size={12} aria-hidden="true" /> {text}
+      {armed ? text + ' · ' + subject : text}
     </button>
   );
 }
@@ -284,7 +294,7 @@ const MEMORY_KINDS = [
 ] as const;
 
 const WRITABLE_SCOPE_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'workspace', label: 'Workspace', hint: 'Shared across your team' },
+  { value: 'workspace', label: 'Team', hint: 'Shared across your team' },
   { value: 'user', label: 'Personal', hint: 'Private to your account' },
 ];
 
@@ -370,7 +380,7 @@ interface CuratedSkillTemplate {
 const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   {
     slug: 'onboard-me',
-    title: 'Onboard Me',
+    title: 'Get to know this workspace',
     category: 'Setup',
     tone: 'blue',
     tldr: 'Interview me about our company, ICP, sales motion, pricing, and tone, then save to Workspace Knowledge.',
@@ -379,7 +389,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 'build-icp',
-    title: 'Build ICP',
+    title: 'Describe your ideal customer',
     category: 'Strategy',
     tone: 'purple',
     tldr: 'Synthesize closed-won deals and high-warmth accounts into firmographics, triggers, and disqualifiers.',
@@ -388,7 +398,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 'build-prospect-list',
-    title: 'Build Prospect List',
+    title: 'Build a list of prospects',
     category: 'Prospecting',
     tone: 'emerald',
     tldr: 'Identify ICP-fit accounts with strong warmth or whitespace and rank top outreach targets.',
@@ -397,7 +407,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 'map-buying-committee',
-    title: 'Map Buying Committee',
+    title: 'Map who decides at a company',
     category: 'Discovery',
     tone: 'blue',
     tldr: 'Audit open deals for Champion, Economic Buyer, Technical Evaluator, and Legal gaps.',
@@ -406,7 +416,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 'qualify-deal-meddicc',
-    title: 'Qualify Deal (MEDDICC)',
+    title: 'Check how solid a deal is',
     category: 'Qualification',
     tone: 'amber',
     tldr: 'Score Metrics, Economic Buyer, Decision Criteria, Process, Pain, Champion, and Competition.',
@@ -415,7 +425,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 're-engage-stalled-deals',
-    title: 'Re-engage Stalled Deals',
+    title: 'Restart quiet deals',
     category: 'Rescue',
     tone: 'rose',
     tldr: 'Diagnose deals past stage SLA and draft crisp executive re-engagement notes.',
@@ -424,7 +434,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 'executive-monday-digest',
-    title: 'Executive Monday Digest',
+    title: 'Monday summary',
     category: 'Forecast',
     tone: 'slate',
     tldr: 'Compile a leadership brief covering weighted forecast, commits, rotting risks, and weekly priorities.',
@@ -433,7 +443,7 @@ const CURATED_GTM_SKILLS: ReadonlyArray<CuratedSkillTemplate> = [
   },
   {
     slug: 'draft-outbound-sequence',
-    title: 'Draft Outbound Sequence',
+    title: 'Draft a sequence',
     category: 'Outreach',
     tone: 'emerald',
     tldr: 'Generate a 3-step B2B follow-up cadence matched to our ICP, pricing, and preferred tone.',
@@ -448,36 +458,90 @@ const SKILL_GROUPS: ReadonlyArray<{ scope: 'workspace' | 'user' | 'system'; labe
   { scope: 'system', label: 'System' },
 ];
 
-export function KnowledgeSkillsPanel() {
-  const [tab, setTab] = useState<(typeof TABS)[number]['id']>('knowledge');
-  const { data, loadError, reload } = useCrmLoad('filesystem', parseFilesystem);
+interface PlaybookDef {
+  slug: string;
+  name: string;
+  description: string;
+  event_names: string[];
+}
 
-  return (
-    <section className="crm-card" style={CARD} aria-label="Knowledge and skills">
-      <PanelHeading icon={<BookOpen size={16} aria-hidden="true" />} title="Knowledge & Skills">
-        {data && (
-          <span className={`crm-pill ${data.kbConnected ? 'crm-pill-ok' : ''}`} style={WRAP_PILL} title={data.kbUrl || undefined}>
-            <span className="crm-pill-dot" aria-hidden="true" />
-            {data.kbConnected ? 'Archway KB Connected (archway.kb.v1)' : 'Standalone Knowledge & Skills'}
-          </span>
-        )}
-      </PanelHeading>
-      <TabButtons label="Knowledge sections" options={TABS} value={tab} onChange={setTab} />
-      {tab === 'memory' ? (
-        <MemoryTab />
-      ) : (
-        <>
-          <PanelStatus loading={!data} loadError={loadError} onReload={() => void reload()} />
-          {data &&
-            (tab === 'skills' ? (
-              <SkillsSplitTab state={data} reload={reload} />
-            ) : (
-              <FilesTab key={tab} root={tab} state={data} reload={reload} />
-            ))}
-        </>
-      )}
-    </section>
-  );
+interface PlaybookRun {
+  id: string;
+  playbook_slug: string;
+  trigger_event_name: string;
+  status: string;
+  started_at: string;
+}
+
+function parsePlaybooks(json: JsonObject) {
+  if (!Array.isArray(json.playbooks)) throw new Error('Could not load playbooks.');
+  return {playbooks: json.playbooks as PlaybookDef[], runs: Array.isArray(json.runs) ? json.runs as PlaybookRun[] : []};
+}
+
+const playbookTriggers: Record<string, string> = {
+  crm_deal_stage_changed: 'A deal changes stage',
+  crm_helpdesk_escalation: 'Help Desk escalates a ticket',
+  crm_deal_won: 'A deal is won',
+  crm_quote_paid: 'A quote is paid',
+  crm_deal_rotting: 'A deal passes its stage limit',
+};
+
+function Playbooks({playbooks, runs}: ReturnType<typeof parsePlaybooks>) {
+  return <>
+    {playbooks.length ? <DataTable label="Playbooks" rows={playbooks} rowId={pb=>pb.slug} columns={[
+      {id:'name',label:'Playbook',width:'52%',phone:'primary',cell:pb=><div><SettingsName name={pb.name} /><small className="crm-dim" style={{display:"block"}}>{pb.description}</small></div>},
+      {id:'when',label:'Starts when',phone:'secondary',cell:pb=>pb.event_names.map(event=>playbookTriggers[event] ?? formatHumanLabel(event.replace(/^crm_/,''))).join(', ')},
+      {id:'runs',label:'Runs in 30 days',align:'right',width:'9rem',phone:'value',cell:()=> '—'},
+      {id:'on',label:'On',align:'right',width:'4rem',cell:()=> '—'},
+    ]}/> : <p>No playbooks yet</p>}
+    {runs.some(run => run.status === 'failed') && <p role="alert">A playbook failed. Check recent runs below.</p>}
+    <Card>
+      <CardHeader><CardTitle>Recent runs</CardTitle></CardHeader>
+      {runs.length ? <ul className="crm-book-runs">
+        {runs.map(run => <li key={run.id}>
+          <div>{playbooks.find(pb => pb.slug === run.playbook_slug)?.name || formatHumanLabel(run.playbook_slug)}
+            <small>{run.status === 'completed' ? 'Done' : formatHumanLabel(run.status)}</small>
+          </div>
+          <time dateTime={run.started_at} title={run.started_at}>{formatShortDate(run.started_at)}</time>
+        </li>)}
+      </ul> : <p>Run history is unavailable.</p>}
+    </Card>
+  </>;
+}
+
+function useMemories() {
+  return useCrmLoad('agent/memory', parseMemories);
+}
+
+export function KnowledgeSkillsPanel({initial='Playbooks'}:{initial?:string} = {}) {
+  const [tab,setTab] = useState(initial);
+  const {data,loadError,reload} = useCrmLoad('filesystem',parseFilesystem);
+  const books = useCrmLoad('playbooks',parsePlaybooks);
+  const memory = useMemories();
+  const counts: number[] = [];
+  if (books.data) counts[0] = books.data.playbooks.length;
+  if (data) counts[1] = data.files.filter(f=>f.root === 'skills').length + CURATED_GTM_SKILLS.length;
+  if (memory.data) counts[2] = memory.data.length;
+  const knowledge = <Button type="button" variant="secondary" onClick={() => {
+    if (mayLeaveDraft()) setTab('Knowledge');
+  }}>Knowledge</Button>;
+  const tabs = ['Playbooks','Skills','Assistant memory'];
+  if (tab === 'Knowledge') tabs.push(tab);
+  return <>
+    {tab!=='Skills' && tab!=='Assistant memory' && <PageActions title="Playbooks"><></></PageActions>}
+    <SectionTabs label="Playbooks" items={tabs} counts={counts} value={tab} select={setTab}/>
+    {tab==='Playbooks' ? books.data ? <Playbooks {...books.data}/> : books.loadError ?
+      <PanelStatus loading={false} loadError={books.loadError} onReload={()=>void books.reload()}/> :
+      <SettingsLoading label="Playbooks"/> : tab==='Assistant memory' ? <MemoryTab source={memory}/> :
+      <>
+        <PanelStatus loading={!data} loadError={loadError} onReload={()=>void reload()}/>
+        {data && (tab==='Skills' ? <SkillsSplitTab state={data} reload={reload} knowledge={knowledge}/> : <FilesTab root="knowledge" state={data} reload={reload}/>)}
+      </>}
+    {tab !== 'Knowledge' && (tab !== 'Skills' || !data) && <details key={tab} className="crm-form-tools">
+      <summary>More</summary>
+      {knowledge}
+    </details>}
+  </>;
 }
 
 interface FileDraft {
@@ -489,26 +553,48 @@ interface FileDraft {
   content: string;
 }
 
-function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () => Promise<void> }) {
+function SkillsSplitTab({ state, reload, knowledge }: { knowledge: ReactNode; state: FilesystemState; reload: () => Promise<void> }) {
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [loadedContents, setLoadedContents] = useState<Record<string, string>>({});
   const [rightMode, setRightMode] = useState<'explore' | 'detail'>('explore');
   const [copyScope, setCopyScope] = useState<WritableScope>('workspace');
   const [draft, setDraft] = useState<FileDraft | null>(null);
+  const [showReviewPreview, setShowReviewPreview] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [preview, setPreview] = useState(false);
   const { busy, error, notice, run } = useCrmAction();
 
   const skills = state.files.filter((f) => f.root === 'skills');
+  const [skillFilter, setSkillFilter] = useState('All');
+  const skillRows = [
+    ...skills.map(file => ({
+      id: file.path, title: file.title, description: file.tldr,
+      scope: file.scope === 'workspace' ? 'Team' : file.scope === 'system' ? 'Ready-made' : 'Mine',
+      prompt: extractSkillRunPrompt(file.title, file.path),
+      open: () => void selectSkill(file),
+      change: () => file.scope === 'system' ? void copySystemSkillToWorkspace(file) : void editSkill(file),
+    })),
+    ...CURATED_GTM_SKILLS.map(skill => ({
+      id: 'preset:' + skill.slug, title: skill.title, description: skill.tldr,
+      scope: 'Ready-made', prompt: skill.prompt, open: null,
+      change: () => void copyCuratedSkill(skill),
+    })),
+  ].filter(row => skillFilter === 'All' || row.scope === skillFilter);
   const selectedFile = selectedPath ? skills.find((f) => f.path === selectedPath) ?? null : null;
   const draftPath = draft && (draft.path ?? buildVirtualFilePath('skills', draft.scope, draft.title));
 
-  const openDraft = (next: FileDraft | null) => {
+  const original = useRef<FileDraft|null>(null);
+  useDraftNavigation(!!draft && JSON.stringify(original.current)!==JSON.stringify(draft));
+  const openDraft = (next: FileDraft | null, saved=false) => {
+    if (!saved && draft && !mayLeaveDraft()) return;
+    original.current = next;
     setDraft(next);
     setPreview(false);
     if (next) setRightMode('detail');
   };
 
   const selectSkill = async (file: VirtualFile) => {
+    if (draft && !mayLeaveDraft()) return;
     setDraft(null);
     setSelectedPath(file.path);
     setRightMode('detail');
@@ -547,6 +633,8 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
   const saveSkill = async (e: FormEvent) => {
     e.preventDefault();
     if (!draft || !draftPath) return;
+    if (state.kbConnected && !reviewing) { setShowReviewPreview(false); setReviewing(true); return; }
+    setReviewing(false);
     const saved = await run('save', async () => {
       if (!draft.path && state.files.some((f) => f.path === draftPath)) {
         throw new Error(`${draftPath} already exists. Edit that skill or choose another title.`);
@@ -561,14 +649,14 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
       };
       if (state.kbConnected) await crmRequest('kb/propose', 'POST', body);
       else await crmSend(filePath(draftPath), 'PUT', body);
-      setLoadedContents((prev) => ({ ...prev, [draftPath]: draft.content }));
+      if (!state.kbConnected) setLoadedContents((prev) => ({ ...prev, [draftPath]: draft.content }));
       await reload();
       return state.kbConnected ? `Sent ${body.title} to Archway KB for review.` : `Saved ${body.title}.`;
     });
     if (saved) {
       setSelectedPath(draftPath);
       setRightMode('detail');
-      openDraft(null);
+      openDraft(null,true);
     }
   };
 
@@ -579,7 +667,7 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
       return `Deleted ${file.title}.`;
     });
     if (removed) {
-      if (draft?.path === file.path) openDraft(null);
+      if (draft?.path === file.path) openDraft(null, true);
       if (selectedPath === file.path) {
         setSelectedPath(null);
         setRightMode('explore');
@@ -607,22 +695,26 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
 
   const copySystemSkillToWorkspace = async (file: VirtualFile) => {
     const targetPath = buildVirtualFilePath('skills', 'workspace', file.title);
-    const content = file.content ?? loadedContents[file.path] ?? `# ${file.title}\n\n${file.tldr}`;
+    const content = file.content ?? loadedContents[file.path];
     await run(`clone:${file.path}`, async () => {
+      if (state.files.some(f=>f.path===targetPath)) throw new Error('This skill already exists.');
+      const full = content ?? asObject((await crmRequest(filePath(file.path))).file).content_markdown;
+      if (typeof full !== 'string') throw new Error('Could not read the skill.');
       await crmSend(filePath(targetPath), 'PUT', {
         path: targetPath,
         root: 'skills',
         scope: 'workspace',
         title: file.title,
         tldr: file.tldr,
-        content_markdown: content,
+        content_markdown: full,
       });
-      setLoadedContents((prev) => ({ ...prev, [targetPath]: content }));
+      setLoadedContents((prev) => ({ ...prev, [targetPath]: full }));
       await reload();
       return `Copied "${file.title}" to ${targetPath}.`;
     });
   };
 
+  const editedFile = draft?.path ? skills.find(file => file.path === draft.path) : undefined;
   const showingExplore = !draft && (rightMode === 'explore' || !selectedFile);
   const selectedContent = selectedFile ? selectedFile.content ?? loadedContents[selectedFile.path] ?? '' : '';
 
@@ -630,131 +722,17 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
     <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
       <PanelStatus loading={false} loadError={null} onReload={() => void reload()} error={error} notice={notice || null} />
 
-      <div className="crm-skills-split">
-        {/* Left pane: Onboard me starter, Explore toggle, + New Skill, and scoped skill list */}
-        <aside style={{ display: 'grid', gap: '0.75rem', alignContent: 'start', minWidth: 0 }}>
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary"
-            style={{ width: '100%', justifyContent: 'flex-start' }}
-            onClick={() => dispatchRevenueAgentAsk({ question: ONBOARD_ME_PROMPT })}
-          >
-            <Compass size={14} aria-hidden="true" /> Onboard me
-          </button>
-
-          <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: '0.375rem' }}>
-            <button
-              type="button"
-              className="crm-chip-toggle"
-              data-active={showingExplore ? 'true' : undefined}
-              onClick={() => {
-                setDraft(null);
-                setRightMode('explore');
-              }}
-            >
-              <Compass size={13} aria-hidden="true" /> Explore skills
-            </button>
-            <button
-              type="button"
-              className="crm-btn crm-btn-sm"
-              disabled={busy !== null}
-              onClick={() => openDraft({ path: null, scope: 'workspace', title: '', tldr: '', content: '' })}
-            >
-              <Plus size={13} aria-hidden="true" /> New Skill
-            </button>
-          </div>
-
-          <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
-            {SKILL_GROUPS.map((group) => {
-              const groupFiles = skills.filter((f) => f.scope === group.scope);
-              return (
-                <div key={group.scope} style={{ display: 'grid', gap: '0.3125rem', minWidth: 0 }}>
-                  <div style={SPREAD_ROW}>
-                    <span className="crm-kpi-label">{group.label}</span>
-                    <span className="crm-dim crm-num">{groupFiles.length}</span>
-                  </div>
-                  {groupFiles.length === 0 ? (
-                    <span className="crm-dim" style={{ fontSize: '0.75rem', paddingLeft: '0.25rem' }}>
-                      No {group.label.toLowerCase()} skills yet
-                    </span>
-                  ) : (
-                    <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-                      {groupFiles.map((file) => {
-                        const isActive = !showingExplore && !draft && selectedPath === file.path;
-                        return (
-                          <button
-                            key={file.path}
-                            type="button"
-                            onClick={() => void selectSkill(file)}
-                            style={{
-                              width: '100%',
-                              display: 'grid',
-                              gap: '0.125rem',
-                              padding: '0.5rem 0.625rem',
-                              border: `1px solid ${isActive ? 'var(--ds-brand)' : 'var(--ds-line)'}`,
-                              borderRadius: 'var(--ds-radius-sm)',
-                              backgroundColor: isActive
-                                ? 'color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card))'
-                                : 'var(--ds-card)',
-                              color: 'var(--ds-foreground)',
-                              textAlign: 'left',
-                              cursor: 'pointer',
-                              minWidth: 0,
-                            }}
-                          >
-                            <span
-                              style={{
-                                fontSize: '0.8125rem',
-                                fontWeight: isActive ? 600 : 500,
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                whiteSpace: 'nowrap',
-                              }}
-                            >
-                              {file.title}
-                            </span>
-                            {file.tldr && (
-                              <span
-                                className="crm-dim"
-                                style={{
-                                  overflow: 'hidden',
-                                  textOverflow: 'ellipsis',
-                                  whiteSpace: 'nowrap',
-                                }}
-                              >
-                                {file.tldr}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </aside>
-
-        {/* Right pane: Editor, Selected Skill runner/viewer, or Explore Skills gallery */}
-        <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0, alignContent: 'start' }}>
-          {draft ? (
-            <form
-              onSubmit={(e) => void saveSkill(e)}
-              className="crm-form-panel"
-              aria-label={draft.path ? `Edit ${draft.title}` : 'New skill'}
-            >
-              <div style={SPREAD_ROW}>
-                <strong style={{ fontSize: '0.9375rem' }}>{draft.path ? `Edit ${draft.title}` : 'New Skill'}</strong>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  disabled={busy !== null}
-                  onClick={() => openDraft(null)}
-                >
-                  Cancel
-                </button>
-              </div>
+      <PageActions title="Playbooks">
+        {draft ? <>
+          {editedFile && <ConfirmButton quiet label="Delete" subject={editedFile.title} disabled={!!busy}
+            onConfirm={() => { if (mayLeaveDraft()) void removeSkill(editedFile); }} />}
+          <Button variant="secondary" disabled={!!busy || !draft.content.trim()} onClick={() =>
+            dispatchRevenueAgentAsk({question: 'Preview this skill without making changes or sending anything.\n' + draft.content})
+          }>Try in Assistant</Button>
+          <Button variant="ink" type="submit" form="skill" disabled={!!busy || !draft.title.trim() || !draft.content.trim()}>Save</Button>
+        </> : <Button variant="ink" onClick={()=>openDraft({path:null,scope:'workspace',title:'',tldr:'',content:''})}>New skill</Button>}
+      </PageActions>
+      {draft ? <form style={{maxWidth:"48rem"}} id="skill" className="crm-setting-stack" onSubmit={saveSkill}>
               <div className="crm-form-grid">
                 <Field label="Title" htmlFor="ks-skill-title">
                   <input
@@ -765,20 +743,37 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                     onChange={(e) => setDraft({ ...draft, title: e.target.value })}
                   />
                 </Field>
-                {!draft.path && (
-                  <Field label="Scope" htmlFor="ks-skill-scope">
+                  <Field label="Who can use it" htmlFor="ks-skill-scope">
                     <CrmSelect
                       id="ks-skill-scope"
                       ariaLabel="Skill scope"
                       value={draft.scope}
                       options={WRITABLE_SCOPE_OPTIONS}
-                      disabled={busy !== null}
+                      disabled={!!draft.path || busy !== null}
                       onChange={(value) => setDraft({ ...draft, scope: value as WritableScope })}
                     />
                   </Field>
-                )}
               </div>
-              <Field label="Summary (TL;DR)" htmlFor="ks-skill-tldr">
+              <FilterChips label="Editor mode" value={preview ? 'Preview' : 'Write'}
+                options={['Write','Preview'].map(value => ({value,label:value}))}
+                onValueChange={mode => setPreview(mode === 'Preview')} />
+              {preview ? (
+                <AgentAnswer markdown={draft.content || 'Nothing to preview.'} />
+              ) : (
+
+                  <textarea
+                    id="ks-skill-markdown" aria-label="Markdown"
+                    className="crm-textarea crm-mono"
+                    style={{ minHeight: '18.75rem', fontFamily:"monospace", lineHeight:2, padding:"1rem" }}
+                    required
+                    value={draft.content}
+                    onChange={(e) => setDraft({ ...draft, content: e.target.value })}
+                  />
+              )}
+              <details className="crm-form-tools">
+                <summary>More</summary>
+                {knowledge}
+              <Field label="Summary" htmlFor="ks-skill-tldr">
                 <input
                   id="ks-skill-tldr"
                   className="crm-input"
@@ -786,130 +781,50 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                   onChange={(e) => setDraft({ ...draft, tldr: e.target.value })}
                 />
               </Field>
-              <TabButtons
-                label="Editor mode"
-                options={[{ id: 'write', label: 'Write' }, { id: 'preview', label: 'Preview' }]}
-                value={preview ? 'preview' : 'write'}
-                onChange={(mode) => setPreview(mode === 'preview')}
-              />
-              {preview ? (
-                <AgentAnswer markdown={draft.content || 'Nothing to preview.'} />
-              ) : (
-                <Field label="Markdown" htmlFor="ks-skill-markdown">
-                  <textarea
-                    id="ks-skill-markdown"
-                    className="crm-textarea crm-mono"
-                    style={{ minHeight: '12rem' }}
-                    required
-                    value={draft.content}
-                    onChange={(e) => setDraft({ ...draft, content: e.target.value })}
-                  />
-                </Field>
-              )}
-              <div className="crm-form-footer">
-                <span className="crm-dim crm-mono">{draftPath}</span>
-                <div style={WRAP_ROW}>
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-ghost crm-btn-sm"
-                    disabled={busy !== null}
-                    onClick={() => openDraft(null)}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="crm-btn crm-btn-primary crm-btn-sm"
-                    disabled={busy !== null || !draft.title.trim() || !draft.content.trim()}
-                  >
-                    {busy === 'save' ? 'Saving...' : state.kbConnected ? 'Propose to Archway KB' : 'Save skill'}
-                  </button>
-                </div>
-              </div>
-            </form>
-          ) : showingExplore ? (
-            <div style={{ display: 'grid', gap: '0.75rem', minWidth: 0 }}>
-              <div style={SPREAD_ROW}>
-                <div style={{ display: 'grid', gap: '0.125rem' }}>
-                  <strong style={{ fontSize: '0.9375rem' }}>Explore skills</strong>
-                </div>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-                  <label htmlFor="ks-explore-copy-scope" className="crm-form-label" style={{ whiteSpace: 'nowrap' }}>
-                    Copy to
-                  </label>
-                  <CrmSelect
-                    id="ks-explore-copy-scope"
-                    ariaLabel="Destination scope for copied skills"
-                    size="sm"
-                    style={{ minWidth: '7.5rem' }}
-                    value={copyScope}
-                    options={WRITABLE_SCOPE_OPTIONS}
-                    disabled={busy !== null}
-                    onChange={(value) => setCopyScope(value as WritableScope)}
-                  />
-                </div>
-              </div>
-
-              <div className="crm-skill-gallery-grid">
-                {CURATED_GTM_SKILLS.map((skill) => {
-                  const targetPath = buildVirtualFilePath('skills', copyScope, skill.slug);
-                  const alreadySaved = state.files.some((f) => f.path === targetPath);
-                  const copying = busy === `copy:${skill.slug}`;
-                  return (
-                    <article
-                      key={skill.slug}
-                      style={{
-                        display: 'grid',
-                        gap: '0.5rem',
-                        alignContent: 'space-between',
-                        padding: '0.875rem',
-                        border: '1px solid var(--ds-line)',
-                        borderRadius: 'var(--ds-radius-md)',
-                        backgroundColor: 'var(--ds-card)',
-                        minWidth: 0,
-                      }}
-                    >
-                      <div style={{ display: 'grid', gap: '0.375rem', minWidth: 0 }}>
-                        <div style={SPREAD_ROW}>
-                          <span className="crm-pastel-tag" data-tone={skill.tone}>
-                            {skill.category}
-                          </span>
-                          {alreadySaved && (
-                            <span className="crm-dim" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                              <Check size={11} aria-hidden="true" /> Saved
-                            </span>
-                          )}
-                        </div>
-                        <strong style={{ fontSize: '0.875rem' }}>{skill.title}</strong>
-                        <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45 }}>
-                          {skill.tldr}
-                        </p>
-                      </div>
-                      <div style={{ ...WRAP_ROW, paddingTop: '0.25rem' }}>
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-sm"
-                          aria-label={`Try ${skill.title}`}
-                          onClick={() => dispatchRevenueAgentAsk({ question: skill.prompt })}
-                        >
-                          <Play size={12} aria-hidden="true" /> Try
-                        </button>
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-ghost crm-btn-sm"
-                          aria-label={`Copy ${skill.title} to ${formatFileScopeLabel(copyScope)}`}
-                          disabled={busy !== null}
-                          onClick={() => void copyCuratedSkill(skill)}
-                        >
-                          <Copy size={12} aria-hidden="true" /> {copying ? 'Copying...' : '+ Copy'}
-                        </button>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
+                <Button type="button" variant="secondary" disabled={!!busy} onClick={()=>openDraft(null)}>Discard</Button>
+              </details>
+        {reviewing && <SidePanel title={'Save '+draft.title} onClose={() => setReviewing(false)}
+          footer={<div className="crm-panel-buttons">
+            <Button variant="ink" type="submit" form="skill" disabled={!!busy || !draft.title.trim() || !draft.content.trim()}>Propose to Knowledge</Button>
+            <Button variant="secondary" type="button" onClick={() => setReviewing(false)}>Cancel</Button>
+          </div>}>
+          <div className="crm-setting-stack">
+            <div className="crm-form-field">
+            <label className="crm-setting-label" htmlFor="skill-review-scope">Who can use it</label>
+            <CrmSelect id="skill-review-scope" ariaLabel="Who can use it" disabled={!!draft.path || !!busy} value={draft.scope}
+              options={WRITABLE_SCOPE_OPTIONS} onChange={scope=>setDraft({...draft,scope:scope as WritableScope})}/>
             </div>
-          ) : (
+            <label className="crm-form-field">Title<input className="crm-input" value={draft.title} onChange={e=>setDraft({...draft,title:e.target.value})}/></label>
+            <label className="crm-form-field">Summary<input className="crm-input" value={draft.tldr} onChange={e=>setDraft({...draft,tldr:e.target.value})}/></label>
+            <label className="crm-form-field">Content<textarea className="crm-textarea" rows={3} value={draft.content} onChange={e=>setDraft({...draft,content:e.target.value})}/></label>
+            <div className="crm-form-field"><span style={{fontWeight:500,fontSize:14}}>Save to</span><span className="crm-dim">Knowledge · {draft.scope==='user'?'My skills':'Team skills'}</span></div>
+            <p className="crm-help">This sends a change to Knowledge for review.</p>
+            <Button type="button" variant="secondary" aria-expanded={showReviewPreview}
+              onClick={() => setShowReviewPreview(!showReviewPreview)}>
+              {showReviewPreview ? 'Hide preview' : 'Preview'}
+            </Button>
+            {showReviewPreview && <AgentAnswer markdown={draft.content} />}
+          </div>
+        </SidePanel>}
+      </form> : showingExplore ? <>
+        <div className="crm-list-tools">
+          <FilterChips label="Show skills" value={skillFilter} onValueChange={setSkillFilter}
+            options={['All','Team','Mine','Ready-made'].map(value=>({value,label:value}))}/>
+        </div>
+        {skillRows.length ? <DataTable label="Skills" rows={skillRows} rowId={row=>row.id} columns={[
+          {id:'title',label:'Skill',width:'60%',phone:'primary',cell:row=><div className="crm-skill">
+            {row.open ? <button className="crm-skill-name" onClick={row.open}>{row.title}</button> : row.title}
+
+          </div>},
+          {id:'scope',label:'Who can use it',phone:'secondary',cell:row=>row.scope},
+        ]} rowActions={row => <>
+            <button className="crm-btn" onClick={()=>dispatchRevenueAgentAsk({question:row.prompt})}>Try</button>
+            <button className="crm-btn" disabled={!!busy} onClick={row.change}>{row.scope==='Ready-made'?'Copy':'Edit'}</button>
+        </>}/> : <p>No skills in this view.</p>}
+          <details className="crm-form-tools"><summary>More</summary>{knowledge}<Button variant="secondary" onClick={()=>dispatchRevenueAgentAsk({question:ONBOARD_ME_PROMPT})}>Onboard me</Button>
+          <CrmSelect ariaLabel="Copy to" value={copyScope} options={WRITABLE_SCOPE_OPTIONS} onChange={v=>setCopyScope(v as WritableScope)}/></details>
+
+      </> : (
             selectedFile && (
               <div style={{ ...ROW, padding: '1rem', gap: '0.75rem' }}>
                 <div style={SPREAD_ROW}>
@@ -942,12 +857,12 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
                   <button
                     type="button"
                     className="crm-btn crm-btn-primary crm-btn-sm"
-                    aria-label={`Try ${selectedFile.title} in Ask Agent`}
+                    aria-label={`Try ${selectedFile.title} in Assistant`}
                     onClick={() =>
                       dispatchRevenueAgentAsk({ question: extractSkillRunPrompt(selectedFile.title, selectedFile.path) })
                     }
                   >
-                    <Play size={12} aria-hidden="true" /> Try in Ask Agent
+                    <MessageSquare size={12} aria-hidden="true" /> Try in Assistant
                   </button>
                   {selectedFile.scope === 'system' ? (
                     <button
@@ -997,8 +912,6 @@ function SkillsSplitTab({ state, reload }: { state: FilesystemState; reload: () 
               </div>
             )
           )}
-        </div>
-      </div>
     </div>
   );
 }
@@ -1055,7 +968,8 @@ function GtmDreamingLoopCard({ reload }: { reload: () => Promise<void> }) {
       <div style={SPREAD_ROW}>
         <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0, flex: '1 1 18rem' }}>
           <div style={WRAP_ROW}>
-            <strong style={{ fontSize: '0.875rem' }}>GTM Knowledge Dreaming Loop</strong>
+            <MessageSquare size={14} aria-hidden="true" style={{ color: 'var(--ds-brand)' }} />
+            <strong style={{ fontSize: '0.875rem' }}>Suggested knowledge changes</strong>
             <span className="crm-pill crm-pill-agent">Human-Approved Diff</span>
           </div>
           <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem', lineHeight: 1.45 }}>
@@ -1070,7 +984,7 @@ function GtmDreamingLoopCard({ reload }: { reload: () => Promise<void> }) {
             disabled={busy !== null}
             onClick={() => void runDream(false)}
           >
-            <Eye size={12} aria-hidden="true" /> {busy === 'dream-preview' ? 'Synthesizing...' : 'Preview Dreaming Diff'}
+            <MessageSquare size={12} aria-hidden="true" /> {busy === 'dream-preview' ? 'Synthesizing...' : 'Review changes'}
           </button>
           {proposal && (
             <button
@@ -1134,7 +1048,11 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
   const visible = files.filter((f) => filter === 'all' || f.scope === filter);
   const draftPath = draft && (draft.path ?? buildVirtualFilePath(root, draft.scope, draft.title));
 
-  const openDraft = (next: FileDraft | null) => {
+  const original = useRef<FileDraft|null>(null);
+  useDraftNavigation(!!draft && JSON.stringify(original.current)!==JSON.stringify(draft));
+  const openDraft = (next: FileDraft | null, saved=false) => {
+    if (!saved && draft && !mayLeaveDraft()) return;
+    original.current = next;
     setDraft(next);
     setPreview(false);
   };
@@ -1166,7 +1084,7 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
       await reload();
       return state.kbConnected ? `Sent ${body.title} to Archway KB for review.` : `Saved ${body.title}.`;
     });
-    if (saved) openDraft(null);
+    if (saved) openDraft(null,true);
   };
 
   const remove = async (file: VirtualFile) => {
@@ -1223,7 +1141,7 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
               </Field>
             )}
           </div>
-          <Field label="Summary (TL;DR)" htmlFor={`ks-file-tldr-${root}`}>
+          <Field label="Summary" htmlFor={`ks-file-tldr-${root}`}>
             <input
               id={`ks-file-tldr-${root}`}
               className="crm-input"
@@ -1244,7 +1162,7 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
               <textarea
                 id={`ks-file-markdown-${root}`}
                 className="crm-textarea crm-mono"
-                style={{ minHeight: '12rem' }}
+                style={{ minHeight: '18.75rem', fontFamily:"monospace", lineHeight:2, padding:"1rem" }}
                 required
                 value={draft.content}
                 onChange={(e) => setDraft({ ...draft, content: e.target.value })}
@@ -1287,10 +1205,10 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
                   <button
                     type="button"
                     className="crm-btn crm-btn-sm"
-                    aria-label={`Try ${file.title} in Ask Agent`}
+                    aria-label={`Try ${file.title} in Assistant`}
                     onClick={() => dispatchRevenueAgentAsk({ question: extractSkillRunPrompt(file.title, file.path) })}
                   >
-                    <Play size={12} aria-hidden="true" /> Try in Ask Agent
+                    <MessageSquare size={12} aria-hidden="true" /> Try in Assistant
                   </button>
                 )}
                 {file.scope !== 'system' && (
@@ -1316,8 +1234,9 @@ function FilesTab({ root, state, reload }: { root: FileRoot; state: FilesystemSt
   );
 }
 
-function MemoryTab() {
-  const { data: memories, loadError, reload } = useCrmLoad('agent/memory', parseMemories);
+function MemoryTab({source}: {source: ReturnType<typeof useMemories>}) {
+  const [adding, setAdding] = useState(false);
+  const { data: memories, loadError, reload } = source;
   const { busy, error, notice, run } = useCrmAction();
   const [kind, setKind] = useState<string>('preference');
   const [content, setContent] = useState('');
@@ -1329,7 +1248,7 @@ function MemoryTab() {
       await reload();
       return 'Your agent will remember this in every chat.';
     });
-    if (saved) setContent('');
+    if (saved) { setContent(''); setAdding(false); }
   };
 
   const forget = (memory: AgentMemory) =>
@@ -1341,9 +1260,11 @@ function MemoryTab() {
 
   return (
     <>
-      <p className="crm-muted" style={{ margin: 0 }}>Private to you. Your agent uses these in every chat.</p>
-      <form onSubmit={(e) => void add(e)} className="crm-form-panel">
-        <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(11rem, 0.45fr) minmax(16rem, 1fr)' }}>
+      <PageActions title="Playbooks"><Button variant={adding ? 'secondary' : 'ink'} disabled={adding} onClick={() => setAdding(true)}>Add</Button></PageActions>
+      <p className="crm-help">Only you see these. The assistant uses them in every answer to you.</p>
+      {adding && <SettingsPanel title="Add memory" action="Add memory" dirty={!!content} busy={!!busy} submit={add}
+        error={error} close={() => { setContent(''); setAdding(false); }}>
+        <div className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(0,1fr)' }}>
           <Field label="Kind" htmlFor="ks-memory-kind">
             <CrmSelect
               id="ks-memory-kind"
@@ -1356,7 +1277,7 @@ function MemoryTab() {
           </Field>
           <Field label="What should your agent remember?" htmlFor="ks-memory-content">
             <input
-              id="ks-memory-content"
+              id="ks-memory-content" required pattern=".*\S.*"
               className="crm-input"
               placeholder="Keep deal summaries under five bullets"
               value={content}
@@ -1364,30 +1285,14 @@ function MemoryTab() {
             />
           </Field>
         </div>
-        <div className="crm-form-footer">
-          <span className="crm-dim">Applied privately to your Revenue Agent chats.</span>
-          <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !content.trim()}>
-            <Plus size={13} aria-hidden="true" /> {busy === 'add' ? 'Saving...' : 'Add memory'}
-          </button>
-        </div>
-      </form>
+      </SettingsPanel>}
       <PanelStatus loading={!memories} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {memories?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No memories yet.</p>}
       {memories && memories.length > 0 && (
-        <ul style={LIST}>
-          {memories.map((m) => (
-            <li key={m.id} style={ROW}>
-              <div style={SPREAD_ROW}>
-                <div style={WRAP_ROW}>
-                  <span className="crm-pill">{MEMORY_KINDS.find((k) => k.id === m.kind)?.label ?? formatHumanLabel(m.kind)}</span>
-                  {m.createdAt && <span className="crm-dim">{formatRelativeTime(m.createdAt)}</span>}
-                </div>
-                <ConfirmButton label="Forget" subject={m.content} disabled={busy !== null} onConfirm={() => void forget(m)} />
-              </div>
-              <span style={{ fontSize: '0.875rem' }}>{m.content}</span>
-            </li>
-          ))}
-        </ul>
+        <DataTable label="Assistant memory" rows={memories} rowId={m=>m.id} columns={[
+          {id:'text',label:'What to remember',width:'74%',phone:'primary',cell:m=><span title={m.createdAt ? formatRelativeTime(m.createdAt) : undefined}>{m.content}</span>},
+          {id:'kind',label:'Kind',phone:'secondary',cell:m=>MEMORY_KINDS.find(k=>k.id===m.kind)?.label ?? formatHumanLabel(m.kind)},
+        ]} rowActions={m=><ConfirmButton quiet label="Forget" subject={m.content} disabled={!!busy} onConfirm={()=>void forget(m)}/>}/>
       )}
     </>
   );

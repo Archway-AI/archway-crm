@@ -1,31 +1,43 @@
 'use client';
 
+import { SlackConnectorPanel } from './SlackConnectorPanel';
+import { Initials } from './Initials';
+import { Notice } from './Notice';
+
+import { EmailRetry } from './EmailRetry';
+
+import { PageActions } from '@archwayai/ui/frame';
+import { Notices } from './TitleTools';
+import { RecordPanel } from './RecordPanel';
+import { deliveryError, unconfirmedEmail } from '@/lib/delivery';
+import { Button, Card, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, Popover, PopoverContent, PopoverTrigger, SidePanel } from '@archwayai/ui/ui';
+
+import { savedTask } from '@/lib/save-reply';
+
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import { useEffect, useRef, useState } from 'react';
 import {
-  DecisionCard,
-  DeclineReasonPicker,
-  ExecutiveAwarenessList,
-  ImpactPreview,
+  DECLINE_REASON_OPTIONS,
   type DeclineReasonCode,
-  type ExecutiveAwarenessRow,
 } from '@archwayai/ui/decision';
-import { AlertTriangle, Calendar, Check, CheckCircle2, Circle, ExternalLink, ListOrdered, Plus, Radio, Send, X, Play, MessageSquare } from 'lucide-react';
+import { AlertTriangle, Ellipsis, Circle, ExternalLink, Radio, Play } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   formatBookingSlot,
-  formatCurrencyCents,
-  formatHumanLabel,
+  percentFromBps, formatCurrencyCents,
+  stageAge, formatHumanLabel,
   formatRelativeTime,
   formatShortDate,
+  formatWorkDate,
+  recordOwnerLabel,
 } from '@/lib/format';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { AutoCaptureQueueCard } from './AutoCaptureQueueCard';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
-import { TodayOnboardingChecklist } from './TodayOnboardingChecklist';
+import { SETUP_DISMISSED_KEY, TodayOnboardingChecklist } from './TodayOnboardingChecklist';
 
 interface TodayData {
   source: 'live' | 'preview';
@@ -71,7 +83,7 @@ interface GtmSweepView {
     total: number;
     active: number;
     stopped_reply: number;
-    reply_pause_rate_pct: number;
+    reply_pause_rate_pct: number | null;
   };
   queued: {
     revival_drafts: number;
@@ -93,19 +105,23 @@ interface StatusBanner {
   actionLabel?: string;
 }
 
-export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
+export function TodayWorkspace({ initialData, organizationName, organizationConnected = false }: { initialData: TodayData; organizationName?: string; organizationConnected?: boolean }) {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const reviewQuoteId = searchParams?.get('reviewQuote');
   const [quotes, setQuotes] = useState(initialData.pendingQuotes);
   const [proposals, setProposals] = useState(initialData.agentProposals ?? []);
   const [rottingDeals, setRottingDeals] = useState(initialData.rottingDeals);
   const [tasks, setTasks] = useState(initialData.openTasks);
+  const [owner, setOwner] = useState('');
   const [decliningId, setDecliningId] = useState<string | null>(null);
   const [declineCode, setDeclineCode] = useState<DeclineReasonCode | undefined>();
-  const [declineNote, setDeclineNote] = useState('');
+  const [notes, setNotes] = useState<Record<string,string>>({});
   const [newTaskTitle, setNewTaskTitle] = useState('');
   const [busyQuoteId, setBusyQuoteId] = useState<string | null>(null);
   const [busyProposalId, setBusyProposalId] = useState<string | null>(null);
   const [enrollingProposalId, setEnrollingProposalId] = useState<string | null>(null);
+  const [slackReview, setSlackReview] = useState<string | null>(null);
   const [sendingSlackProposalId, setSendingSlackProposalId] = useState<string | null>(null);
   const [sequenceCatalog, setSequenceCatalog] = useState<Array<{ slug: string; name: string }> | null>(null);
   const [mailboxCatalog, setMailboxCatalog] = useState<Array<{ id: string; email_address: string }> | null>(null);
@@ -113,7 +129,18 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const [selectedSeqSlug, setSelectedSeqSlug] = useState('');
   const [selectedMailboxId, setSelectedMailboxId] = useState('');
   const [submittingEnroll, setSubmittingEnroll] = useState(false);
-  const [reviewDrawerOpen, setReviewDrawerOpen] = useState(false);
+  const [taskOpen, setTaskOpen] = useState(false);
+  const [savingTask, setSavingTask] = useState(false);
+  const [edits, setEdits] = useState<Record<string,{subject:string;body:string}>>({});
+  const [uncertain, setUncertain] = useState<Set<string>>(new Set());
+  const [review, setReview] = useState<{ itemId?: string } | null>(
+    () => reviewQuoteId ? { itemId: reviewQuoteId } : null,
+  );
+  const [eventTask, setEventTask] = useState<Record<string,unknown> | null>(null);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const reviewAll = useRef<HTMLButtonElement>(null);
+  const declineTrigger = useRef<HTMLButtonElement | null>(null);
   const [statusBanner, setStatusBanner] = useState<StatusBanner | null>(null);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [runningSweep, setRunningSweep] = useState(false);
@@ -130,19 +157,19 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       });
       const json = (await res.json().catch(() => null)) as { ok?: boolean; sweep?: GtmSweepView; error?: { message?: string } } | null;
       if (!res.ok || !json?.ok || !json.sweep) {
-        setErrorBanner(json?.error?.message ?? 'Could not run Morning GTM Command Sweep.');
+        setErrorBanner(json?.error?.message ?? 'Could not run Morning review.');
         return;
       }
       setSweepResult(json.sweep);
       if (json.sweep.queued.total_queued > 0) {
         setStatusBanner({
           tone: 'success',
-          text: `Morning GTM Sweep queued ${json.sweep.queued.total_queued} human-approval draft${json.sweep.queued.total_queued === 1 ? '' : 's'} onto /today.`,
+          text: `Morning review queued ${json.sweep.queued.total_queued} human-approval draft${json.sweep.queued.total_queued === 1 ? '' : 's'} onto /today.`,
         });
         router.refresh();
       }
     } catch {
-      setErrorBanner('Network error running Morning GTM Command Sweep.');
+      setErrorBanner('Network error running Morning review.');
     } finally {
       setRunningSweep(false);
     }
@@ -152,6 +179,19 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     agentCount: number;
     evalRunCount: number;
   } | null>(initialData.onboardingCounts ?? null);
+  const [setupRequested, setSetupRequested] = useState(false);
+  const [setupDismissed, setSetupDismissed] = useState<boolean | null>(null);
+  const [briefing, setBriefing] = useState<{ kind: 'booking'; booking: Record<string, unknown> } | { kind: 'archive' } | null>(null);
+  useEffect(() => {
+    try { setSetupDismissed(localStorage.getItem(SETUP_DISMISSED_KEY) !== null); }
+    catch { setSetupDismissed(false); }
+  }, []);
+  const dismissSetup = () => {
+    setSetupRequested(false);
+    setSetupDismissed(true);
+    try { localStorage.setItem(SETUP_DISMISSED_KEY, '1'); }
+    catch { /* The dismissal still applies during this visit. */ }
+  };
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -165,7 +205,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       fetch('/api/crm/agents/eval/runs').then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]).then(([mb, ag, ev]) => {
-      if (cancelled) return;
+      if (cancelled || !mb?.ok || !ag?.ok || !ev?.ok) return;
       const mailboxes = Array.isArray(mb?.mailboxes) ? mb.mailboxes : [];
       const principals = Array.isArray(ag?.principals) ? ag.principals : [];
       const runs = Array.isArray(ev?.runs) ? ev.runs : [];
@@ -200,15 +240,6 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!reviewDrawerOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setReviewDrawerOpen(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [reviewDrawerOpen]);
-
   const stream = useCrmStream({
     enabled: initialData.source === 'live',
     onEvent: () => {
@@ -220,9 +251,15 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
   const { summary } = initialData;
   const bookings = initialData.upcomingBookings ?? [];
 
+  function deliveryFailed(id: string, status = 0, message?: string) {
+    const error = deliveryError(status, message);
+    if (error === unconfirmedEmail) setUncertain(previous => new Set(previous).add(id));
+    else setErrorBanner(error);
+  }
+
   const approveQuote = async (quote: Record<string, unknown>) => {
     const qid = String(quote.id);
-    if (busyQuoteId === qid) return;
+    if (busyQuoteId) return;
     setBusyQuoteId(qid);
     setStatusBanner(null);
     setErrorBanner(null);
@@ -246,10 +283,17 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       };
 
       if (!res.ok || !json.ok) {
-        setErrorBanner(json.error?.message ?? `Quote approval failed (${res.status})`);
+        deliveryFailed(qid, res.status, json.error?.message);
         return;
       }
 
+      if (json.status === 'pending_approval' || json.status === 'sent') {
+        setUncertain(previous => {
+          const next = new Set(previous);
+          next.delete(qid);
+          return next;
+        });
+      }
       if (json.status === 'pending_approval') {
         setQuotes((prev) =>
           prev.map((q) =>
@@ -265,20 +309,24 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         );
         setStatusBanner({
           tone: 'warn',
-          text: `Action Ledger approval required for Quote v${String(quote.version_num)} (${json.actionId ?? 'pending'}).`,
+          text: `Quote ${String(quote.version_num)} needs approval in Action Ledger.`,
           actionUrl: json.approvalUrl,
           actionLabel: 'Approve in Action Ledger',
         });
         return;
       }
 
+      if (json.status !== 'sent') {
+        deliveryFailed(qid);
+        return;
+      }
       setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
       setStatusBanner({
         tone: 'success',
-        text: `Quote v${String(quote.version_num)} sent via ${json.provider ?? 'Transactional email'}${json.ledgerReceiptId ? `. Receipt ${json.ledgerReceiptId}` : ''}.`,
+        text: initialData.source === 'preview' || json.provider === 'sandbox' ? 'Sample quote reviewed. No email sent.' : 'Quote sent.',
       });
     } catch {
-      setErrorBanner('Could not reach Archway CRM API. Approval was not recorded.');
+      deliveryFailed(qid);
     } finally {
       setBusyQuoteId(null);
     }
@@ -286,7 +334,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
 
   const submitDecline = async (quote: Record<string, unknown>) => {
     const qid = String(quote.id);
-    if (busyQuoteId === qid) return;
+    if (busyQuoteId) return;
     setBusyQuoteId(qid);
     setStatusBanner(null);
     setErrorBanner(null);
@@ -297,21 +345,25 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         body: JSON.stringify({
           decision: 'decline',
           reason_code: declineCode ?? 'wrong_judgment',
-          note: declineNote || undefined,
+          note: notes[qid] || undefined,
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      const json = (await res.json()) as { ok?: boolean; status?: string; error?: { message?: string } };
       if (!res.ok || !json.ok) {
         setErrorBanner(json.error?.message ?? `Could not decline quote (${res.status})`);
+        return;
+      }
+      if (json.status !== 'superseded') {
+        setErrorBanner('The decision was not confirmed. Refresh to see the latest status.');
         return;
       }
       setQuotes((prev) => prev.filter((q) => String(q.id) !== qid));
       setDecliningId(null);
       setDeclineCode(undefined);
-      setDeclineNote('');
+      setNotes(prev => ({...prev, [qid]:''}));
       setStatusBanner({
         tone: 'success',
-        text: `Declined Quote v${String(quote.version_num)} and marked superseded with audit trail.`,
+        text: 'Quote declined. No email sent.',
       });
     } catch {
       setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
@@ -339,7 +391,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           dedupe_key: `today_card:${pid}`,
         }),
       });
-      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; delivery?: {status?: string}; error?: { message?: string } } | null;
       if (!res.ok || !json?.ok) {
         setErrorBanner(
           json?.error?.message ??
@@ -347,10 +399,13 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         );
         return;
       }
-      setStatusBanner({
-        tone: 'success',
-        text: 'Dispatched interactive Slack Approval Card with Approve and Dismiss buttons.',
-      });
+      if (json.delivery?.status === 'simulated') {
+        setStatusBanner({tone: 'warn', text: 'Test complete. No message sent.'});
+      } else if (json.delivery?.status === 'sent') {
+        setStatusBanner({tone: 'success', text: 'Approval card sent.'});
+      } else {
+        setErrorBanner('Delivery was not confirmed. Check the integration before retrying.');
+      }
     } catch {
       setErrorBanner('Could not reach Slack notification endpoint.');
     } finally {
@@ -412,8 +467,8 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
           ...(proposal.deal_id ? { deal_id: String(proposal.deal_id) } : {}),
         }),
       });
-      const json = (await res.json().catch(() => null)) as { ok?: boolean; error?: { message?: string } } | null;
-      if (!res.ok || !json?.ok) {
+      const json = (await res.json().catch(() => null)) as { ok?: boolean; run?: {id?: string}; error?: { message?: string } } | null;
+      if (!res.ok || !json?.ok || !json.run?.id) {
         setErrorBanner(json?.error?.message ?? `Could not enroll contact in sequence (${res.status}).`);
         return;
       }
@@ -432,7 +487,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
 
   const approveProposal = async (proposal: Record<string, unknown>) => {
     const pid = String(proposal.id);
-    if (busyProposalId === pid) return;
+    if (busyProposalId) return;
     setBusyProposalId(pid);
     setStatusBanner(null);
     setErrorBanner(null);
@@ -440,7 +495,12 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
       const res = await fetch(`/api/crm/agent-proposals/${encodeURIComponent(pid)}/decide`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ decision: 'approve' }),
+        body: JSON.stringify({
+          decision: 'approve',
+          expected_recipient: (proposal.payload_json as Record<string,unknown> | undefined)?.from_email || undefined,
+          edited_reply_subject: edits[pid]?.subject,
+          edited_reply_text: edits[pid]?.body,
+        }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -452,8 +512,15 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         error?: { message?: string };
       };
       if (!res.ok || !json.ok) {
-        setErrorBanner(json.error?.message ?? `Proposal execution failed (${res.status})`);
+        deliveryFailed(pid, res.status, json.error?.message);
         return;
+      }
+      if (json.status === 'pending_approval' || json.status === 'executed') {
+        setUncertain(previous => {
+          const next = new Set(previous);
+          next.delete(pid);
+          return next;
+        });
       }
       if (json.status === 'pending_approval') {
         setProposals((prev) =>
@@ -465,21 +532,23 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         );
         setStatusBanner({
           tone: 'warn',
-          text: `Action Ledger approval required for Reply Agent proposal (${json.actionId ?? 'pending'}).`,
+          text: `Action Ledger approval required for this reply (${json.actionId ?? 'pending'}).`,
           actionUrl: json.approvalUrl,
           actionLabel: 'Approve in Action Ledger',
         });
         return;
       }
+      if (json.status !== 'executed') {
+        deliveryFailed(pid);
+        return;
+      }
       setProposals((prev) => prev.filter((p) => String(p.id) !== pid));
       setStatusBanner({
         tone: 'success',
-        text: json.provider
-          ? `Reply Agent response sent via ${json.provider}${json.ledgerReceiptId ? `. Receipt ${json.ledgerReceiptId}` : ''}.`
-          : `Reply Agent proposal executed and logged on timeline.`,
+        text: approvalResult(initialData.source === 'preview', json.provider),
       });
     } catch {
-      setErrorBanner('Could not reach Archway CRM API. Proposal was not executed.');
+      deliveryFailed(pid);
     } finally {
       setBusyProposalId(null);
     }
@@ -487,7 +556,7 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
 
   const declineProposal = async (proposal: Record<string, unknown>) => {
     const pid = String(proposal.id);
-    if (busyProposalId === pid) return;
+    if (busyProposalId) return;
     setBusyProposalId(pid);
     setStatusBanner(null);
     setErrorBanner(null);
@@ -498,19 +567,23 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         body: JSON.stringify({
           decision: 'decline',
           reason_code: declineCode ?? 'wrong_judgment',
-          note: declineNote || undefined,
+          note: notes[pid] || undefined,
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
+      const json = (await res.json()) as { ok?: boolean; status?: string; error?: { message?: string } };
       if (!res.ok || !json.ok) {
         setErrorBanner(json.error?.message ?? `Could not decline proposal (${res.status})`);
+        return;
+      }
+      if (json.status !== 'declined') {
+        setErrorBanner('The decision was not confirmed. Refresh to see the latest status.');
         return;
       }
       setProposals((prev) => prev.filter((p) => String(p.id) !== pid));
       setDecliningId(null);
       setDeclineCode(undefined);
-      setDeclineNote('');
-      setStatusBanner({ tone: 'success', text: 'Recorded decline feedback for Reply Agent proposal.' });
+      setNotes(prev => ({...prev, [pid]:''}));
+      setStatusBanner({ tone: 'success', text: 'Proposal declined.' });
     } catch {
       setErrorBanner('Could not reach Archway CRM API. Feedback was not saved.');
     } finally {
@@ -534,513 +607,255 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
         due_at: new Date(Date.now() + 24 * 3_600_000).toISOString(),
       }),
     }).catch(() => null);
-    const json = res && res.ok ? ((await res.json()) as { task?: Record<string, unknown> }) : null;
-    setTasks((prev) => [
-      json?.task ?? {
-        id: `local-${Date.now()}`,
-        object_slug: 'deal',
-        record_id: dealId,
-        title,
-        priority: 'high',
-        status: 'open',
-        due_at: new Date(Date.now() + 24 * 3_600_000).toISOString(),
-      },
-      ...prev,
-    ]);
+    const task = await savedTask(res);
+    if (!task) return setErrorBanner('Could not save this task. Check your access and try again.');
+    setTasks(prev => [task, ...prev]);
     setRottingDeals((prev) => prev.filter((d) => String(d.id) !== dealId));
     setStatusBanner({ tone: 'success', text: `Follow-up task added for ${String(deal.title)}.` });
   };
 
   const toggleTaskDone = async (taskId: string) => {
-    await fetch(`/api/crm/tasks/${encodeURIComponent(taskId)}`, {
+    const response = await fetch(`/api/crm/tasks/${encodeURIComponent(taskId)}`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ status: 'completed' }),
-    }).catch(() => {});
+    }).catch(() => null);
+    const updated = await savedTask(response, taskId);
+    if (updated?.status !== 'completed') return setErrorBanner('Task completion was not confirmed.');
     setTasks((prev) => prev.filter((t) => String(t.id) !== taskId));
   };
 
   const handleAddTask = async (e: React.FormEvent) => {
     e.preventDefault();
     const title = newTaskTitle.trim();
-    if (!title) return;
-    setNewTaskTitle('');
+    if (!title || savingTask) return;
+    setSavingTask(true);
+    setErrorBanner(null);
     const res = await fetch('/api/crm/tasks', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ title, priority: 'normal' }),
     }).catch(() => null);
-    const json = res && res.ok ? ((await res.json()) as { task?: Record<string, unknown> }) : null;
-    setTasks((prev) => [
-      json?.task ?? { id: `local-${Date.now()}`, title, priority: 'normal', status: 'open' },
-      ...prev,
-    ]);
+    const task = await savedTask(res);
+    setSavingTask(false);
+    if (!task) return setErrorBanner('Could not save this task. Check your access and try again.');
+    setTaskOpen(false);
+    setNewTaskTitle(current => current.trim() === title ? '' : current);
+    setTasks(prev => [task, ...prev]);
   };
 
-  const awarenessRows: ExecutiveAwarenessRow[] = initialData.recentActivities.slice(0, 8).map((a) => ({
-    id: String(a.id),
-    timeLabel: formatRelativeTime(String(a.occurred_at)),
-    actorLabel: `${formatHumanLabel(String(a.actor_kind ?? 'system'))}, ${String(a.actor_id)}`,
-    summary: String(a.summary),
-    inspectHref: `/records/${String(a.object_slug)}/${String(a.record_id)}`,
-  }));
+  const sample = initialData.source === 'preview';
+  const ownerNames = new Map<string, string>();
+  for (const [id, name] of [
+    ...tasks.map(task => [task.assignee_id, task.assignee_name]),
+    ...rottingDeals.map(deal => [deal.owner_id, deal.owner_name]),
+    ...quotes.map(quote => [quote.deal_owner_id, quote.deal_owner_name]),
+    ...bookings.map(booking => [booking.host_owner_id, booking.host_owner_name]),
+  ]) {
+    if (typeof id === 'string' && id) ownerNames.set(id, recordOwnerLabel(id, name));
+  }
+  const ownerOptions = [...ownerNames].filter(([,name]) => name !== 'Name unavailable')
+    .map(([value, label]) => ({value, label})).sort((a,b) => a.label.localeCompare(b.label));
+  const visibleTasks = tasks.filter(task => !owner || task.assignee_id === owner);
+  const visibleDeals = rottingDeals.filter(deal => !owner || deal.owner_id === owner);
+  const visibleQuotes = quotes.filter(quote => !owner || quote.deal_owner_id === owner);
+  const visibleProposals = proposals.filter(proposal => !owner || proposal.owner_id === owner);
+  const count = visibleQuotes.length + visibleProposals.length;
+  const contacts = owner ? [] : initialData.pendingCaptures ?? [];
+  const replyCount = visibleProposals.filter(item=>item.kind !== 'opt_out_compliance' && item.draft_reply_text).length;
+  const reviewCount = count + contacts.length;
+  const breakdown = [[visibleQuotes.length,'quote'],[replyCount,'reply draft'],[visibleProposals.length-replyCount,'proposal'],[contacts.length,'new contact']] as const;
+  const firstDecisionId = review?.itemId ?? String((visibleQuotes[0] ?? visibleProposals[0])?.id ?? '');
+  const columns = (owner: string, time: string) => <div className="crm-work-row crm-work-head">
+    <span>What</span><span>Company</span><span>{owner}</span><span>{time}</span>
+  </div>;
 
-  const pendingCaptureCount = initialData.pendingCaptureCount ?? 0;
-  const totalReview = quotes.length + proposals.length + pendingCaptureCount;
-  const actionableReviewCount = quotes.length + proposals.length;
-  const pendingDecisionsTotal = quotes.length + proposals.length + rottingDeals.length;
-  const pendingDecisionParts = [
-    quotes.length > 0 ? `${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'}` : null,
-    proposals.length > 0 ? `${proposals.length} ${proposals.length === 1 ? 'agent reply' : 'agent replies'}` : null,
-    rottingDeals.length > 0
-      ? `${rottingDeals.length} ${rottingDeals.length === 1 ? 'overdue deal' : 'overdue deals'}`
-      : null,
-  ].filter(Boolean);
-  const pendingDecisionSummary =
-    pendingDecisionParts.length === 0 ? 'Inbox clear' : pendingDecisionParts.join(', ');
-
-  return (
-    <div className="crm-page">
-      {onboardingCounts && (
-        <TodayOnboardingChecklist
-          mailboxCount={onboardingCounts.mailboxCount}
-          recordCount={summary.openDealsCount}
-          agentCount={onboardingCounts.agentCount}
-          evalRunCount={onboardingCounts.evalRunCount}
-        />
-      )}
-      {initialData.source === 'preview' && (
-        <div className="crm-subtle-banner">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <span className="crm-live-dot crm-live-dot-warn" aria-hidden="true" />
-            <span>Sample workspace active. Connect your CRM backend to load live records.</span>
-          </span>
-        </div>
-      )}
-
-      {errorBanner && (
-        <div className="crm-gate-callout" role="alert">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
-            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600, color: 'var(--ds-danger)' }}>
-              <AlertTriangle size={15} />
-              {errorBanner}
-            </span>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setErrorBanner(null)}>
-              Dismiss
-            </button>
+  function decisionActions(item: Record<string, unknown>, quote: boolean, recipient: string, label: string, href: string) {
+    const id = String(item.id);
+    const busy = !!(quote ? busyQuoteId : busyProposalId);
+    const kind = quote ? 'quote' : 'proposal';
+    const approve = () => quote ? approveQuote(item) : approveProposal(item);
+    const edited = edits[id];
+    const invalid = edited && (!edited.body.trim() || !edited.subject.trim());
+    const compact = !quote && !review?.itemId && !!recipient && !!item.draft_reply_text && item.kind !== 'opt_out_compliance' && !uncertain.has(id);
+    if (!quote && uncertain.has(id)) return <EmailRetry review recipient={recipient} historyHref={href}
+      subject={edited?.subject ?? String(item.draft_reply_subject || 'Re: '+item.headline)}
+      busy={busy || !!invalid} onConfirm={approve} />;
+    return <>
+      <div className="crm-panel-buttons">
+        <Button className={quote ? "crm-approve-quote" : undefined} variant={!sample && (id === firstDecisionId || review?.itemId === id) ? 'ink' : 'secondary'} disabled={busy || uncertain.has(id) || !!invalid} onClick={()=>compact ? setReview({itemId:id}) : approve()}>
+          {busy ? 'Working…' : sample ? 'Test approval' : compact ? 'Review' : label}
+        </Button>
+        {compact && <Button variant="secondary" disabled={busy} onClick={()=>setReview({itemId:id})}>Edit</Button>}
+        <Button variant={compact ? "ghost" : "secondary"} disabled={busy} aria-label={`Decline ${kind}`} onClick={event => {
+          declineTrigger.current = event.currentTarget;
+          setErrorBanner(null);
+          setDeclineCode(undefined);
+          setDecliningId(id);
+        }}>{compact ? 'Discard' : 'Decline'}</Button>
+        {quote && <Link href={href} className="crm-review-quote-link">Open quote</Link>}
+        {typeof item.approval_url === 'string' && item.approval_url &&
+          <a href={item.approval_url} target="_blank" rel="noreferrer">Open Action Ledger approval <ExternalLink size={12}/></a>}
+      </div>
+      {uncertain.has(id) && <EmailRetry recipient={recipient} historyHref={quote ? undefined : href} subject={typeof item.draft_reply_subject === 'string' ? item.draft_reply_subject : undefined} busy={busy} onConfirm={approve} />}
+      <Dialog open={decliningId === id} onOpenChange={open => {if (!open && !busy) setDecliningId(null);}}>
+        <DialogContent onCloseAutoFocus={event => {
+          const trigger = declineTrigger.current;
+          if (trigger?.isConnected) { event.preventDefault(); trigger.focus(); }
+        }}>
+          <DialogTitle>{quote ? `Decline quote ${String(item.version_num)}?` : 'Decline proposal?'}</DialogTitle>
+          <DialogDescription>
+            {quote ? `${String(item.company_name ?? item.deal_title ?? item.title)} · ${item.total_cents == null || !item.currency ? 'Amount unavailable' : formatCurrencyCents(Number(item.total_cents), String(item.currency))}. Declining retires this version. ` : `${String(item.headline)}. `}
+            {recipient ? `${recipient} will not receive an email.` : 'No email will be sent.'}
+          </DialogDescription>
+          <div className="crm-form-field">
+            <span className="crm-form-label">Reason</span>
+            <CrmSelect ariaLabel="Reason for declining" value={declineCode ?? 'wrong_judgment'} disabled={busy}
+              options={DECLINE_REASON_OPTIONS.map(option => ({value:option.code,label:option.label}))}
+              onChange={value => setDeclineCode(value as DeclineReasonCode)} />
+            {DECLINE_REASON_OPTIONS.find(option => option.code === declineCode)?.learningHint}
           </div>
-        </div>
-      )}
+          <label className="crm-form-field">
+            <span className="crm-form-label">Decision note</span>
+            <textarea className="crm-textarea" placeholder="Optional" value={notes[id] ?? ''} disabled={busy}
+              onChange={event => {const note = event.target.value; setNotes(prev => ({...prev, [id]:note}));}} />
+          </label>
+          {errorBanner && <p role="alert">{errorBanner}</p>}
+          <DialogFooter>
+            <Button variant="secondary" disabled={busy} onClick={() => setDecliningId(null)}>Cancel</Button>
+            <Button variant="danger" disabled={busy} onClick={() => quote ? submitDecline(item) : declineProposal(item)}>
+              {busy ? 'Saving…' : 'Confirm decline'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>;
+  }
 
-      {statusBanner && (
-        <div
-          className="crm-subtle-banner"
-          style={
-            statusBanner.tone === 'warn'
-              ? {
-                  borderColor: 'color-mix(in srgb, var(--ds-warning) 28%, transparent)',
-                  backgroundColor: 'var(--ds-warning-soft)',
-                  color: 'var(--ds-warning)',
-                }
-              : {
-                  borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
-                  backgroundColor: 'var(--ds-success-soft)',
-                  color: 'var(--ds-success)',
-                }
-          }
-        >
-          <span>{statusBanner.text}</span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            {statusBanner.actionUrl && (
-              <a
-                href={statusBanner.actionUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="crm-btn crm-btn-sm"
-              >
-                {statusBanner.actionLabel ?? 'Open Action Ledger'}
-                <ExternalLink size={12} />
-              </a>
-            )}
-            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setStatusBanner(null)}>
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
-
-      {stream.lastToast && (
-        <div className="crm-redirect-banner" role="status">
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Radio size={14} style={{ color: 'var(--ds-info)' }} />
-            <span>{stream.lastToast}</span>
-          </span>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={stream.clearToast}>
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {/* Wave U: Morning GTM Command Sweep Strip */}
-      <section className="crm-card" aria-label="Morning GTM Command" style={{ gap: '0.625rem' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 18rem' }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-              <strong style={{ fontSize: '0.875rem' }}>Morning GTM Command</strong>
-              <span className="crm-pill crm-pill-agent">Human-Approved</span>
-            </div>
-            <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-              Checks revivals, buying committee gaps, knowledge drift, and sequences, then queues drafts for your approval.
-            </span>
-          </div>
-          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-            <button
-              type="button"
-              className="crm-btn crm-btn-primary crm-btn-sm"
-              disabled={runningSweep}
-              onClick={() => void handleRunCommandSweep()}
-            >
-              <Play size={12} /> {runningSweep ? 'Sweeping GTM Stack...' : 'Run Morning GTM Sweep'}
-            </button>
-            <Link href="/reports" className="crm-btn crm-btn-sm">Reports</Link>
-            <Link href="/catalog?tab=knowledge" className="crm-btn crm-btn-sm">Knowledge</Link>
-            <Link href="/inbox?tab=sequences" className="crm-btn crm-btn-sm">Sequences</Link>
-          </div>
-        </div>
-
-        {sweepResult && (
-          <div style={{ display: 'grid', gap: '0.5rem' }}>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.5rem' }}>
-              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Revivals Ready</span>
-                <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.revivals_ready_now > 0 ? 'var(--ds-brand)' : undefined }}>
-                  {sweepResult.counts.revivals_ready_now}
-                </strong>
-              </div>
-              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Single-Threaded</span>
-                <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.single_threaded_deals > 0 ? 'var(--ds-warning)' : 'var(--ds-success)' }}>
-                  {sweepResult.counts.single_threaded_deals}
-                </strong>
-              </div>
-              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Knowledge Drift</span>
-                <strong className="crm-num" style={{ fontSize: '1rem' }}>
-                  {sweepResult.counts.dreaming_has_drift ? `+${sweepResult.counts.dreaming_lines_added} lines` : 'Synced'}
-                </strong>
-              </div>
-              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Sequences</span>
-                <strong className="crm-num" style={{ fontSize: '1rem' }}>
-                  {sweepResult.cadence_health.active} active, {sweepResult.cadence_health.stopped_reply} replied
-                </strong>
-              </div>
-            </div>
-
-            {sweepResult.top_actions.length > 0 && (
-              <div style={{ display: 'grid', gap: '0.3125rem' }}>
-                {sweepResult.top_actions.map((act) => (
-                  <Link
-                    key={act.code}
-                    href={act.href}
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.375rem',
-                      padding: '0.5rem 0.6875rem',
-                      borderRadius: '8px',
-                      border: '1px solid var(--ds-line)',
-                      backgroundColor: 'var(--ds-card)',
-                      textDecoration: 'none',
-                      color: 'inherit',
-                      fontSize: '0.8125rem',
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <strong>{act.label}</strong>{' '}
-                      <span className="crm-muted">{act.detail}</span>
-                    </div>
-                    <span className="crm-pill">Open</span>
-                  </Link>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      {totalReview > 0 && (
-        <div className="crm-subtle-banner" role="region" aria-label="For review">
-          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-            <span className="crm-pastel-tag" data-tone="amber">
-              For review
-            </span>
-            <strong style={{ color: 'var(--ds-foreground)', fontWeight: 600 }}>
-              {totalReview} {totalReview === 1 ? 'item' : 'items'} waiting for review
-            </strong>
-            <span className="crm-dim">
-              {[
-                quotes.length > 0 ? `${quotes.length} ${quotes.length === 1 ? 'quote' : 'quotes'}` : null,
-                proposals.length > 0 ? `${proposals.length} ${proposals.length === 1 ? 'reply draft' : 'reply drafts'}` : null,
-                pendingCaptureCount > 0 ? `${pendingCaptureCount} ${pendingCaptureCount === 1 ? 'auto-capture' : 'auto-captures'}` : null,
-              ]
-                .filter(Boolean)
-                .join(', ')}
-            </span>
-          </div>
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary crm-btn-sm"
-            onClick={() => setReviewDrawerOpen(true)}
-          >
-            Review all in split pane
-          </button>
-        </div>
-      )}
-
-      {/* Calm integer-cents summary strip */}
-      <section className="crm-kpi-strip-compact" aria-label="Pipeline summary">
-        <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Open pipeline</span>
-          <span className="crm-kpi-value">
-            {formatCurrencyCents(summary.openPipelineCents, summary.currency)}
-          </span>
-          <span className="crm-kpi-sub">
-            {summary.openDealsCount} active B2B {summary.openDealsCount === 1 ? 'deal' : 'deals'}
-          </span>
-        </div>
-        <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Weighted forecast</span>
-          <span className="crm-kpi-value">
-            {formatCurrencyCents(summary.weightedPipelineCents, summary.currency)}
-          </span>
-          <span className="crm-kpi-sub">Probability-weighted</span>
-        </div>
-        <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Rotting deals</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <span
-              className="crm-kpi-value"
-              style={{ color: rottingDeals.length > 0 ? 'var(--ds-danger)' : 'var(--ds-foreground)' }}
-            >
-              {rottingDeals.length}
-            </span>
-            {rottingDeals.length > 0 && (
-              <span className="crm-pill crm-pill-danger">Needs follow-up</span>
-            )}
-          </div>
-          <span className="crm-kpi-sub">
-            {rottingDeals.length > 0 ? 'Exceeds configured stage SLA' : 'All deals inside SLA'}
-          </span>
-        </div>
-        <div className="crm-kpi-card">
-          <span className="crm-kpi-label">Pending decisions</span>
-          <span className="crm-kpi-value">{pendingDecisionsTotal}</span>
-          <span className="crm-kpi-sub">{pendingDecisionSummary}</span>
-        </div>
-      </section>
-
-      <div className="crm-today-grid">
-        {/* Left: Needs Your Decision (Action Ledger Decision Cards) + Rotting Watch Strip */}
-        <section className="crm-section" aria-label="Needs your decision">
-          <div className="crm-section-head">
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <h2>Needs your decision</h2>
-              {initialData.source === 'live' && (
-                <span className="crm-pill" title="Org-scoped Server-Sent Events live stream">
-                  <span
-                    className={`crm-live-dot ${stream.connected ? '' : 'crm-live-dot-warn'}`}
-                    aria-hidden="true"
-                  />
-                  {stream.connected ? 'Live' : 'Connecting'}
-                </span>
-              )}
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                onClick={() =>
-                  dispatchRevenueAgentAsk({
-                    question: 'What should I focus on today?',
-                    routeContext: '/today',
-                  })
-                }
-              >
-                <MessageSquare size={13} /> Ask Agent
-              </button>
-              <Link href="/pipeline" className="crm-btn crm-btn-sm">
-                Open Pipeline →
-              </Link>
+  const quoteAmount = (q: Record<string, unknown>) => q.total_cents == null || !q.currency
+    ? 'Amount unavailable' : formatCurrencyCents(Number(q.total_cents), String(q.currency));
+  const quoteDecisions = visibleQuotes.map(q => {
+      const id = String(q.id);
+      const recipient = String(q.recipient_email ?? '');
+      const amount = quoteAmount(q);
+      const history = `/records/deal/${encodeURIComponent(String(q.deal_id))}?tab=quotes&quote=${encodeURIComponent(id)}`;
+      return <article className="crm-work-item" key={id}>
+        {review ? <div className="crm-work-detail">
+          <span className="crm-muted">Quote, {String(q.company_name ?? q.deal_title ?? q.title)}</span>
+          <strong>Quote {String(q.version_num)}, {amount}</strong>
+          {typeof q.discount_bps === 'number' && q.discount_bps > 0 && <span>{q.discount_bps / 100}% below list price</span>}
+          <span className="crm-muted">{q.recipient_name ? String(q.recipient_name)+' · ' : ''}{recipient || 'Recipient missing'}</span>
+        </div> : <div className="crm-work-row">
+          <div>
+            <span>Quote {String(q.version_num)}, {amount}</span>
+            <div className="crm-muted crm-quote-context">
+              {typeof q.discount_bps === 'number' && q.discount_bps > 0 && `${q.discount_bps / 100}% below list price. `}
+              {uncertain.has(id) ? 'Delivery unconfirmed. ' : ''}
+              {!recipient ? 'Recipient missing' : sample ? `Sample for ${recipient}. No email will be sent.` : `Approving emails ${recipient}.`}
             </div>
           </div>
+          <span><Initials name={String(q.company_name ?? '')}/>{String(q.company_name ?? q.deal_title ?? '—')}</span>
+          <span>{q.deal_owner_id || q.deal_owner_name ? <WorkOwner id={q.deal_owner_id} name={q.deal_owner_name}/> : '—'}</span>
+          <span>{q.created_at ? formatRelativeTime(String(q.created_at)) : '—'}</span>
+          {!review && <Button variant="secondary" onClick={() => setReview({ itemId: id })}>Review quote</Button>}
+        </div>}
+        {review && <div className="crm-work-detail">
 
-          {quotes.length === 0 && proposals.length === 0 && rottingDeals.length === 0 ? (
-            <div className="crm-empty-card">
-              <div className="crm-empty-icon crm-empty-icon-ok" aria-hidden="true">
-                <Check size={20} />
-              </div>
-              <h3 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>All caught up</h3>
-              <p className="crm-muted" style={{ margin: 0, maxWidth: '25rem' }}>
-                No quotes or stage-gate approvals are waiting, and every open wholesale deal is inside its stage SLA.
-              </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.375rem' }}>
-                <Link href="/pipeline" className="crm-btn crm-btn-primary">
-                  Review Pipeline
-                </Link>
-                <Link href="/directory/deal" className="crm-btn">
-                  Open Directory
-                </Link>
-              </div>
-            </div>
-          ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '1rem', minWidth: 0 }}>
-              {quotes.map((q) => {
-                const qid = String(q.id);
-                const amount = formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'));
-                const isPendingLedger = String(q.status ?? '') === 'pending_approval';
-                const approvalUrl = typeof q.approval_url === 'string' ? q.approval_url : undefined;
-                return (
-                  <div key={qid} style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', minWidth: 0 }}>
-                    <DecisionCard
-                      eyebrow={`Quote v${String(q.version_num)} for ${String(q.company_name ?? 'B2B Account')}`}
-                      urgencyLabel={isPendingLedger ? 'Pending approval' : 'Action Ledger gate'}
-                      highRisk
-                      headline={`Issue ${amount} quote to ${String(q.recipient_email ?? 'buyer')}`}
-                      artifact={
-                        <ImpactPreview
-                          scopeLabel={String(q.deal_title ?? q.title)}
-                          metrics={[
-                            { label: 'Quote total', value: amount, tone: 'positive' },
-                            { label: 'Version', value: `v${String(q.version_num)}`, tone: 'neutral' },
-                            { label: 'Deal stage', value: formatHumanLabel(String(q.stage_slug ?? 'proposal')), tone: 'neutral' },
-                            { label: 'Delivery', value: 'Transactional email', tone: 'neutral' },
-                          ]}
-                          notice={
-                            isPendingLedger
-                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}).`
-                              : 'Cold outbound is blocked on transactional email. Requires approval before sending.'
-                          }
-                        />
-                      }
-                      trustLine="Proposes to Action Ledger, sends via transactional email, and records an immutable receipt."
-                      primaryLabel={
-                        busyQuoteId === qid
-                          ? 'Submitting...'
-                          : isPendingLedger
-                            ? 'Re-check & send'
-                            : 'Approve & send via Ledger'
-                      }
-                      onPrimary={() => approveQuote(q)}
-                      declineLabel="Request changes"
-                      onDecline={() => setDecliningId(decliningId === qid ? null : qid)}
-                      detailsHref={`/records/deal/${String(q.deal_id)}`}
-                    />
-                    {approvalUrl && (
-                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                        <a
-                          href={approvalUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="crm-btn crm-btn-sm"
-                        >
-                          Open Action Ledger approval ({String(q.ledger_action_id ?? 'pending')})
-                          <ExternalLink size={12} />
-                        </a>
-                      </div>
-                    )}
-                    {decliningId === qid && (
-                      <DeclineReasonPicker
-                        selected={declineCode}
-                        onSelect={setDeclineCode}
-                        noteValue={declineNote}
-                        onNoteChange={setDeclineNote}
-                        onSubmit={() => submitDecline(q)}
-                        onCancel={() => setDecliningId(null)}
-                      />
-                    )}
-                  </div>
-                );
-              })}
-
-              {proposals.map((prop) => {
+          {typeof q.expires_at === 'string' && <span>Expires {formatShortDate(q.expires_at)}</span>}
+          <span className="crm-muted">{sample ? 'Sample data. No email will be sent.' : recipient
+            ? `Approving emails quote ${String(q.version_num)} to ${String(q.recipient_name || recipient)}.`
+            : 'A recipient is required to send this quote.'}
+            {q.status === 'pending_approval' && !sample && ' Waiting for approval. CRM verifies Action Ledger approval before sending by transactional email.'}</span>
+          <label className="crm-form-field">Decision note
+            <input className="crm-input" placeholder="Optional, recorded on decline" value={notes[id] ?? ''}
+              disabled={!!busyQuoteId} onChange={event => {
+                const note = event.target.value;
+                setNotes(prev => ({...prev, [id]:note}));
+              }} />
+          </label>
+          {decisionActions(q, true, recipient, 'Approve and send to ' + (q.recipient_name || recipient || 'recipient missing'), history)}
+        </div>}
+      </article>;
+    });
+  let proposalFooter: React.ReactNode = null;
+  const proposalDecisions = visibleProposals.map(prop => {
                 const pid = String(prop.id);
                 const intentLabel = formatHumanLabel(String(prop.intent ?? 'reply'));
-                const confidencePct = Math.round(Number(prop.confidence_bps ?? 8500) / 100);
+                const confidencePct = prop.confidence_bps == null ? null : percentFromBps(Number(prop.confidence_bps));
                 const isHighRisk = String(prop.risk ?? '') === 'high';
                 const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
                 const propPayload = (prop.payload_json as Record<string, unknown> | undefined) ?? {};
-                const aiModelTag =
-                  typeof propPayload.ai_model === 'string' && propPayload.ai_model !== 'rule-engine-v1'
-                    ? `, ${propPayload.ai_model}`
-                    : '';
-                const approvalUrl = typeof prop.approval_url === 'string' ? prop.approval_url : undefined;
                 const detailsHref = prop.deal_id
                   ? `/records/deal/${String(prop.deal_id)}`
                   : `/records/${String(prop.object_slug ?? 'person')}/${String(prop.record_id)}`;
-                return (
-                  <div key={pid} style={{ display: 'grid', gap: '0.625rem' }}>
-                    <DecisionCard
-                      eyebrow={`Reply Agent, ${intentLabel} (${confidencePct}% conf.${aiModelTag})`}
-                      urgencyLabel={isHighRisk ? 'Action Ledger gate' : 'Draft response'}
-                      highRisk={isHighRisk}
-                      headline={String(prop.headline)}
-                      artifact={
-                        <ImpactPreview
-                          scopeLabel={String(prop.deal_title ?? prop.company_name ?? prop.person_email ?? 'Deal room')}
-                          metrics={[
-                            { label: 'Buyer intent', value: intentLabel, tone: 'positive' },
-                            { label: 'Confidence', value: `${confidencePct}%`, tone: 'neutral' },
-                            { label: 'Risk tier', value: formatHumanLabel(String(prop.risk ?? 'standard')), tone: isHighRisk ? 'warning' : 'neutral' },
-                            { label: 'Contact', value: String(prop.person_name || prop.person_email || 'Buyer'), tone: 'neutral' },
-                          ]}
-                          notice={
-                            draftText
-                              ? `Draft reply: "${draftText.slice(0, 180)}${draftText.length > 180 ? '…' : ''}"`
-                              : String(prop.rationale ?? '')
-                          }
-                        />
-                      }
-                      trustLine={String(prop.rationale ?? 'Classified inbound reply with audited timeline logging.')}
-                      primaryLabel={
-                        busyProposalId === pid
-                          ? 'Executing...'
-                          : draftText
-                            ? 'Approve & send reply'
-                            : 'Approve proposal'
-                      }
-                      onPrimary={() => approveProposal(prop)}
-                      declineLabel="Dismiss"
-                      onDecline={() => setDecliningId(decliningId === pid ? null : pid)}
-                      detailsHref={detailsHref}
-                    />
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'flex-end', gap: '0.5rem' }}>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-sm"
-                        disabled={sendingSlackProposalId === pid}
-                        onClick={() => void sendProposalToSlack(prop)}
-                      >
-                        <Send size={12} /> {sendingSlackProposalId === pid ? 'Sending...' : 'Send to Slack'}
-                      </button>
-                      {Boolean(prop.person_id) && (
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-sm"
-                          onClick={() => void openEnrollPanel(pid)}
-                        >
-                          <ListOrdered size={12} /> {enrollingProposalId === pid ? 'Close Sequence' : 'Enroll in Sequence'}
-                        </button>
-                      )}
-                      {approvalUrl && (
-                        <a href={approvalUrl} target="_blank" rel="noreferrer" className="crm-btn crm-btn-sm">
-                          Open Action Ledger approval
-                          <ExternalLink size={12} />
-                        </a>
-                      )}
-                    </div>
+
+      const recipient = String(propPayload.from_email ?? '');
+      const sends = recipient && draftText && prop.kind !== 'opt_out_compliance';
+      const name = String(propPayload.from_name || (prop.person_email === recipient && prop.person_name) || recipient);
+      const subject = edits[pid]?.subject ?? String(prop.draft_reply_subject || 'Re: '+prop.headline);
+      const body = edits[pid]?.body ?? draftText;
+      const retry = uncertain.has(pid);
+      const historyHref = prop.person_id ? '/records/person/'+encodeURIComponent(String(prop.person_id)) : detailsHref;
+      if (slackReview === pid && review?.itemId === pid) return <SlackConnectorPanel key={pid} deferLoad={false} proposal={{
+            title: String(prop.headline ?? 'Proposal approval required'),
+            recipient: sends ? recipient : 'No email will be sent',
+            sending: sendingSlackProposalId !== null,
+            close: () => setSlackReview(null),
+            submit: async () => { await sendProposalToSlack(prop); setSlackReview(null); },
+          }}/>;
+      const actions = decisionActions(prop, false, recipient, sends ? 'Approve and send to ' + name : 'Approve proposal', historyHref);
+      if (review?.itemId === pid) proposalFooter = actions;
+      if (review && !review.itemId && sends && !retry) return <article className="crm-work-item crm-work-detail" key={pid}>
+        <span className="crm-muted">Reply draft, {String(prop.company_name || 'Not known')}</span>
+        <strong>To {name}: {subject}</strong>
+        {name !== recipient && <span className="crm-muted">{recipient}</span>}
+        <p className="crm-muted">“{body.length > 85 ? body.slice(0,85)+'…' : body}”</p>
+        {isHighRisk && <span>Approval required</span>}
+        {sample && <span>Sample data. No email will be sent.</span>}
+        {actions}
+      </article>;
+      return <article className="crm-work-item" key={pid}>
+        {!review ? <div className="crm-work-row">
+          <div>
+            <span>{String(prop.headline)}</span><div className="crm-muted">{recipient}</div>
+            {uncertain.has(pid) && <div className="crm-muted">Delivery unconfirmed</div>}
+          </div><span><Initials name={String(prop.company_name ?? "")}/>{String(prop.company_name ?? '—')}</span>
+          <span className="crm-work-assistant"><span className="crm-assistant-mark" aria-hidden>A</span> Assistant</span><span>{formatWorkDate(prop.due_at)}</span>
+          <Button variant="secondary" size="sm" className="crm-review-proposal" onClick={() => setReview({ itemId: pid })}>Review proposal</Button>
+        </div> : <div className={review.itemId ? "crm-work-detail crm-review-detail" : "crm-work-detail"}>
+          <div><strong>{sends ? 'Reply to ' + name : String(prop.headline)}</strong>
+            {recipient && <p className="crm-muted">{recipient}</p>}</div>
+          {retry && <>
+            <Notice error title="Delivery is unconfirmed." />
+            <p className="crm-muted">Check History before sending again. A second email could reach {name}.</p>
+            <label className="crm-form-field">Subject<input className="crm-input" value={subject} disabled={!!busyProposalId} required maxLength={300}
+              onChange={event=>setEdits({...edits,[pid]:{subject:event.target.value,body}})} /></label>
+          </>}
+          {(!sends || confidencePct !== null || isHighRisk) && <span>{intentLabel}{confidencePct !== null && ` · ${confidencePct}% confidence`}{isHighRisk && ' · Approval required'}</span>}
+          {Boolean(prop.rationale) && <span>{String(prop.rationale)}</span>}
+          {!retry && <dl className="crm-plain-facts">
+            <dt>Record</dt><dd><Link href={detailsHref}>{String(prop.company_name ?? prop.headline)}</Link></dd>
+            {sends && <><dt>Subject</dt><dd>{subject}</dd></>}
+            <dt>State</dt><dd>{prop.status === 'pending' ? <span className="crm-quote-context crm-help">Waiting for approval</span> : formatHumanLabel(String(prop.status ?? 'Not known'))}</dd>
+          </dl>}
+          {sends ? <label className="crm-form-field">Email
+            <textarea aria-label="Email" className="crm-textarea" rows={6} required maxLength={16000} disabled={!!busyProposalId} value={body}
+              onChange={event=>setEdits({...edits,[pid]:{subject,body:event.target.value}})} />
+          </label> : draftText && <div className="crm-bulk-draft">{draftText}</div>}
+          {edits[pid] && (!body.trim() || !subject.trim()) && <p role="alert">Enter a subject and an email.</p>}
+          {!retry && <>
+          <span className="crm-muted">{sample ? 'Sample data. No email will be sent.' : sends ? 'Approving sends this reply to '+name+'.' : 'Approval records this decision. Check the record separately for changes. No email will be sent.'}</span>
+          <label className="crm-form-field">Decision note
+            <input className="crm-input" placeholder="Optional, recorded on decline" value={notes[pid] ?? ''}
+              disabled={!!busyProposalId} onChange={event => {
+                const note = event.target.value;
+                setNotes(prev => ({...prev, [pid]:note}));
+              }} />
+          </label>
+          {review.itemId && <Link href={detailsHref} className="crm-btn">Open record</Link>}
+          </>}
+          {!review.itemId && actions}
+
                     {enrollingProposalId === pid && (
                       <div
                         style={{
@@ -1113,606 +928,413 @@ export function TodayWorkspace({ initialData }: { initialData: TodayData }) {
                         )}
                       </div>
                     )}
-                    {decliningId === pid && (
-                      <DeclineReasonPicker
-                        selected={declineCode}
-                        onSelect={setDeclineCode}
-                        noteValue={declineNote}
-                        onNoteChange={setDeclineNote}
-                        onSubmit={() => declineProposal(prop)}
-                        onCancel={() => setDecliningId(null)}
-                      />
-                    )}
-                  </div>
-                );
-              })}
 
-              {rottingDeals.length > 0 && (
-                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', minWidth: 0, marginTop: quotes.length > 0 ? '0.25rem' : 0 }}>
-                  <div className="crm-section-head">
-                    <h3 style={{ margin: 0, fontSize: '0.875rem', fontWeight: 600 }}>Rotting deals watch</h3>
-                    <span className="crm-dim">Past configured stage SLA</span>
-                  </div>
-                  {rottingDeals.map((deal) => {
-                    const amount = formatCurrencyCents(Number(deal.amount_cents ?? 0), String(deal.currency ?? 'USD'));
-                    const stageLabel = String(deal.stage_name ?? formatHumanLabel(String(deal.stage_slug ?? '')));
-                    return (
-                      <div key={String(deal.id)} className="crm-rotting-row">
-                        <div style={{ display: 'grid', gap: '0.25rem', flex: '1 1 12rem', minWidth: 0 }}>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                            <Link
-                              href={`/records/deal/${String(deal.id)}`}
-                              style={{ fontWeight: 600, fontSize: '0.875rem', textDecoration: 'none' }}
-                            >
-                              {String(deal.title)}
-                            </Link>
-                            <span className="crm-pill crm-pill-danger crm-num">
-                              {String(deal.days_in_stage)}d / {String(deal.rotting_days)}d SLA
-                            </span>
-                          </div>
-                          <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                            {String(deal.company_name ?? 'Account')}, {stageLabel},{' '}
-                            <span className="crm-num" style={{ fontWeight: 600, color: 'var(--ds-foreground)' }}>
-                              {amount}
-                            </span>
-                            , close {formatShortDate(deal.close_date ? String(deal.close_date) : null)}
-                          </div>
-                        </div>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0, maxWidth: '100%' }}>
-                          <StaleDealRescueButton
-                            dealId={String(deal.id)}
-                            dealTitle={String(deal.title)}
-                            compact
-                          />
-                          <button
-                            type="button"
-                            className="crm-btn crm-btn-sm"
-                            onClick={() => scheduleRottingFollowUp(deal)}
-                          >
-                            Add 24h follow-up
-                          </button>
-                          <Link
-                            href={`/records/deal/${String(deal.id)}`}
-                            className="crm-muted"
-                            style={{ fontSize: '0.75rem', fontWeight: 500, textDecoration: 'none' }}
-                          >
-                            Open →
-                          </Link>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+        </div>}
+      </article>;
+    });
+  const decisions = [...quoteDecisions, ...proposalDecisions];
+  const selected = decisions.findIndex(decision => decision.key === review?.itemId);
+
+  const visibleBookings = bookings.filter(booking => !owner || booking.host_owner_id === owner);
+  const closeReview = () => {
+    setSlackReview(null);
+    setReview(null);
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) reviewAll.current?.focus();
+    });
+  };
+  const taskCount = visibleTasks.length + visibleDeals.length + visibleBookings.length;
+  const drafts = visibleProposals.filter(prop => prop.kind !== 'opt_out_compliance' && prop.draft_reply_text);
+  const sequences = drafts.filter(prop => prop.person_id && !uncertain.has(String(prop.id)));
+  const automations = (initialData.recentActivities ?? []).filter(activity => activity.actor_kind === 'flow' &&
+    (!owner || activity.owner_id === owner) && activity.record_id && activity.object_slug);
+  const hasSchedule = visibleBookings.length > 0 || automations.length > 0;
+  const firstDay = !tasks.length && !rottingDeals.length && !quotes.length && !proposals.length
+    && !bookings.length && summary.openDealsCount === 0;
+  const showSetup = !review && (setupRequested || firstDay && setupDismissed === false);
+
+  return (
+    <div className="crm-page" data-reviewing={!!review}>
+      {errorBanner && (
+        <div className="crm-gate-callout" role="alert">
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.75rem' }}>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', fontWeight: 600, color: 'var(--ds-danger)' }}>
+              <AlertTriangle size={15} />
+              {errorBanner}
+            </span>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={() => setErrorBanner(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {statusBanner && (
+        <div
+          className="crm-subtle-banner"
+          style={
+            statusBanner.tone === 'warn'
+              ? {
+                  borderColor: 'color-mix(in srgb, var(--ds-warning) 28%, transparent)',
+                  backgroundColor: 'var(--ds-warning-soft)',
+                  color: 'var(--ds-warning)',
+                }
+              : {
+                  borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
+                  backgroundColor: 'var(--ds-success-soft)',
+                  color: 'var(--ds-success)',
+                }
+          }
+        >
+          <span>{statusBanner.text}</span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            {statusBanner.actionUrl && (
+              <a
+                href={statusBanner.actionUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="crm-btn crm-btn-sm"
+              >
+                {statusBanner.actionLabel ?? 'Open Action Ledger'}
+                <ExternalLink size={12} />
+              </a>
+            )}
+            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setStatusBanner(null)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
+      {stream.lastToast && (
+        <div className="crm-redirect-banner" role="status">
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
+            <Radio size={14} style={{ color: 'var(--ds-info)' }} />
+            <span>{stream.lastToast}</span>
+          </span>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={stream.clearToast}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <PageActions titleBadge={!showSetup && ownerOptions.length > 0 && <CrmSelect className={review ? "crm-review-owner" : "crm-today-owner"} ariaLabel="Owner" prefix="Owner" size="sm" value={owner}
+        options={[{value:'', label:'Everyone'}, ...ownerOptions]} onChange={setOwner}/>}>
+        <Notices/>
+        {!showSetup && <Button variant="ghost" ref={reviewAll} aria-label="More Today actions" onClick={() => setToolsOpen(true)}><Ellipsis size={16}/></Button>}
+        {!showSetup && <Button variant="secondary" className="crm-new-task" onClick={() => setTaskOpen(true)}>New task</Button>}
+      </PageActions>
+      {searchParams?.get('missing') === 'record' && <div className="crm-subtle-banner crm-sample-note" role="alert">
+        <AlertTriangle size={16} aria-hidden="true"/>
+        <span><strong>That item is no longer available.</strong> The link may refer to an item that was moved or removed.</span>
+        <Link className="crm-btn crm-btn-sm" href="/today" replace>Back to Today</Link>
+      </div>}
+      <div id="crm-today-notice-failure" />
+      {sample && <div className="crm-subtle-banner crm-sample-note">
+        <AlertTriangle size={16} aria-hidden="true"/>
+        <span><strong>Sample data.</strong> Try a review or task here. Customers will not receive messages.</span>
+        {!showSetup && <Button variant="secondary" size="sm" onClick={() => {setToolsOpen(false); setSetupRequested(true);}}>View setup</Button>}
+      </div>}
+      {initialData.source === 'live' && !stream.connected && (
+        <Notice error title="Updates are paused." action={<Button variant="secondary" size="sm" onClick={() => router.refresh()}>Refresh</Button>}>
+          The page may be out of date. Refresh to check for new work.
+        </Notice>
+      )}
+      {showSetup ? <TodayOnboardingChecklist organizationName={organizationName} organizationConnected={organizationConnected}
+        mailboxCount={onboardingCounts?.mailboxCount ?? 0}
+        agentReady={Boolean(onboardingCounts?.agentCount && onboardingCounts?.evalRunCount)} onDismiss={dismissSetup}/> : <>
+      {taskOpen && <RecordPanel title="New task" submit="Add task" busy={savingTask}
+        onClose={() => {setTaskOpen(false); setNewTaskTitle('');}} onSubmit={handleAddTask}>
+        <label className="crm-form-field"><span className="crm-form-label">Task</span><input id="new-task" className="crm-input" required disabled={savingTask}
+          value={newTaskTitle} onChange={e => setNewTaskTitle(e.target.value)}/></label>
+        {errorBanner && <p role="alert">{errorBanner}</p>}
+      </RecordPanel>}
+        <section className="crm-section" aria-label="Needs your decision">
+          {review ? <div className="crm-subtle-banner crm-sample-note">
+            <AlertTriangle size={16} aria-hidden="true" />
+            <span><strong>{reviewCount} {reviewCount === 1 ? 'thing waits' : 'things wait'} for your review.</strong>{' '}
+              {breakdown.filter(([n])=>n).map(([n,label])=>n+' '+label+(n===1?'':'s')).join(', ')}</span>
+            <Button variant="secondary" size="sm" onClick={() => setReview({})}>Review</Button>
+          </div> : <div className="crm-section-head">
+            <div className="crm-today-section-label">
+              <h2>Needs your decision</h2>
+              <span className="crm-muted">{count}</span>
+              {count > 0 && <span className="crm-dim">Someone is waiting for your answer</span>}
             </div>
-          )}
-        </section>
 
-        {/* Right: Auto-Capture Queue + Open Tasks + Upcoming Bookings + Executive Awareness Log */}
-        <div style={{ display: 'grid', gap: '1.25rem' }}>
+          </div>}
+          {slackReview && review?.itemId === slackReview && selected >= 0 ? decisions[selected] : review ? <SidePanel title="For review" onClose={closeReview}
+            footer={proposalFooter ?? <Button variant="secondary" size="sm" onClick={closeReview}>Close</Button>}>
+            {errorBanner && <p role="alert">{errorBanner}</p>}
+            {statusBanner && <p role="status">{statusBanner.text}</p>}
+            {review.itemId && selected < 0 ? <p role="status">This decision is no longer waiting for review.</p>
+              : review.itemId ? decisions[selected] : reviewCount ? <div className="crm-today-decisions">{decisions}
+                {contacts.length > 0 && <AutoCaptureQueueCard compact reviewCards initialSuggestions={contacts} onAccepted={()=>router.refresh()} />}
+              </div> : 'All decisions reviewed.'}
+          </SidePanel> : count ? <div className="crm-work-table">{columns('From', 'Waiting')}{decisions}</div> : 'No decisions waiting.'}
+        </section>
+        <section className="crm-section" aria-label="To do">
+          <div className="crm-section-head">
+            <div className="crm-today-section-label"><h2>To do</h2><span className="crm-muted">{taskCount}</span>
+              {taskCount > 0 && <span className="crm-dim">Due now, or a deal past its limit</span>}
+            </div>
+          </div>
+          {taskCount ? <div className="crm-work-table crm-today-tasks">
+            {columns('Owner', 'Due')}
+            {visibleDeals.map(deal => <div key={String(deal.id)} className="crm-work-row">
+              <div className="crm-today-task">
+                <div className="crm-task-name">
+                <Link className="crm-name-line" title={String(deal.title)} href={'/records/deal/' + String(deal.id)}>{String(deal.title)}</Link>
+                <span className="crm-muted">{deal.amount_cents == null ? 'No amount' : formatCurrencyCents(Number(deal.amount_cents), String(deal.currency ?? ''))}</span>
+                {' · '}<span className="crm-muted">{stageAge(deal, String(deal.stage_name ?? formatHumanLabel(String(deal.stage_slug))), deal.rotting_days)}</span></div>
+              </div>
+              <span><Initials name={String(deal.company_name ?? "")}/>{String(deal.company_name ?? '—')}</span>
+              <span><WorkOwner id={deal.owner_id} name={deal.owner_name}/></span>
+              <span>{formatWorkDate(deal.close_date)}</span>
+              <div className="crm-panel-buttons"><Link className="crm-btn" href={'/records/deal/' + String(deal.id)}>Open deal</Link>
+              <Popover>
+                <PopoverTrigger asChild><Button variant="ghost" size="sm" aria-label={`Follow up on ${deal.title}`}>…</Button></PopoverTrigger>
+                <PopoverContent align="end" className="crm-view-options crm-deal-menu">
+                  <Link href={'/records/deal/' + String(deal.id)}>Open {String(deal.company_name ?? deal.title)}</Link>
+                  <Button variant="secondary" size="sm" onClick={() => scheduleRottingFollowUp(deal)}>Add task due in 24 hours</Button>
+                  <StaleDealRescueButton dealId={String(deal.id)} dealTitle={String(deal.title)} label="Draft a follow-up for review"/>
+                </PopoverContent>
+              </Popover>
+              </div>
+            </div>)}
+            {visibleTasks.map(t => <div key={String(t.id)} className="crm-work-row">
+              <div className="crm-today-task">
+                <Button type="button" variant="ghost" size="sm"
+                  aria-label={`Complete task ${String(t.title)}`} onClick={() => toggleTaskDone(String(t.id))}>
+                  <Circle size={18} aria-hidden />
+                </Button>
+                <div className="crm-task-name" title={String(t.title)}>{t.object_slug && t.record_id ?
+                  <Link className="crm-name-line" href={`/records/${String(t.object_slug)}/${String(t.record_id)}`}>{String(t.title)}</Link>
+                  : <span className="crm-name-line">{String(t.title)}</span>}
+                  {t.priority && t.priority !== 'normal' ? <span className="crm-muted">{formatHumanLabel(String(t.priority))}</span> : null}
+                </div>
+              </div>
+              <span><Initials name={String(t.company_name ?? "")}/>{String(t.company_name ?? '—')}</span>
+              <span><WorkOwner id={t.assignee_id} name={t.assignee_name}/></span>
+              <span style={typeof t.due_at === 'string' && Date.parse(t.due_at) < Date.now() ? {color:'var(--ds-danger)', fontWeight:review ? 400 : 500} : undefined}>{formatWorkDate(t.due_at)}</span>
+              {Boolean(t.object_slug && t.record_id) && <Link className="crm-btn" href={`/records/${String(t.object_slug)}/${String(t.record_id)}`}>
+                Open {formatHumanLabel(String(t.object_slug)).toLowerCase()}
+              </Link>}
+            </div>)}
+            {visibleBookings.map(booking => {
+              const slot = formatBookingSlot(typeof booking.slot_start_at === 'string' ? booking.slot_start_at : null);
+              return <div key={String(booking.id)} className="crm-work-row">
+                <div className="crm-today-task"><Circle size={18} aria-hidden/><div className="crm-task-name"><div>Meet {String(booking.guest_name ?? booking.guest_email_norm ?? 'Guest')}</div>
+                  {Boolean(booking.notes) && <div className="crm-muted">{String(booking.notes)}</div>}
+                </div></div>
+                <span><Initials name={String(booking.company_name ?? "")}/>{String(booking.company_name ?? '—')}</span>
+                <span><WorkOwner id={booking.host_owner_id} name={booking.host_owner_name}/></span>
+                <span>{slot.day ? `${slot.day}, ${slot.time} UTC` : '—'}</span>
+                <Button variant="secondary" onClick={() => setBriefing({kind:'booking', booking})}>Open meeting</Button>
+              </div>;
+            })}
+          </div> : 'All tasks completed.'}
+        </section>
+        <section className="crm-section">
+          <div className="crm-today-section-label"><h2>Suggestions</h2>
+            <span className="crm-muted">{initialData.pendingCaptureCount ?? "—"}</span><span className="crm-muted">Nothing is waiting on these</span>
+          </div>
           <AutoCaptureQueueCard
             compact={true}
             onAccepted={() => router.refresh()}
             initialSuggestions={initialData.pendingCaptures}
             initialPendingCount={initialData.pendingCaptureCount}
           />
-          <section className="crm-section" aria-label="Open tasks">
-            <div className="crm-card">
-              <div className="crm-section-head">
-                <h2 style={{ fontSize: '0.875rem' }}>Open tasks</h2>
-                <span className="crm-pill crm-num">{tasks.length}</span>
-              </div>
+          {(drafts.length > 0 || (hasSchedule && showSchedule)) && <div className="crm-work-table crm-next" role="region" aria-label="Next">
+            <div className="crm-work-row crm-work-head"><span>Next</span><span>Company</span><span>When</span></div>
+            {visibleBookings.map(booking=><div className="crm-work-row" key={'brief-'+booking.id}>
+              <div>Upcoming booking<div className="crm-muted">{String(booking.notes || booking.guest_name || 'Not known')}</div></div>
+              <span><Initials name={String(booking.company_name ?? "")}/>{String(booking.company_name ?? '—')}</span><span>{formatWorkDate(booking.slot_start_at)}</span>
+              <Button variant="secondary" onClick={()=>setBriefing({kind:'booking',booking})}>Brief</Button>
+            </div>)}
+            {sequences.map(prop => <div key={'sequence-' + prop.id} className="crm-work-row">
+              <div>Suggested sequence<div className="crm-muted">{String(prop.person_name || prop.person_email || prop.headline)}</div></div>
+              <span><Initials name={String(prop.company_name ?? "")}/>{String(prop.company_name ?? '—')}</span>
+              <span>{formatWorkDate(prop.due_at)}</span>
+              <Button variant="secondary" size="sm" onClick={() => {
+                const id = String(prop.id);
+                setReview({itemId:id});
+                if (enrollingProposalId !== id) void openEnrollPanel(id);
+              }}>Choose sender</Button>
+            </div>)}
+            {drafts.map(prop => <div key={'draft-' + prop.id} className="crm-work-row">
+              <div>Draft for review<div className="crm-muted">{String(prop.headline)}</div>
+                {uncertain.has(String(prop.id)) && <span>Delivery unconfirmed</span>}</div>
+              <span><Initials name={String(prop.company_name ?? "")}/>{String(prop.company_name ?? '—')}</span>
+              <span>{formatWorkDate(prop.due_at)}</span>
+              <Button variant="secondary" size="sm" onClick={() => setReview({itemId:String(prop.id)})}>Review</Button>
+            </div>)}
+            {automations.map(event=>{
+              const task = visibleTasks.find(item=>item.id === (event.task_id ?? (event.object_slug === 'task' ? event.record_id : null)));
+              return <div className="crm-work-row" key={'event-'+event.id}>
+              <div>Automation<div className="crm-muted">{String(event.summary || 'Not known')}</div></div>
+              <span><Initials name={String(event.company_name ?? "")}/>{String(event.company_name ?? '—')}</span><span>{formatWorkDate(event.occurred_at)}</span>
+              {task ? <Button variant="secondary" onClick={()=>setEventTask(task)}>Open task</Button> :
+                event.object_slug !== 'task' && <Link className="crm-btn" href={'/records/'+encodeURIComponent(String(event.object_slug))+'/'+encodeURIComponent(String(event.record_id))}>
+                Open {formatHumanLabel(String(event.object_slug)).toLowerCase()}
+              </Link>}
+            </div>})}
 
-              <form onSubmit={handleAddTask} style={{ display: 'flex', gap: '0.5rem', minWidth: 0 }}>
-                <input
-                  className="crm-input"
-                  style={{ flex: 1, minWidth: 0 }}
-                  placeholder="Add a quick follow-up task..."
-                  value={newTaskTitle}
-                  onChange={(e) => setNewTaskTitle(e.target.value)}
-                />
-                <button type="submit" className="crm-btn" style={{ flexShrink: 0, whiteSpace: 'nowrap' }}>
-                  <Plus size={14} /> Add
-                </button>
-              </form>
-
-              {tasks.length === 0 ? (
-                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                  All tasks completed.
-                </p>
-              ) : (
-                <div style={{ display: 'grid', gap: '0.5rem' }}>
-                  {tasks.map((t) => {
-                    const priority = String(t.priority ?? 'normal');
-                    return (
-                      <div
-                        key={String(t.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'flex-start',
-                          gap: '0.625rem',
-                          paddingTop: '0.5rem',
-                          borderTop: '1px solid var(--ds-line)',
-                        }}
-                      >
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-ghost"
-                          style={{ padding: '0.125rem', minHeight: 'auto' }}
-                          aria-label={`Complete task ${String(t.title)}`}
-                          onClick={() => toggleTaskDone(String(t.id))}
-                        >
-                          {t.status === 'completed' ? <CheckCircle2 size={16} /> : <Circle size={16} />}
-                        </button>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ fontSize: '0.8125rem', fontWeight: 500 }}>{String(t.title)}</div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', marginTop: '0.25rem', fontSize: '0.75rem' }}>
-                            <span
-                              className={`crm-pill ${
-                                priority === 'urgent'
-                                  ? 'crm-pill-danger'
-                                  : priority === 'high'
-                                    ? 'crm-pill-warn'
-                                    : ''
-                              }`}
-                            >
-                              {formatHumanLabel(priority)}
-                            </span>
-                            {Boolean(t.due_at) && (
-                              <span className="crm-dim crm-num">Due {formatShortDate(String(t.due_at))}</span>
-                            )}
-                            {Boolean(t.object_slug && t.record_id) && (
-                              <Link
-                                href={`/records/${String(t.object_slug)}/${String(t.record_id)}`}
-                                style={{ color: 'var(--ds-foreground)', fontWeight: 500, textDecoration: 'none' }}
-                              >
-                                Open record →
-                              </Link>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+            <div className="crm-next-links">
+              <button type="button" onClick={() => setToolsOpen(true)}>Morning review</button> · <Link href="/reports">Reports</Link>, <Link href="/catalog?tab=knowledge">Knowledge</Link> and <Link href="/inbox?tab=sequences">Sequences</Link>
             </div>
-          </section>
-
-          {bookings.length > 0 && (
-            <section className="crm-section" aria-label="Upcoming bookings">
-              <div className="crm-card">
-                <div className="crm-section-head">
-                  <h2 style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                    <Calendar size={14} style={{ color: 'var(--ds-muted)' }} />
-                    Upcoming bookings
-                  </h2>
-                  <span className="crm-dim">Confirmed</span>
-                </div>
-                <div style={{ display: 'grid', gap: '0.5rem' }}>
-                  {bookings.slice(0, 4).map((b) => {
-                    const slot = formatBookingSlot(b.slot_start_at ? String(b.slot_start_at) : null);
-                    const href = b.deal_id
-                      ? `/records/deal/${String(b.deal_id)}`
-                      : b.person_id
-                        ? `/records/person/${String(b.person_id)}`
-                        : null;
-                    return (
-                      <div
-                        key={String(b.id)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: '0.75rem',
-                          paddingTop: '0.5rem',
-                          borderTop: '1px solid var(--ds-line)',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.625rem', minWidth: 0 }}>
-                          <div style={{ width: '3.25rem', flexShrink: 0, display: 'grid' }}>
-                            <span className="crm-num" style={{ fontSize: '0.75rem', fontWeight: 600 }}>
-                              {slot.time}
-                            </span>
-                            <span className="crm-dim" style={{ fontSize: '0.6875rem' }}>
-                              {slot.day}
-                            </span>
-                          </div>
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: '0.8125rem', fontWeight: 500 }}>
-                              {String(b.guest_name ?? b.guest_email_norm ?? 'Guest')}
-                              {b.company_name ? `, ${String(b.company_name)}` : ''}
-                            </div>
-                            {Boolean(b.notes) && (
-                              <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                                {String(b.notes)}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                        {href && (
-                          <Link
-                            href={href}
-                            style={{ fontSize: '0.75rem', fontWeight: 500, color: 'var(--ds-info)', textDecoration: 'none', flexShrink: 0 }}
-                          >
-                            Brief →
-                          </Link>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+          </div>}
+          {eventTask && <SidePanel title="Task" onClose={()=>setEventTask(null)}>
+            <strong>{String(eventTask.title)}</strong>
+            <dl className="crm-plain-facts">
+              <dt>Assigned to</dt><dd><WorkOwner id={eventTask.assignee_id} name={eventTask.assignee_name}/></dd>
+              <dt>Due</dt><dd>{formatWorkDate(eventTask.due_at)}</dd>
+            </dl>
+            {Boolean(eventTask.record_id && eventTask.object_slug) &&
+              <Link className="crm-btn" href={'/records/'+encodeURIComponent(String(eventTask.object_slug))+'/'+encodeURIComponent(String(eventTask.record_id))}>Open record</Link>}
+          </SidePanel>}
+          {toolsOpen && <SidePanel title="Today actions" onClose={() => setToolsOpen(false)}>
+            {!!count && <Button variant="ink" onClick={() => { setToolsOpen(false); setReview({}); }}>Review all</Button>}
+            <div className="crm-panel-buttons">
+              <Button variant="secondary" size="sm" onClick={() => {setToolsOpen(false); setSetupRequested(true);}}>View setup</Button>
+              <Button variant="secondary" size="sm" onClick={() => {setToolsOpen(false); setBriefing({kind:'archive'});}}>Meeting briefs</Button>
+            </div>
+            <div className="crm-panel-buttons">
+              <Button variant="secondary" size="sm" onClick={() => {setToolsOpen(false); dispatchRevenueAgentAsk({question:'What should I focus on today?', routeContext:'/today'});}}>Ask Assistant</Button>
+              <Link className="crm-btn crm-btn-sm" href="/pipeline">Open pipeline</Link>
+            </div>
+            {visibleProposals.map(prop => <Card key={String(prop.id)}>
+              <CardHeader>
+                <CardTitle>{String(prop.headline ?? 'Proposal approval required')}</CardTitle>
+              </CardHeader>
+              <div className="crm-panel-buttons justify-center px-4 py-3">
+                <Button variant="secondary" disabled={sendingSlackProposalId === prop.id} onClick={()=>{setToolsOpen(false);setReview({itemId:String(prop.id)});setSlackReview(String(prop.id));}}>Send to Slack</Button>
+                {Boolean(prop.person_id) && <Button variant="secondary" onClick={()=>{
+                  setToolsOpen(false);setReview({itemId:String(prop.id)});void openEnrollPanel(String(prop.id));
+                }}>Enroll in sequence</Button>}
               </div>
-            </section>
-          )}
+            </Card>)}
+            {hasSchedule && !drafts.length && <Button variant="secondary" onClick={() => {
+              setToolsOpen(false);
+              setShowSchedule(!showSchedule);
+              if (!showSchedule) requestAnimationFrame(() => document.querySelector('.crm-next')?.scrollIntoView({block:'nearest'}));
+            }}>{showSchedule ? 'Hide' : 'Show'} bookings and automations</Button>}
+      <section className="crm-card" aria-label="Morning review" style={{ gap: '0.625rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 18rem' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+              <Play size={14} style={{ color: 'var(--ds-brand)' }} />
+              <strong style={{ fontSize: '0.875rem' }}>Morning review</strong>
+              <span className="crm-pill crm-pill-agent">Review before sending</span>
+            </div>
+            <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
+              Check deals due for follow-up, missing contacts, changes to team knowledge, and sequence activity.
+            </span>
+          </div>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
+            <button
+              type="button"
+              className="crm-btn crm-btn-sm"
+              disabled={runningSweep}
+              onClick={() => void handleRunCommandSweep()}
+            >
+              <Play size={12} /> {runningSweep ? 'Reviewing...' : 'Run review'}
+            </button>
+            <Link href="/reports" className="crm-btn crm-btn-sm">Reports</Link>
+            <Link href="/catalog?tab=knowledge" className="crm-btn crm-btn-sm">Knowledge</Link>
+            <Link href="/inbox?tab=sequences" className="crm-btn crm-btn-sm">Sequences</Link>
+          </div>
+        </div>
 
-          <MeetingPrepPanel bookings={bookings} compact={true} initialPreps={initialData.meetingPreps} />
+        {sweepResult && (
+          <div style={{ display: 'grid', gap: '0.5rem' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.5rem' }}>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Revivals Ready</span>
+                <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.revivals_ready_now > 0 ? 'var(--ds-brand)' : undefined }}>
+                  {sweepResult.counts.revivals_ready_now}
+                </strong>
+              </div>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Single-Threaded</span>
+                <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.single_threaded_deals > 0 ? 'var(--ds-warning)' : 'var(--ds-success)' }}>
+                  {sweepResult.counts.single_threaded_deals}
+                </strong>
+              </div>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Knowledge Drift</span>
+                <strong className="crm-num" style={{ fontSize: '1rem' }}>
+                  {sweepResult.counts.dreaming_has_drift ? `+${sweepResult.counts.dreaming_lines_added} lines` : 'Synced'}
+                </strong>
+              </div>
+              <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Sequences</span>
+                <strong className="crm-num" style={{ fontSize: '1rem' }}>
+                  {sweepResult.cadence_health.active} active · {sweepResult.cadence_health.stopped_reply} replied
+                </strong>
+              </div>
+            </div>
 
-          <section className="crm-section" aria-label="Agent and Flow awareness">
-            {awarenessRows.length > 0 ? (
-              <ExecutiveAwarenessList title="Agent & Flow awareness" rows={awarenessRows} />
-            ) : (
-              <div className="crm-card">
-                <div className="crm-kpi-label">Agent &amp; Flow awareness</div>
-                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                  No recent agent or automation activity yet. Governed Flow runs and CRM actions appear here automatically.
-                </p>
+            {sweepResult.top_actions.length > 0 && (
+              <div style={{ display: 'grid', gap: '0.3125rem' }}>
+                {sweepResult.top_actions.map((act) => (
+                  <Link
+                    key={act.code}
+                    href={act.href}
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.375rem',
+                      padding: '0.5rem 0.6875rem',
+                      borderRadius: '8px',
+                      border: '1px solid var(--ds-line)',
+                      backgroundColor: 'var(--ds-card)',
+                      textDecoration: 'none',
+                      color: 'inherit',
+                      fontSize: '0.8125rem',
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <strong>{act.label}</strong>{' '}
+                      <span className="crm-muted">{act.detail}</span>
+                    </div>
+                    <span className="crm-pill">Open</span>
+                  </Link>
+                ))}
               </div>
             )}
-          </section>
-        </div>
-      </div>
+          </div>
+        )}
+      </section>
+          </SidePanel>}
+        </section>
+        {briefing && <SidePanel title={briefing.kind === 'booking' ? 'Meeting briefing' : 'Meeting briefs'} onClose={() => setBriefing(null)}>
+          {briefing.kind === 'booking' && (() => {
+            const row = briefing.booking;
+            const slug = row.deal_id ? 'deal' : row.person_id ? 'person' : null;
+            const id = row.deal_id ?? row.person_id;
+            return slug && id ? <Link className="crm-btn crm-btn-sm" href={`/records/${slug}/${encodeURIComponent(String(id))}`}>Open record</Link> : null;
+          })()}
+          <MeetingPrepPanel bookings={briefing.kind === 'booking' ? [briefing.booking] : bookings}
+            bookingId={briefing.kind === 'booking' ? String(briefing.booking.id) : undefined}
+            initialPreps={initialData.meetingPreps}/>
+        </SidePanel>}
+      </>}
 
-      {reviewDrawerOpen && (
-        <div
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 70,
-            backgroundColor: 'var(--crm-scrim)',
-            display: 'flex',
-            justifyContent: 'flex-end',
-          }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setReviewDrawerOpen(false);
-          }}
-        >
-          <aside
-            role="dialog"
-            aria-modal="true"
-            aria-label="For review split pane"
-            style={{
-              width: 'min(34rem, 94vw)',
-              height: '100%',
-              backgroundColor: 'var(--ds-card)',
-              borderLeft: '1px solid var(--crm-line-control)',
-              boxShadow: 'var(--ds-shadow-float)',
-              display: 'flex',
-              flexDirection: 'column',
-              minWidth: 0,
-            }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '0.75rem',
-                padding: '1rem 1.25rem',
-                borderBottom: '1px solid var(--ds-line)',
-              }}
-            >
-              <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-                <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>For review</h2>
-                <span className="crm-pastel-tag crm-num" data-tone={totalReview > 0 ? 'amber' : 'emerald'}>
-                  {totalReview} waiting
-                </span>
-              </div>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-                <span className="crm-kbd">Esc</span>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-ghost crm-btn-sm"
-                  style={{ padding: '0.25rem' }}
-                  aria-label="Close review drawer"
-                  onClick={() => setReviewDrawerOpen(false)}
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
 
-            <div
-              style={{
-                flex: 1,
-                overflowY: 'auto',
-                padding: '1rem 1.25rem',
-                display: 'grid',
-                alignContent: 'start',
-                gap: '0.875rem',
-              }}
-            >
-              {errorBanner && (
-                <div className="crm-gate-callout" role="alert">
-                  <span>{errorBanner}</span>
-                </div>
-              )}
-              {statusBanner && (
-                <div
-                  className="crm-subtle-banner"
-                  style={
-                    statusBanner.tone === 'warn'
-                      ? {
-                          borderColor: 'color-mix(in srgb, var(--ds-warning) 28%, transparent)',
-                          backgroundColor: 'var(--ds-warning-soft)',
-                          color: 'var(--ds-warning)',
-                        }
-                      : {
-                          borderColor: 'color-mix(in srgb, var(--ds-success) 28%, transparent)',
-                          backgroundColor: 'var(--ds-success-soft)',
-                          color: 'var(--ds-success)',
-                        }
-                  }
-                >
-                  <span>{statusBanner.text}</span>
-                </div>
-              )}
-
-              {quotes.length === 0 && proposals.length === 0 ? (
-                <div className="crm-empty-card" style={{ padding: '1.5rem 1.25rem' }}>
-                  <div className="crm-empty-icon crm-empty-icon-ok" aria-hidden="true">
-                    <Check size={18} />
-                  </div>
-                  <h3 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>All approvals cleared</h3>
-                  <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-                    {pendingCaptureCount > 0
-                      ? `All quotes and reply drafts are decided. ${pendingCaptureCount} auto-capture ${pendingCaptureCount === 1 ? 'suggestion remains' : 'suggestions remain'} in the queue on Today.`
-                      : 'Every pending quote approval and Reply Agent draft has been reviewed.'}
-                  </p>
-                </div>
-              ) : (
-                <>
-                  {quotes.map((q) => {
-                    const qid = String(q.id);
-                    const amount = formatCurrencyCents(Number(q.total_cents ?? 0), String(q.currency ?? 'USD'));
-                    const isPendingLedger = String(q.status ?? '') === 'pending_approval';
-                    const isBusy = busyQuoteId === qid;
-                    return (
-                      <article key={qid} className="crm-batch-card" aria-label={`Quote v${String(q.version_num)}`}>
-                        <div style={{ padding: '0.75rem 0.875rem', display: 'grid', gap: '0.375rem' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
-                              <span className="crm-pastel-tag" data-tone="amber">
-                                Quote v{String(q.version_num)}
-                              </span>
-                              <span className="crm-dim">
-                                {isPendingLedger ? 'Action Ledger pending' : 'Approval gate'}
-                              </span>
-                            </div>
-                            <strong className="crm-num" style={{ fontSize: '0.9375rem' }}>
-                              {amount}
-                            </strong>
-                          </div>
-                          <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>
-                            {String(q.deal_title ?? q.title ?? 'Wholesale quote')}
-                          </div>
-                          <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                            Recipient: <strong style={{ color: 'var(--ds-foreground)' }}>{String(q.recipient_email ?? 'buyer')}</strong>
-                            {q.company_name ? `, ${String(q.company_name)}` : ''}, stage {formatHumanLabel(String(q.stage_slug ?? 'proposal'))}
-                          </div>
-                          <div
-                            style={{
-                              marginTop: '0.25rem',
-                              padding: '0.5rem 0.625rem',
-                              borderRadius: 'var(--ds-radius-sm)',
-                              backgroundColor: 'var(--ds-subtle)',
-                              fontSize: '0.75rem',
-                              color: 'var(--ds-muted)',
-                            }}
-                          >
-                            {isPendingLedger
-                              ? `Awaiting Action Ledger approval (${String(q.ledger_action_id ?? 'approval pending')}). Approving verifies the Action Ledger approval, then sends by transactional email.`
-                              : 'Proposes to Action Ledger, sends via transactional email, and writes an immutable receipt.'}
-                          </div>
-                          {typeof q.approval_url === 'string' && q.approval_url && (
-                            <div>
-                              <a
-                                href={q.approval_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="crm-btn crm-btn-sm"
-                              >
-                                Approve in Action Ledger <ExternalLink size={12} />
-                              </a>
-                            </div>
-                          )}
-                        </div>
-                        <div className="crm-batch-footer">
-                          <Link
-                            href={`/records/deal/${String(q.deal_id)}`}
-                            className="crm-muted"
-                            style={{ fontSize: '0.75rem', textDecoration: 'none', fontWeight: 500 }}
-                            onClick={() => setReviewDrawerOpen(false)}
-                          >
-                            Open Deal →
-                          </Link>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-ghost crm-btn-sm"
-                              disabled={isBusy}
-                              onClick={() => void submitDecline(q)}
-                            >
-                              Dismiss
-                            </button>
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-primary crm-btn-sm"
-                              disabled={isBusy}
-                              onClick={() => void approveQuote(q)}
-                            >
-                              {isBusy ? 'Working...' : 'Approve'}
-                            </button>
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })}
-
-                  {proposals.map((prop) => {
-                    const pid = String(prop.id);
-                    const intentLabel = formatHumanLabel(String(prop.intent ?? 'reply'));
-                    const confidencePct = Math.round(Number(prop.confidence_bps ?? 8500) / 100);
-                    const isHighRisk = String(prop.risk ?? '') === 'high';
-                    const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
-                    const isBusy = busyProposalId === pid;
-                    const detailsHref = prop.deal_id
-                      ? `/records/deal/${String(prop.deal_id)}`
-                      : `/records/${String(prop.object_slug ?? 'person')}/${String(prop.record_id)}`;
-                    return (
-                      <article key={pid} className="crm-batch-card" aria-label={String(prop.headline ?? 'Reply Agent draft')}>
-                        <div style={{ padding: '0.75rem 0.875rem', display: 'grid', gap: '0.375rem' }}>
-                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', flexWrap: 'wrap' }}>
-                              <span className="crm-pastel-tag" data-tone="blue">
-                                Reply Agent: {intentLabel}
-                              </span>
-                              <span className="crm-dim crm-num">{confidencePct}%</span>
-                            </div>
-                            {isHighRisk && (
-                              <span className="crm-pastel-tag" data-tone="amber">
-                                High risk
-                              </span>
-                            )}
-                          </div>
-                          <div style={{ fontWeight: 600, fontSize: '0.875rem' }}>
-                            {String(prop.headline ?? 'Proposed reply')}
-                          </div>
-                          <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                            Recipient:{' '}
-                            <strong style={{ color: 'var(--ds-foreground)' }}>
-                              {String(prop.person_name || prop.person_email || 'Buyer')}
-                            </strong>
-                            {prop.deal_title || prop.company_name
-                              ? `, ${String(prop.deal_title ?? prop.company_name)}`
-                              : ''}
-                          </div>
-                          {Boolean(prop.rationale) && (
-                            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-                              {String(prop.rationale)}
-                            </p>
-                          )}
-                          {draftText && (
-                            <div
-                              style={{
-                                marginTop: '0.25rem',
-                                padding: '0.5rem 0.625rem',
-                                border: '1px solid var(--ds-line)',
-                                borderRadius: 'var(--ds-radius-sm)',
-                                backgroundColor: 'var(--ds-subtle)',
-                                fontSize: '0.75rem',
-                                whiteSpace: 'pre-wrap',
-                                lineHeight: 1.5,
-                              }}
-                            >
-                              {draftText}
-                            </div>
-                          )}
-                          {typeof prop.approval_url === 'string' && prop.approval_url && (
-                            <div>
-                              <a
-                                href={prop.approval_url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="crm-btn crm-btn-sm"
-                              >
-                                Approve in Action Ledger <ExternalLink size={12} />
-                              </a>
-                            </div>
-                          )}
-                        </div>
-                        <div className="crm-batch-footer">
-                          <Link
-                            href={detailsHref}
-                            className="crm-muted"
-                            style={{ fontSize: '0.75rem', textDecoration: 'none', fontWeight: 500 }}
-                            onClick={() => setReviewDrawerOpen(false)}
-                          >
-                            Inspect record →
-                          </Link>
-                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-ghost crm-btn-sm"
-                              disabled={isBusy}
-                              onClick={() => void declineProposal(prop)}
-                            >
-                              Dismiss
-                            </button>
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-primary crm-btn-sm"
-                              disabled={isBusy}
-                              onClick={() => void approveProposal(prop)}
-                            >
-                              {isBusy ? 'Working...' : 'Approve'}
-                            </button>
-                          </div>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </>
-              )}
-
-              {pendingCaptureCount > 0 && (
-                <div className="crm-batch-card" aria-label="Pending auto-captures">
-                  <div style={{ padding: '0.75rem 0.875rem', display: 'grid', gap: '0.25rem' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <span className="crm-pastel-tag" data-tone="purple">
-                        Auto-Capture Queue
-                      </span>
-                      <span className="crm-dim crm-num">{pendingCaptureCount} pending</span>
-                    </div>
-                    <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-                      New contacts and companies extracted from email &amp; calendar are ready to accept in the Auto-Capture card on Today.
-                    </p>
-                  </div>
-                  {(initialData.pendingCaptures ?? []).slice(0, 3).map((cap) => (
-                    <div key={String(cap.id)} className="crm-batch-row">
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 500, fontSize: '0.8125rem' }}>
-                          {String(cap.full_name ?? cap.email_norm ?? 'Captured contact')}
-                        </div>
-                        <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                          {[cap.job_title, cap.company_name].filter(Boolean).map(String).join(', ')}
-                        </div>
-                      </div>
-                      <span className="crm-pill crm-num">
-                        {Math.round(Number(cap.confidence ?? 0.9) * 100)}%
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="crm-batch-footer" style={{ padding: '0.75rem 1.25rem' }}>
-              <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-                {actionableReviewCount} {actionableReviewCount === 1 ? 'decision' : 'decisions'} remaining
-                {pendingCaptureCount > 0 ? `, ${pendingCaptureCount} auto-captures` : ''}
-              </span>
-              <button
-                type="button"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                onClick={() => setReviewDrawerOpen(false)}
-              >
-                Done
-              </button>
-            </div>
-          </aside>
-        </div>
-      )}
     </div>
   );
+}
+
+export function approvalResult(sample: boolean, provider?: string | null) {
+  if (sample || provider === 'sandbox') return 'Sample proposal reviewed. No email sent.';
+  return provider ? 'Approval recorded. Check History for delivery details.' :
+    'Approval recorded. Check the record to see whether the change was applied.';
+}
+
+function WorkOwner({id, name}: {id: unknown; name: unknown}) {
+  const label = recordOwnerLabel(id, name);
+  return <><Initials name={label}/>{label}</>;
 }

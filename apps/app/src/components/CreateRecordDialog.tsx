@@ -1,8 +1,14 @@
 'use client';
 
+import { CustomValueInput } from './CustomValueInput';
+
+import { Button, Checkbox, Popover, PopoverContent, PopoverTrigger, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
+import { WorkDateInput } from './WorkDateInput';
+import { RecordPanel } from './RecordPanel';
+
 import { useRouter } from 'next/navigation';
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Building2, Handshake, Layers, Plus, UserPlus, X } from 'lucide-react';
+import { Building2, ChevronDown, Handshake, Layers, Plus, UserPlus, X } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -33,8 +39,8 @@ interface LookupOption {
 }
 
 const STANDARD_TABS: Array<{ slug: string; label: string; singular: string }> = [
-  { slug: 'person', label: 'Contact', singular: 'Contact' },
   { slug: 'company', label: 'Company', singular: 'Company' },
+  { slug: 'person', label: 'Person', singular: 'Person' },
   { slug: 'deal', label: 'Deal', singular: 'Deal' },
 ];
 
@@ -68,7 +74,10 @@ function parseCurrencyToCents(raw: string): number | null {
 export function CreateRecordDialog({
   open,
   initialObjectSlug = 'person',
+  initialCompany,
+  customOptions,
   allowSwitchObject = true,
+  ownerOptions = [],
   defaultOpenRecord = false,
   objects: providedObjects,
   defaultPipelineSlug,
@@ -78,7 +87,10 @@ export function CreateRecordDialog({
 }: {
   open: boolean;
   initialObjectSlug?: string;
+  customOptions?: (field: Record<string, unknown>) => CrmSelectOption[];
+  initialCompany?: {id: string; name: string};
   allowSwitchObject?: boolean;
+  ownerOptions?: CrmSelectOption[];
   defaultOpenRecord?: boolean;
   objects?: Array<Record<string, unknown>>;
   defaultPipelineSlug?: string;
@@ -89,6 +101,7 @@ export function CreateRecordDialog({
   const router = useRouter();
   const fieldId = useId();
   const [slug, setSlug] = useState(initialObjectSlug === 'lists' ? 'person' : initialObjectSlug);
+  const [typesOpen, setTypesOpen] = useState(false);
   const [openAfterCreate, setOpenAfterCreate] = useState(defaultOpenRecord);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -107,6 +120,11 @@ export function CreateRecordDialog({
   const [personCompanyId, setPersonCompanyId] = useState('');
 
   // Company fields
+  const [ownersByType, setOwnersByType] = useState<Record<string,string>>({});
+  const ownerId = ownersByType[slug] ?? '';
+  const ownerField = ownerOptions.length > 0 && <label className="crm-form-field"><span className="crm-form-label">Owner</span>
+    <CrmSelect ariaLabel="Owner" value={ownerId} options={[{value:'',label:'Automatic'}, ...ownerOptions]} onChange={value => setOwnersByType(current => ({...current, [slug]:value}))}/>
+  </label>;
   const [companyName, setCompanyName] = useState('');
   const [companyDomain, setCompanyDomain] = useState('');
   const [companyIndustry, setCompanyIndustry] = useState('');
@@ -118,6 +136,7 @@ export function CreateRecordDialog({
   const [dealTitle, setDealTitle] = useState('');
   const [dealPipeline, setDealPipeline] = useState(defaultPipelineSlug ?? '');
   const [dealStage, setDealStage] = useState('');
+  const [amountFocused, setAmountFocused] = useState(false);
   const [dealAmount, setDealAmount] = useState('');
   const [dealCurrency, setDealCurrency] = useState('USD');
   const [dealCloseDate, setDealCloseDate] = useState('');
@@ -143,6 +162,7 @@ export function CreateRecordDialog({
     setPersonCompanyId('');
 
     setCompanyName('');
+    setOwnersByType({});
     setCompanyDomain('');
     setCompanyIndustry('');
     setCompanyLifecycle('prospect');
@@ -155,21 +175,13 @@ export function CreateRecordDialog({
     setDealAmount('');
     setDealCurrency('USD');
     setDealCloseDate('');
-    setDealCompanyId('');
+    setDealCompanyId(initialCompany?.id ?? '');
     setDealPersonId('');
 
     setCustomDisplayName('');
     setCustomValues({});
-  }, [open, initialObjectSlug, defaultOpenRecord, defaultPipelineSlug, pipelineStages]);
+  }, [open, initialObjectSlug, initialCompany?.id, defaultOpenRecord, defaultPipelineSlug, pipelineStages]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -316,12 +328,14 @@ export function CreateRecordDialog({
   const dealCompanySelectOptions = useMemo<CrmSelectOption[]>(
     () => [
       { value: '', label: 'No company linked' },
+      ...(initialCompany && !companies.some(company => company.id === initialCompany.id)
+        ? [{value: initialCompany.id, label: initialCompany.name}] : []),
       ...companies.map((c) => ({
         value: c.id,
         label: c.label,
       })),
     ],
-    [companies],
+    [companies, initialCompany],
   );
 
   const personSelectOptions = useMemo<CrmSelectOption[]>(
@@ -344,7 +358,7 @@ export function CreateRecordDialog({
     () =>
       activeStageOptions.map((s) => ({
         value: s.slug,
-        label: `${s.name} (${Math.round(s.probabilityBps / 100)}%)`,
+        label: `${s.name}, ${Math.round(s.probabilityBps / 100)}%`,
       })),
     [activeStageOptions],
   );
@@ -376,6 +390,7 @@ export function CreateRecordDialog({
       }
       payload = {
         name: companyName.trim(),
+        ...(ownerId && { owner_id: ownerId }),
         domain_norm: companyDomain.trim() || null,
         industry: companyIndustry.trim() || null,
         lifecycle_stage: companyLifecycle,
@@ -390,6 +405,7 @@ export function CreateRecordDialog({
       const chosenStage = activeStageOptions.find((s) => s.slug === dealStage) ?? activeStageOptions[0];
       payload = {
         title: dealTitle.trim(),
+        ...(ownerId && { owner_id: ownerId }),
         pipeline_slug: dealPipeline || pipelines[0]?.slug || 'sales',
         stage_slug: chosenStage?.slug ?? 'qualification',
         probability_bps: chosenStage?.probabilityBps ?? 2500,
@@ -422,6 +438,7 @@ export function CreateRecordDialog({
       }
       payload = {
         display_name: customDisplayName.trim(),
+        ...(ownerId && {owner_id: ownerId}),
         values_json: valuesJson,
       };
     }
@@ -435,6 +452,7 @@ export function CreateRecordDialog({
       });
       const json = (await res.json()) as {
         ok?: boolean;
+        previewMode?: boolean;
         record?: Record<string, unknown>;
         error?: { message?: string };
       };
@@ -445,7 +463,7 @@ export function CreateRecordDialog({
 
       onCreated?.(slug, json.record);
       onClose();
-      if (openAfterCreate && json.record.id) {
+      if (openAfterCreate && !json.previewMode && json.record.id) {
         router.push(`/records/${encodeURIComponent(slug)}/${encodeURIComponent(String(json.record.id))}`);
       } else {
         router.refresh();
@@ -457,84 +475,40 @@ export function CreateRecordDialog({
     }
   };
 
+  const custom = !STANDARD_TABS.some(tab => tab.slug === slug);
   return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Create ${activeTab.singular}`}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="crm-modal crm-modal-lg"
-        style={{ maxHeight: '86vh', display: 'flex', flexDirection: 'column', minWidth: 0 }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1.125rem 1.375rem',
-            borderBottom: '1px solid var(--ds-line)',
-            flexShrink: 0,
-          }}
-        >
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1.0625rem', fontWeight: 600 }}>
-              New {activeTab.singular}
-            </h2>
-          </div>
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close">
-            <X size={16} />
-          </button>
-        </div>
-
-        <form
-          onSubmit={handleSubmit}
-          style={{ display: 'flex', flexDirection: 'column', minHeight: 0, flex: 1 }}
-        >
+    <RecordPanel inlineActions={custom} title={`New ${activeTab.singular.toLowerCase()}`} submit={`Create ${activeTab.singular.toLowerCase()}`} busy={submitting} onClose={onClose} onSubmit={handleSubmit}
+      recordTypeTabs={allowSwitchObject ? confirmSwitch => {
+        const changeType = (value: string) => {
+          setTypesOpen(false);
+          if (value === slug || !confirmSwitch()) return;
+          setSlug(value);
+          setError(null);
+        };
+        return <div className="crm-panel-buttons">
+          <Tabs value={slug} onValueChange={changeType}>
+            <TabsList aria-label="Record type">
+              {STANDARD_TABS.map(tab => <TabsTrigger value={tab.slug} key={tab.slug}>{tab.label}</TabsTrigger>)}
+            </TabsList>
+          </Tabs>
+          {customObjectTabs.length > 0 && <Popover open={typesOpen} onOpenChange={setTypesOpen}>
+            <PopoverTrigger asChild><Button variant="secondary" type="button" aria-label="More record types">More <ChevronDown size={14} aria-hidden="true" /></Button></PopoverTrigger>
+            <PopoverContent className="crm-view-options">
+              {customObjectTabs.map(tab => <Button key={tab.slug} type="button" variant="ghost" aria-pressed={tab.slug === slug}
+                onClick={() => changeType(tab.slug)}>{tab.label}</Button>)}
+            </PopoverContent>
+          </Popover>}
+        </div>;
+      } : undefined}>
           <div
             style={{
-              padding: '1rem 1.375rem',
+
               display: 'grid',
               gap: '0.875rem',
-              overflowY: 'auto',
+
               minWidth: 0,
             }}
           >
-            {allowSwitchObject && (
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Object type">
-                {allTabs.map((tab) => {
-                  const active = tab.slug === slug;
-                  return (
-                    <button
-                      key={tab.slug}
-                      type="button"
-                      className={`crm-btn crm-btn-sm ${active ? 'crm-btn-primary' : ''}`}
-                      onClick={() => {
-                        setSlug(tab.slug);
-                        setError(null);
-                      }}
-                    >
-                      {tab.slug === 'person' ? (
-                        <UserPlus size={13} />
-                      ) : tab.slug === 'company' ? (
-                        <Building2 size={13} />
-                      ) : tab.slug === 'deal' ? (
-                        <Handshake size={13} />
-                      ) : (
-                        <Layers size={13} />
-                      )}
-                      {tab.label}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-
             {error && (
               <div className="crm-gate-callout" role="alert">
                 {error}
@@ -543,14 +517,13 @@ export function CreateRecordDialog({
 
             {slug === 'person' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-first-name`} className="crm-form-label">First name</label>
                     <input
                       id={`${fieldId}-first-name`}
                       autoFocus
                       className="crm-input"
-                      placeholder="Maya"
                       value={firstName}
                       onChange={(e) => setFirstName(e.target.value)}
                     />
@@ -560,21 +533,19 @@ export function CreateRecordDialog({
                     <input
                       id={`${fieldId}-last-name`}
                       className="crm-input"
-                      placeholder="Chen"
                       value={lastName}
                       onChange={(e) => setLastName(e.target.value)}
                     />
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <div className="crm-form-field">
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
+                  <div className="crm-form-field" style={{gridColumn:"1 / -1"}}>
                     <label htmlFor={`${fieldId}-work-email`} className="crm-form-label">Work email</label>
                     <input
                       id={`${fieldId}-work-email`}
                       type="email"
                       className="crm-input crm-mono"
-                      placeholder="maya@northstarroasters.com"
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                     />
@@ -584,91 +555,89 @@ export function CreateRecordDialog({
                     <input
                       id={`${fieldId}-job-title`}
                       className="crm-input"
-                      placeholder="VP of Wholesale Buying"
                       value={jobTitle}
                       onChange={(e) => setJobTitle(e.target.value)}
                     />
                   </div>
-                </div>
-
-                <div className="crm-form-field">
-                  <label htmlFor={`${fieldId}-person-company`} className="crm-form-label">Company (optional)</label>
+                  <div className="crm-form-field">
+                  <label htmlFor={`${fieldId}-person-company`} className="crm-form-label">Company</label>
                   <CrmSelect
                     id={`${fieldId}-person-company`}
-                    ariaLabel="Company (optional)"
+                    ariaLabel="Company"
                     value={personCompanyId}
                     options={personCompanySelectOptions}
                     onChange={setPersonCompanyId}
                     style={{ width: '100%' }}
                   />
                 </div>
+                  <div className="crm-form-field" style={{gridColumn:'1 / -1'}}>
+                    <span className="crm-form-label">May we email them?</span>
+                    <span>Set consent in Edit after saving.</span>
+                    <small className="crm-muted">Set to Allowed only when they said yes.</small>
+                  </div>
+                </div>
               </div>
             )}
 
             {slug === 'company' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <div className="crm-form-field">
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
+                  <div className="crm-form-field" style={{gridColumn:"1 / -1"}}>
                     <label htmlFor={`${fieldId}-company-name`} className="crm-form-label">Company name</label>
                     <input
                       id={`${fieldId}-company-name`}
                       autoFocus
                       required
                       className="crm-input"
-                      placeholder="Northstar Roasters"
                       value={companyName}
                       onChange={(e) => setCompanyName(e.target.value)}
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-domain`} className="crm-form-label">Website domain</label>
+                    <label htmlFor={`${fieldId}-company-domain`} className="crm-form-label">Website</label>
                     <input
                       id={`${fieldId}-company-domain`}
                       className="crm-input crm-mono"
-                      placeholder="northstarroasters.com"
                       value={companyDomain}
                       onChange={(e) => setCompanyDomain(e.target.value)}
                     />
                   </div>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-company-industry`} className="crm-form-label">Industry</label>
                     <input
                       id={`${fieldId}-company-industry`}
                       className="crm-input"
-                      placeholder="Specialty Beverage"
                       value={companyIndustry}
                       onChange={(e) => setCompanyIndustry(e.target.value)}
                     />
                   </div>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-lifecycle`} className="crm-form-label">Lifecycle stage</label>
+                    <label htmlFor={`${fieldId}-company-lifecycle`} className="crm-form-label">Lifecycle</label>
                     <CrmSelect
                       id={`${fieldId}-company-lifecycle`}
-                      ariaLabel="Lifecycle stage"
+                      ariaLabel="Lifecycle"
                       value={companyLifecycle}
                       options={LIFECYCLE_SELECT_OPTIONS}
                       onChange={setCompanyLifecycle}
                       style={{ width: '100%' }}
                     />
                   </div>
+                  {ownerField}
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 7.5rem', gap: '0.75rem' }}>
+                <div style={{ display: 'grid', alignItems: 'start', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-company-arr`} className="crm-form-label">Annual revenue / ARR (optional)</label>
+                    <label htmlFor={`${fieldId}-company-arr`} className="crm-form-label">Yearly revenue</label>
                     <input
                       id={`${fieldId}-company-arr`}
+                      placeholder="Not known"
                       type="number"
                       min="0"
                       step="1"
                       className="crm-input crm-num"
-                      placeholder="450000"
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
-                    />
+                    /><small>Optional</small>
                   </div>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-company-currency`} className="crm-form-label">Currency</label>
@@ -689,19 +658,42 @@ export function CreateRecordDialog({
             {slug === 'deal' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
                 <div className="crm-form-field">
-                  <label htmlFor={`${fieldId}-deal-title`} className="crm-form-label">Deal title</label>
+                  <label htmlFor={`${fieldId}-deal-title`} className="crm-form-label">Deal name</label>
                   <input
                     id={`${fieldId}-deal-title`}
                     autoFocus
                     required
                     className="crm-input"
-                    placeholder="Northstar Q2 Wholesale Expansion"
                     value={dealTitle}
                     onChange={(e) => setDealTitle(e.target.value)}
                   />
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(11rem, 1fr))', gap: '0.75rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-company`} className="crm-form-label">Company</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-company`}
+                      ariaLabel="Company"
+                      value={dealCompanyId}
+                      options={dealCompanySelectOptions}
+                      onChange={setDealCompanyId}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor={`${fieldId}-deal-person`} className="crm-form-label">Contact</label>
+                    <CrmSelect
+                      id={`${fieldId}-deal-person`}
+                      ariaLabel="Contact"
+                      value={dealPersonId}
+                      options={personSelectOptions}
+                      onChange={setDealPersonId}
+                      style={{ width: '100%' }}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.75rem' }}>
                   {pipelines.length > 0 && (
                     <div className="crm-form-field">
                       <label htmlFor={`${fieldId}-deal-pipeline`} className="crm-form-label">Pipeline</label>
@@ -728,19 +720,25 @@ export function CreateRecordDialog({
                   </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(9.5rem, 1fr))', gap: '0.75rem' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '0.75rem' }}>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-deal-amount`} className="crm-form-label">Amount</label>
+                    <div className="crm-deal-amount-field">
+                    {!amountFocused && dealAmount && <span className="crm-deal-formatted" aria-hidden="true">
+                      {new Intl.NumberFormat('en-US', {style:'currency', currency:dealCurrency, minimumFractionDigits:0}).format(Number(dealAmount))}
+                    </span>}
                     <input
+                      onFocus={() => setAmountFocused(true)}
+                      onBlur={() => setAmountFocused(false)}
                       id={`${fieldId}-deal-amount`}
                       type="number"
                       min="0"
                       step="1"
                       className="crm-input crm-num"
-                      placeholder="48000"
                       value={dealAmount}
                       onChange={(e) => setDealAmount(e.target.value)}
                     />
+                    </div>
                   </div>
                   <div className="crm-form-field">
                     <label htmlFor={`${fieldId}-deal-currency`} className="crm-form-label">Currency</label>
@@ -750,53 +748,26 @@ export function CreateRecordDialog({
                       value={dealCurrency}
                       options={CURRENCY_SELECT_OPTIONS}
                       onChange={setDealCurrency}
-                      mono
-                      style={{ width: '100%' }}
-                    />
-                  </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-close-date`} className="crm-form-label">Expected close date</label>
-                    <input
-                      id={`${fieldId}-deal-close-date`}
-                      type="date"
-                      className="crm-input crm-num"
-                      value={dealCloseDate}
-                      onChange={(e) => setDealCloseDate(e.target.value)}
                     />
                   </div>
                 </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-company`} className="crm-form-label">Company (optional)</label>
-                    <CrmSelect
-                      id={`${fieldId}-deal-company`}
-                      ariaLabel="Company (optional)"
-                      value={dealCompanyId}
-                      options={dealCompanySelectOptions}
-                      onChange={setDealCompanyId}
-                      style={{ width: '100%' }}
-                    />
-                  </div>
-                  <div className="crm-form-field">
-                    <label htmlFor={`${fieldId}-deal-person`} className="crm-form-label">Primary contact (optional)</label>
-                    <CrmSelect
-                      id={`${fieldId}-deal-person`}
-                      ariaLabel="Primary contact (optional)"
-                      value={dealPersonId}
-                      options={personSelectOptions}
-                      onChange={setDealPersonId}
-                      style={{ width: '100%' }}
-                    />
-                  </div>
+                <div className="crm-form-field">
+                  <label htmlFor={`${fieldId}-deal-close-date`} className="crm-form-label">Expected close</label>
+                  <WorkDateInput
+                    id={`${fieldId}-deal-close-date`}
+                    className="crm-input crm-num"
+                    value={dealCloseDate}
+                    onChange={(e) => setDealCloseDate(e.target.value)}
+                  />
                 </div>
+                {ownerField}
               </div>
             )}
 
             {slug !== 'person' && slug !== 'company' && slug !== 'deal' && (
               <div style={{ display: 'grid', gap: '0.75rem' }}>
                 <div className="crm-form-field">
-                  <label htmlFor={`${fieldId}-custom-name`} className="crm-form-label">Display name</label>
+                  <label htmlFor={`${fieldId}-custom-name`} className="crm-form-label">Name</label>
                   <input
                     id={`${fieldId}-custom-name`}
                     autoFocus
@@ -809,16 +780,17 @@ export function CreateRecordDialog({
                 </div>
 
                 {(activeCustomObject?.fields ?? []).length > 0 && (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(12rem, 1fr))', gap: '0.75rem' }}>
+                  <div className="crm-runs">
                     {(activeCustomObject?.fields ?? []).map((field) => {
                       const val = customValues[field.slug] ?? '';
                       const setVal = (next: string) =>
                         setCustomValues((prev) => ({ ...prev, [field.slug]: next }));
                       const inputId = `${fieldId}-custom-${field.slug}`;
-                      if (field.field_type === 'select' && Array.isArray(field.options) && field.options.length > 0) {
+                      const choices = field.field_type === 'select' ? customOptions?.(field) ?? field.options : null;
+                      if (choices?.length) {
                         const fieldSelectOptions: CrmSelectOption[] = [
                           { value: '', label: `Select ${field.label.toLowerCase()}` },
-                          ...field.options.map((opt) => {
+                          ...choices.map((opt) => {
                             const optVal = typeof opt === 'string' ? opt : opt.value;
                             const optLabel =
                               typeof opt === 'string'
@@ -862,46 +834,29 @@ export function CreateRecordDialog({
                             {field.label}
                             {field.field_type === 'money' ? ' (USD)' : ''}
                           </label>
-                          <input
+                          {field.field_type === 'money' || field.field_type === 'date' ? (
+                            <CustomValueInput id={inputId} kind={field.field_type} value={val} onChange={setVal} />
+                          ) : <input
                             id={inputId}
-                            type={field.field_type === 'date' ? 'date' : field.field_type === 'number' || field.field_type === 'money' ? 'number' : 'text'}
-                            className={`crm-input ${field.field_type === 'money' || field.field_type === 'number' || field.field_type === 'date' ? 'crm-num' : ''}`}
+                            type={field.field_type === 'number' ? 'number' : 'text'}
+                            className={`crm-input ${field.field_type === 'number' ? 'crm-num' : ''}`}
                             value={val}
                             onChange={(e) => setVal(e.target.value)}
-                          />
+                          />}
                         </div>
                       );
                     })}
                   </div>
                 )}
+                {ownerField}
               </div>
             )}
           </div>
 
-          <div
-            className="crm-cmd-footer"
-            style={{ padding: '0.875rem 1.375rem', flexWrap: 'wrap', gap: '0.625rem', flexShrink: 0 }}
-          >
-            <label className="crm-checkbox-label">
-              <input
-                type="checkbox"
-                checked={openAfterCreate}
-                onChange={(e) => setOpenAfterCreate(e.target.checked)}
-              />
-              Open Record 360 after creating
-            </label>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <button type="button" className="crm-btn" onClick={onClose} disabled={submitting}>
-                Cancel
-              </button>
-              <button type="submit" className="crm-btn crm-btn-primary" disabled={submitting}>
-                <Plus size={14} />
-                {submitting ? 'Creating...' : `Create ${activeTab.singular}`}
-              </button>
-            </div>
-          </div>
-        </form>
-      </div>
-    </div>
+        <label className="crm-checkbox-label">
+          <Checkbox checked={openAfterCreate} onCheckedChange={e => setOpenAfterCreate(e === true)} />
+          Open after saving
+        </label>
+    </RecordPanel>
   );
 }

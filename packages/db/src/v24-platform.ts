@@ -290,9 +290,9 @@ export interface EmailTrackingStatsRow {
   replies: number;
   bounces: number;
   unsubscribes: number;
-  open_rate_pct: number;
-  click_rate_pct: number;
-  reply_rate_pct: number;
+  open_rate_pct: number | null;
+  click_rate_pct: number | null;
+  reply_rate_pct: number | null;
 }
 
 export const DEFAULT_ENRICHMENT_POLICY: Omit<EnrichmentPolicyRow, 'org_id' | 'updated_by' | 'updated_at'> = {
@@ -1588,7 +1588,7 @@ export class CrmV24Repository {
       const opens = Number(r.opens ?? 0);
       const clicks = Number(r.clicks ?? 0);
       const replies = Number(r.replies ?? 0);
-      const denom = sent > 0 ? sent : Math.max(1, opens);
+      const rate = (count: number) => sent ? Number(((count / sent) * 100).toFixed(1)) : null;
       return {
         template_slug: String(r.template_slug),
         variant_key: r.variant_key === 'B' ? 'B' : 'A',
@@ -1598,9 +1598,9 @@ export class CrmV24Repository {
         replies,
         bounces: Number(r.bounces ?? 0),
         unsubscribes: Number(r.unsubscribes ?? 0),
-        open_rate_pct: Number(((opens / denom) * 100).toFixed(1)),
-        click_rate_pct: Number(((clicks / denom) * 100).toFixed(1)),
-        reply_rate_pct: Number(((replies / denom) * 100).toFixed(1)),
+        open_rate_pct: rate(opens),
+        click_rate_pct: rate(clicks),
+        reply_rate_pct: rate(replies),
       };
     });
   }
@@ -1841,6 +1841,7 @@ export class CrmV24Repository {
       assign_owner_id?: string | null;
       round_robin_actors: string[];
     },
+    createOnly = false,
   ): Promise<TerritoryRuleRow> {
     const res = await withOrgWriteQuery<Record<string, unknown>>(
       this.pool,
@@ -1860,6 +1861,7 @@ export class CrmV24Repository {
          round_robin_actors_json = EXCLUDED.round_robin_actors_json,
          updated_by = EXCLUDED.updated_by,
          updated_at = now()
+       WHERE NOT $12::boolean
        RETURNING *`,
       [
         ctx.orgId,
@@ -1873,9 +1875,15 @@ export class CrmV24Repository {
         input.assign_owner_id ?? null,
         JSON.stringify(input.round_robin_actors),
         ctx.actorId,
+        createOnly,
       ],
     );
-    const r = res.rows[0]!;
+    const r = res.rows[0];
+    if (!r) {
+      const existing = (await this.listTerritoryRules(ctx)).find(rule => rule.slug === input.slug);
+      throw new CrmDomainError(409, 'RULE_NAME_TAKEN',
+        `${existing?.name ?? 'Another rule'} already uses the short name “${input.slug}”. Choose another short name.`);
+    }
     return {
       id: String(r.id),
       slug: String(r.slug),

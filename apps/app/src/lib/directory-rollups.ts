@@ -115,3 +115,16 @@ export function nextInlineEditableField(
   if (nextIdx < 0 || nextIdx >= fields.length) return null;
   return fields[nextIdx] ?? null;
 }
+
+export function summariesByCurrency(slug: string, rows: readonly Record<string, unknown>[]) {
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const currency = String(row.currency ?? '').trim().toUpperCase();
+    if (slug === 'deal' && (!/^[A-Z]{3}$/.test(currency) || !String(row.amount_cents ?? '').trim() ||
+      !Number.isSafeInteger(Number(row.amount_cents)))) continue;
+    const group = groups.get(currency) ?? [];
+    group.push(row);
+    groups.set(currency, group);
+  }
+  return Array.from(groups, ([currency, group]) => ({currency, ...computeDirectorySummary(slug, group)}));
+}

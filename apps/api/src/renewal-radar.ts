@@ -1,6 +1,7 @@
 export interface RenewalRadarCompanyInput {
   id: string;
   name: string;
+  currency?: string | null;
   domain_norm?: string | null;
   arr_cents: number;
   owner_id?: string | null;
@@ -12,6 +13,7 @@ export interface RenewalRadarCompanyInput {
 export interface RenewalRadarDealInput {
   id: string;
   title: string;
+  currency?: string | null;
   stage_slug: string;
   status: 'open' | 'won' | 'lost';
   amount_cents: number;
@@ -48,7 +50,8 @@ export interface RenewalRadarSummary {
   expansion_pipeline_cents: number;
   renewal_pipeline_cents: number;
   at_risk_renewal_arr_cents: number;
-  net_dollar_retention_bps: number;
+  net_dollar_retention_bps: number | null;
+  retention_unavailable_reason: string | null;
   customer_count: number;
   counts: {
     overdue: number;
@@ -109,10 +112,12 @@ export function computeRenewalRadar(input: {
   let standaloneWonArrCents = 0;
   let expansionPipelineCents = 0;
   let renewalPipelineCents = 0;
+  const currencies = new Set<string>();
   let expansionWonCents = 0;
   let churnLostCents = 0;
 
   for (const c of input.companies) {
+    if (c.arr_cents > 0) currencies.add(c.currency?.trim().toUpperCase() ?? '');
     if ((c.arr_cents ?? 0) > 0 || c.lifecycle_stage === 'customer') {
       customerCompanyIds.add(c.id);
     }
@@ -126,7 +131,11 @@ export function computeRenewalRadar(input: {
       RENEWAL_HINT_RE.test(d.stage_slug);
     const isExpansion = EXPANSION_HINT_RE.test(d.title) || EXPANSION_HINT_RE.test(d.stage_slug);
 
+    if (recurringValue > 0 && (d.status === 'won' || (d.status === 'lost' && isRenewal))) {
+      currencies.add(d.currency?.trim().toUpperCase() ?? '');
+    }
     if (d.status === 'won') {
+      if (isExpansion) expansionWonCents += recurringValue;
       if (d.company_id) {
         customerCompanyIds.add(d.company_id);
         wonArrByCompany.set(d.company_id, (wonArrByCompany.get(d.company_id) ?? 0) + recurringValue);
@@ -137,7 +146,6 @@ export function computeRenewalRadar(input: {
       } else {
         standaloneWonArrCents += recurringValue;
       }
-      if (isExpansion) expansionWonCents += recurringValue;
     } else if (d.status === 'lost' && isRenewal) {
       churnLostCents += recurringValue;
     }
@@ -283,11 +291,12 @@ export function computeRenewalRadar(input: {
     .filter((u) => u.risk_level === 'high' || u.risk_level === 'medium')
     .reduce((sum, u) => sum + u.arr_cents, 0);
 
-  const ndrBase = activeArrCents + churnLostCents;
-  const ndrBps =
-    ndrBase > 0
-      ? Math.max(0, Math.min(20000, Math.round(((activeArrCents + expansionWonCents - churnLostCents) / ndrBase) * 10000)))
-      : 10000;
+  // Active ARR already includes won expansions and excludes lost renewals.
+  const ndrBase = activeArrCents - expansionWonCents + churnLostCents;
+  const reason = ndrBase <= 0 ? 'No starting amount'
+    : currencies.has('') ? 'Currency unavailable'
+    : currencies.size > 1 ? 'Multiple currencies' : null;
+  const ndrBps = reason ? null : Math.round(activeArrCents / ndrBase * 10000);
 
   return {
     generated_at: now.toISOString(),
@@ -297,6 +306,7 @@ export function computeRenewalRadar(input: {
     renewal_pipeline_cents: renewalPipelineCents,
     at_risk_renewal_arr_cents: atRiskRenewalArrCents,
     net_dollar_retention_bps: ndrBps,
+    retention_unavailable_reason: reason,
     customer_count: customerCompanyIds.size,
     counts,
     upcoming_renewals: upcoming.slice(0, 20),

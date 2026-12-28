@@ -49,6 +49,7 @@ describe('Wave U Multi-Inbox Sequence Rotation, Command Sweep & Unified Executiv
   });
 
   it('summarizes cadence run health, command sweep actions, and unified executive digest', () => {
+    assert.equal(summarizeCadenceRunHealth([]).reply_pause_rate_pct, null);
     const cadenceHealth = summarizeCadenceRunHealth([
       { status: 'active' },
       { status: 'active' },
@@ -198,4 +199,14 @@ describe('Wave U Multi-Inbox Sequence Rotation, Command Sweep & Unified Executiv
     assert.equal(findDuplicateCaptureSubmission(first.custom_fields, 'sub_other_999'), false);
     assert.equal(findDuplicateCaptureSubmission(first.custom_fields, undefined), false);
   });
+});
+
+it('keeps paused runs and revoked consent out of reviewed enrollment', () => {
+  const plan = planMultiInboxBatchEnrollment({
+    cadenceSlug:'renewal', mailboxes:[{id:'m',email_address:'rep@example.test'}],
+    people:[{id:'a',primary_email:'a@example.test'}, {id:'b',primary_email:'b@example.test',consent_state:'revoked'}],
+    existingRuns:[{person_id:'a',cadence_slug:'renewal',status:'paused'}],
+  });
+  assert.deepEqual(plan.assignments, []);
+  assert.deepEqual(plan.skipped.map(item => item.reason), ['ALREADY_ENROLLED','CONSENT_WITHDRAWN']);
 });

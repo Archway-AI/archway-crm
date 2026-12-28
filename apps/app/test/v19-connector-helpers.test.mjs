@@ -16,7 +16,7 @@ const ISO = NOW.toISOString();
 const draftFor = (presetId, overrides = {}) => {
   const { imapHost, imapPort, smtpHost, smtpPort, caldavUrl } = IMAP_PROVIDER_PRESETS.find((p) => p.id === presetId);
   return {
-    emailAddress: 'rep@company.com',
+    emailAddress: 'rep@example.com',
     username: '',
     password: 'app-password',
     imapHost,
@@ -96,7 +96,7 @@ describe('validateImapConnectorDraft', () => {
   });
 
   it('rejects malformed email addresses and a missing password', () => {
-    for (const emailAddress of ['', 'rep', 'rep@company', 'rep @company.com', 'rep@@company.com', 'rep@company..com']) {
+    for (const emailAddress of ['', 'rep', 'rep@company', 'rep @example.com', 'rep@@example.com', 'rep@company..com']) {
       assert.deepEqual(errorFields(draftFor('fastmail', { emailAddress })), ['emailAddress'], emailAddress);
     }
     assert.deepEqual(errorFields(draftFor('fastmail', { password: '' })), ['password']);
@@ -150,10 +150,10 @@ describe('validateImapConnectorDraft', () => {
 
 describe('buildImapConnectRequest', () => {
   it('defaults the username to the email, converts numbers and omits a blank CalDAV URL', () => {
-    const draft = draftFor('fastmail', { emailAddress: ' rep@company.com ', imapPort: '993', dailySendCap: '50', caldavUrl: ' ' });
+    const draft = draftFor('fastmail', { emailAddress: ' rep@example.com ', imapPort: '993', dailySendCap: '50', caldavUrl: ' ' });
     assert.deepEqual(buildImapConnectRequest(draft), {
-      email_address: 'rep@company.com',
-      username: 'rep@company.com',
+      email_address: 'rep@example.com',
+      username: 'rep@example.com',
       password: 'app-password',
       imap_host: 'imap.fastmail.com',
       imap_port: 993,
@@ -178,7 +178,7 @@ describe('computeOnboardingSteps', () => {
   it('starts with three open steps', () => {
     const { steps, ...counts } = computeOnboardingSteps(none);
     assert.deepEqual(steps.map((s) => [s.id, s.href, s.done]), [
-      ['mailbox', '/governance', false],
+      ['mailbox', '/governance?section=mailboxes', false],
       ['records', '/directory/deal', false],
       ['agent_eval', '/governance', false],
     ]);

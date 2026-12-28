@@ -29,7 +29,7 @@ const {
 } = require('../src/components/GovernancePoliciesPanel.tsx');
 const {
   CAPTURE_MODES,
-  CaptureRulesStudioPanel,
+  CaptureRulesStudioPanel, FormulaFields,
   formatCaptureModeLabel,
   validateFormulaSyntaxPreview,
 } = require('../src/components/CaptureRulesStudioPanel.tsx');
@@ -88,8 +88,8 @@ describe('Knowledge and skills helpers', () => {
 
 describe('Governance helpers', () => {
   it('covers four domains and three channels', () => {
-    assert.deepEqual(POLICY_DOMAINS.map((d) => d.label), ['Data Model', 'Playbooks', 'Connectors', 'Deletion']);
-    assert.deepEqual(POLICY_CHANNELS.map((c) => c.label), ['In App', 'Agents', 'API']);
+    assert.deepEqual(POLICY_DOMAINS.map((d) => d.label), ['Fields and stages', 'Playbooks', 'Connections', 'Archive records']);
+    assert.deepEqual(POLICY_CHANNELS.map((c) => c.label), ['In the app', 'By agents', 'By other software']);
   });
 
   it('labels policy levels', () => {
@@ -125,7 +125,7 @@ describe('Governance helpers', () => {
 describe('Capture and formula helpers', () => {
   it('labels the four capture modes', () => {
     assert.deepEqual(CAPTURE_MODES.map((m) => formatCaptureModeLabel(m.id)), [
-      'Off', 'When someone responds', 'When you reach out (Default)', 'Always',
+      'When you write to someone', 'When they answer', 'For every message', 'Never',
     ]);
     assert.equal(formatCaptureModeLabel('custom_mode'), 'Custom Mode');
   });
@@ -185,22 +185,29 @@ describe('Meeting prep helpers', () => {
 });
 
 describe('server rendering', () => {
-  it('renders Knowledge & Skills with its three tabs', () => {
+  it('renders Knowledge & Skills with the shared playbook tabs', () => {
     const html = render(KnowledgeSkillsPanel);
-    for (const tab of ['Knowledge', 'Skills', 'My Agent Memory']) assert.match(html, new RegExp(`aria-pressed="[a-z]+">${tab}<`));
+    for (const initial of ['Knowledge','Skills','Assistant memory','Playbooks']) {
+      const tabs=render(KnowledgeSkillsPanel,{initial});
+      assert.match(tabs,new RegExp('<button[^>]*aria-selected="true"[^>]*>'+initial+'</button>'));
+      assert.equal(tabs.match(/aria-selected="false"/g)?.length, initial === 'Knowledge' ? 3 : 2);
+      if (initial !== 'Knowledge') assert.match(tabs, /<summary>More<\/summary>.*Knowledge/s);
+    }
     // The mode is unknown until the first response.
     assert.doesNotMatch(html, /Standalone|Connected/);
   });
 
   it('renders the four governance panels', () => {
-    const html = render(GovernancePoliciesPanel);
-    for (const text of ['Channel Governance Policy', 'My Agent Autonomy', 'Outbound MCP Connectors', 'Deleted Items']) assert.ok(html.includes(text), text);
-    assert.match(html, /Deletes always require confirmation and soft-delete to Deleted Items\./);
+    const html = render(GovernancePoliciesPanel,{bootstrap:{deleted_items:{items:[]}}});
+    for (const text of ['Channel governance policy', 'Agents acting for you', 'Other tools', 'Nothing archived yet']) assert.ok(html.includes(text), text);
+    assert.match(html, /Archiving always asks first. Archived records can be brought back\./);
   });
 
   it('renders the capture and rules studio', () => {
-    const html = render(CaptureRulesStudioPanel);
-    for (const text of ['Mailbox Auto-Capture', 'Excluded Activity', 'Add Validation Rule', 'Add Formula Field']) assert.ok(html.includes(text), text);
+    const html = render(CaptureRulesStudioPanel) + render(CaptureRulesStudioPanel,{initial:'Checks'});
+    for (const text of ['Mail and meetings', 'Left out lately', 'Add a check']) assert.ok(html.includes(text), text);
+    assert.doesNotMatch(html, /Calculated fields/);
+    assert.match(render(FormulaFields), /Calculated fields.*<button[^>]*>Add<\/button>/s);
   });
 
   it('offers a record brief only when a record is given', () => {

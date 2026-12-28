@@ -789,14 +789,7 @@ export class CrmRevenueRepository {
         `INSERT INTO public.crm_price_books
           (org_id, slug, name, currency, default_discount_bps, entries_json, is_default)
          VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
-         ON CONFLICT (org_id, slug)
-         DO UPDATE SET
-           name = EXCLUDED.name,
-           currency = EXCLUDED.currency,
-           default_discount_bps = EXCLUDED.default_discount_bps,
-           entries_json = EXCLUDED.entries_json,
-           is_default = EXCLUDED.is_default,
-           updated_at = now()
+         ON CONFLICT (org_id, slug) DO NOTHING
          RETURNING *`,
         [
           ctx.orgId,
@@ -808,7 +801,10 @@ export class CrmRevenueRepository {
           Boolean(input.is_default),
         ],
       );
-      const r = res.rows[0]!;
+      const r = res.rows[0];
+      if (!r) {
+        throw new CrmDomainError(409, 'PRICE_BOOK_EXISTS', 'This short name is already in use. Choose a different one.');
+      }
       return {
         ...r,
         default_discount_bps: Number(r.default_discount_bps),

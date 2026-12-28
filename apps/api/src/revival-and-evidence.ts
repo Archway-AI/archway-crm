@@ -1,3 +1,4 @@
+import { percent, rateBps, roundedPercent } from './report-rates.js';
 /**
  * Closed-Lost Revival Radar & Zero-PII Evidence Drop Generator (Wave R).
  *
@@ -376,9 +377,9 @@ export interface ZeroPiiEvidenceDrop {
     sample_leads: number;
     active_buckets: number;
     decided_deals: number;
-    overall_win_rate_pct: number;
-    quote_acceptance_pct: number;
-    high_lane_share_pct: number;
+    overall_win_rate_pct: number | null;
+    quote_acceptance_pct: number | null;
+    high_lane_share_pct: number | null;
     dynamic_promotions: number;
     revival_opportunities: number;
     top_bucket_label: string | null;
@@ -389,9 +390,9 @@ export interface ZeroPiiEvidenceDrop {
     bucket_label: string;
     category: string;
     leads_count: number;
-    win_rate_pct: number;
+    win_rate_pct: number | null;
     avg_won_days_in_motion: number | null;
-    high_lane_share_pct: number;
+    high_lane_share_pct: number | null;
   }>;
   loss_themes: AnonymizedLossTheme[];
   linkedin_post: string;
@@ -437,9 +438,9 @@ export function buildZeroPiiEvidenceDrop(input: {
   const generatedAt = input.nowIso ?? new Date().toISOString();
   const ob = input.originBuckets;
   const decidedDeals = ob.totals.total_won_deals + ob.totals.total_lost_deals;
-  const overallWinRatePct = Math.round(ob.totals.overall_win_rate_bps / 100);
-  const quoteAcceptanceBps = Number(input.measures?.quote_acceptance_rate_bps ?? 0);
-  const quoteAcceptancePct = Math.round(quoteAcceptanceBps / 100);
+  const overallWinRatePct = roundedPercent(ob.totals.overall_win_rate_bps);
+  const quoteAcceptanceBps = rateBps(input.measures?.quote_acceptance_rate_bps);
+  const quoteAcceptancePct = roundedPercent(quoteAcceptanceBps);
 
   const bucketBenchmarks = ob.buckets
     .filter((b) => b.leads_count > 0 || b.won_deals_count > 0 || b.lost_deals_count > 0)
@@ -448,14 +449,14 @@ export function buildZeroPiiEvidenceDrop(input: {
       bucket_label: b.label,
       category: b.category,
       leads_count: b.leads_count,
-      win_rate_pct: Math.round(b.win_rate_bps / 100),
+      win_rate_pct: roundedPercent(b.win_rate_bps),
       avg_won_days_in_motion: b.avg_won_days_in_motion,
-      high_lane_share_pct: b.leads_count > 0 ? Math.round((b.high_lane_count / b.leads_count) * 100) : 0,
+      high_lane_share_pct: b.leads_count > 0 ? Math.round((b.high_lane_count / b.leads_count) * 100) : null,
     }));
 
   const topBucket = [...bucketBenchmarks]
-    .filter((b) => b.win_rate_pct > 0)
-    .sort((a, b) => b.win_rate_pct - a.win_rate_pct || b.leads_count - a.leads_count)[0] ?? bucketBenchmarks[0] ?? null;
+    .filter((b): b is typeof b & {win_rate_pct: number} => b.win_rate_pct != null)
+    .sort((a, b) => b.win_rate_pct - a.win_rate_pct || b.leads_count - a.leads_count)[0] ?? null;
 
   // Anonymize all closed-lost reasons strictly into theme counts (zero company/person strings).
   const themeCounts = new Map<string, number>();
@@ -474,11 +475,11 @@ export function buildZeroPiiEvidenceDrop(input: {
 
   const headline = topBucket
     ? `GTM Evidence Drop (${input.quarter}): ${topBucket.bucket_label} converts at ${topBucket.win_rate_pct}% across ${ob.totals.total_leads} routed leads`
-    : `GTM Evidence Drop (${input.quarter}): ${overallWinRatePct}% win rate across ${ob.totals.total_leads} routed leads`;
+    : `GTM Evidence Drop (${input.quarter}): ${percent(overallWinRatePct)} win rate across ${ob.totals.total_leads} routed leads`;
 
   const bucketTableRows = bucketBenchmarks.map(
     (b) =>
-      `| ${b.bucket_label} | ${b.leads_count} | ${b.high_lane_share_pct}% | ${b.win_rate_pct}% | ${b.avg_won_days_in_motion !== null ? `${b.avg_won_days_in_motion}d` : 'n/a'} |`,
+      `| ${b.bucket_label} | ${b.leads_count} | ${percent(b.high_lane_share_pct)} | ${percent(b.win_rate_pct)} | ${b.avg_won_days_in_motion !== null ? `${b.avg_won_days_in_motion}d` : 'n/a'} |`,
   );
 
   const lossLines =
@@ -497,8 +498,8 @@ export function buildZeroPiiEvidenceDrop(input: {
     '## Key findings',
     '',
     `- Routed lead sample: ${ob.totals.total_leads} deduplicated contacts across ${ob.totals.active_buckets} active origin buckets.`,
-    `- Overall win rate: ${overallWinRatePct}% across ${decidedDeals} decided opportunities (quote acceptance ${quoteAcceptancePct}%).`,
-    `- Manual HIGH lane share: ${ob.motion_lanes.high_share_pct}% of routed leads against a ${ob.motion_lanes.target_high_share_pct}% focus target (${ob.motion_lanes.promoted_count} dynamic lane promotions).`,
+    `- Overall win rate: ${percent(overallWinRatePct)} across ${decidedDeals} decided opportunities (quote acceptance ${percent(quoteAcceptancePct)}).`,
+    `- Manual HIGH lane share: ${percent(ob.motion_lanes.high_share_pct)} of routed leads against a ${ob.motion_lanes.target_high_share_pct}% focus target (${ob.motion_lanes.promoted_count} dynamic lane promotions).`,
     `- Closed-lost revival queue: ${revivalCount} timed revival opportunities (${readyNowCount} ready now).`,
     '',
     '## Conversion by immutable origin bucket',
@@ -518,8 +519,8 @@ export function buildZeroPiiEvidenceDrop(input: {
     `We pulled ${ob.totals.total_leads} routed leads and ${decidedDeals} decided deals from our ${input.quarter} GTM telemetry (zero customer PII).`,
     '',
     'Three numbers stood out:',
-    `1. Top origin bucket: ${topBucket ? `${topBucket.bucket_label} at ${topBucket.win_rate_pct}% win rate${topBucket.avg_won_days_in_motion !== null ? ` (${topBucket.avg_won_days_in_motion}d avg cycle)` : ''}` : 'Warm inbound channels led conversion'}.`,
-    `2. Manual focus discipline: ${ob.motion_lanes.high_share_pct}% of leads reached the HIGH manual lane, including ${ob.motion_lanes.promoted_count} leads promoted automatically after a second intent touch.`,
+    `1. Top origin bucket: ${topBucket ? `${topBucket.bucket_label} at ${topBucket.win_rate_pct}% win rate${topBucket.avg_won_days_in_motion !== null ? ` (${topBucket.avg_won_days_in_motion}d avg cycle)` : ''}` : 'No decided opportunities'}.`,
+    `2. Manual focus discipline: ${percent(ob.motion_lanes.high_share_pct)} of leads reached the HIGH manual lane, including ${ob.motion_lanes.promoted_count} leads promoted automatically after a second intent touch.`,
     `3. Top loss driver: ${topTheme ? `${topTheme.theme} accounted for ${topTheme.share_pct}% of recorded closed-lost reasons` : 'Timing deferrals represented the primary loss driver'}. ${revivalCount > 0 ? `${revivalCount} closed-lost accounts now sit on timed revival alerts.` : ''}`.trim(),
     '',
     'Locking immutable first-touch origin buckets on Day 1 changes where you spend GTM hours.',

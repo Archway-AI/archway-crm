@@ -5,6 +5,7 @@ import {
   computeCompanyRenewalBadge,
   computeDealWeightedCents,
   computeDirectorySummary,
+  summariesByCurrency,
   nextInlineEditableField,
 } from '../src/lib/directory-rollups.ts';
 
@@ -62,4 +63,14 @@ describe('Wave O Directory computed rollups and Tab cell navigation', () => {
     assert.equal(nextInlineEditableField('company', 'domain_norm', -1), null);
     assert.equal(nextInlineEditableField('deal', 'amount_cents', 1), 'close_date');
   });
+});
+
+it('keeps totals, averages and weighted amounts in their original currencies', () => {
+  const totals = summariesByCurrency('deal', [
+    {currency:'EUR', amount_cents:100, status:'won'},
+    {currency:'USD', amount_cents:300, status:'lost'},
+    {currency:'EUR', amount_cents:500, status:'open', probability_bps:5000},
+  ]);
+  assert.deepEqual(totals.map(t => [t.currency, t.totalAmountCents, t.avgAmountCents, t.weightedPipelineCents]),
+    [['EUR', 600, 300, 350], ['USD', 300, 300, 0]]);
 });

@@ -10,54 +10,47 @@
     <main class="shell">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">A</span>
-          <div>
-            <h1 class="brand-title">Archway CRM</h1>
-            <p class="brand-subtitle">Quick Clipper</p>
-          </div>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+            <rect x="2" y="2" width="12" height="12" rx="2"/><circle cx="8" cy="6" r="2"/><path d="M4 13a4 4 0 0 1 8 0"/>
+          </svg>
+          <h1 class="brand-title">CRM clipper</h1>
+          <h1 class="brand-title settings-title">CRM clipper settings</h1>
         </div>
         <div class="topbar-actions">
-          <button id="open-sidepanel-btn" type="button" class="btn btn-sm" title="Open Record 360 Sidebar">
-            Sidebar
-          </button>
           <button id="settings-toggle-btn" type="button" class="btn btn-sm" aria-expanded="false" aria-controls="settings-panel">
             Settings
           </button>
         </div>
       </header>
 
+        <div id="submit-status" class="status-banner hidden" role="status" aria-live="polite"></div>
       <section id="settings-panel" class="card hidden" aria-label="Connection settings">
-        <div class="card-header">
-          <h2 class="card-title">API Connection</h2>
-          <span class="pill">Local storage</span>
-        </div>
         <div class="form-grid">
           <label class="field field-full">
-            <span class="field-label">API Base URL</span>
+            <span class="field-label">CRM address</span>
             <input id="cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
           </label>
           <label class="field field-full">
-            <span class="field-label">Agent Key</span>
-            <input id="cfg-bearer-token" type="password" class="input" placeholder="acrm_ag.…" autocomplete="off" />
+            <span class="field-label">Organization</span>
+            <input id="cfg-org-id" type="text" class="input" placeholder="Organization ID" autocomplete="off" />
+            <span class="empty-copy">Optional</span>
           </label>
           <label class="field field-full">
-            <span class="field-label">Org ID (optional)</span>
-            <input id="cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
+            <span class="field-label">Agent key</span>
+            <input id="cfg-bearer-token" type="password" class="input" placeholder="Paste your key" autocomplete="off" />
           </label>
         </div>
-        <p class="empty-copy">Use an agent key from Governance. Saving needs only <code>crm_clip_upsert</code>. Add <code>crm_hybrid_search</code> for lookups, <code>crm_log_activity</code> for sidebar notes and <code>crm_ask_revenue_agent</code> for Ask.</p>
-        <div class="row-between">
+        <p class="empty-copy">Saved in this browser.</p>
+        <p class="empty-copy permission-copy">The agent needs permission to find and add contacts.</p>
+        <div class="settings-save">
           <span id="settings-status" class="empty-copy"></span>
-          <button id="save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
+          <button id="save-settings-btn" type="button" class="btn btn-primary btn-sm">Save settings</button>
         </div>
       </section>
 
       <section class="card" aria-label="Detected page context">
-        <div class="row-between">
-          <span id="source-kind-pill" class="pill">Detecting page…</span>
-          <button id="refresh-detect-btn" type="button" class="btn btn-sm">Re-scan</button>
-        </div>
-        <div id="source-url-preview" class="url-preview">No active URL</div>
+
+
         <div id="duplicate-banner" class="status-banner" role="status" aria-live="polite">
           <span class="status-title">Duplicate check</span>
           <span class="status-detail">Waiting for page context…</span>
@@ -65,63 +58,73 @@
       </section>
 
       <form id="clipper-form" class="card" novalidate>
-        <div class="card-header">
-          <h2 class="card-title">GTM Capture Bucket</h2>
-          <span class="pill">Immutable 1st Touch</span>
-        </div>
-        <div id="origin-bucket-group" class="chip-row" role="group" aria-label="LinkedIn and web capture bucket">
-          <button type="button" class="chip-btn" data-bucket="linkedin_profile_viewer" aria-pressed="true">Profile Viewer</button>
-          <button type="button" class="chip-btn" data-bucket="linkedin_post_engager" aria-pressed="false">Post Engager</button>
-          <button type="button" class="chip-btn" data-bucket="linkedin_connection" aria-pressed="false">New Connection</button>
-          <button type="button" class="chip-btn" data-bucket="linkedin_dm" aria-pressed="false">Inbound DM</button>
-          <button type="button" class="chip-btn" data-bucket="linkedin_company_page" aria-pressed="false">Company Page</button>
-          <button type="button" class="chip-btn" data-bucket="website_intent" aria-pressed="false">Web Intent</button>
-          <button type="button" class="chip-btn" data-bucket="gmail_thread" aria-pressed="false">Gmail Thread</button>
+        <div class="source-tabs" role="group" aria-label="Source">
+          <button type="button" id="source-web">Web page</button>
+          <button type="button" id="source-linkedin">LinkedIn</button>
+          <button type="button" id="source-gmail">Gmail</button>
         </div>
 
-        <hr class="divider" />
-
-        <div class="card-header">
-          <h2 class="card-title">Person</h2>
-          <span class="pill">Editable</span>
-        </div>
         <div class="form-grid">
-          <label class="field field-full">
-            <span class="field-label">Full Name</span>
-            <input id="person-full-name" name="person_full_name" type="text" class="input" maxlength="240" placeholder="Jane Doe" />
+          <label class="field">
+            <span class="field-label">First name</span>
+            <input id="person-first-name" type="text" class="input" maxlength="120" placeholder="Jane" />
           </label>
           <label class="field">
-            <span class="field-label">Email</span>
+            <span class="field-label">Last name</span>
+            <input id="person-last-name" type="text" class="input" maxlength="120" placeholder="Doe" />
+          </label>
+          <label class="field field-full">
+            <span class="field-label">Work email</span>
             <input id="person-email" name="person_email" type="email" class="input" maxlength="240" placeholder="jane@acme.com" />
           </label>
           <label class="field">
-            <span class="field-label">Title</span>
-            <input id="person-title" name="person_title" type="text" class="input" maxlength="200" placeholder="VP of Engineering" />
-          </label>
-          <label class="field field-full">
-            <span class="field-label">Person LinkedIn URL</span>
-            <input id="person-linkedin" name="person_linkedin" type="url" class="input" maxlength="500" placeholder="https://www.linkedin.com/in/..." />
-          </label>
-        </div>
-
-        <hr class="divider" />
-
-        <div class="card-header">
-          <h2 class="card-title">Company</h2>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span class="field-label">Company Name</span>
+            <span class="field-label">Company</span>
             <input id="company-name" name="company_name" type="text" class="input" maxlength="200" placeholder="Acme Corp" />
           </label>
           <label class="field">
-            <span class="field-label">Domain</span>
+            <span class="field-label">Job title</span>
+            <input id="person-title" name="person_title" type="text" class="input" maxlength="200" placeholder="VP of Engineering" />
+          </label>
+
+          <label class="field field-full">
+            <span class="field-label">Company website</span>
             <input id="company-domain" name="company_domain" type="text" class="input" maxlength="200" placeholder="acme.com" />
           </label>
-          <div id="company-host-offer" class="row-gap field-full hidden">
+
+          <label class="field field-full"><span class="field-label">Source page</span>
+            <input id="source-address" type="url" class="input" />
+          </label>
+
+          <label class="field field-full">
+            <span class="field-label">Note</span>
+            <textarea id="clip-note" name="clip_note" class="textarea" maxlength="4000" placeholder="Context from page or thread…"></textarea>
+          </label>
+        </div>
+
+
+
+        <div class="row-gap">
+          <span class="row-gap empty-copy"><span class="auto-check" aria-label="Always on" role="img">✓</span> Check for duplicates</span>
+          <button id="refresh-detect-btn" type="button" class="btn btn-sm">Re-scan</button>
+        </div>
+        <details><summary>More</summary>
+        <small>First source stays saved</small>
+        <select id="origin-bucket-group" class="input" aria-label="Source">
+          <option value="linkedin_profile_viewer">Profile Viewer</option>
+          <option value="linkedin_post_engager">Post Engager</option>
+          <option value="linkedin_connection">New Connection</option>
+          <option value="linkedin_dm">Inbound DM</option>
+          <option value="linkedin_company_page">Company Page</option>
+          <option value="website_intent">Web Intent</option>
+          <option value="gmail_thread">Gmail Thread</option>
+        </select><div class="row-between">
+          <span id="source-kind-pill" class="pill">Detecting page…</span>
+        </div>
+<div id="company-host-offer" class="row-gap field-full hidden">
             <button id="use-host-btn" type="button" class="btn btn-sm"></button>
             <span class="empty-copy">Only if this is the company's own website.</span>
           </div>
+
           <label class="field">
             <span class="field-label">Industry</span>
             <input id="company-industry" name="company_industry" type="text" class="input" maxlength="120" placeholder="Enterprise Software" />
@@ -131,16 +134,19 @@
             <input id="company-linkedin" name="company_linkedin" type="url" class="input" maxlength="500" placeholder="https://www.linkedin.com/company/..." />
           </label>
           <label class="field field-full">
-            <span class="field-label">Note</span>
-            <textarea id="clip-note" name="clip_note" class="textarea" maxlength="4000" placeholder="Context from page or thread…"></textarea>
+            <span class="field-label">LinkedIn profile</span>
+            <input id="person-linkedin" name="person_linkedin" type="url" class="input" maxlength="500" placeholder="https://www.linkedin.com/in/..." />
           </label>
-        </div>
 
-        <div id="submit-status" class="status-banner hidden" role="status" aria-live="polite"></div>
-
-        <button id="save-clip-btn" type="submit" class="btn btn-primary btn-block">
-          Save to Archway CRM
+</details>
+        <a id="saved-record" class="hidden" target="_blank" rel="noopener noreferrer">Open CRM</a>
+        <div class="row-gap"><button id="save-clip-btn" type="submit" class="btn btn-primary">
+          Save contact
         </button>
+          <button id="open-sidepanel-btn" type="button" class="btn btn-sm" title="Open Record 360 Sidebar">
+            Open sidebar
+          </button>
+        </div>
       </form>
     </main>
 

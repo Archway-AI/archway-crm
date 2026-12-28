@@ -1,7 +1,19 @@
 'use client';
 
+import { evaluateFormulaField } from '@archwayai/crm-contracts';
+import { Disclosure, Switch, RadioGroup } from '@archwayai/ui/ui';
+
+import { useSettingsReview } from './SettingsReview';
+import {PageActions} from '@archwayai/ui/frame';
+import {Button, Card, CardHeader, CardTitle, CardDescription, DataTable} from '@archwayai/ui/ui';
+import {SettingsName} from './SettingsRows';
+import {SectionTabs, SettingsPanel} from './Settings';
+import {mayLeaveDraft, useDraftNavigation} from '@/lib/draft-navigation';
+import {RolesAndRulesPanel} from './RolesAndRulesPanel';
+import {EnterpriseAdminPanel} from './EnterpriseAdminPanel';
+
 import { useMemo, useState, type FormEvent } from 'react';
-import { Archive, Mail, Plus, RotateCcw, Sigma, X } from 'lucide-react';
+import { Archive, Mail, RotateCcw, Sigma, X } from 'lucide-react';
 import { asObject, asText, crmRequest, type JsonObject } from '@/components/RevenueAgentDrawer';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
@@ -21,13 +33,13 @@ import {
   useCrmAction,
   useCrmLoad,
 } from '@/components/KnowledgeSkillsPanel';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { formatHumanLabel, formatShortDate } from '@/lib/format';
 
 export const CAPTURE_MODES = [
-  { id: 'off', label: 'Off' },
-  { id: 'on_reply', label: 'When someone responds' },
-  { id: 'on_outreach', label: 'When you reach out (Default)' },
-  { id: 'always', label: 'Always' },
+  { id: 'on_outreach', label: 'When you write to someone' },
+  { id: 'on_reply', label: 'When they answer' },
+  { id: 'always', label: 'For every message' },
+  { id: 'off', label: 'Never' },
 ] as const;
 
 const CAPTURE_MODE_OPTIONS: readonly CrmSelectOption[] = CAPTURE_MODES.map((m) => ({
@@ -45,8 +57,8 @@ const BUILT_IN_EXCLUSIONS = [
   { slug: 'cold_sales_pitches', label: 'Cold sales pitches' },
   { slug: 'mass_advertising', label: 'Mass advertising' },
   { slug: 'promotional_events', label: 'Promotional events' },
-  { slug: 'personal', label: 'Personal' },
-  { slug: 'automated_noise', label: 'Automated noise' },
+  { slug: 'personal', label: 'Personal mail' },
+  { slug: 'automated_noise', label: 'Automatic messages' },
 ];
 
 // The same tokens and limits as the formula parser in crates/crm-kernel.
@@ -114,14 +126,15 @@ export function validateFormulaSyntaxPreview(expr: string): { ok: boolean; messa
   return { ok: true, message: 'Syntax looks valid. Fields and functions are checked when you save.' };
 }
 
-export function CaptureRulesStudioPanel() {
-  return (
-    <div className="crm-section">
-      <CapturePolicySection />
-      <QuarantineSection />
-      <RulesAndFormulasSection />
-    </div>
-  );
+export function CaptureRulesStudioPanel({initial = 'Mail and meetings'}:{initial?:string} = {}) {
+  const [tab,setTab] = useState(initial);
+  return <>
+    <SectionTabs label="Rules" items={['Mail and meetings','Checks','When this happens','Who gets new leads']} value={tab} select={setTab}/>
+    {tab === 'Mail and meetings' && <div className="crm-brand-review"><CapturePolicySection/><QuarantineSection/></div>}
+    {tab === 'Checks' && <RulesAndFormulasSection/>}
+    {tab === 'When this happens' && <RolesAndRulesPanel mode="rules"/>}
+    {tab === 'Who gets new leads' && <EnterpriseAdminPanel routing deferLoad={false}/>}
+  </>;
 }
 
 interface ExclusionCategory {
@@ -161,10 +174,22 @@ function parseCapturePolicy(json: JsonObject): CapturePolicy {
   };
 }
 
+function activeAddresses(json: JsonObject) {
+  return asRows(json.mailboxes).filter(row => row.status === 'active')
+    .map(row => asText(row.email_address)).filter(Boolean);
+}
+
 function CapturePolicySection() {
-  const { data: policy, setData: setPolicy, loadError, reload } = useCrmLoad('capture/policy', parseCapturePolicy);
+  const mail = useCrmLoad('mailboxes', activeAddresses);
+  const { data: original, loadError, reload } = useCrmLoad('capture/policy', parseCapturePolicy);
   const { busy, error, notice, run } = useCrmAction();
+  const { review, dialog } = useSettingsReview();
+  const [draftPolicy,setPolicy] = useState<CapturePolicy|null>(null);
+  const policy = draftPolicy ?? original;
+  const [addingGroup,setAddingGroup] = useState(false);
   const [customLabel, setCustomLabel] = useState('');
+  const dirty = JSON.stringify(policy) !== JSON.stringify(original) || !!customLabel;
+  useDraftNavigation(dirty);
   const customSlug = slugify(customLabel);
   const duplicate = policy?.categories.some((c) => c.slug === customSlug) ?? false;
   const policyMode = policy?.mode;
@@ -178,6 +203,7 @@ function CapturePolicySection() {
     if (!policy || !customSlug || duplicate) return;
     setPolicy({ ...policy, categories: [...policy.categories, { slug: customSlug, label: customLabel.trim(), enabled: true, custom: true }] });
     setCustomLabel('');
+    setAddingGroup(false);
   };
 
   const save = (current: CapturePolicy) =>
@@ -186,57 +212,41 @@ function CapturePolicySection() {
         mode: current.mode,
         exclusion_categories: current.categories.map(({ slug, label, enabled, custom }) => ({ slug, label, enabled, is_custom: custom })),
       });
+      setPolicy(null);
+      await reload();
       return 'Capture policy saved.';
     });
 
   return (
-    <section className="crm-card" style={CARD} aria-label="Mailbox auto-capture policy">
-      <PanelHeading icon={<Mail size={16} aria-hidden="true" />} title="Mailbox Auto-Capture" />
+    <section className="crm-setting-stack" aria-label="Mailbox auto-capture policy">
+      {dialog}
+      <PageActions title="Rules">
+
+        <Button variant="ink" disabled={!policy || !!busy || !!customLabel || !dirty} onClick={async()=>{
+          if (!policy) return;
+          const excluded = policy.categories.filter(c => c.enabled).map(c => c.label);
+          if (policy.mode === 'off' || await review('Turn on contact capture')([
+            policy.mode === 'on_outreach' ? 'Add contacts from outgoing mail?' : 'Add contacts from mail automatically?',
+            'CRM can create a person ' + formatCaptureModeLabel(policy.mode).toLowerCase() + '. Messages in excluded groups stay out.',
+            'Mailbox · ' + (mail.data?.join(', ') || (mail.data ? 'None currently active' : 'Not known')),
+            'Excluded · ' + (excluded.join(', ') || 'No groups excluded'),
+          ].join('\n'))) void save(policy);
+        }}>Save</Button>
+      </PageActions>
+      {mail.loadError && <p role="alert">Could not load mailbox names. <button onClick={() => void mail.reload()}>Try again</button></p>}
       <PanelStatus loading={!policy} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {policy && (
-        <div className="crm-form-panel">
-          <div style={{ maxWidth: '22rem' }}>
-            <Field label="Create contacts from email" htmlFor="capture-policy-mode">
-              <CrmSelect
-                id="capture-policy-mode"
-                ariaLabel="Create contacts from email"
-                value={policy.mode}
-                options={modeOptions}
-                disabled={busy !== null}
-                onChange={(mode) => setPolicy({ ...policy, mode })}
-              />
-            </Field>
-          </div>
-          <fieldset style={{ margin: 0, padding: 0, border: 0, minWidth: 0 }} disabled={busy !== null}>
-            <legend className="crm-form-label" style={{ padding: 0, marginBottom: '0.5rem' }}>Never capture</legend>
-            <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 12rem), 1fr))', alignItems: 'center' }}>
-              {policy.categories.map((c) => (
-                <div key={c.slug} style={{ ...WRAP_ROW, flexWrap: 'nowrap' }}>
-                  <label className="crm-checkbox-label" style={{ minWidth: 0 }}>
-                    <input
-                      type="checkbox"
-                      checked={c.enabled}
-                      onChange={(e) =>
-                        setPolicy({ ...policy, categories: policy.categories.map((x) => (x.slug === c.slug ? { ...x, enabled: e.target.checked } : x)) })
-                      }
-                    />
-                    <span style={{ minWidth: 0 }}>{c.label}</span>
-                  </label>
-                  {c.custom && (
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-ghost crm-btn-sm"
-                      aria-label={`Remove ${c.label}`}
-                      onClick={() => setPolicy({ ...policy, categories: policy.categories.filter((x) => x.slug !== c.slug) })}
-                    >
-                      <X size={12} aria-hidden="true" />
-                    </button>
-                  )}
-                </div>
-              ))}
+        <div className="crm-setting-stack">
+          <section className="crm-card crm-mail-modes"><RadioGroup legend="Add contacts from mail" name="capture-mode" options={modeOptions}
+            disabled={busy !== null} value={policy.mode} onValueChange={mode=>setPolicy({...policy,mode})}/>
+          </section>
+          <section className="crm-card crm-settings-rows crm-ruled-settings crm-exclusions">
+            <div>
+              <span>Never add<small>Left out mail can be brought back</small></span>
+              <Button variant="secondary" aria-expanded={addingGroup} disabled={!!busy}
+                onClick={()=>{if(!customLabel || mayLeaveDraft()){setCustomLabel('');setAddingGroup(!addingGroup)}}}>{addingGroup?'Close':'Add a group'}</Button>
             </div>
-          </fieldset>
-          <form onSubmit={addCustom} className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(min(100%, 12rem), 22rem) auto', justifyContent: 'start' }}>
+            {addingGroup && <form onSubmit={addCustom} className="crm-form-grid" style={{ gridTemplateColumns: 'minmax(min(100%, 12rem), 22rem) auto', justifyContent: 'start' }}>
             <Field label="Custom exclusion category" htmlFor="capture-custom-exclusion">
               <input
                 id="capture-custom-exclusion"
@@ -248,16 +258,26 @@ function CapturePolicySection() {
               />
             </Field>
             <button type="submit" className="crm-btn" disabled={busy !== null || !customSlug || duplicate}>
-              <Plus size={13} aria-hidden="true" /> Add Custom Exclusion
+              Add
             </button>
             {duplicate && <span className="crm-dim" role="status" style={{ gridColumn: '1 / -1' }}>That category already exists.</span>}
-          </form>
-          <div className="crm-form-footer">
-            <span className="crm-dim">Excluded messages stay out of your CRM and remain recoverable below.</span>
-            <button type="button" className="crm-btn crm-btn-primary" disabled={busy !== null} onClick={() => void save(policy)}>
-              {busy ? 'Saving...' : 'Save Capture Policy'}
-            </button>
-          </div>
+          </form>}
+            {policy.categories.map(c=><div key={c.slug}>
+              <span>{c.label}{c.custom && <small>Your own group</small>}</span>
+              <span style={{display:'flex',gap:8,alignItems:'center'}}>
+                {c.custom && <button aria-label={'Remove '+c.label} disabled={!!busy} onClick={()=>setPolicy({...policy,categories:policy.categories.filter(x=>x.slug!==c.slug)})}>Remove</button>}
+                {!c.custom && <Switch aria-label={c.label} disabled={!!busy} checked={c.enabled}
+                  onCheckedChange={checked=>setPolicy({...policy,categories:policy.categories.map(x=>x.slug===c.slug ? {...x,enabled:checked===true}:x)})}/>}
+              </span>
+            </div>)}
+            {policy.categories.some(c=>c.custom) || dirty ? <details><summary>More</summary>
+              {policy.categories.filter(c=>c.custom).map(c=><label key={c.slug}>{c.label}
+                <Switch aria-label={c.label} disabled={!!busy} checked={c.enabled}
+                  onCheckedChange={checked=>setPolicy({...policy,categories:policy.categories.map(x=>x.slug===c.slug ? {...x,enabled:checked===true}:x)})}/>
+              </label>)}
+        {dirty && <Button variant="secondary" onClick={()=>{setPolicy(null);setCustomLabel('');}}>Discard</Button>}
+            </details> : null}
+          </section>
         </div>
       )}
     </section>
@@ -299,36 +319,28 @@ function QuarantineSection() {
       return `Restored activity from ${item.sender}.`;
     });
 
+  const now = new Date();
+  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - (now.getDay()+6)%7);
+  const thisWeek = items?.filter(item=>Date.parse(item.occurredAt)>=monday.getTime()).length;
+  const known = items && items.every(item=>Number.isFinite(Date.parse(item.occurredAt))) &&
+    (items.length<50 || thisWeek!==items.length);
   return (
-    <section className="crm-card" style={CARD} aria-label="Excluded activity">
-      <PanelHeading icon={<Archive size={16} aria-hidden="true" />} title="Excluded Activity" />
+    <section className="crm-card crm-settings-rows" aria-label="Excluded activity">
+      <div><span>Left out lately<small>{known ? thisWeek : 'Not known'} this week</small></span></div>
       <PanelStatus loading={!items} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
-      {items?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No emails or meetings have been excluded.</p>}
-      {items && items.length > 0 && (
-        <ul style={LIST}>
-          {items.map((item) => (
-            <li key={item.id} style={ROW}>
-              <div style={SPREAD_ROW}>
-                <strong style={{ minWidth: 0, fontSize: '0.875rem' }}>{item.sender}</strong>
-                <div style={WRAP_ROW}>
-                  {item.kind && <span className="crm-pill">{formatHumanLabel(item.kind)}</span>}
-                  <span className="crm-pill crm-pill-warn" style={WRAP_PILL}>
-                    {BUILT_IN_EXCLUSIONS.find((c) => c.slug === item.category)?.label ?? formatHumanLabel(item.category, 'Excluded')}
-                  </span>
-                </div>
-              </div>
-              {item.subject && <div style={{ fontSize: '0.8125rem' }}>{item.subject}</div>}
-              {item.snippet && <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>{item.snippet}</p>}
-              <div style={WRAP_ROW}>
-                <button type="button" className="crm-btn crm-btn-sm" aria-label={`Restore activity from ${item.sender} to CRM`} disabled={busy !== null} onClick={() => void restore(item)}>
-                  <RotateCcw size={12} aria-hidden="true" /> {busy === item.id ? 'Restoring...' : 'Restore to CRM'}
-                </button>
-                {item.occurredAt && <span className="crm-dim">{formatRelativeTime(item.occurredAt)}</span>}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
+      {items?.length === 0 && <p>No emails or meetings have been excluded.</p>}
+      {items?.map(item=><div key={item.id}>
+        <span style={{overflowWrap:'anywhere'}} title={item.subject || item.snippet}>{item.sender}
+          <small>
+            {item.kind && item.kind!=='email' && formatHumanLabel(item.kind)+' · '}
+            {BUILT_IN_EXCLUSIONS.find(c=>c.slug===item.category || c.label.toLowerCase()===item.category.toLowerCase())?.label ?? (item.category || 'Excluded').replaceAll('_',' ')}
+            {' · '}{Number.isFinite(Date.parse(item.occurredAt)) ? formatShortDate(item.occurredAt) : 'Not known'}
+          </small>
+        </span>
+        <Button variant="secondary" aria-label={`Restore activity from ${item.sender} to CRM`} disabled={busy!==null} onClick={()=>void restore(item)}>
+          {busy===item.id ? 'Restoring…' : 'Bring back'}
+        </Button>
+      </div>)}
     </section>
   );
 }
@@ -367,16 +379,17 @@ const plural = (count: number, one: string, many: string) => `At least ${count} 
 function parseRules(json: JsonObject): ValidationRule[] {
   return asRows(json.rules, json.validation_rules, json.items)
     .map((row) => {
-      const fields = (Array.isArray(row.required_fields) ? row.required_fields : []).map(String);
-      const people = Number(row.min_linked_people) || 0;
-      const documents = Number(row.min_documents) || 0;
+      const requirements = asObject(row.requirements_json);
+      const fields = (Array.isArray(requirements.required_fields) ? requirements.required_fields : []).map(String);
+      const people = Number(requirements.min_linked_people) || 0;
+      const documents = Number(requirements.min_documents) || 0;
       return {
         id: asId(row.id),
         objectSlug: asText(row.object_slug),
         name: asText(row.name) || 'Unnamed rule',
-        triggerStage: asText(row.trigger_stage),
+        triggerStage: asText(asObject(row.conditions_json).stage_slug),
         requirements: [
-          ...fields.map((f) => `${formatHumanLabel(f)} required`),
+          ...fields.map(f => f === 'amount_cents' ? 'Amount' : f === 'close_date' ? 'Close date' : formatHumanLabel(f)),
           ...(people > 0 ? [plural(people, 'linked person', 'linked people')] : []),
           ...(documents > 0 ? [plural(documents, 'document', 'documents')] : []),
         ],
@@ -410,10 +423,10 @@ function ObjectSelect({
   onChange: (value: string) => void;
 }) {
   return (
-    <Field label="Object" htmlFor={id}>
+    <Field label="Record type" htmlFor={id}>
       <CrmSelect
         id={id}
-        ariaLabel="Object"
+        ariaLabel="Record type"
         value={value}
         options={OBJECT_OPTIONS}
         disabled={disabled}
@@ -425,21 +438,40 @@ function ObjectSelect({
 
 function RulesAndFormulasSection() {
   return (
-    <section className="crm-card" style={{ ...CARD, gap: '1.25rem' }} aria-label="Validation rules and formula fields">
-      <PanelHeading icon={<Sigma size={16} aria-hidden="true" />} title="Validation Rules & Formula Fields" />
+    <section className="crm-setting-stack crm-validation-checks" aria-label="Validation rules and formula fields">
+
       <ValidationRules />
-      <FormulaFields />
+      <small>A deal cannot move to the stage until the check passes. The person sees what is missing.</small>
     </section>
   );
 }
 
-const SUBHEADING = { margin: 0, fontSize: '0.875rem', fontWeight: 600 };
 const EMPTY_RULE = { objectSlug: 'deal', name: '', triggerStage: '', requiredFields: '', minPeople: '0', minDocuments: '0' };
 
+function RuleChoice({id, label, options, value, change, customLabel}: {
+  id: string; label: string; options: CrmSelectOption[]; value: string;
+  change: (value: string) => void; customLabel: string;
+}) {
+  const [custom, setCustom] = useState(false);
+  const manual = custom || !options.some(option => option.value === value);
+  return <Field label={label} htmlFor={id}>
+    <CrmSelect id={id} ariaLabel={label} value={manual ? '__custom' : value}
+      options={[...options, {value:'__custom', label:customLabel}]}
+      onChange={next => {
+        setCustom(next === '__custom');
+        if (next !== '__custom') change(next);
+      }}/>
+    {manual && <input className="crm-input" aria-label={customLabel} placeholder={customLabel}
+      value={value} onChange={event => change(event.target.value)}/>}
+  </Field>;
+}
+
 function ValidationRules() {
+  const {review,dialog} = useSettingsReview();
   const { data: rules, loadError, reload } = useCrmLoad('validation-rules', parseRules);
   const { busy, error, notice, run } = useCrmAction();
   const [draft, setDraft] = useState<typeof EMPTY_RULE | null>(null);
+  useDraftNavigation(!!draft);
 
   const add = async (e: FormEvent) => {
     e.preventDefault();
@@ -452,13 +484,18 @@ function ValidationRules() {
         throw new Error('Add a required field, linked person, or document.');
       }
       const name = draft.name.trim();
+      if (!await review('Save check')([
+        'Add this check?', name,
+        'Records must pass this check before saving.', 'Record type · '+formatHumanLabel(draft.objectSlug),
+        'When · '+(draft.triggerStage.trim() || 'Any stage'),
+        'Required · '+(requiredFields.join(', ') || 'None'),
+        'Minimum linked people · '+minPeople, 'Minimum documents · '+minDocuments,
+      ].join('\n'))) throw new Error('Check not saved.');
       await crmRequest('validation-rules', 'POST', {
         object_slug: draft.objectSlug,
         name,
-        trigger_stage: draft.triggerStage.trim() || null,
-        required_fields: requiredFields,
-        min_linked_people: minPeople,
-        min_documents: minDocuments,
+        conditions: draft.triggerStage.trim() ? {stage_slug:draft.triggerStage.trim()} : {},
+        requirements: {required_fields:requiredFields, min_linked_people:minPeople, min_documents:minDocuments},
       });
       await reload();
       return `Added ${name}.`;
@@ -475,65 +512,49 @@ function ValidationRules() {
 
   return (
     <div className="crm-section">
-      <div style={SPREAD_ROW}>
-        <h3 style={SUBHEADING}>Validation rules</h3>
-        <button type="button" className="crm-btn crm-btn-sm" aria-expanded={draft !== null} disabled={busy !== null} onClick={() => setDraft(draft ? null : EMPTY_RULE)}>
-          {draft ? 'Cancel' : <><Plus size={13} aria-hidden="true" /> Add Validation Rule</>}
-        </button>
-      </div>
+      {dialog}
+      <PageActions title="Rules">
+        <Button variant="ink" disabled={!!draft || busy !== null} onClick={()=>setDraft(EMPTY_RULE)}>Add a check</Button>
+      </PageActions>
       <PanelStatus loading={!rules} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {draft && (
-        <form onSubmit={(e) => void add(e)} className="crm-form-panel" aria-label="Add validation rule">
+        <SettingsPanel inlineActions stackActions hideCancel title="Add a check" busy={!!busy} dirty={JSON.stringify(draft) !== JSON.stringify(EMPTY_RULE)}
+          submit={add} error={error} action="Review check" close={() => setDraft(null)}>
           <div className="crm-form-grid">
             <ObjectSelect id="val-rule-object" value={draft.objectSlug} disabled={busy !== null} onChange={(objectSlug) => setDraft({ ...draft, objectSlug })} />
-            <Field label="Name" htmlFor="val-rule-name">
-              <input id="val-rule-name" className="crm-input" required placeholder="Proposal readiness" value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+            <RuleChoice id="val-rule-stage" label="When" customLabel="Other stage" value={draft.triggerStage}
+              change={triggerStage => setDraft({...draft,triggerStage})}
+              options={[{value:'',label:'Any stage'}, ...Array.from(new Set(['proposal','closed_won',
+                ...(rules ?? []).map(rule => rule.triggerStage).filter(Boolean)]))
+                .map(value => ({value,label:value === 'closed_won' ? 'Closed won' : formatHumanLabel(value)}))]}/>
+            <RuleChoice id="val-rule-fields" label="Required" customLabel="Other fields, separated by commas"
+              value={draft.requiredFields} change={requiredFields => setDraft({...draft,requiredFields})}
+              options={[{value:'',label:'None'}, ...(draft.objectSlug === 'deal'
+                ? [{value:'amount_cents',label:'Amount'},{value:'close_date',label:'Close date'}] : [])]}/>
+            <Field label="Message" htmlFor="val-rule-name">
+              <input id="val-rule-name" className="crm-input" required placeholder="Add a purchase order number." value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
             </Field>
-            <Field label="Trigger stage (blank for any)" htmlFor="val-rule-stage">
-              <input id="val-rule-stage" className="crm-input" placeholder="proposal" value={draft.triggerStage} onChange={(e) => setDraft({ ...draft, triggerStage: e.target.value })} />
-            </Field>
-            <Field label="Required fields, comma-separated" htmlFor="val-rule-fields">
-              <input
-                id="val-rule-fields"
-                className="crm-input crm-mono"
-                placeholder="amount_cents, close_date"
-                value={draft.requiredFields}
-                onChange={(e) => setDraft({ ...draft, requiredFields: e.target.value })}
-              />
-            </Field>
+            <details onInvalidCapture={event=>{event.currentTarget.open=true}}><summary>More</summary>
             <Field label="Minimum linked people" htmlFor="val-rule-people">
               <input id="val-rule-people" className="crm-input crm-num" type="number" min={0} step={1} value={draft.minPeople} onChange={(e) => setDraft({ ...draft, minPeople: e.target.value })} />
             </Field>
             <Field label="Minimum documents" htmlFor="val-rule-docs">
               <input id="val-rule-docs" className="crm-input crm-num" type="number" min={0} step={1} value={draft.minDocuments} onChange={(e) => setDraft({ ...draft, minDocuments: e.target.value })} />
             </Field>
+            </details>
           </div>
-          <div className="crm-form-footer">
-            <span className="crm-dim">Specify at least one required field, linked person, or document.</span>
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !draft.name.trim()}>
-              {busy === 'add' ? 'Saving...' : 'Save rule'}
-            </button>
-          </div>
-        </form>
+          {!draft.requiredFields && !Number(draft.minPeople) && !Number(draft.minDocuments) &&
+            <p className="crm-help">Specify at least one required field, linked person, or document.</p>}
+        </SettingsPanel>
       )}
       {rules?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No validation rules yet.</p>}
       {rules && rules.length > 0 && (
-        <ul style={LIST}>
-          {rules.map((rule) => (
-            <li key={rule.id} style={ROW}>
-              <div style={SPREAD_ROW}>
-                <div style={WRAP_ROW}>
-                  <span className="crm-pill">{formatHumanLabel(rule.objectSlug)}</span>
-                  <strong style={{ minWidth: 0, fontSize: '0.875rem' }}>{rule.name}</strong>
-                </div>
-                <ConfirmButton label="Delete" subject={rule.name} disabled={busy !== null} onConfirm={() => void remove(rule)} />
-              </div>
-              <div className="crm-dim">
-                {[rule.triggerStage ? `On entering ${formatHumanLabel(rule.triggerStage)}` : 'At any stage', ...rule.requirements].join(', ')}
-              </div>
-            </li>
-          ))}
-        </ul>
+        <DataTable label="Checks" rows={rules} rowId={rule => rule.id} columns={[
+          {id:'name', label:'Check', width:'39%', phone:'primary', cell:r=><><SettingsName name={r.name}/>
+            {r.objectSlug !== 'deal' && <small className="crm-dim">{formatHumanLabel(r.objectSlug)}</small>}</>},
+          {id:'stage', label:'At stage', width:'17%', phone:'secondary', cell:r=>r.triggerStage ? formatHumanLabel(r.triggerStage) : 'Any stage'},
+          {id:'requirements', label:'Needs', phone:'value', cell:r=>r.requirements.map((text, i) => i ? text.replace(/^(At least|Close date|Amount)/, word => word.toLowerCase()) : text).join(', ') || '—'},
+        ]} rowActions={r => <ConfirmButton label="Delete" subject={r.name} disabled={!!busy} onConfirm={()=>void remove(r)}/>}/>
       )}
     </div>
   );
@@ -541,20 +562,33 @@ function ValidationRules() {
 
 const EMPTY_FORMULA = { objectSlug: 'deal', slug: '', label: '', outputType: 'number', expression: '' };
 
-function FormulaFields() {
+export function FormulaFields() {
   const { data: fields, loadError, reload } = useCrmLoad('formula-fields', parseFormulas);
   const { busy, error, notice, run } = useCrmAction();
   const [draft, setDraft] = useState<typeof EMPTY_FORMULA | null>(null);
+  useDraftNavigation(!!draft);
   const check = validateFormulaSyntaxPreview(draft?.expression ?? '');
 
+  const slug = draft?.slug.trim() || draft?.label.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^[^a-z]+|_+$/g, '') || '';
+  const [editingExpression, setEditingExpression] = useState(false);
+  const expression = draft?.expression ?? '';
+  const labels = new Map([['amount', 'Amount'], ['amount_cents', 'Amount in cents'], ['shops', 'Number of shops']]);
+  const displayExpression = expression.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[a-zA-Z_][\w.]*|[*/]/g,
+    token => token === '/' ? '÷' : token === '*' ? '×' : labels.get(token) ?? token);
+  const sample = check.ok && draft ? evaluateFormulaField(draft.expression, {
+    record: { amount: 4360, amount_cents: 436000, shops: 2 },
+  }) : null;
+  const preview = sample?.ok && sample.value != null
+    ? String(typeof sample.value === 'number' ? sample.value.toLocaleString('en-US') : sample.value)
+    : 'Not known';
   const add = async (e: FormEvent) => {
     e.preventDefault();
-    if (!draft || !check.ok) return;
+    if (!draft || !check.ok || !slug) return;
     const saved = await run('add', async () => {
       const label = draft.label.trim();
       await crmRequest('formula-fields', 'POST', {
         object_slug: draft.objectSlug,
-        slug: draft.slug.trim(),
+        slug,
         label,
         output_type: draft.outputType,
         expression: draft.expression.trim(),
@@ -573,29 +607,52 @@ function FormulaFields() {
     });
 
   return (
-    <div className="crm-section">
-      <div style={SPREAD_ROW}>
-        <h3 style={SUBHEADING}>Formula fields</h3>
-        <button type="button" className="crm-btn crm-btn-sm" aria-expanded={draft !== null} disabled={busy !== null} onClick={() => setDraft(draft ? null : EMPTY_FORMULA)}>
-          {draft ? 'Cancel' : <><Plus size={13} aria-hidden="true" /> Add Formula Field</>}
-        </button>
-      </div>
+    <Card>
+      <CardHeader className="flex-row items-center justify-between">
+        <div>
+          <CardTitle>Calculated fields</CardTitle>
+          <CardDescription>Worked out each time a record is read</CardDescription>
+        </div>
+        <Button variant="secondary" aria-expanded={draft !== null} disabled={busy !== null} onClick={() => setDraft(draft ? null : EMPTY_FORMULA)}>
+          {draft ? 'Cancel' : 'Add'}
+        </Button>
+      </CardHeader>
       <PanelStatus loading={!fields} loadError={loadError} onReload={() => void reload()} error={error} notice={notice} />
       {draft && (
-        <form onSubmit={(e) => void add(e)} className="crm-form-panel" aria-label="Add formula field">
-          <div className="crm-form-grid">
+        <Card style={{maxWidth:450}}>
+        <form onSubmit={(e) => void add(e)} className="crm-setting-stack" style={{padding:'12px 16px',gap:10}} aria-label="Add formula field">
             <ObjectSelect id="formula-object" value={draft.objectSlug} disabled={busy !== null} onChange={(objectSlug) => setDraft({ ...draft, objectSlug })} />
-            <Field label="Label" htmlFor="formula-label">
+            <Field label="Result" htmlFor="formula-label">
               <input id="formula-label" className="crm-input" required placeholder="Deal value" value={draft.label} onChange={(e) => setDraft({ ...draft, label: e.target.value })} />
             </Field>
-            <Field label="Slug" htmlFor="formula-slug">
+          <Field label="Calculation" htmlFor="formula-expression">
+            <input
+              id="formula-expression"
+              className="crm-input"
+              spellCheck={false}
+              autoComplete="off"
+              value={editingExpression || !check.ok ? expression : displayExpression}
+              onFocus={() => setEditingExpression(true)}
+              onBlur={() => setEditingExpression(false)}
+              onChange={(e) => setDraft({ ...draft, expression: e.target.value })}
+            />
+          </Field>
+          <p className="crm-help" role="status">
+            {!check.ok ? check.message : sample && !sample.ok ? sample.error : <>Preview for sample · {/^amount\s*\/\s*shops$/.test(expression.trim()) ? '$' + preview + ' per shop' : preview}</>}
+          </p>
+          {!slug && draft.label.trim() && <p role="alert">Enter a short name in More.</p>}
+          <Button type="submit" variant="ink" disabled={busy !== null || !check.ok || !draft.label.trim() || !slug}>
+            {busy === 'add' ? 'Saving…' : 'Save calculation'}
+          </Button>
+          <Disclosure summary="More" openOnError>
+            <p className="crm-help">Sample values · amount = 4360, amount_cents = 436000, shops = 2</p>
+            <Field label="Short name" htmlFor="formula-slug">
               <input
-                id="formula-slug"
+                id="formula-slug" aria-invalid={!!draft.label.trim() && !slug}
                 className="crm-input crm-mono"
-                required
                 pattern="[a-z][a-z0-9_]*"
                 title="Lowercase letters, numbers, and underscores"
-                placeholder="deal_value"
+                placeholder={slug || "deal_value"}
                 value={draft.slug}
                 onChange={(e) => setDraft({ ...draft, slug: e.target.value })}
               />
@@ -610,37 +667,18 @@ function FormulaFields() {
                 onChange={(outputType) => setDraft({ ...draft, outputType })}
               />
             </Field>
-          </div>
-          <Field label="Expression" htmlFor="formula-expression">
-            <input
-              id="formula-expression"
-              className="crm-input crm-mono"
-              spellCheck={false}
-              autoComplete="off"
-              value={draft.expression}
-              onChange={(e) => setDraft({ ...draft, expression: e.target.value })}
-            />
-          </Field>
-          <div style={WRAP_ROW} role="group" aria-label="Example expressions">
+            <div style={WRAP_ROW} role="group" aria-label="Example expressions">
             {FORMULA_EXAMPLES.map((expression) => (
               <button key={expression} type="button" className="crm-chip crm-mono" style={{ ...WRAP_PILL, textAlign: 'left', cursor: 'pointer' }} onClick={() => setDraft({ ...draft, expression })}>
                 {expression}
               </button>
             ))}
           </div>
-          <div className="crm-form-footer">
-            {draft.expression.trim() ? (
-              <div role="status" style={{ fontSize: '0.75rem', color: check.ok ? 'var(--ds-success)' : 'var(--ds-warning)' }}>{check.message}</div>
-            ) : (
-              <span className="crm-dim">Computed safely on read using the kernel formula evaluator.</span>
-            )}
-            <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={busy !== null || !check.ok || !draft.label.trim() || !draft.slug.trim()}>
-              {busy === 'add' ? 'Saving...' : 'Save formula field'}
-            </button>
-          </div>
+          </Disclosure>
         </form>
+        </Card>
       )}
-      {fields?.length === 0 && <p className="crm-muted" style={{ margin: 0 }}>No formula fields yet.</p>}
+      {fields?.length === 0 && <p className="crm-help" style={{ padding: 16 }}>No formula fields yet.</p>}
       {fields && fields.length > 0 && (
         <ul style={LIST}>
           {fields.map((field) => (
@@ -658,6 +696,6 @@ function FormulaFields() {
           ))}
         </ul>
       )}
-    </div>
+    </Card>
   );
 }

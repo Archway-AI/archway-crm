@@ -84,24 +84,28 @@ export interface PublicQuoteData {
 }
 
 export function formatMoney(cents: number, currency = 'USD'): string {
+  if (!Number.isFinite(cents)) return 'Amount unavailable';
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: /^[A-Z]{3}$/.test(currency) ? currency : 'USD',
-    maximumFractionDigits: cents % 100 === 0 ? 0 : 2,
-  }).format((Number.isFinite(cents) ? cents : 0) / 100);
+    maximumFractionDigits: currency === 'USD' || cents % 100 !== 0 ? 2 : 0,
+  }).format(cents / 100);
 }
 
 export function getCrmApiUrl(): string {
   return (process.env.CRM_API_URL ?? '').replace(/\/+$/, '');
 }
 
+export const sampleBrand = { brand_name: 'Fieldwork Goods', support_email: 'help@example.test' };
+
 const PREVIEW_QUOTE: PublicQuoteData = {
+  branding: sampleBrand,
   source: 'preview',
   portal_booking_url: '/book/demo?company=Northstar%20Roasters',
   quote: {
     id: '01944444-5000-7000-8000-000000000001',
     version_num: 2,
-    title: 'Northstar Q1 Regional Wholesale Rollout — Net-30 Tier',
+    title: 'Winter coffee selection',
     status: 'sent',
     total_cents: 4_800_000,
     currency: 'USD',
@@ -110,7 +114,7 @@ const PREVIEW_QUOTE: PublicQuoteData = {
   line_items: [
     {
       id: 'li-1',
-      name: 'Single-Origin Wholesale Pallet (Case x48)',
+      name: 'House blend, 48 cases',
       sku: 'SKU-ROAST-48',
       quantity: 20,
       unit_price_cents: 220_000,
@@ -120,7 +124,7 @@ const PREVIEW_QUOTE: PublicQuoteData = {
     },
     {
       id: 'li-2',
-      name: 'Cold Chain Regional Delivery & Merchandising Kit',
+      name: 'Refrigerated delivery and displays',
       sku: 'SKU-LOG-01',
       quantity: 1,
       unit_price_cents: 620_000,
@@ -136,7 +140,7 @@ const PREVIEW_QUOTE: PublicQuoteData = {
   },
   company: {
     name: 'Northstar Roasters',
-    domain_norm: 'northstarroasters.com',
+    domain_norm: 'example.com',
     industry: 'Specialty Beverage',
   },
   documents: [
@@ -232,14 +236,21 @@ const PREVIEW_QUOTE: PublicQuoteData = {
   ],
 };
 
-export async function fetchPublicQuote(token: string): Promise<{ ok: true; data: PublicQuoteData } | { ok: false; error: string }> {
+export async function fetchPublicQuote(token: string): Promise<
+  { ok: true; data: PublicQuoteData } | { ok: false; error: string; issue: 'expired' | 'unavailable' }
+> {
   const apiUrl = getCrmApiUrl();
   if (apiUrl && token !== 'demo') {
     try {
       const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}`);
       const json = (await res.json()) as Partial<PublicQuoteData> & { ok?: boolean; error?: { message?: string } };
       if (!res.ok || !json.ok || !json.quote) {
-        return { ok: false, error: json.error?.message ?? 'Quote link is invalid or expired.' };
+        const issue = res.status === 401 || res.status === 404 ? 'expired' : 'unavailable';
+        return {
+          ok: false,
+          issue,
+          error: issue === 'expired' ? 'Quote link is no longer available.' : 'Could not load the quote.',
+        };
       }
       return {
         ok: true,
@@ -260,11 +271,11 @@ export async function fetchPublicQuote(token: string): Promise<{ ok: true; data:
         },
       };
     } catch {
-      return { ok: false, error: 'Unable to reach CRM API.' };
+      return { ok: false, error: 'Could not load the quote.', issue: 'unavailable' };
     }
   }
   if (token === 'demo') return { ok: true, data: PREVIEW_QUOTE };
-  return { ok: false, error: 'Invalid or unrecognized quote link.' };
+  return { ok: false, error: 'Could not load the quote.', issue: 'unavailable' };
 }
 
 /** Posts a buyer action to the CRM API. `path` is appended to the quote URL and must already be encoded. */

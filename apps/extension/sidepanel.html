@@ -10,14 +10,12 @@
     <main class="shell">
       <header class="topbar">
         <div class="brand">
-          <span class="brand-mark" aria-hidden="true">A</span>
-          <div>
-            <h1 class="brand-title">Archway CRM</h1>
-            <p class="brand-subtitle">Gmail &amp; LinkedIn Sidebar</p>
-          </div>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+            <rect x="2" y="2" width="12" height="12" rx="2"/><circle cx="8" cy="6" r="2"/><path d="M4 13a4 4 0 0 1 8 0"/>
+          </svg>
+          <h1 id="sp-heading" class="brand-title">CRM in your mailbox</h1>
         </div>
         <div class="topbar-actions">
-          <button id="sp-refresh-btn" type="button" class="btn btn-sm">Sync Tab</button>
           <button id="sp-settings-toggle-btn" type="button" class="btn btn-sm" aria-expanded="false" aria-controls="sp-settings-panel">
             Settings
           </button>
@@ -26,12 +24,12 @@
 
       <section id="sp-settings-panel" class="card hidden" aria-label="Sidebar connection settings">
         <div class="card-header">
-          <h2 class="card-title">API Connection</h2>
+          <h2 class="card-title">Connection settings</h2>
           <span class="pill">Local storage</span>
         </div>
         <div class="form-grid">
           <label class="field field-full">
-            <span class="field-label">API Base URL</span>
+            <span class="field-label">CRM address</span>
             <input id="sp-cfg-base-url" type="url" class="input" placeholder="https://api.crm.archwayai.com" autocomplete="off" />
           </label>
           <label class="field field-full">
@@ -43,33 +41,35 @@
             <input id="sp-cfg-org-id" type="text" class="input" placeholder="org_demo" autocomplete="off" />
           </label>
         </div>
-        <p class="empty-copy">Use an agent key from Governance. Saving needs only <code>crm_clip_upsert</code>. Add <code>crm_hybrid_search</code> for lookups, <code>crm_log_activity</code> for sidebar notes and <code>crm_ask_revenue_agent</code> for Ask.</p>
+        <p class="empty-copy">Use an agent key from Governance. Your key must allow the actions you use.</p><details><summary>For developers</summary><p>Saving needs only <code>crm_clip_upsert</code>. Add <code>crm_hybrid_search</code> for lookups, <code>crm_log_activity</code> for sidebar notes and <code>crm_ask_revenue_agent</code> for Ask.</p></details>
         <div class="row-between">
           <span id="sp-settings-status" class="empty-copy"></span>
-          <button id="sp-save-settings-btn" type="button" class="btn btn-primary btn-sm">Save Settings</button>
+          <button id="sp-save-settings-btn" type="button" class="btn btn-primary btn-sm">Save settings</button>
         </div>
       </section>
 
-      <section class="card" aria-label="Context lookup">
-        <div class="row-between">
-          <span id="sp-context-pill" class="pill">Active Tab</span>
-          <span id="sp-tab-url" class="url-preview"></span>
+      <div id="sp-contact-panel">
+        <div class="row-gap">
+          <button id="sp-refresh-btn" type="button" class="btn btn-sm">Sync tab</button>
+          <button type="submit" form="sp-lookup-form" class="btn btn-sm">Find</button>
         </div>
+      </div>
+        <div id="sp-record-status" class="status-banner" role="status" aria-live="polite">
+          <span class="status-title">Loading context…</span>
+          <span class="status-detail">Matching active Gmail or LinkedIn tab against Archway CRM.</span>
+        </div>
+
+      <section id="sp-search-card" class="card" aria-label="Context lookup">
+
         <form id="sp-lookup-form" class="row-gap">
-          <input id="sp-lookup-input" type="text" class="input" placeholder="Lookup by email, domain, or name…" />
-          <button type="submit" class="btn btn-sm">Find</button>
+          <label style="flex:1">Company<span class="company-lookup"><input list="matches" id="sp-lookup-input" type="text" class="input" placeholder="Lookup by email, domain, or name…" /><span id="sp-match-name"></span></span></label><datalist id="matches"></datalist>
         </form>
       </section>
 
       <section id="sp-record-card" class="card" aria-label="Record 360 mini-card">
         <div class="card-header">
-          <h2 class="card-title">Record 360</h2>
+          <h2 class="card-title">Contact</h2>
           <span id="sp-relationship-badge" class="pill pill-mono hidden">Score —</span>
-        </div>
-
-        <div id="sp-record-status" class="status-banner" role="status" aria-live="polite">
-          <span class="status-title">Loading context…</span>
-          <span class="status-detail">Matching active Gmail or LinkedIn tab against Archway CRM.</span>
         </div>
 
         <div id="sp-record-body" class="hidden">
@@ -81,98 +81,93 @@
             <span id="sp-record-slug-pill" class="pill"></span>
           </div>
 
-          <div class="metrics-row">
-            <div class="metric-box">
-              <span class="metric-label">Relationship</span>
-              <span id="sp-metric-score" class="metric-value">—</span>
-            </div>
-            <div class="metric-box">
-              <span class="metric-label">Open Deals</span>
-              <span id="sp-metric-deals" class="metric-value">0</span>
-            </div>
-            <div class="metric-box">
-              <span class="metric-label">Open Tasks</span>
-              <span id="sp-metric-tasks" class="metric-value">0</span>
-            </div>
-          </div>
 
-          <div id="sp-relationship-detail" class="empty-copy"></div>
 
-          <hr class="divider" />
-
+          <p id="sp-record-counts" class="record-meta"></p>
+          <div class="mail-history">
           <div class="card-header">
-            <h3 class="card-title">Recent Timeline</h3>
+            <h3 class="card-title">Recent history</h3><span>When</span>
           </div>
           <ul id="sp-timeline-list" class="list-stack"></ul>
+          </div>
         </div>
 
         <div id="sp-clip-status" class="status-banner hidden" role="status" aria-live="polite"></div>
 
         <div id="sp-unmatched-actions" class="hidden">
-          <div id="sp-bucket-group" class="chip-row" role="group" aria-label="LinkedIn audience capture bucket" style="margin-bottom:8px;">
-            <button type="button" class="chip-btn" data-bucket="linkedin_profile_viewer" aria-pressed="true">Profile Viewer</button>
-            <button type="button" class="chip-btn" data-bucket="linkedin_post_engager" aria-pressed="false">Post Engager</button>
-            <button type="button" class="chip-btn" data-bucket="linkedin_connection" aria-pressed="false">New Connection</button>
-            <button type="button" class="chip-btn" data-bucket="linkedin_dm" aria-pressed="false">Inbound DM</button>
-          </div>
-          <div id="sp-host-offer" class="row-gap hidden">
-            <label class="row-gap">
-              <input id="sp-use-host" type="checkbox" />
-              <span id="sp-use-host-label"></span>
-            </label>
-            <span class="empty-copy">Only if this is the company's own website.</span>
-          </div>
-          <button id="sp-quick-clip-btn" type="button" class="btn btn-primary btn-block">
-            Save Current Page to Archway CRM
-          </button>
+
+
+
         </div>
       </section>
 
       <section id="sp-note-card" class="card" aria-label="Quick note logger">
         <div class="card-header">
-          <h2 class="card-title">Quick Note Logger</h2>
-          <span id="sp-note-target" class="pill">No record selected</span>
+          <h2 class="card-title">Add note to</h2>
+          <span id="sp-note-target">No record selected</span>
         </div>
         <form id="sp-note-form" class="form-grid" novalidate>
           <label class="field field-full">
-            <span class="field-label">Summary</span>
-            <input id="sp-note-summary" type="text" class="input" maxlength="300" placeholder="Key takeaway from thread or profile…" />
+
+            <textarea id="sp-note-summary" aria-label="Note" class="textarea" maxlength="300"></textarea>
           </label>
-          <label class="field field-full">
-            <span class="field-label">Details (optional)</span>
-            <textarea id="sp-note-body" class="textarea" maxlength="16000" placeholder="Next steps, stakeholders, or objections…"></textarea>
-          </label>
+
           <div class="field field-full">
             <div id="sp-note-status" class="status-banner hidden" role="status" aria-live="polite"></div>
           </div>
           <div class="field field-full">
-            <button id="sp-note-submit-btn" type="submit" class="btn btn-primary btn-block">Log Note</button>
+            <button id="sp-note-submit-btn" type="submit" class="btn btn-primary">Log note</button><button id="sp-quick-clip-btn" type="button" class="btn btn-sm">
+            Clip contact
+          </button>
           </div>
-        </form>
+        <details class="field-full"><summary>More</summary><div class="row-between">
+          <span id="sp-context-pill" class="pill">Active Tab</span>
+          <span id="sp-tab-url" class="url-preview"></span>
+        </div><div class="metrics-row">
+            <div class="metric-box">
+              <span class="metric-label">Relationship</span>
+              <span id="sp-metric-score" class="metric-value">—</span>
+            </div>
+          </div>
+          <div id="sp-relationship-detail" class="empty-copy"></div>
+
+          <hr class="divider" /><div id="sp-bucket-group" class="chip-row" role="group" aria-label="LinkedIn audience capture bucket" style="margin-bottom:8px;">
+            <button type="button" class="chip-btn" data-bucket="linkedin_profile_viewer" aria-pressed="true">Profile Viewer</button>
+            <button type="button" class="chip-btn" data-bucket="linkedin_post_engager" aria-pressed="false">Post Engager</button>
+            <button type="button" class="chip-btn" data-bucket="linkedin_connection" aria-pressed="false">New Connection</button>
+            <button type="button" class="chip-btn" data-bucket="linkedin_dm" aria-pressed="false">Inbound DM</button>
+          </div><div id="sp-host-offer" class="row-gap hidden">
+            <label class="row-gap">
+              <input id="sp-use-host" type="checkbox" />
+              <span id="sp-use-host-label"></span>
+            </label>
+            <span class="empty-copy">Only if this is the company's own website.</span>
+          </div><label class="field field-full">
+            <span class="field-label">Details (optional)</span>
+            <textarea id="sp-note-body" class="textarea" maxlength="16000" placeholder="Next steps, stakeholders, or objections…"></textarea>
+          </label></details></form>
       </section>
 
-      <section id="sp-ask-card" class="card" aria-label="Ask and Act mini prompt">
-        <div class="card-header">
-          <h2 class="card-title">Ask &amp; Act</h2>
-          <span class="pill">Grounded</span>
-        </div>
-        <div class="chip-row" aria-label="Suggested prompts">
-          <button type="button" class="chip-btn" data-prompt="Summarize our recent interactions and open commitments.">Summarize history</button>
-          <button type="button" class="chip-btn" data-prompt="Draft a concise follow-up email based on the latest deal context.">Draft follow-up</button>
-          <button type="button" class="chip-btn" data-prompt="What are the biggest risks or missing stakeholders on this account?">Account risks</button>
-        </div>
+      <button id="sp-open-assistant" type="button" class="btn">Assistant</button>
+      <section id="sp-ask-card" class="card hidden" aria-label="Assistant in your mailbox">
+        <div><strong id="sp-ask-target">No record selected</strong><div id="sp-ask-company" class="empty-copy"></div></div>
         <form id="sp-ask-form" class="form-grid" novalidate>
           <label class="field field-full">
-            <span class="field-label">Ask Revenue Assistant</span>
+            <span class="field-label">Ask</span>
             <textarea id="sp-ask-input" class="textarea" maxlength="4000" placeholder="Ask about this contact, company, deals, or next step…"></textarea>
           </label>
           <div class="field field-full">
-            <button id="sp-ask-submit-btn" type="submit" class="btn btn-primary btn-block">Ask Archway</button>
+            <div class="chip-row" aria-label="Suggested prompts">
+          <button type="button" class="chip-btn" data-prompt="Summarize our recent interactions and open commitments.">Summary</button>
+          <button type="button" class="chip-btn" data-prompt="Draft a concise follow-up email based on the latest deal context.">Follow-up</button>
+          <button type="button" class="chip-btn" data-prompt="What are the biggest risks or missing stakeholders on this account?">Risks</button>
+        </div><div id="sp-ask-answer" class="ask-answer hidden"></div>
+        <ul id="sp-ask-actions" class="list-stack hidden"></ul><button id="sp-ask-submit-btn" type="submit" class="btn btn-primary btn-block">Ask Assistant</button>
           </div>
         </form>
+        <button type="button" class="btn" id="sp-back-contact">Back</button>
         <div id="sp-ask-status" class="status-banner hidden" role="status" aria-live="polite"></div>
-        <div id="sp-ask-answer" class="ask-answer hidden"></div>
-        <ul id="sp-ask-actions" class="list-stack hidden"></ul>
+
       </section>
     </main>
 

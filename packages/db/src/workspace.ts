@@ -899,7 +899,7 @@ export class CrmWorkspaceRepository {
         replied: 0,
         completed: 0,
         opted_out: 0,
-        reply_rate_bps: 0,
+        reply_rate_bps: null,
       };
       return { ...template, metrics };
     });

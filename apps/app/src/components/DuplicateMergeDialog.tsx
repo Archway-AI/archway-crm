@@ -1,8 +1,12 @@
 'use client';
 
+import { DirectoryTask } from './DirectoryTask';
+import { CrmSelect } from './CrmSelect';
+import { useDraftNavigation } from '@/lib/draft-navigation';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ArrowLeftRight, CheckCircle2, GitMerge, RefreshCw, X } from 'lucide-react';
-import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
+import { CheckCircle2 } from 'lucide-react';
+import { formatCurrencyCents, formatShortDate, formatHumanLabel, recordOwnerLabel } from '@/lib/format';
+import { Disclosure, Button, EmptyState, DataTable, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@archwayai/ui/ui';
 
 export interface DuplicateCandidatePair {
   object_slug: string;
@@ -21,10 +25,10 @@ interface FieldSpec {
 }
 
 const COMPANY_FIELDS: FieldSpec[] = [
-  { key: 'name', label: 'Company Name' },
-  { key: 'domain_norm', label: 'Domain', kind: 'mono' },
+  { key: 'name', label: 'Company name' },
+  { key: 'domain_norm', label: 'Website' },
   { key: 'industry', label: 'Industry' },
-  { key: 'arr_cents', label: 'ARR', kind: 'money' },
+  { key: 'arr_cents', label: 'Yearly revenue', kind: 'money' },
   { key: 'lifecycle_stage', label: 'Lifecycle', kind: 'enum' },
   { key: 'owner_id', label: 'Owner' },
 ];
@@ -38,9 +42,14 @@ const PERSON_FIELDS: FieldSpec[] = [
   { key: 'owner_id', label: 'Owner' },
 ];
 
-function displayVal(val: unknown, kind?: FieldSpec['kind']): string {
+export function distinctRecords(first: unknown, second: unknown) {
+  return typeof first === 'string' && !!first.trim() && typeof second === 'string' &&
+    !!second.trim() && first.trim().toLowerCase() !== second.trim().toLowerCase();
+}
+
+function displayVal(val: unknown, kind: FieldSpec['kind'], currency: unknown): string {
   if (val === null || val === undefined || String(val).trim() === '') return 'Empty';
-  if (kind === 'money') return formatCurrencyCents(Number(val));
+  if (kind === 'money') return formatCurrencyCents(Number(val), String(currency ?? ''));
   if (kind === 'enum') return formatHumanLabel(String(val));
   return String(val);
 }
@@ -68,6 +77,7 @@ export function DuplicateMergeDialog({
   const [swapped, setSwapped] = useState(false);
   const [fieldChoices, setFieldChoices] = useState<Record<string, 'winner' | 'loser'>>({});
   const [merging, setMerging] = useState(false);
+  const [reviewMerge, setReviewMerge] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [mergedCount, setMergedCount] = useState(0);
 
@@ -116,7 +126,7 @@ export function DuplicateMergeDialog({
   );
 
   useEffect(() => {
-    if (!winnerRec || !loserRec) return;
+    if (!winnerRec || !loserRec || merging) return;
     const defaults: Record<string, 'winner' | 'loser'> = {};
     for (const f of fields) {
       const wEmpty = winnerRec[f.key] === null || winnerRec[f.key] === undefined || String(winnerRec[f.key]).trim() === '';
@@ -126,10 +136,23 @@ export function DuplicateMergeDialog({
     setFieldChoices(defaults);
   }, [fields, loserRec, winnerRec]);
 
+  const [changed, setChanged] = useState(false);
+  useDraftNavigation(open && changed);
   if (!open) return null;
+  const leave = () => {
+    if (merging || (changed && !window.confirm('Discard your field choices?'))) return false;
+    setChanged(false);
+    return true;
+  };
+  const close = () => { if (leave()) onClose(); };
 
   const handleMerge = async () => {
     if (!winnerRec || !loserRec) return;
+    if (!distinctRecords(winnerRec.id, loserRec.id)) {
+      setErrorMsg('Choose two different records to merge.');
+      setReviewMerge(false);
+      return;
+    }
     const winnerId = String(winnerRec.id);
     const loserId = String(loserRec.id);
     const winningFields: Record<string, unknown> = {};
@@ -152,16 +175,21 @@ export function DuplicateMergeDialog({
           ...(Object.keys(winningFields).length > 0 ? { winning_fields: winningFields } : {}),
         }),
       });
-      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
-      if (!res.ok || !json.ok) {
+      const json = (await res.json()) as { ok?: boolean; winnerId?: string; loserId?: string; redirectRecorded?: boolean; error?: { message?: string } };
+      if (!res.ok || !json.ok || json.winnerId !== winnerId || json.loserId !== loserId || !json.redirectRecorded) {
         setErrorMsg(json.error?.message ?? `Merge failed (${res.status}).`);
         return;
       }
       onMerged(winnerId, loserId, winningFields);
+      setReviewMerge(false);
       setMergedCount((c) => c + 1);
-      setCandidates((prev) =>
-        prev.filter((p) => String(p.winner.id) !== loserId && String(p.loser.id) !== loserId),
-      );
+      setChanged(false);
+      setCandidates(prev => prev.filter(pair => String(pair.winner.id) !== loserId && String(pair.loser.id) !== loserId)
+        .map(pair => ({
+          ...pair,
+          winner: pair.winner.id === winnerId ? {...pair.winner, ...winningFields} : pair.winner,
+          loser: pair.loser.id === winnerId ? {...pair.loser, ...winningFields} : pair.loser,
+        })));
       setSelectedIdx(0);
       setSwapped(false);
     } catch (err) {
@@ -171,58 +199,32 @@ export function DuplicateMergeDialog({
     }
   };
 
-  return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Duplicate Resolution and Side-by-Side Merge"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div
-        className="crm-modal"
-        style={{
-          maxWidth: '50rem',
-          width: 'min(50rem, 96vw)',
-          maxHeight: '86vh',
-          display: 'flex',
-          flexDirection: 'column',
-          minWidth: 0,
-        }}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1rem 1.25rem',
-            borderBottom: '1px solid var(--ds-line)',
-            flexShrink: 0,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-            <GitMerge size={16} style={{ color: 'var(--ds-brand)' }} />
-            <strong style={{ fontSize: '0.9375rem' }}>
-              Duplicate Hygiene ({objectSlug === 'company' ? 'Companies' : 'People'})
-            </strong>
-            <span className="crm-pill crm-num">
-              {candidates.length} {candidates.length === 1 ? 'pair' : 'pairs'}
-            </span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadCandidates()} disabled={loading}>
-              <RefreshCw size={12} /> Rescan
-            </button>
-            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={onClose} aria-label="Close duplicate resolver">
-              <X size={15} />
-            </button>
-          </div>
-        </div>
+  const matchEvidence = activePair && (
+    <p className="crm-help">
+      {Math.round(activePair.score_bps / 100)}% match · {formatHumanLabel(activePair.match_band)}
+      {' · '}{activePair.reason}
+    </p>
+  );
 
-        <div style={{ padding: '1rem 1.25rem', display: 'grid', gap: '0.875rem', overflowY: 'auto', minWidth: 0 }}>
+  function skipPair() {
+    if (!leave()) return;
+    if (candidates.length <= 1) return onClose();
+    setCandidates(current => current.filter((_, index) => index !== selectedIdx));
+    setSelectedIdx(Math.min(selectedIdx, candidates.length - 2));
+    setSwapped(false);
+    setErrorMsg(null);
+  }
+
+  function pickPair(idx: number) {
+    if (idx === selectedIdx || !leave()) return;
+    setSelectedIdx(idx);
+    setSwapped(false);
+  }
+  return (
+    <DirectoryTask objectSlug={objectSlug} title={'Possible duplicates'} busy={merging} onClose={close}
+      actions={<Button variant="secondary" onClick={() => { if (leave()) void loadCandidates(); }} disabled={merging || loading}>Look again</Button>}>
+        <span className="crm-dim">{activePair && `${selectedIdx+1} of ${candidates.length} pairs. `}The one you keep gets the history and links of both. The other record is archived.</span>
+        <div style={{ display: 'grid', gap: '0.875rem', gridTemplateColumns: 'minmax(0,1fr)' }}>
           {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
           {mergedCount > 0 && (
             <div
@@ -230,257 +232,164 @@ export function DuplicateMergeDialog({
               style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
             >
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                <CheckCircle2 size={14} /> Merged {mergedCount} duplicate pair{mergedCount === 1 ? '' : 's'}. Links, timeline activities, and redirects moved atomically.
+                <CheckCircle2 size={14} /> Merged {mergedCount} duplicate pair{mergedCount === 1 ? '' : 's'}. Both histories now belong to the kept record.
               </span>
             </div>
           )}
 
           {loading ? (
-            <div className="crm-card" style={{ textAlign: 'center', padding: '1.5rem' }}>
-              <span className="crm-muted">Scanning active records for duplicates...</span>
-            </div>
-          ) : candidates.length === 0 ? (
-            <div className="crm-empty-card" style={{ padding: '1.75rem' }}>
-              <CheckCircle2 size={24} style={{ color: 'var(--ds-success)' }} />
-              <strong style={{ fontSize: '0.9375rem' }}>No duplicate candidates detected</strong>
-              <p className="crm-muted" style={{ margin: 0, maxWidth: '28rem' }}>
-                Every active {objectSlug === 'company' ? 'company' : 'person'} scored below the 65% similarity threshold.
-              </p>
-            </div>
+            <DataTable<never> label="Duplicate candidates" rows={[]} columns={[]} rowId={() => ''} state="loading"/>
+          ) : errorMsg && !candidates.length ? null : candidates.length === 0 ? (
+            <EmptyState icon={<CheckCircle2/>} title="No duplicate candidates detected"
+              description={`Every active ${objectSlug === 'company' ? 'company' : 'person'} scored below the 65% similarity threshold.`}/>
           ) : (
             <>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                {candidates.map((pair, idx) => (
-                  <button
-                    key={`${String(pair.winner.id)}-${String(pair.loser.id)}`}
-                    type="button"
-                    className={`crm-btn crm-btn-sm ${idx === selectedIdx ? 'crm-btn-primary' : ''}`}
-                    onClick={() => {
-                      setSelectedIdx(idx);
-                      setSwapped(false);
-                    }}
-                  >
-                    <span>
-                      {recordLabel(objectSlug, pair.winner)} ↔ {recordLabel(objectSlug, pair.loser)}
-                    </span>
-                    <span className="crm-num" style={{ opacity: 0.85 }}>
-                      {Math.round(pair.score_bps / 100)}%
-                    </span>
-                  </button>
-                ))}
-              </div>
 
-              {activePair && winnerRec && loserRec && (() => {
-                const differingCount = fields.filter(
-                  (f) => String(winnerRec[f.key] ?? '') !== String(loserRec[f.key] ?? ''),
-                ).length;
-                const overrideCount = fields.filter(
-                  (f) =>
-                    String(winnerRec[f.key] ?? '') !== String(loserRec[f.key] ?? '') &&
-                    fieldChoices[f.key] === 'loser',
-                ).length;
 
-                return (
-                  <div className="crm-card" style={{ gap: '0.75rem' }}>
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <div style={{ display: 'grid', gap: '0.1875rem' }}>
-                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                          <span className="crm-pill crm-pill-warn crm-num">
-                            <span className="crm-pill-dot" />
-                            {Math.round(activePair.score_bps / 100)}%, {formatHumanLabel(activePair.match_band)}
-                          </span>
-                          <span className="crm-muted" style={{ fontSize: '0.8125rem' }}>
-                            {activePair.reason}
-                          </span>
-                        </div>
-                        <span className="crm-dim">
-                          Pick winning field values below. Timeline activities, links, and portal URLs transfer to the Winner.
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-sm"
-                        onClick={() => setSwapped((s) => !s)}
-                      >
-                        <ArrowLeftRight size={12} /> Swap Winner
-                      </button>
-                    </div>
-
-                    <div className="crm-table-wrap" style={{ boxShadow: 'none' }}>
-                      <table className="crm-table">
+              {activePair && winnerRec && loserRec && matchEvidence}
+              {activePair && winnerRec && loserRec && (
+                  <div className="crm-work-table">
+                    <div className="crm-merge-fields">
+                      <table className="crm-table crm-merge-table">
                         <thead>
                           <tr>
                             <th style={{ width: '24%' }}>Field</th>
-                            <th style={{ width: '38%' }}>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                                <span className="crm-pill crm-pill-ok" style={{ fontSize: '0.6875rem' }}>Winner</span>
-                                <span>Kept</span>
-                                <span className="crm-mono crm-dim">{String(winnerRec.id).slice(0, 8)}</span>
-                              </span>
-                            </th>
-                            <th style={{ width: '38%' }}>
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                                <span className="crm-pill crm-pill-warn" style={{ fontSize: '0.6875rem' }}>Duplicate</span>
-                                <span>Archived</span>
-                                <span className="crm-mono crm-dim">{String(loserRec.id).slice(0, 8)}</span>
-                              </span>
-                            </th>
+                            <th style={{width:'31%'}}>Keep this one, made {winnerRec.created_at ? formatShortDate(String(winnerRec.created_at)) : 'Not known'}</th>
+                            <th style={{width:'31%'}}>Archive this one, made {loserRec.created_at ? formatShortDate(String(loserRec.created_at)) : 'Not known'}</th>
+                            <th aria-label="Difference" />
                           </tr>
                         </thead>
                         <tbody>
                           {fields.map((f) => {
-                            const wVal = displayVal(winnerRec[f.key], f.kind);
-                            const lVal = displayVal(loserRec[f.key], f.kind);
+                            const wVal = f.key === 'owner_id' ? recordOwnerLabel(winnerRec.owner_id, winnerRec.owner_name) : displayVal(winnerRec[f.key], f.kind, winnerRec.currency);
+                            const lVal = f.key === 'owner_id' ? recordOwnerLabel(loserRec.owner_id, loserRec.owner_name) : displayVal(loserRec[f.key], f.kind, loserRec.currency);
                             const differs = String(winnerRec[f.key] ?? '') !== String(loserRec[f.key] ?? '');
                             const choice = fieldChoices[f.key] ?? 'winner';
-                            const isMoney = f.kind === 'money';
-                            const isEnum = f.kind === 'enum';
-                            const isMono = f.kind === 'mono';
-                            const valueClass = (val: string) =>
-                              val === 'Empty'
-                                ? 'crm-dim'
-                                : isMoney
-                                  ? 'crm-num'
-                                  : isMono
-                                    ? 'crm-mono'
-                                    : '';
-
-                            const renderValue = (val: string, chosen: boolean) => {
-                              if (val === 'Empty') {
-                                return <span className="crm-dim">Empty</span>;
-                              }
-                              if (isEnum) {
-                                return <span className="crm-pill">{val}</span>;
-                              }
-                              return (
-                                <span
-                                  className={valueClass(val)}
-                                  style={{
-                                    fontWeight: chosen && differs ? 600 : 400,
-                                    fontSize: isMono ? '0.75rem' : undefined,
-                                    whiteSpace: isMoney ? 'nowrap' : undefined,
-                                  }}
-                                >
-                                  {val}
-                                </span>
-                              );
-                            };
-
-                            const selectedTint = 'color-mix(in srgb, var(--ds-brand) 6%, var(--ds-card))';
-
                             return (
                               <tr key={f.key}>
-                                <td style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
+                                <td style={{ fontWeight: 400, whiteSpace: 'nowrap' }}>
                                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                                     {f.label}
-                                    {differs && (
-                                      <span className="crm-pill crm-pill-brand" style={{ fontSize: '0.6875rem', padding: '0 0.375rem' }}>
-                                        Diff
-                                      </span>
-                                    )}
                                   </span>
                                 </td>
-                                <td
-                                  style={{
-                                    backgroundColor: differs && choice === 'winner' ? selectedTint : undefined,
-                                  }}
-                                >
+                                <td>
                                   <label
                                     style={{
                                       display: 'flex',
                                       alignItems: 'center',
-                                      justifyContent: isMoney ? 'space-between' : 'flex-start',
+                                      justifyContent: 'flex-start',
                                       gap: '0.5rem',
                                       width: '100%',
-                                      cursor: differs ? 'pointer' : 'default',
+                                      cursor: 'pointer',
                                     }}
                                   >
-                                    {differs ? (
                                       <input
                                         type="radio"
                                         name={`merge-${f.key}`}
                                         checked={choice === 'winner'}
-                                        onChange={() => setFieldChoices((prev) => ({ ...prev, [f.key]: 'winner' }))}
+                                        onChange={() => { setChanged(true); setFieldChoices(prev => ({ ...prev, [f.key]: 'winner' })); }}
                                       />
-                                    ) : isMoney ? (
-                                      <span />
-                                    ) : null}
-                                    {renderValue(wVal, choice === 'winner')}
+                                    {wVal}
                                   </label>
                                 </td>
-                                <td
-                                  style={{
-                                    backgroundColor: differs && choice === 'loser' ? selectedTint : undefined,
-                                  }}
-                                >
+                                <td>
                                   <label
                                     style={{
                                       display: 'flex',
                                       alignItems: 'center',
-                                      justifyContent: isMoney ? 'space-between' : 'flex-start',
+                                      justifyContent: 'flex-start',
                                       gap: '0.5rem',
                                       width: '100%',
-                                      cursor: differs ? 'pointer' : 'default',
+                                      cursor: 'pointer',
                                     }}
                                   >
-                                    {differs ? (
                                       <input
                                         type="radio"
                                         name={`merge-${f.key}`}
                                         checked={choice === 'loser'}
-                                        onChange={() => setFieldChoices((prev) => ({ ...prev, [f.key]: 'loser' }))}
+                                        onChange={() => { setChanged(true); setFieldChoices(prev => ({ ...prev, [f.key]: 'loser' })); }}
                                       />
-                                    ) : isMoney ? (
-                                      <span />
-                                    ) : null}
-                                    {renderValue(lVal, choice === 'loser')}
+                                    {lVal}
                                   </label>
                                 </td>
+                                <td style={{textAlign:"right"}}>{differs && <span className="crm-state" data-tone="warn">Differs</span>}</td>
                               </tr>
                             );
                           })}
                         </tbody>
                       </table>
-                      <div className="crm-table-footer">
-                        <span className="crm-num">
-                          {differingCount} differing {differingCount === 1 ? 'field' : 'fields'}
-                        </span>
-                        <span className="crm-num">
-                          {overrideCount > 0
-                            ? `${overrideCount} field ${overrideCount === 1 ? 'override' : 'overrides'} from duplicate`
-                            : 'Keeping all winner fields'}
-                        </span>
-                      </div>
                     </div>
-                  </div>
-                );
-              })()}
-            </>
-          )}
-        </div>
-
+                    <div className="crm-runs">
+                      {candidates.length > 1 && <div className="crm-panel-buttons">
+            <button type="button" className="crm-btn" disabled={merging || !selectedIdx} onClick={()=>pickPair(selectedIdx-1)}>Back</button>
+            <CrmSelect ariaLabel="Pair" value={String(selectedIdx)} disabled={merging}
+              options={candidates.map((pair,i)=>({value:String(i),label:`${i+1} of ${candidates.length}${candidates.length===25?'+':''} pairs`,
+                hint:recordLabel(objectSlug,pair.winner)+' / '+recordLabel(objectSlug,pair.loser)}))}
+              onChange={v=>pickPair(Number(v))} />
+            <button type="button" className="crm-btn" disabled={merging || selectedIdx>=candidates.length-1} onClick={()=>pickPair(selectedIdx+1)}>Next</button>
+                      </div>}
+                    </div>
         <div
-          className="crm-cmd-footer"
+          className="crm-section-head"
           style={{ padding: '0.875rem 1.25rem', flexWrap: 'wrap', gap: '0.625rem', flexShrink: 0 }}
         >
-          <span>Merges preserve redirects, links, activities, and audit history atomically.</span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={onClose} disabled={merging}>
-              {activePair ? 'Cancel' : 'Close'}
+          {activePair && (
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={merging} onClick={() => {
+                          setSwapped(value => !value);
+                          setFieldChoices(choices => Object.fromEntries(Object.entries(choices).map(([key, value]) =>
+                            [key, value === 'winner' ? 'loser' : 'winner'])));
+                          setChanged(true);
+                        }}
+                      >
+                         Swap which one is kept
+                      </button>
+          )}
+          <div style={{ display: 'flex', alignItems: 'center', flexWrap:'wrap', gap: '0.5rem' }}>
+            <span className="text-[13px] text-ds-muted">This merge cannot be undone.</span>
+            <button type="button" className="crm-btn crm-btn-sm" onClick={skipPair} disabled={merging || loading}>
+              {activePair ? 'Not now' : 'Close'}
             </button>
             {activePair && winnerRec && loserRec && (
-              <button
+              <Button
                 type="button"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                disabled={merging}
-                onClick={() => void handleMerge()}
+                variant="ink"
+                disabled={merging || loading || !distinctRecords(winnerRec.id, loserRec.id)}
+                onClick={() => {setErrorMsg(null); setReviewMerge(true);}}
               >
-                <GitMerge size={13} /> {merging ? 'Merging...' : 'Merge Losslessly'}
-              </button>
+                 {merging ? 'Merging...' : 'Merge'}
+              </Button>
             )}
           </div>
         </div>
-      </div>
-    </div>
+                  </div>
+              )}
+            </>
+          )}
+        </div>
+        <Dialog open={reviewMerge} onOpenChange={open => {if (!merging) setReviewMerge(open);}}>
+          <DialogContent onEscapeKeyDown={event => event.stopPropagation()}>
+            <DialogTitle> {winnerRec && loserRec ? `Merge ${recordLabel(objectSlug, loserRec)} into ${recordLabel(objectSlug, winnerRec)}?` : 'Merge these records?'}</DialogTitle>
+            <DialogDescription>
+              {winnerRec ? recordLabel(objectSlug, winnerRec) : 'The record you keep'} keeps the history and links. The other record is archived. This merge cannot be undone.
+            </DialogDescription>
+            {matchEvidence}
+            {winnerRec && loserRec && <dl className="crm-plain-facts">
+              <dt>Keep</dt><dd>{recordLabel(objectSlug, winnerRec)}</dd>
+              <dt>Merge into it</dt><dd>{recordLabel(objectSlug, loserRec)}</dd>
+            </dl>}
+            {winnerRec && loserRec && <Disclosure summary="For developers">{String(winnerRec.id)} / {String(loserRec.id)}</Disclosure>}
+            {errorMsg && <p role="alert">{errorMsg}</p>}
+            <DialogFooter>
+              <Button variant="secondary" disabled={merging} onClick={() => setReviewMerge(false)}>Cancel</Button>
+              <Button variant="danger" disabled={merging} onClick={() => void handleMerge()}>
+                {merging ? 'Merging…' : 'Merge records'}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+    </DirectoryTask>
   );
 }

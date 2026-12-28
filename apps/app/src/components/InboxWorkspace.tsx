@@ -1,25 +1,21 @@
 'use client';
 
+import { Initials } from './Initials';
+import { Notice } from './Notice';
+import { Card, CardDescription, CardHeader, CardTitle, Checkbox, Disclosure } from '@archwayai/ui/ui';
+import { PageActions } from '@archwayai/ui/frame';
+import { Badge, Button, DataTable, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, FilterChips, Popover, PopoverContent, PopoverTrigger, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
+import { RecordPanel } from './RecordPanel';
+import { useDraftTabGuard, useDraftNavigation } from '@/lib/draft-navigation';
+import { EmailRetry } from './EmailRetry';
+
+import { emailFailure, unconfirmedEmail } from '@/lib/delivery';
+
 import Link from 'next/link';
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type FormEvent } from 'react';
-import {
-  Archive,
-  ArchiveRestore,
-  FileText,
-  Inbox,
-  Mail,
-  MessagesSquare,
-  Play,
-  Plus,
-  RefreshCw,
-  Send,
-  StickyNote,
-  Trash2,
-  Workflow,
-  X,
-  PenLine,
-} from 'lucide-react';
-import { renderTemplateVariables, slugify } from '@archwayai/crm-contracts';
+import { useRouter, useSearchParams } from 'next/navigation';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent } from 'react';
+import { ChevronDown, Mail, Search, Trash2 } from 'lucide-react';
+import { extractTemplateVariables, renderTemplateVariables, slugify } from '@archwayai/crm-contracts';
 import { formatCaptureConfidence } from '@/components/AutoCaptureQueueCard';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import { DealRoomReplyComposer, postDealRoomReply } from '@/components/DealRoomSellerPanel';
@@ -36,21 +32,23 @@ import {
   type AgentAiMeta,
   type AgentCitation,
 } from '@/components/RevenueAgentDrawer';
-import { SequenceTemplatesPanel } from '@/components/SequenceTemplatesPanel';
-import { FirstRunSyncCard } from '@/components/FirstRunSyncCard';
+import { SequenceTemplatesPanel, deliveryRules, previewSequenceText } from '@/components/SequenceTemplatesPanel';
 import { isDealRoomActivity, isDealRoomThread } from '@/lib/deal-room-helpers';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { formatCurrencyCents, formatWorkDate, formatHumanLabel, formatRelativeTime, recordOwnerLabel } from '@/lib/format';
 
+type InboxPerson = { id: string; first_name?: string; last_name?: string; consent_state?: string; primary_email_norm?: string; company_name?: string };
 type InboxTab = 'threads' | 'templates' | 'sequences';
+type EmailSubmission = {to_email: string; subject: string; text: string};
 
 const THREAD_FILTERS = [
   { value: 'open', label: 'Open' },
+  { value: 'unassigned', label: 'Unassigned' },
   { value: 'snoozed', label: 'Snoozed' },
   { value: 'closed', label: 'Closed' },
-  { value: 'unassigned', label: 'Unassigned' },
   { value: 'inbound', label: 'Inbound' },
   { value: 'outbound', label: 'Outbound' },
-  { value: 'deal_room', label: 'Deal Room Q&A' },
+  { value: 'deal_room', label: 'Buyer room' },
+
   { value: 'all', label: 'All' },
 ] as const;
 type ThreadFilter = (typeof THREAD_FILTERS)[number]['value'];
@@ -70,6 +68,7 @@ interface InboxMessage {
   body_text: string | null;
   actor_id: string;
   actor_kind: string;
+  actor_name?: string | null;
   occurred_at: string;
 }
 
@@ -106,8 +105,8 @@ const TRIAGE_PRIORITY_OPTIONS: readonly CrmSelectOption[] = [
 
 const EMAIL_TEMPLATE_CATEGORY_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'follow_up', label: 'Follow-up' },
-  { value: 'quote_send', label: 'Quote Send' },
-  { value: 'intro', label: 'Warm Intro' },
+  { value: 'quote_send', label: 'Quote send' },
+  { value: 'intro', label: 'Warm intro' },
   { value: 'renewal', label: 'Renewal' },
   { value: 'onboarding', label: 'Onboarding' },
   { value: 'other', label: 'Other' },
@@ -132,12 +131,26 @@ interface CopilotDraft {
 
 /** An unsent reply. The subject stays unset until someone changes the default. */
 interface ReplyDraft {
+  preview?: boolean;
+  template?: string;
+  recipient?: string;
   subject?: string;
   body?: string;
   copilot?: CopilotDraft;
 }
 
+interface InboxDeal {
+  id: string;
+  title: string;
+  company_name?: string;
+  amount_cents?: number;
+  currency?: string;
+}
+
 interface InboxThread {
+  quote_title?: string;
+  due_at?: string;
+  type?: string;
   thread_key: string;
   object_slug: string;
   record_id: string;
@@ -283,7 +296,11 @@ function noteCount(thread: InboxThread): number {
 function formatWakeTime(iso: string | null | undefined): string {
   const date = new Date(iso ?? '');
   if (Number.isNaN(date.getTime())) return 'Snoozed';
-  return `Snoozed until ${date.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+  return `Snoozed until ${date.toLocaleString('en-US', { weekday: 'short', month: 'short', year: date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' })}`;
+}
+
+function threadSubject(subject: string) {
+  return subject.replace(/^(Inbound reply from |Email to )[^:\n]+:\s*/i, '');
 }
 
 function messageLabel(message: InboxMessage): string {
@@ -297,7 +314,6 @@ const SAMPLE_VARS: Record<string, string> = {
   last_name: 'Chen',
   'company.name': 'Northstar Roasters',
   'deal.title': 'Northstar Q1 Regional Wholesale Rollout',
-  'quote.portal_url': 'https://portals.crm.archwayai.com/q/demo',
 };
 
 /** `currentActorId` defaults to the standalone operator, the actor the API proxy uses without Console sign-in. */
@@ -318,17 +334,19 @@ export function InboxWorkspace({
       : [];
   const initialPeople =
     hasInitial && Array.isArray(initialData!.people)
-      ? (initialData!.people as Array<{ id: string; first_name?: string; last_name?: string; primary_email_norm?: string }>)
+      ? (initialData!.people as InboxPerson[])
       : [];
   const initialDeals =
     hasInitial && Array.isArray(initialData!.deals)
-      ? (initialData!.deals as Array<{ id: string; title: string }>)
+      ? (initialData!.deals as InboxDeal[])
       : [];
   const initialSeqTemplates =
     hasInitial && Array.isArray(initialData!.sequence_templates)
       ? (initialData!.sequence_templates as SavedSequenceTemplate[]).filter((t) => (t.status ?? 'active') === 'active')
       : [];
 
+  const maySwitchTab = useDraftTabGuard();
+  const [sequenceEditorOpen, setSequenceEditorOpen] = useState(false);
   const [tab, setTab] = useState<InboxTab>('threads');
   useEffect(() => {
     const qTab = new URLSearchParams(window.location.search).get('tab');
@@ -336,13 +354,15 @@ export function InboxWorkspace({
       setTab(qTab);
     }
   }, []);
+  const [threadsKnown, setThreadsKnown] = useState(hasInitial);
   const [threads, setThreads] = useState<InboxThread[]>(initialThreads);
   const [templates, setTemplates] = useState<EmailTemplateRow[]>(initialTemplates);
   const [cadences, setCadences] = useState<CadenceRunRow[]>(initialCadences);
   const [liveCadenceCount, setLiveCadenceCount] = useState<number | null>(null);
+  const [transport, setTransport] = useState(() => asObject(asObject(initialData?.integrations).mail_transport));
   const [mailboxes, setMailboxes] = useState<Array<{ id: string; email_address: string; provider: string }>>(initialMailboxes);
-  const [people, setPeople] = useState<Array<{ id: string; first_name?: string; last_name?: string; primary_email_norm?: string }>>(initialPeople);
-  const [deals, setDeals] = useState<Array<{ id: string; title: string }>>(initialDeals);
+  const [people, setPeople] = useState<InboxPerson[]>(initialPeople);
+  const [deals, setDeals] = useState<InboxDeal[]>(initialDeals);
   const [loading, setLoading] = useState(!hasInitial);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -351,14 +371,27 @@ export function InboxWorkspace({
   const [pickedFilter, setPickedFilter] = useState<ThreadFilter | null>(null);
   const [searchText, setSearchText] = useState('');
   const [selectedThreadKey, setSelectedThreadKey] = useState<string>(initialThreads[0]?.thread_key ?? '');
-  const [replyToEmail, setReplyToEmail] = useState('');
   /** Unsent replies by thread, so triaging one thread cannot carry its draft to another buyer. */
   const [replyDrafts, setReplyDrafts] = useState<Record<string, ReplyDraft>>({});
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
-  const [copilotTone, setCopilotTone] = useState<CopilotTone>('concise');
+  const [copilotTone, setCopilotTone] = useState<CopilotTone>('warm');
   const [draftingKey, setDraftingKey] = useState<string | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [roomThread, setRoomThread] = useState<string | null>(null);
+  const [replaceReply, setReplaceReply] = useState<InboxThread | null>(null);
+  const [newEmailOpen, setNewEmailOpen] = useState(false);
+  const searchParams = useSearchParams();
+  useEffect(() => {
+    if (searchParams.get('compose') !== 'email') return;
+    setTab('threads');
+    setNewEmailOpen(true);
+    window.history.replaceState(null, '', '/inbox');
+  }, [searchParams]);
+  const [deleteTemplate, setDeleteTemplate] = useState<EmailTemplateRow | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [savingTriage, setSavingTriage] = useState(false);
-  const [selectedReplyTpl, setSelectedReplyTpl] = useState('');
+
+  const [deliveryWarnings, setDeliveryWarnings] = useState<Record<string, EmailSubmission>>({});
   const [sendingReply, setSendingReply] = useState(false);
   /** The Deal Room thread being answered by email. Any other Deal Room thread is answered in the room. */
   const [emailThreadKey, setEmailThreadKey] = useState<string | null>(null);
@@ -368,16 +401,19 @@ export function InboxWorkspace({
   const [tplCategory, setTplCategory] = useState<EmailTemplateRow['category']>('follow_up');
   const [tplSubject, setTplSubject] = useState('Following up on {{deal.title}}');
   const [tplBody, setTplBody] = useState(
-    'Hi {{first_name}},\n\nChecking in on {{deal.title}} for {{company.name}}. You can review the latest quote and e-sign here: {{quote.portal_url}}\n\nBest,\nArchway Team',
+    'Hi {{first_name}},\n\nChecking in on {{deal.title}} for {{company.name}}.\n\nBest,\nArchway Team',
   );
+  const sending = useRef(false);
+  const enrolling = useRef(false);
+  const savingTemplate = useRef(false);
+  const templateTrigger = useRef<HTMLElement | null>(null);
   const [savingTpl, setSavingTpl] = useState(false);
 
   const [seqSlug, setSeqSlug] = useState('post_sample_followup');
-  const [seqMailboxId, setSeqMailboxId] = useState(initialMailboxes[0] ? String(initialMailboxes[0].id) : '');
-  const [seqPersonId, setSeqPersonId] = useState(initialPeople[0] ? String(initialPeople[0].id) : '');
-  const [seqDealId, setSeqDealId] = useState(initialDeals[0] ? String(initialDeals[0].id) : '');
-  const [seqSteps, setSeqSteps] = useState<SequenceDraftStep[]>([
-    {
+  const [seqMailboxId, setSeqMailboxId] = useState('');
+  const [seqPersonId, setSeqPersonId] = useState('');
+  const [seqDealId, setSeqDealId] = useState('');
+  const initialSteps: SequenceDraftStep[] = [    {
       delay_hours: 0,
       subject: 'Checking in on your wholesale tasting kit',
       body_text: 'Hi there, wanted to make sure the samples arrived cleanly and see what questions your team has.',
@@ -389,7 +425,21 @@ export function InboxWorkspace({
       body_text: 'Following up with our volume tiers. Reply directly if you want a custom quote room link.',
       requires_approval: false,
     },
-  ]);
+  ];
+  const [seqSteps, setSeqSteps] = useState(initialSteps);
+  const [showIdentifier, setShowIdentifier] = useState(false);
+  const [previewEnrollment, setPreviewEnrollment] = useState(false);
+  const closeEnrollment = () => {
+    setShowIdentifier(false);
+    setPreviewEnrollment(false);
+    setSeqSteps(initialSteps);
+    setSeqSlug('post_sample_followup');
+    setSeqPersonId('');
+    setSeqMailboxId('');
+    setSeqDealId('');
+    setSelectedSequenceSlug('');
+    setPanel(null);
+  };
   const [enrollingSeq, setEnrollingSeq] = useState(false);
   const [savedSequenceTemplates, setSavedSequenceTemplates] = useState<SavedSequenceTemplate[]>(initialSeqTemplates);
   const [selectedSequenceSlug, setSelectedSequenceSlug] = useState('');
@@ -403,6 +453,7 @@ export function InboxWorkspace({
         .then((r) => (r.ok ? r.json() : null))
         .catch(() => null);
       if (bootRes?.ok && Array.isArray(bootRes.threads)) {
+        setTransport(asObject(bootRes.integrations?.mail_transport));
         const loadedThreads: InboxThread[] = bootRes.threads;
         setThreads(loadedThreads);
         setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
@@ -415,13 +466,10 @@ export function InboxWorkspace({
         }
         const loadedMailboxes = Array.isArray(bootRes.mailboxes) ? bootRes.mailboxes : [];
         setMailboxes(loadedMailboxes);
-        if (loadedMailboxes[0]) setSeqMailboxId((id) => id || String(loadedMailboxes[0].id));
         const loadedPeople = Array.isArray(bootRes.people) ? bootRes.people : [];
         setPeople(loadedPeople);
-        if (loadedPeople[0]) setSeqPersonId((id) => id || String(loadedPeople[0].id));
         const loadedDeals = Array.isArray(bootRes.deals) ? bootRes.deals : [];
         setDeals(loadedDeals);
-        if (loadedDeals[0]) setSeqDealId((id) => id || String(loadedDeals[0].id));
         return;
       }
 
@@ -447,6 +495,12 @@ export function InboxWorkspace({
         fetch('/api/crm/sequence-templates').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
+      setTransport(asObject(mbRes?.mail_transport));
+      setThreadsKnown(tRes?.ok !== false && Array.isArray(tRes?.threads));
+      if (tRes?.ok === false || !Array.isArray(tRes?.threads)) {
+        setErrorMsg('Threads unavailable. Refresh to try again.');
+        return;
+      }
       const loadedThreads: InboxThread[] = Array.isArray(tRes?.threads) ? tRes.threads : [];
       setThreads(loadedThreads);
       setSelectedThreadKey((key) => key || (loadedThreads[0]?.thread_key ?? ''));
@@ -460,13 +514,10 @@ export function InboxWorkspace({
       }
       const loadedMailboxes = Array.isArray(mbRes?.mailboxes) ? mbRes.mailboxes : [];
       setMailboxes(loadedMailboxes);
-      if (loadedMailboxes[0]) setSeqMailboxId((id) => id || String(loadedMailboxes[0].id));
       const loadedPeople = Array.isArray(pRes?.rows) ? pRes.rows : [];
       setPeople(loadedPeople);
-      if (loadedPeople[0]) setSeqPersonId((id) => id || String(loadedPeople[0].id));
       const loadedDeals = Array.isArray(dRes?.rows) ? dRes.rows : [];
       setDeals(loadedDeals);
-      if (loadedDeals[0]) setSeqDealId((id) => id || String(loadedDeals[0].id));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to load inbox workspace.');
     } finally {
@@ -502,18 +553,21 @@ export function InboxWorkspace({
     [filteredThreads, selectedThreadKey],
   );
 
-  // Filtering or searching can open a different thread without a click, so the recipient follows
-  // the open thread. Otherwise a reply could go to the previous thread's contact.
   const activeKey = activeThread?.thread_key;
-  const activeEmail = activeThread?.contact_email ?? '';
-  useEffect(() => {
-    setReplyToEmail(activeEmail);
-    setSelectedReplyTpl('');
-  }, [activeKey, activeEmail]);
-
+  const deal = activeThread?.object_slug === 'deal' ? deals.find(row=>row.id === activeThread.record_id) : undefined;
+  const subtitle = [deal?.company_name,deal?.title || activeThread?.record_title,
+    deal?.amount_cents != null && deal.currency ? formatCurrencyCents(deal.amount_cents, deal.currency) : ''].filter(Boolean).join(', ');
+  const threadOwners = [...new Set(threads.map(row=>row.triage_state?.assignee_actor_id).filter((id):id is string=>!!id))];
   const replyDraft = (activeKey && replyDrafts[activeKey]) || {};
+  const replyToEmail = replyDraft.recipient ?? activeThread?.contact_email ?? '';
+  const senderEmail = asText(transport.from);
   const replySubject = replyDraft.subject ?? `Re: ${activeThread?.record_title ?? ''}`;
   const replyBody = replyDraft.body ?? '';
+  const retainedEmail = activeThread ? deliveryWarnings[activeThread.thread_key] : undefined;
+  const unresolvedReplyFields = extractTemplateVariables(`${replySubject}\n${replyBody}`);
+  const ready = Boolean(replyBody.trim() && senderEmail && /^[^\s@]+@[^\s@]+$/.test(replyToEmail) && replySubject.trim()
+    && !retainedEmail && unresolvedReplyFields.length === 0);
+  const preview = ready && replyDraft.preview;
   const updateReplyDraft = (threadKey: string, patch: ReplyDraft) =>
     setReplyDrafts((prev) => ({ ...prev, [threadKey]: { ...prev[threadKey], ...patch } }));
 
@@ -526,15 +580,21 @@ export function InboxWorkspace({
   };
 
   const applyTemplateToReply = (slug: string) => {
-    setSelectedReplyTpl(slug);
+    if (retainedEmail) return;
+
     const tpl = templates.find((t) => t.slug === slug);
     if (!tpl || !activeThread) return;
-    const vars: Record<string, string> = {
-      ...SAMPLE_VARS,
-      'deal.title': activeThread.record_title,
-      first_name: activeThread.contact_email?.split('@')[0] ?? 'there',
+    if (replyBody.trim() && !window.confirm('Replace the subject and reply with this template?')) return;
+    const person = people.find(row => activeThread.object_slug === 'person' && activeThread.record_id === row.id ||
+      row.primary_email_norm && activeThread.contact_email?.toLowerCase() === row.primary_email_norm.toLowerCase());
+    const vars = {
+      'deal.title': activeThread.object_slug === 'deal' ? activeThread.record_title : undefined,
+      'company.name': activeThread.object_slug === 'company' ? activeThread.record_title : undefined,
+      first_name: person?.first_name,
+      last_name: person?.last_name,
     };
     updateReplyDraft(activeThread.thread_key, {
+      preview:true, template:slug,
       subject: renderTemplateVariables(tpl.subject_template, vars),
       body: renderTemplateVariables(tpl.body_template, vars),
       copilot: undefined,
@@ -574,9 +634,13 @@ export function InboxWorkspace({
     setNotice(`Posted your reply to the ${thread.record_title} deal room.`);
   };
 
-  const handleSendReply = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeThread || !replyToEmail.trim() || !replySubject.trim() || !replyBody.trim()) return;
+  const handleSendReply = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!activeThread || !senderEmail || sending.current || sendingReply || unresolvedReplyFields.length ||
+      (e && deliveryWarnings[activeThread.thread_key]) || !replyToEmail.trim() || !replySubject.trim() || !replyBody.trim()) return;
+    const submission = retainedEmail ?? {to_email:replyToEmail.trim(), subject:replySubject.trim(), text:replyBody.trim()};
+    const warn = () => setDeliveryWarnings(prev => ({...prev, [activeThread.thread_key]:submission}));
+    sending.current = true;
     setSendingReply(true);
     setErrorMsg(null);
     setNotice(null);
@@ -586,31 +650,33 @@ export function InboxWorkspace({
         {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            to_email: replyToEmail.trim(),
-            subject: replySubject.trim(),
-            text: replyBody.trim(),
-          }),
+          body: JSON.stringify(submission),
         },
       );
-      const json = (await res.json()) as { ok?: boolean; error?: { message?: string } };
-      if (!res.ok || !json.ok) {
-        setErrorMsg(json.error?.message ?? `Failed to send reply (${res.status}).`);
+      const json = (await res.json()) as { ok?: boolean; provider?:string; providerMessageId?:string; activity?:unknown; error?: { message?: string } };
+      const failure = emailFailure(res,json);
+      if (failure) {
+        if (failure === unconfirmedEmail) warn();
+        else setErrorMsg(failure);
         return;
       }
       const newMsg: InboxMessage = {
         id: `local-msg-${Date.now()}`,
         direction: 'outbound',
-        summary: `Email to ${replyToEmail.trim()}: ${replySubject.trim()}`,
-        body_text: replyBody.trim(),
-        actor_id: 'operator',
+        summary: `Email to ${submission.to_email}: ${submission.subject}`,
+        body_text: submission.text,
+        actor_id: currentActorId,
         actor_kind: 'user',
         occurred_at: new Date().toISOString(),
       };
       appendSentMessage(activeThread.thread_key, newMsg);
       setReplyDrafts((prev) => ({ ...prev, [activeThread.thread_key]: {} }));
-      setNotice(`Sent reply to ${replyToEmail.trim()} with signed Reply-To tracking.`);
+      setDeliveryWarnings(prev => Object.fromEntries(Object.entries(prev).filter(([key]) => key !== activeThread.thread_key)));
+      setNotice(json.provider === 'sandbox' ? 'Sample reply. No message sent.' : `Sent reply to ${submission.to_email}.`);
+    } catch {
+      warn();
     } finally {
+      sending.current = false;
       setSendingReply(false);
     }
   };
@@ -652,10 +718,15 @@ export function InboxWorkspace({
     setNoteDrafts((prev) => ({ ...prev, [thread.thread_key]: '' }));
   };
 
-  const handleCopilotDraft = async (thread: InboxThread) => {
+  const handleCopilotDraft = async (thread: InboxThread, confirmed = false) => {
+    if (deliveryWarnings[thread.thread_key] || draftingKey) return;
     const current = replyDrafts[thread.thread_key];
     const typed = current?.body?.trim() && current.body !== current.copilot?.body;
-    if (typed && !window.confirm('Replace the reply you have written with a Copilot draft?')) return;
+    if (typed && !confirmed) {
+      setReplaceReply(thread);
+      return;
+    }
+    setReplaceReply(null);
     setDraftingKey(thread.thread_key);
     setErrorMsg(null);
     setNotice(null);
@@ -663,8 +734,9 @@ export function InboxWorkspace({
       const json = await crmRequest(`inbox/threads/${encodeURIComponent(thread.thread_key)}/copilot-draft`, 'POST', { tone: copilotTone });
       const draft = { ...json, ...asObject(json.draft) } as Record<string, unknown>;
       const body = asText(draft.body_text, draft.body);
-      if (!body) throw new Error('Copilot returned an empty draft. Try again.');
+      if (!body) throw new Error('The Assistant returned an empty draft. Try again.');
       updateReplyDraft(thread.thread_key, {
+        preview:true, template:undefined,
         subject: asText(draft.subject) || current?.subject,
         body,
         copilot: {
@@ -683,13 +755,27 @@ export function InboxWorkspace({
     }
   };
 
+  const resetTemplate = () => {
+    setTplName('');
+    setTplSlug('');
+    setTplCategory('follow_up');
+    setTplBody('');
+    setTplSubject('');
+  };
+
   const handleSaveTemplate = async (e: React.FormEvent) => {
     e.preventDefault();
-    const resolvedSlug = slugify(tplSlug || tplName, { prefix: 't', maxLength: 62 });
+    if (savingTemplate.current) return;
+    const resolvedSlug = editingTemplate?.slug ?? slugify(tplSlug || tplName, { prefix: 't', maxLength: 62 });
     if (!tplName.trim() || resolvedSlug.length < 2) {
-      setErrorMsg('Provide a template name and valid lowercase slug.');
+      setErrorMsg('Provide a template name and a valid short name.');
       return;
     }
+    if (!editingTemplate && templates.some(template => template.slug === resolvedSlug)) {
+      setErrorMsg('That short name is already in use. Open the existing template to change it.');
+      return;
+    }
+    savingTemplate.current = true;
     setSavingTpl(true);
     setErrorMsg(null);
     setNotice(null);
@@ -711,19 +797,30 @@ export function InboxWorkspace({
         return;
       }
       setTemplates((prev) => [json.template!, ...prev.filter((t) => t.slug !== json.template!.slug)]);
-      setTplName('');
-      setTplSlug('');
+      resetTemplate();
+      setPanel(null);
       setNotice(`Saved email template "${json.template.name}".`);
+    } catch {
+      setErrorMsg("Could not confirm the save. Refresh templates before retrying.");
     } finally {
+      savingTemplate.current = false;
       setSavingTpl(false);
     }
   };
 
-  const handleDeleteTemplate = async (slug: string) => {
-    const res = await fetch(`/api/crm/email-templates/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => null);
-    if (res && res.ok) {
-      setTemplates((prev) => prev.filter((t) => t.slug !== slug));
+  const handleDeleteTemplate = async (template: EmailTemplateRow) => {
+    if (deleting) return;
+    setDeleting(true);
+    setErrorMsg(null);
+    const res = await fetch(`/api/crm/email-templates/${encodeURIComponent(template.slug)}`, { method: 'DELETE' }).catch(() => null);
+    const result = await res?.json().catch(() => null);
+    if (res?.ok && result?.ok && result.deleted && result.slug === template.slug) {
+      setTemplates(prev => prev.filter(item => item.slug !== template.slug));
+      setDeleteTemplate(null);
+    } else {
+      setErrorMsg("Could not confirm deletion. Refresh templates before retrying.");
     }
+    setDeleting(false);
   };
 
   const applySequenceTemplate = (slug: string) => {
@@ -736,11 +833,24 @@ export function InboxWorkspace({
 
   const handleEnrollSequence = async (e: React.FormEvent) => {
     e.preventDefault();
-    const normalizedSlug = slugify(seqSlug, { prefix: 't', maxLength: 62 });
-    if (!normalizedSlug || !seqMailboxId || !seqPersonId || seqSteps.length === 0) {
-      setErrorMsg('Select a rep mailbox, target contact, cadence slug, and at least 1 step.');
+    if (!seqSlug.trim() || seqSteps.some(step => step.delay_hours < 0)) {
+      setShowIdentifier(!seqSlug.trim());
+      setErrorMsg(!seqSlug.trim() ? 'Enter a sequence identifier.' : 'Enter a delay of zero hours or more.');
       return;
     }
+    const normalizedSlug = slugify(seqSlug, { prefix: 't', maxLength: 62 });
+    if (!normalizedSlug || !seqMailboxId || !seqPersonId || seqSteps.length === 0) {
+      if (!normalizedSlug) setShowIdentifier(true);
+      setErrorMsg('Select a rep mailbox, target contact, sequence name, and at least 1 step.');
+      return;
+    }
+    if (!previewEnrollment) {
+      setErrorMsg(null);
+      setPreviewEnrollment(true);
+      return;
+    }
+    if (enrolling.current) return;
+    enrolling.current = true;
     setEnrollingSeq(true);
     setErrorMsg(null);
     setNotice(null);
@@ -768,8 +878,12 @@ export function InboxWorkspace({
       }
       setCadences((prev) => [json.run!, ...prev]);
       setCadenceRefreshTick((t) => t + 1);
-      setNotice(`Enrolled contact in sequence "${normalizedSlug}" with stop-on-reply and commercial eligibility guards.`);
+      closeEnrollment();
+      setNotice("Contact enrolled. Check the sequence for delivery status.");
+    } catch {
+      setErrorMsg("Enrollment unconfirmed. Check the sequence before trying again.");
     } finally {
+      enrolling.current = false;
       setEnrollingSeq(false);
     }
   };
@@ -807,13 +921,17 @@ export function InboxWorkspace({
     [mailboxes],
   );
 
+  const sequenceContact = people.find(person => person.id === seqPersonId);
+  const enrollmentText = (text: string) => previewSequenceText(text, {
+    ...sequenceContact, person_email: sequenceContact?.primary_email_norm,
+  });
   const personOptions = useMemo<CrmSelectOption[]>(
     () =>
       people.map((p) => {
         const fullName = `${p.first_name ?? ''} ${p.last_name ?? ''}`.trim();
         return {
           value: p.id,
-          label: fullName || p.primary_email_norm || p.id,
+          label: [fullName || p.primary_email_norm || p.id, p.company_name].filter(Boolean).join(', '),
           hint: fullName && p.primary_email_norm ? p.primary_email_norm : undefined,
         };
       }),
@@ -828,54 +946,75 @@ export function InboxWorkspace({
     [deals],
   );
 
+  const [panel, setPanel] = useState<'template' | 'contact' | null>(null);
+  const [editingTemplate, setEditingTemplate] = useState<EmailTemplateRow | null>(null);
+  const templateChanged = panel === 'template' && (tplName !== (editingTemplate?.name ?? '') || tplSlug !== (editingTemplate?.slug ?? '') ||
+    tplCategory !== (editingTemplate?.category ?? 'follow_up') || tplSubject !== (editingTemplate?.subject_template ?? '') ||
+    tplBody !== (editingTemplate?.body_template ?? ''));
+  const closeTemplate = () => {
+    if (savingTemplate.current || (templateChanged && !window.confirm('Discard your unsaved changes?'))) return;
+    resetTemplate();
+    setErrorMsg(null);
+    setPanel(null);
+  };
+  const openTemplate = (template: EmailTemplateRow | null, trigger: HTMLElement) => {
+    templateTrigger.current = trigger;
+    setEditingTemplate(template);
+    setErrorMsg(null);
+    setTplName(template?.name ?? '');
+    setTplSlug(template?.slug ?? '');
+    setTplCategory(template?.category ?? 'follow_up');
+    setTplSubject(template?.subject_template ?? '');
+    setTplBody(template?.body_template ?? '');
+    setPanel('template');
+  };
+  useDraftNavigation(templateChanged);
+  useDraftNavigation(Object.values(replyDrafts).some(draft => !!(draft.body || draft.subject || draft.recipient !== undefined)) ||
+    Object.values(noteDrafts).some(Boolean));
+  const routing = activeThread && <TriageToolbar key={activeThread.thread_key} state={activeThread.triage_state ?? DEFAULT_TRIAGE}
+    owners={threadOwners} currentActorId={currentActorId} busy={savingTriage}
+    onChange={(patch, done) => void handleTriage(activeThread, patch, done)}/>;
+  const mailboxTools = <>
+      <Link className="crm-btn" href="/governance?section=mailboxes">Connect a mailbox</Link>
+      <Button variant="secondary" size="sm" onClick={() => void loadAll()} disabled={loading}>
+        {loading ? 'Loading…' : 'Refresh'}
+      </Button>
+  </>;
+  const more = <Popover key={activeKey} onOpenChange={setMoreOpen}>
+    <PopoverTrigger asChild><Button variant="secondary" size="sm">More</Button></PopoverTrigger>
+    <PopoverContent align="end" alignOffset={220} className="crm-view-options">
+      {tab === 'threads' && routing}
+    </PopoverContent>
+  </Popover>;
   return (
-    <div style={{ display: 'grid', gap: '1.125rem' }}>
+    <div className="crm-inbox">
+      <PageActions title="Inbox">
+        {tab === 'threads' && <Popover>
+          <PopoverTrigger asChild><Button variant="ghost" aria-label="Mailbox tools">…</Button></PopoverTrigger>
+          <PopoverContent align="end" className="crm-view-options">
+            {activeThread && <small>{activeThread.message_count} messages · {activeThread.contact_email ?? 'No primary email'}</small>}
+            {mailboxTools}
+          </PopoverContent>
+        </Popover>}
+        {tab === 'sequences' && panel !== 'contact' && <Button variant="secondary" disabled={!!panel}
+          aria-expanded={sequenceEditorOpen} onClick={() => setSequenceEditorOpen(true)}>New sequence</Button>}
+        {tab === 'threads' ? <Button variant={newEmailOpen || moreOpen || roomThread || !senderEmail ? 'secondary' : 'ink'} disabled={!senderEmail}
+          onClick={() => setNewEmailOpen(true)}>New email</Button> : <Button variant={panel ? 'secondary' : 'ink'}
+          onClick={event => tab === 'templates' ? openTemplate(null, event.currentTarget) : setPanel('contact')}>
+          {tab === 'templates' ? 'New template' : 'Add a contact'}
+        </Button>}
+      </PageActions>
       <div className="crm-underline-bar">
-        <div className="crm-underline-tabs" role="tablist" aria-label="Inbox, templates, and sequences">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'threads'}
-            data-active={tab === 'threads'}
-            className="crm-underline-tab"
-            onClick={() => setTab('threads')}
-          >
-            <Inbox size={13} />
-            Threads ({threads.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'templates'}
-            data-active={tab === 'templates'}
-            className="crm-underline-tab"
-            onClick={() => setTab('templates')}
-          >
-            <FileText size={13} />
-            Templates ({templates.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === 'sequences'}
-            data-active={tab === 'sequences'}
-            className="crm-underline-tab"
-            onClick={() => setTab('sequences')}
-          >
-            <Workflow size={13} />
-            Sequences ({liveCadenceCount ?? cadences.length})
-          </button>
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
-          <Link href="/governance" className="crm-btn crm-btn-sm">
-            Mailboxes &amp; OAuth →
-          </Link>
-          <button type="button" className="crm-btn crm-btn-sm" onClick={() => void loadAll()} disabled={loading}>
-            <RefreshCw size={13} /> {loading ? 'Loading...' : 'Refresh'}
-          </button>
-        </div>
+        <Tabs value={tab} onValueChange={value => { if (!panel && maySwitchTab()) setTab(value as InboxTab); }}>
+          <TabsList variant="page" aria-label="Inbox">
+            <TabsTrigger value="threads" count={threadsKnown ? threads.length : '–'}>Threads</TabsTrigger>
+            <TabsTrigger value="templates" count={threadsKnown ? templates.length : '–'}>Templates</TabsTrigger>
+            <TabsTrigger value="sequences" count={threadsKnown ? liveCadenceCount ?? cadences.length : '–'}>Sequences</TabsTrigger>
+          </TabsList>
+        </Tabs>
       </div>
+
+      {newEmailOpen && <NewEmailPanel people={personOptions} senderAvailable={Boolean(senderEmail)} onClose={() => setNewEmailOpen(false)}/>}
 
       {notice && (
         <div
@@ -886,38 +1025,39 @@ export function InboxWorkspace({
           <span>{notice}</span>
         </div>
       )}
-      {errorMsg && <div className="crm-gate-callout">{errorMsg}</div>}
+      {errorMsg && !(tab === 'sequences' && panel === 'contact') && <div className="crm-gate-callout" role="alert">{errorMsg}</div>}
 
-      <FirstRunSyncCard />
-
-      {tab === 'threads' && (
+      {tab === 'threads' && (<>
+        {!senderEmail && !loading && <Notice error title="Mailboxes could not load." action={<Button variant="secondary" size="sm" onClick={() => void loadAll()}>Refresh</Button>}>
+          Read conversations and team notes. Refresh before sending email.
+        </Notice>}
+        <div className="crm-section-head">
+          <FilterChips<ThreadFilter> label="Filter loaded threads" value={threadFilter}
+            options={THREAD_FILTERS.slice(0, 4).map(filter => ({ ...filter, count: threadsKnown ? filterCounts[filter.value] : '–' }))}
+            onValueChange={setPickedFilter} />
+          <div className="crm-panel-buttons">
+            <div className="crm-thread-search">
+              <Search size={14} aria-hidden/>
+              <input
+                aria-label="Search inbox threads"
+                className="crm-input"
+                style={{ minHeight: '2rem' }}
+                placeholder="Find a thread"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+              />
+            </div>
+            <CrmSelect ariaLabel="Thread direction" prefix="Direction" className="crm-thread-direction" placeholder="All" size="sm" value={THREAD_FILTERS.slice(4).some(f => f.value===threadFilter) ? threadFilter : ''}
+              options={THREAD_FILTERS.slice(4).map(f => ({...f, label:f.label+' '+(threadsKnown ? filterCounts[f.value] : '–')}))}
+              onChange={v=>setPickedFilter(v as ThreadFilter)} />
+            {more}
+          </div>
+        </div>
         <div className="crm-inbox-grid">
           <div className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', alignContent: 'start' }}>
-            <input
-              aria-label="Search inbox threads"
-              className="crm-input"
-              style={{ width: '100%', minHeight: '2rem', fontSize: '0.8125rem' }}
-              placeholder="Search contact, deal, or subject..."
-              value={searchText}
-              onChange={(e) => setSearchText(e.target.value)}
-            />
-            <div role="group" aria-label="Filter threads" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-              {THREAD_FILTERS.map(({ value, label }) => (
-                <button
-                  key={value}
-                  type="button"
-                  aria-pressed={threadFilter === value}
-                  className="crm-chip-toggle"
-                  data-active={threadFilter === value}
-                  style={{ borderRadius: '999px' }}
-                  onClick={() => setPickedFilter(value)}
-                >
-                  {label} <span className="crm-num">{filterCounts[value]}</span>
-                </button>
-              ))}
-            </div>
 
-            {filteredThreads.length === 0 ? (
+            {loading && threads.length === 0 ? <DataTable<never> label="Threads" rows={[]} columns={[]} rowId={() => ''} state="loading"/> :
+            !threadsKnown ? <Button variant="secondary" onClick={() => void loadAll()}>Try again</Button> : filteredThreads.length === 0 ? (
               <p className="crm-muted" style={{ margin: '0.5rem 0', fontSize: '0.8125rem' }}>
                 {(threads.length > 0 && EMPTY_FILTER_TEXT[threadFilter]) ||
                   'No email threads match this filter yet. Send a 1:1 email or receive a signed Reply-To message to see threads here.'}
@@ -934,11 +1074,9 @@ export function InboxWorkspace({
                       style={{
                         textAlign: 'left',
                         padding: '0.625rem',
-                        borderRadius: '8px',
-                        border: `1px solid ${selected ? 'var(--ds-brand)' : 'var(--ds-line)'}`,
-                        backgroundColor: selected
-                          ? 'color-mix(in srgb, var(--ds-brand) 8%, var(--ds-card))'
-                          : 'var(--ds-card)',
+                        border: 'none',
+                        borderBottom: '1px solid var(--ds-line)',
+                        backgroundColor: selected ? 'var(--ds-subtle)' : 'transparent',
                         cursor: 'pointer',
                         display: 'grid',
                         gridTemplateColumns: 'minmax(0, 1fr)',
@@ -946,21 +1084,18 @@ export function InboxWorkspace({
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                        <strong style={{ minWidth: 0, fontSize: '0.8125rem', overflowWrap: 'anywhere' }}>{t.record_title}</strong>
-                        <span
-                          className={`crm-pill ${t.latest_direction === 'inbound' ? 'crm-pill-ok' : ''}`}
-                          style={{ fontSize: '0.6875rem' }}
-                        >
-                          {t.latest_direction}
-                        </span>
+                        <strong className="crm-name-line" title={t.record_title}>{t.record_title}</strong>
+                        <small className="crm-muted" style={{whiteSpace:"nowrap"}}>{formatRelativeTime(t.latest_occurred_at)}</small>
                       </div>
-                      <div className="crm-muted" style={{ fontSize: '0.75rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {t.latest_subject}
+                      <div className="crm-muted" style={{ fontSize: '0.8125rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {threadSubject(t.latest_subject)}
                       </div>
-                      <div className="crm-dim" style={{ display: 'flex', justifyContent: 'space-between', gap: '0.5rem', fontSize: '0.6875rem' }}>
-                        <span className="crm-mono" style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{t.contact_email ?? t.object_slug}</span>
-                        <span style={{ flexShrink: 0 }}>{formatRelativeTime(t.latest_occurred_at)}</span>
-                      </div>
+
+                      {replyDrafts[t.thread_key]?.body?.trim() && !deliveryWarnings[t.thread_key] &&
+                        (replyDrafts[t.thread_key]?.recipient ?? t.contact_email) && senderEmail &&
+                        (replyDrafts[t.thread_key]?.subject ?? t.record_title).trim() &&
+                        !extractTemplateVariables([replyDrafts[t.thread_key]?.body, replyDrafts[t.thread_key]?.subject].join(' ')).length ? <small><span className="crm-assistant-mark" aria-hidden>A</span> Reply ready</small> :
+                        t.latest_direction === 'inbound' && triageStatus(t.triage_state ?? DEFAULT_TRIAGE) === 'open' && <small className="crm-state" data-tone="warn">Needs a reply</small>}
                       <TriageBadges thread={t} />
                     </button>
                   );
@@ -981,132 +1116,100 @@ export function InboxWorkspace({
             ) : (
               <>
                 <div className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)', overflowWrap: 'anywhere' }}>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                    <div style={{ minWidth: 0 }}>
-                      <strong style={{ fontSize: '0.9375rem' }}>{activeThread.record_title}</strong>
-                      <div className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                        {activeThread.contact_email ?? 'No primary email'}, {activeThread.message_count} message{activeThread.message_count === 1 ? '' : 's'}
-                      </div>
+                  <div className="crm-section-head crm-thread-title">
+                    <div><strong>{threadSubject(activeThread.latest_subject) || activeThread.record_title}</strong>
+                      <div className="crm-muted"><Link href={`/records/${activeThread.object_slug}/${activeThread.record_id}`}>{subtitle}</Link></div>
                     </div>
-                    <Link
-                      href={`/records/${activeThread.object_slug}/${activeThread.record_id}`}
-                      className="crm-btn crm-btn-sm"
-                    >
-                      Open Record 360 →
-                    </Link>
+                    <div className="crm-panel-buttons">
+                      <Popover key={activeThread.thread_key}>
+                        <PopoverTrigger asChild><Button variant="secondary" aria-label="Routing" size="sm">Snooze <ChevronDown size={12}/></Button></PopoverTrigger>
+                        <PopoverContent align="end" className="crm-view-options">
+                          {routing}
+                        </PopoverContent>
+                      </Popover>
+                      {activeThread.triage_state?.status !== 'closed' &&
+                        <Button variant="secondary" size="sm" disabled={savingTriage}
+                          onClick={() => void handleTriage(activeThread, {status:'closed', snoozed_until:null}, 'closed.')}>Close</Button>}
+                    </div>
                   </div>
-
-                  <TriageToolbar
-                    key={activeThread.thread_key}
-                    state={activeThread.triage_state ?? DEFAULT_TRIAGE}
-                    currentActorId={currentActorId}
-                    busy={savingTriage}
-                    onChange={(patch, done) => void handleTriage(activeThread, patch, done)}
-                  />
-
                   <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', maxHeight: '22rem', overflowY: 'auto' }}>
                     {activeThread.messages.map((m) => (
                       <div
                         key={m.id}
                         style={{
-                          padding: '0.75rem',
-                          borderRadius: '8px',
-                          border: '1px solid var(--ds-line)',
-                          backgroundColor: m.direction === 'inbound' ? 'var(--ds-subtle)' : 'var(--ds-card)',
+                          paddingBlock: '.625rem', borderTop:'1px solid var(--ds-line)',
                           display: 'grid',
                           gap: '0.25rem',
                         }}
                       >
-                        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                          <span className={`crm-pill ${m.direction === 'inbound' ? 'crm-pill-ok' : 'crm-pill-agent'}`}>
-                            {messageLabel(m)}
-                          </span>
-                          <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                            {formatRelativeTime(m.occurred_at)}
-                          </span>
+                        <div className="crm-message-byline">
+                          <Initials name={m.direction === 'inbound' ? activeThread.record_title : m.actor_name || messageLabel(m)}/>
+                          <strong>{m.direction === 'inbound'
+                            ? activeThread.contact_email || activeThread.record_title
+                            : m.actor_name || messageLabel(m)}</strong>
+                          <time className="crm-dim" dateTime={m.occurred_at}>{formatRelativeTime(m.occurred_at)}</time>
                         </div>
-                        <div style={{ fontWeight: 600, fontSize: '0.8125rem' }}>{m.summary}</div>
+                        {(!m.body_text || m.summary !== activeThread.latest_subject) && <div className="crm-muted">{m.summary}</div>}
                         {m.body_text && (
-                          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem', whiteSpace: 'pre-wrap' }}>
+                          <p style={{ margin: 0, whiteSpace: 'pre-wrap' }}>
                             {m.body_text}
                           </p>
                         )}
                       </div>
                     ))}
                   </div>
-                </div>
 
-                <InternalNotesPanel
-                  key={`notes:${activeThread.thread_key}`}
-                  notes={activeThread.internal_notes ?? []}
-                  count={noteCount(activeThread)}
-                  draft={noteDrafts[activeThread.thread_key] ?? ''}
-                  onDraftChange={(text) => setNoteDrafts((prev) => ({ ...prev, [activeThread.thread_key]: text }))}
-                  onAdd={(text) => handleAddNote(activeThread, text)}
-                />
-
-                {inDealRoom && (
-                  <div role="group" aria-label="Reply channel" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-                    <button
-                      type="button"
-                      aria-pressed={replyInDealRoom}
-                      className="crm-chip-toggle"
-                      data-active={replyInDealRoom}
-                      onClick={() => setEmailThreadKey(null)}
-                    >
-                      <MessagesSquare size={13} /> Reply in Deal Room
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={!replyInDealRoom}
-                      className="crm-chip-toggle"
-                      data-active={!replyInDealRoom}
-                      onClick={() => setEmailThreadKey(activeThread.thread_key)}
-                    >
-                      <Mail size={13} /> Reply by email
-                    </button>
-                  </div>
-                )}
-
-                {replyInDealRoom && (
-                  <section className="crm-card" aria-label="Reply in Deal Room">
-                    <div>
-                      <strong style={{ fontSize: '0.875rem' }}>Reply in Deal Room</strong>
-                      <div className="crm-dim">The buyer sees this on their portal right away. It is also logged in this thread.</div>
-                    </div>
-                    <DealRoomReplyComposer
-                      key={activeThread.thread_key}
-                      placeholder="Answer the buyer's question..."
-                      onSend={(reply) => handleDealRoomReply(activeThread, reply)}
-                    />
-                  </section>
+                {replyInDealRoom && !roomThread && <div className="crm-panel-buttons">
+                  <Button variant="secondary" onClick={()=>setRoomThread(activeThread.thread_key)}>Reply in buyer room</Button>
+                  <Button variant="secondary" onClick={()=>setEmailThreadKey(activeThread.thread_key)}>Reply by email</Button>
+                </div>}
+                {replyInDealRoom && roomThread === activeThread.thread_key && (
+                  <DealRoomReplyComposer
+                    key={activeThread.thread_key}
+                    roomTitle={activeThread.record_title}
+                    roomSubtitle={[deal?.company_name,activeThread.quote_title].filter(Boolean).join(' · ')}
+                    onEmail={()=>{ setRoomThread(null); setEmailThreadKey(activeThread.thread_key); }}
+                    onClose={() => setRoomThread(null)}
+                    placeholder="Answer the buyer's question..."
+                    onSend={async reply => {await handleDealRoomReply(activeThread, reply); setRoomThread(null);}}
+                  />
                 )}
 
                 {!replyInDealRoom && (
-                  <form className="crm-card" style={{ gridTemplateColumns: 'minmax(0, 1fr)' }} onSubmit={handleSendReply}>
-                    <CopilotDraftBar
-                      tone={copilotTone}
-                      onToneChange={setCopilotTone}
-                      drafting={draftingKey === activeThread.thread_key}
-                      disabled={draftingKey !== null || sendingReply}
-                      onDraft={() => void handleCopilotDraft(activeThread)}
-                      draft={replyDraft.copilot}
-                    />
-                    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <strong style={{ fontSize: '0.875rem' }}>Reply in Thread</strong>
+                  <form className="crm-reply" onSubmit={handleSendReply}>
+                    {preview && <div className="crm-ready">
+                      <div className="crm-section-head">
+                        <strong><span className="crm-assistant-mark" aria-hidden>A</span> Reply ready</strong>
+                        {replyDraft.template && <span className="crm-muted">From your template “{templates.find(t=>t.slug === replyDraft.template)?.name || replyDraft.template}”</span>}
+                      </div>
+                      <p style={{whiteSpace:'pre-wrap'}}>{replyBody}</p>
+                    </div>}
+                    <div className="crm-reply-tools">
+                      <CrmSelect ariaLabel="Reply by" size="sm" prefix="Reply by" triggerLabel="Email" value="email" disabled={sendingReply}
+                        options={[{value:'email',label:'Reply by Email'},
+                          ...(inDealRoom ? [{value:'room',label:'Buyer room'}] : []),
+                          {value:'assistant',label:'Draft with Assistant',disabled:!!retainedEmail || !!draftingKey}]}
+                        onChange={value=>{
+                          if (value === 'room') {setEmailThreadKey(null);setRoomThread(activeThread.thread_key);}
+                          if (value === 'assistant') void handleCopilotDraft(activeThread);
+                        }} />
                       {templates.length > 0 && (
                         <CrmSelect
                           ariaLabel="Insert email template"
                           size="sm"
                           align="right"
-                          value={selectedReplyTpl}
+                          value=""
                           options={replyTemplateOptions}
-                          placeholder="Insert template..."
-                          style={{ minWidth: '10.5rem', maxWidth: '16rem' }}
+                          placeholder="Choose a template"
+                          disabled={Boolean(retainedEmail) || sendingReply}
+                          style={{maxWidth:'100%'}}
                           onChange={applyTemplateToReply}
                         />
                       )}
+                      <CopilotDraftBar tone={copilotTone} onToneChange={setCopilotTone} drafting={draftingKey === activeKey}
+                        disabled={!!draftingKey || sendingReply || !!retainedEmail} draft={replyDraft.copilot} />
                     </div>
+                    {preview ? <small className="crm-muted">Subject · {replySubject}</small> : <>
                     <div className="crm-form-grid">
                       <div className="crm-form-field">
                         <label htmlFor="inbox-reply-to" className="crm-form-label">Recipient email</label>
@@ -1116,9 +1219,10 @@ export function InboxWorkspace({
                           className="crm-input"
                           type="email"
                           required
-                          placeholder="buyer@company.com"
+                          placeholder="buyer@example.com"
                           value={replyToEmail}
-                          onChange={(e) => setReplyToEmail(e.target.value)}
+                          readOnly={Boolean(retainedEmail) || sendingReply}
+                          onChange={(e) => updateReplyDraft(activeThread.thread_key, { recipient: e.target.value })}
                         />
                       </div>
                       <div className="crm-form-field">
@@ -1130,6 +1234,7 @@ export function InboxWorkspace({
                           required
                           placeholder="Subject line"
                           value={replySubject}
+                          readOnly={Boolean(retainedEmail) || sendingReply}
                           onChange={(e) => updateReplyDraft(activeThread.thread_key, { subject: e.target.value })}
                         />
                       </div>
@@ -1141,44 +1246,92 @@ export function InboxWorkspace({
                         aria-label="Reply body"
                         className="crm-textarea"
                         required
-                        placeholder="Write your reply (automatically attaches signed Reply-To tracking)..."
+                        placeholder="Write your reply…"
                         value={replyBody}
                         onChange={(e) => updateReplyDraft(activeThread.thread_key, { body: e.target.value })}
-                        readOnly={draftingKey === activeThread.thread_key}
+                        readOnly={Boolean(retainedEmail) || sendingReply || draftingKey === activeThread.thread_key}
                       />
                     </div>
-                    <div className="crm-form-footer">
-                      <span className="crm-dim">Consent-checked. Signed reply+ tracking.</span>
-                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={sendingReply || draftingKey === activeThread.thread_key}>
-                        <Send size={13} /> {sendingReply ? 'Sending...' : 'Send Reply'}
+                    </>}
+                    <div className="crm-form-footer crm-reply-footer">
+                      <small>To {replyToEmail || 'address required'}{senderEmail ? ` · From ${senderEmail}` : ''}</small>
+                      {transport.provider === 'sandbox' && <small>Test mode. No email goes to the buyer.</small>}
+                      {unresolvedReplyFields.length > 0 && <p role="status">Fill in the remaining template fields before sending.</p>}
+                      <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={!senderEmail || Boolean(retainedEmail) || unresolvedReplyFields.length > 0 || sendingReply || draftingKey === activeThread.thread_key}>
+                         {sendingReply ? 'Sending...' : transport.provider === 'sandbox' ? 'Test reply' : 'Send reply'}
                       </button>
+                    {preview ? <Button type="button" variant="secondary" disabled={sendingReply} onClick={()=>updateReplyDraft(activeThread.thread_key,{preview:false})}>Edit</Button>
+                      : ready && <Button type="button" variant="secondary" onClick={()=>updateReplyDraft(activeThread.thread_key,{preview:true})}>Review reply</Button>}
+                      <span className="crm-reply-warning">Don’t send if the buyer has opted out. Withdrawn consent blocks delivery.</span>
                     </div>
+                    {retainedEmail && <EmailRetry recipient={retainedEmail.to_email} subject={retainedEmail.subject}
+                      historyHref={`/records/${encodeURIComponent(activeThread.object_slug)}/${encodeURIComponent(activeThread.record_id)}`}
+                      busy={!senderEmail || sendingReply || draftingKey === activeThread.thread_key} onConfirm={() => handleSendReply()} />}
                   </form>
                 )}
+                </div>
               </>
             )}
           </div>
-        </div>
-      )}
+          {activeThread && <aside className="crm-thread-facts">
+            <div className="crm-card">
+                  <dl className="crm-plain-facts">
+                    <dt>Owner</dt><dd>{recordOwnerLabel(activeThread.triage_state?.assignee_actor_id, undefined)}</dd>
+                    <dt>Priority</dt><dd>{formatHumanLabel(activeThread.triage_state?.priority ?? 'normal')}</dd>
+                    <dt>Type</dt><dd>{activeThread.type ? formatHumanLabel(activeThread.type) : inDealRoom ? 'Buyer room' : 'Email'}</dd>
+                    <dt>Due</dt><dd className="crm-muted">{formatWorkDate(activeThread.due_at)}</dd>
+                    {activeThread.triage_state?.status === 'closed' && <><dt>State</dt><dd>Closed</dd></>}
+                    {activeThread.triage_state?.snoozed_until && <><dt>Snoozed until</dt><dd>{formatWakeTime(activeThread.triage_state.snoozed_until)}</dd></>}
+                  </dl>
 
-      {tab === 'templates' && (
-        <div style={{ display: 'grid', gap: '1rem' }}>
-          <section className="crm-card" style={{ gap: '0.875rem' }}>
-            <div className="crm-section-head">
-              <div>
-                <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Create Reusable Email Template</h2>
-                <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
-                  Compose merge-ready templates with tokens like <code className="crm-mono">{'{{first_name}}'}</code> and{' '}
-                  <code className="crm-mono">{'{{deal.title}}'}</code>.
-                </p>
-              </div>
-              <span className="crm-pill">Live Merge Preview</span>
             </div>
+                <InternalNotesPanel
+                  key={`notes:${activeThread.thread_key}`}
+                  notes={activeThread.internal_notes ?? []}
+                  count={noteCount(activeThread)}
+                  draft={noteDrafts[activeThread.thread_key] ?? ''}
+                  onDraftChange={(text) => setNoteDrafts((prev) => ({ ...prev, [activeThread.thread_key]: text }))}
+                  onAdd={(text) => handleAddNote(activeThread, text)}
+                />
 
-            <form className="crm-form-panel" onSubmit={handleSaveTemplate}>
+          </aside>}
+        </div></>
+      )}
+      <Dialog open={replaceReply !== null} onOpenChange={open => {if (!open) setReplaceReply(null);}}>
+        <DialogContent onCloseAutoFocus={event => {
+          const composer = document.getElementById('inbox-reply-body');
+          if (composer) {event.preventDefault(); composer.focus();}
+        }}>
+          <DialogTitle>Replace your reply draft?</DialogTitle>
+          {replaceReply && <DialogDescription>Ask Assistant to write a new reply for {replaceReply.record_title}. Your draft stays here if Assistant can’t supply a reply.</DialogDescription>}
+          {replaceReply && replyDrafts[replaceReply.thread_key]?.body && <div className="crm-current-draft">
+            <strong>Current draft</strong>
+            <p className="crm-preserve-lines crm-summary-preview">{replyDrafts[replaceReply.thread_key]?.body}</p>
+          </div>}
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setReplaceReply(null)}>Keep draft</Button>
+            <Button variant="ink" onClick={() => {if (replaceReply) void handleCopilotDraft(replaceReply, true);}}>Write a new draft</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {tab === 'templates'  && (
+        <div className="crm-template-list">
+          <Dialog open={panel === 'template'} onOpenChange={open => { if (!open) closeTemplate(); }}>
+            <DialogContent className="crm-template-dialog" onCloseAutoFocus={event => {
+              event.preventDefault();
+              templateTrigger.current?.focus();
+            }}>
+              <DialogHeader>
+                <DialogTitle>{editingTemplate ? 'Edit template' : 'New template'}</DialogTitle>
+                <DialogDescription className="sr-only">Saving a template sends no email. Choose the recipient when you reply.</DialogDescription>
+              </DialogHeader>
+              <form className="crm-record-form" onSubmit={handleSaveTemplate}>
+              <div className="crm-template-layout">
+              <div className="crm-template-fields">
               <div className="crm-form-grid">
                 <div className="crm-form-field">
-                  <label htmlFor="inbox-tpl-name" className="crm-form-label">Template name</label>
+                  <label htmlFor="inbox-tpl-name" className="crm-form-label">Name</label>
                   <input
                     id="inbox-tpl-name"
                     className="crm-input"
@@ -1187,19 +1340,11 @@ export function InboxWorkspace({
                     value={tplName}
                     onChange={(e) => {
                       setTplName(e.target.value);
-                      if (!tplSlug) setTplSlug(slugify(e.target.value, { prefix: 't', maxLength: 62 }));
+                      const previousDefault = slugify(tplName, { prefix: 't', maxLength: 62 });
+                      if (!editingTemplate && (!tplSlug || tplSlug === previousDefault)) {
+                        setTplSlug(e.target.value.trim() ? slugify(e.target.value, { prefix: 't', maxLength: 62 }) : '');
+                      }
                     }}
-                  />
-                </div>
-                <div className="crm-form-field">
-                  <label htmlFor="inbox-tpl-slug" className="crm-form-label">Template slug</label>
-                  <input
-                    id="inbox-tpl-slug"
-                    className="crm-input crm-mono"
-                    required
-                    placeholder="e.g. quote_followup"
-                    value={tplSlug}
-                    onChange={(e) => setTplSlug(e.target.value)}
                   />
                 </div>
                 <div className="crm-form-field">
@@ -1215,7 +1360,7 @@ export function InboxWorkspace({
               </div>
 
               <div className="crm-form-field">
-                <label htmlFor="inbox-tpl-subject" className="crm-form-label">Subject template</label>
+                <label htmlFor="inbox-tpl-subject" className="crm-form-label">Subject</label>
                 <input
                   id="inbox-tpl-subject"
                   aria-label="Template subject"
@@ -1228,205 +1373,228 @@ export function InboxWorkspace({
               </div>
 
               <div className="crm-form-field">
-                <label htmlFor="inbox-tpl-body" className="crm-form-label">Body template</label>
+                <label htmlFor="inbox-tpl-body" className="crm-form-label">Message</label>
                 <textarea
                   id="inbox-tpl-body"
                   aria-label="Template body"
                   className="crm-textarea"
-                  style={{ minHeight: '6.5rem' }}
+                  style={{ minHeight: '7.5rem' }}
                   required
                   value={tplBody}
                   onChange={(e) => setTplBody(e.target.value)}
                 />
               </div>
 
-              <div
-                style={{
-                  padding: '0.75rem 0.875rem',
-                  borderRadius: 'var(--ds-radius-sm)',
-                  border: '1px solid var(--ds-line)',
-                  backgroundColor: 'var(--ds-card)',
-                  fontSize: '0.8125rem',
-                  display: 'grid',
-                  gap: '0.3125rem',
-                }}
-              >
-                <span className="crm-dim">Live Merge Preview (Northstar Roasters sample)</span>
+              <div className="crm-form-field">
+                <span className="crm-form-label" style={{fontWeight:400}}>Add a field</span>
+                <div className="crm-panel-buttons" role="group" aria-label="Insert field into message">
+                  {['first_name', 'company.name', 'deal.title', 'last_name'].map(value => (
+                    <button key={value} type="button"
+                      onClick={() => setTplBody(body => body + (body && !/\s$/.test(body) ? ' ' : '') + '{{' + value + '}}')}>
+                      {{first_name:'First name',last_name:'Last name','company.name':'Company','deal.title':'Deal'}[value]}
+                    </button>
+                  ))}
+                </div>
+                {extractTemplateVariables(livePreviewSubject + ' ' + livePreviewBody).length > 0 &&
+                  <small className="crm-help">Fill in the remaining fields before sending.</small>}
+                  <div className="crm-form-field">
+                    <label htmlFor="inbox-tpl-slug" className="crm-form-label">Short name</label>
+                    <input
+                      id="inbox-tpl-slug"
+                      className="crm-input crm-mono"
+                      required
+                      placeholder="e.g. quote_followup"
+                      value={tplSlug}
+                      readOnly={!!editingTemplate}
+                      onChange={(e) => setTplSlug(e.target.value)}
+                    />
+                  </div>
+              </div>
+              </div>
+              <aside className="crm-template-preview" aria-label="Template preview">
+                <span className="crm-help">As {SAMPLE_VARS.first_name} {SAMPLE_VARS.last_name} would see it</span>
                 <strong>{livePreviewSubject}</strong>
-                <div className="crm-muted" style={{ fontSize: '0.8125rem', whiteSpace: 'pre-wrap' }}>{livePreviewBody}</div>
+                <div style={{ whiteSpace: 'pre-wrap' }}>{livePreviewBody}</div>
+              </aside>
               </div>
+              {errorMsg && <p role="alert">{errorMsg}</p>}
+              <DialogFooter>
+                <Button type="button" variant="secondary" disabled={savingTpl} onClick={closeTemplate}>Cancel</Button>
+                <Button type="submit" variant="ink" disabled={savingTpl}>{savingTpl ? 'Saving…' : 'Save template'}</Button>
+              </DialogFooter>
+              </form>
+            </DialogContent>
+          </Dialog>
 
-              <div className="crm-form-footer">
-                <span className="crm-dim">Available across 1:1 thread replies and team outreach.</span>
-                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingTpl}>
-                  <Plus size={13} /> {savingTpl ? 'Saving...' : 'Save Template'}
-                </button>
-              </div>
-            </form>
-          </section>
-
-          <div className="crm-table-wrap">
-            <table className="crm-table">
-              <thead>
-                <tr>
-                  <th scope="col">Template</th>
-                  <th scope="col">Category</th>
-                  <th scope="col">Subject</th>
-                  <th scope="col">Merge Tokens</th>
-                  <th scope="col" style={{ textAlign: 'right' }}>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {templates.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="crm-muted" style={{ textAlign: 'center', padding: '1.75rem 1rem' }}>
-                      No email templates yet. Create your first reusable template above.
-                    </td>
-                  </tr>
-                ) : (
-                  templates.map((t) => {
-                    const tokens = t.variables_json ?? [];
-                    return (
-                      <tr key={t.id || t.slug}>
-                        <td style={{ minWidth: '11rem' }}>
-                          <strong style={{ display: 'block' }}>{t.name}</strong>
-                          <span className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{t.slug}</span>
-                        </td>
-                        <td style={{ whiteSpace: 'nowrap' }}>
-                          <span className="crm-pill">{formatHumanLabel(t.category)}</span>
-                        </td>
-                        <td className="crm-muted" style={{ minWidth: '13rem', maxWidth: '24rem', overflowWrap: 'anywhere' }}>
-                          {t.subject_template}
-                        </td>
-                        <td>
-                          {tokens.length === 0 ? (
-                            <span className="crm-dim">—</span>
-                          ) : (
-                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.25rem' }}>
-                              {tokens.map((v) => (
-                                <span key={v} className="crm-pill crm-mono" style={{ fontSize: '0.6875rem' }}>
-                                  {`{{${v}}}`}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </td>
-                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <button
-                            type="button"
-                            className="crm-btn crm-btn-danger-ghost crm-btn-sm"
-                            aria-label={`Delete template ${t.name}`}
-                            onClick={() => void handleDeleteTemplate(t.slug)}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
-              </tbody>
-            </table>
-            <div className="crm-table-footer">
-              <span className="crm-num">
-                {templates.length} reusable template{templates.length === 1 ? '' : 's'}
-              </span>
-              <span>Merge tokens interpolate automatically when inserted into a reply.</span>
-            </div>
-          </div>
+          <DataTable
+            label="Email templates" compactColumns={['template','category','subject']}
+            rows={templates}
+            rowId={template => template.slug}
+            columns={[
+              {id:'template', label:'Template', width:'31%', phone:'primary', cell:template =>
+                <span className="crm-table-name" tabIndex={0} title={template.name}><span>{template.name}</span></span>,
+                detail:template => <span className="crm-summary-preview">{template.body_template.split(/\r?\n/).filter(line => line.trim()).slice(1,2)[0] ?? template.body_template}</span>},
+              {id:'category', label:'Category', width:'14%', phone:'state', cell:template => EMAIL_TEMPLATE_CATEGORY_OPTIONS.find(option => option.value === template.category)?.label ?? formatHumanLabel(template.category)},
+              {id:'subject', label:'Subject', phone:'extra', cell:template => template.subject_template},
+              {id:'used', label:'Used', width:'5rem', align:'right', phone:'extra', cell:() => '—'},
+            ]}
+            rowActions={template => <>
+              <Button variant="secondary" size="sm" aria-label={`Edit template ${template.name}`}
+                onClick={event => openTemplate(template, event.currentTarget)}>Edit</Button>
+              <Button variant="ghost" size="sm" aria-label={`Delete template ${template.name}`}
+                onClick={() => {setErrorMsg(null); setDeleteTemplate(template);}}>Delete</Button>
+            </>}
+            state={loading ? 'loading' : templates.length ? 'ready' : 'empty'}
+            loadingRows={5}
+            message="Create a reusable email template."
+          />
+          <p className="crm-help">Words in double braces are filled in for each person when you use a template.</p>
+          <Dialog open={deleteTemplate !== null} onOpenChange={open => {if (!open && !deleting) setDeleteTemplate(null);}}>
+            <DialogContent>
+              <DialogTitle>Delete {deleteTemplate?.name}?</DialogTitle>
+              <dl className="crm-plain-facts"><dt>Category</dt><dd>{formatHumanLabel(deleteTemplate?.category)}</dd>
+                <dt>Subject</dt><dd>{deleteTemplate?.subject_template}</dd></dl>
+              <DialogDescription>This template will be unavailable for new replies. Existing drafts keep their text. Check any sequence that uses this template. This deletion cannot be undone.</DialogDescription>
+              {errorMsg && <p role="alert">{errorMsg}</p>}
+              <DialogFooter>
+                <Button variant="secondary" disabled={deleting} onClick={() => setDeleteTemplate(null)}>Cancel</Button>
+                <Button variant="danger" disabled={deleting} onClick={() => {if (deleteTemplate) void handleDeleteTemplate(deleteTemplate);}}>
+                  {deleting ? 'Deleting…' : 'Delete template'}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         </div>
       )}
 
       {tab === 'sequences' && (
         <div style={{ display: 'grid', gap: '1rem' }}>
-          <SequenceTemplatesPanel
+          <SequenceTemplatesPanel mailboxTools={mailboxTools} enrolling={panel === 'contact'} editor={{open: sequenceEditorOpen, setOpen: setSequenceEditorOpen}}
             onEnrolled={() => void loadAll()}
             onRunsLoaded={setLiveCadenceCount}
             refreshSignal={cadenceRefreshTick}
           />
 
-          <section className="crm-card" style={{ gap: '0.875rem' }}>
-            <div className="crm-section-head">
-              <div>
-                <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600 }}>Enroll Contact in Sequence</h2>
-                <p className="crm-dim" style={{ margin: '0.1875rem 0 0' }}>
-                  Sends via rep work mailbox (Lane 1) and stops automatically on buyer reply, consent opt-out, or deal close.
-                </p>
+          {panel === 'contact' && <RecordPanel
+            title={previewEnrollment
+              ? 'Preview ' + (savedSequenceTemplates.find(t => t.slug === selectedSequenceSlug)?.name ?? 'custom sequence') +
+                ' for ' + (sequenceContact?.first_name || sequenceContact?.primary_email_norm || 'contact')
+              : 'Add a contact to a sequence'}
+            submit={previewEnrollment ? 'Start sequence' : 'Preview sequence'}
+            footerControl={previewEnrollment ? <Button variant="secondary" disabled={enrollingSeq}
+              onClick={() => setPreviewEnrollment(false)}>Back</Button> : null}
+            busy={enrollingSeq} onSubmit={handleEnrollSequence} onClose={closeEnrollment}>
+              {errorMsg && <p role="alert">{errorMsg}</p>}
+              {previewEnrollment ? <>
+                <dl className="crm-plain-facts">
+                  <dt>Recipient</dt><dd>{sequenceContact?.primary_email_norm || 'Not known'}</dd>
+                  <dt>From</dt><dd>{mailboxOptions.find(m => m.value === seqMailboxId)?.label || 'Not known'}</dd>
+                </dl>
+                <div className="crm-enrollment-steps">
+                <table className="crm-table">
+                  <thead><tr><th>Email</th><th>When</th><th>Approval</th></tr></thead>
+                  <tbody>{seqSteps.map((step, index) => {
+                    const hours = Math.max(0, Math.round(Number(step.delay_hours) || 0));
+                    return <tr key={index}>
+                      <td>{enrollmentText(step.subject.trim() || 'Follow-up')}</td>
+                      <td>{!hours ? (index ? 'Same day' : 'Day 0') : hours % 24 ? hours + ' hours later' : hours / 24 + ' days later'}</td>
+                      <td>{step.requires_approval ? 'Required' : 'Not required'}</td>
+                    </tr>;
+                  })}</tbody>
+                </table>
+                </div>
+                <label className="crm-form-field">First email
+                  <textarea className="crm-textarea" rows={4} value={seqSteps[0]?.body_text ?? ''}
+                    placeholder="Checking in." disabled={enrollingSeq}
+                    onChange={event => {
+                      const body_text = event.currentTarget.value;
+                      setSeqSteps(steps => steps.map((step, i) => i ? step : {...step, body_text}));
+                    }}/>
+                </label>
+                {!seqSteps[0]?.body_text.trim() && <p>The empty first email will say “Checking in.”</p>}
+                {seqSteps[0]?.body_text.includes('{{') && <p style={{whiteSpace:'pre-wrap', overflowWrap:'anywhere'}}>{enrollmentText(seqSteps[0].body_text)}</p>}
+                <small className="crm-help">Consent · {sequenceContact?.consent_state === 'granted' ? 'Allows email' :
+                  sequenceContact?.consent_state === 'withdrawn' ? 'Opted out' : 'Permission unknown'}</small>
+                <small className="crm-help">{deliveryRules}</small>
+              </> : <>
+              <p className="crm-muted crm-enrollment-note">It stops by itself when they answer or opt out, or when the deal closes.</p>
+              <div className="crm-form-field">
+                <label htmlFor="inbox-seq-contact" className="crm-form-label">Contact</label>
+                <CrmSelect
+                  id="inbox-seq-contact"
+                  ariaLabel="Contact"
+                  value={seqPersonId}
+                  options={personOptions}
+                  placeholder={people.length === 0 ? 'No contacts available' : 'Choose a contact'}
+                  disabled={people.length === 0}
+                  onChange={setSeqPersonId}
+                />
               </div>
-              <span className="crm-pill crm-num">
-                {seqSteps.length} step{seqSteps.length === 1 ? '' : 's'}
-              </span>
-            </div>
-
-            <form className="crm-form-panel" onSubmit={handleEnrollSequence}>
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(14rem, 1fr))' }}>
-                <div className="crm-form-field">
-                  <label htmlFor="inbox-seq-template" className="crm-form-label">Saved sequence template (optional)</label>
-                  <CrmSelect
-                    id="inbox-seq-template"
-                    ariaLabel="Load saved sequence template"
-                    value={selectedSequenceSlug}
-                    options={savedSequenceOptions}
-                    placeholder={savedSequenceTemplates.length === 0 ? 'No saved templates yet' : 'Load saved template...'}
-                    disabled={savedSequenceTemplates.length === 0}
-                    onChange={applySequenceTemplate}
-                  />
-                </div>
-                <div className="crm-form-field">
-                  <label htmlFor="inbox-seq-slug" className="crm-form-label">Sequence slug</label>
-                  <input
-                    id="inbox-seq-slug"
-                    aria-label="Sequence slug"
-                    className="crm-input crm-mono"
-                    required
-                    placeholder="e.g. post_sample_followup"
-                    value={seqSlug}
-                    onChange={(e) => {
-                      setSeqSlug(e.target.value);
-                      setSelectedSequenceSlug('');
-                    }}
-                  />
-                </div>
+              <div className="crm-form-field">
+                <label htmlFor="inbox-seq-template" className="crm-form-label">Sequence</label>
+                <CrmSelect
+                  id="inbox-seq-template"
+                  ariaLabel="Sequence"
+                  value={selectedSequenceSlug}
+                  options={savedSequenceOptions}
+                  placeholder="Custom sequence"
+                  disabled={savedSequenceTemplates.length === 0}
+                  onChange={applySequenceTemplate}
+                />
+              </div>
+              <div className="crm-form-field">
+                <label htmlFor="inbox-seq-deal" className="crm-form-label">Deal</label>
+                <CrmSelect
+                  id="inbox-seq-deal"
+                  ariaLabel="Deal"
+                  value={seqDealId}
+                  options={dealOptions}
+                  placeholder="No linked deal"
+                  onChange={setSeqDealId}
+                />
+              </div>
+              <div className="crm-form-field">
+                <label htmlFor="inbox-seq-mailbox" className="crm-form-label">Send from</label>
+                <CrmSelect
+                  id="inbox-seq-mailbox"
+                  ariaLabel="Send from"
+                  value={seqMailboxId}
+                  options={mailboxOptions}
+                  placeholder={mailboxes.length === 0 ? 'No mailboxes connected' : 'Choose a mailbox'}
+                  disabled={mailboxes.length === 0}
+                  onChange={setSeqMailboxId}
+                />
+              </div>
+              <section className="crm-runs crm-first-step" aria-label="First step">
+                <Badge tone={sequenceContact?.consent_state === 'granted' ? 'ok' : sequenceContact?.consent_state === 'withdrawn' ? 'err' : 'idle'}>
+                  {sequenceContact?.first_name || 'Contact'} {sequenceContact?.consent_state === 'granted' ? 'allows email' :
+                  sequenceContact?.consent_state === 'withdrawn' ? 'opted out' : '· Permission unknown'}
+                </Badge>
+                <span className="crm-muted">First email {seqSteps[0]?.delay_hours ? 'after ' + seqSteps[0].delay_hours + ' hours' : 'on enrollment'}: {seqSteps[0]?.subject ? '“' + enrollmentText(seqSteps[0].subject) + '”' : 'Subject required'}</span>
+                {seqSteps[0]?.requires_approval && <span>Waits for approval before sending.</span>}
+              </section>
+              <p className="crm-muted crm-enrollment-note">{deliveryRules} Steps marked for approval wait for review.</p>
+              <Disclosure summary="For developers" openOnError open={showIdentifier}
+                onToggle={event => setShowIdentifier(event.currentTarget.open)}>
+              <div className="crm-form-field">
+                <label htmlFor="inbox-seq-slug" className="crm-form-label">Sequence identifier</label>
+                <input
+                  id="inbox-seq-slug"
+                  aria-label="Sequence identifier"
+                  className="crm-input crm-mono"
+                  required
+                  onInvalid={() => { setShowIdentifier(true); setErrorMsg("Enter a sequence identifier."); }}
+                  placeholder="e.g. post_sample_followup"
+                  value={seqSlug}
+                  onChange={(e) => {
+                    setSeqSlug(e.target.value);
+                    setSelectedSequenceSlug('');
+                  }}
+                />
               </div>
 
-              <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(13rem, 1fr))' }}>
-                <div className="crm-form-field">
-                  <label htmlFor="inbox-seq-mailbox" className="crm-form-label">Sending mailbox</label>
-                  <CrmSelect
-                    id="inbox-seq-mailbox"
-                    ariaLabel="Sending mailbox"
-                    value={seqMailboxId}
-                    options={mailboxOptions}
-                    placeholder={mailboxes.length === 0 ? 'No mailboxes connected' : 'Select sending mailbox...'}
-                    disabled={mailboxes.length === 0}
-                    onChange={setSeqMailboxId}
-                  />
-                </div>
-                <div className="crm-form-field">
-                  <label htmlFor="inbox-seq-contact" className="crm-form-label">Target contact</label>
-                  <CrmSelect
-                    id="inbox-seq-contact"
-                    ariaLabel="Target contact"
-                    value={seqPersonId}
-                    options={personOptions}
-                    placeholder={people.length === 0 ? 'No contacts available' : 'Select target contact...'}
-                    disabled={people.length === 0}
-                    onChange={setSeqPersonId}
-                  />
-                </div>
-                <div className="crm-form-field">
-                  <label htmlFor="inbox-seq-deal" className="crm-form-label">Linked deal (optional)</label>
-                  <CrmSelect
-                    id="inbox-seq-deal"
-                    ariaLabel="Linked deal"
-                    value={seqDealId}
-                    options={dealOptions}
-                    placeholder="No linked deal"
-                    onChange={setSeqDealId}
-                  />
-                </div>
-              </div>
-
+              </Disclosure>
+              <Disclosure summary="Edit steps" openOnError>
               <div style={{ display: 'grid', gap: '0.625rem' }}>
                 {seqSteps.map((step, idx) => (
                   <div
@@ -1441,7 +1609,7 @@ export function InboxWorkspace({
                     }}
                   >
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                      <span className="crm-pill crm-num">Step {idx + 1}</span>
+                      <span className="crm-pill crm-mono">Step {idx + 1}</span>
                       <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.625rem' }}>
                         <label htmlFor={`seq-step-delay-${idx}`} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
                           <span className="crm-form-label">Delay (hrs)</span>
@@ -1460,16 +1628,15 @@ export function InboxWorkspace({
                           />
                         </label>
                         <label className="crm-checkbox-label" style={{ fontSize: '0.75rem' }}>
-                          <input
-                            type="checkbox"
+                          <Checkbox
                             checked={step.requires_approval}
-                            onChange={(e) =>
+                            onCheckedChange={(checked) =>
                               setSeqSteps((prev) =>
-                                prev.map((s, i) => (i === idx ? { ...s, requires_approval: e.target.checked } : s)),
+                                prev.map((s, i) => (i === idx ? { ...s, requires_approval: checked === true } : s)),
                               )
                             }
                           />
-                          Approval required
+                          Requires approval
                         </label>
                         <button
                           type="button"
@@ -1526,14 +1693,12 @@ export function InboxWorkspace({
                     ])
                   }
                 >
-                  <Plus size={12} /> Add Step
-                </button>
-                <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={enrollingSeq}>
-                  <Play size={12} /> {enrollingSeq ? 'Enrolling...' : 'Enroll in Sequence'}
+                   Add step
                 </button>
               </div>
-            </form>
-          </section>
+              </Disclosure>
+              </>}
+          </RecordPanel>}
         </div>
       )}
     </div>
@@ -1544,51 +1709,48 @@ const TOOL_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems:
 const TOOL_CONTROL: CSSProperties = { minHeight: '1.875rem', paddingBlock: '0.1875rem', fontSize: '0.75rem', maxWidth: '100%' };
 const WRAP_PILL: CSSProperties = { maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere' };
 
-/** Shows only what differs from an open, unassigned, normal-priority thread. */
+function NewEmailPanel({people, senderAvailable, onClose}: {
+  people: readonly CrmSelectOption[];
+  senderAvailable: boolean;
+  onClose: () => void;
+}) {
+  const router = useRouter();
+  const [contact, setContact] = useState('');
+  return <RecordPanel title="New email" submit="Write email" busy={false} changed={false} blocked={!contact || !senderAvailable}
+    onClose={onClose} onSubmit={event => {
+      event.preventDefault();
+      if (contact && senderAvailable) router.push(`/records/person/${encodeURIComponent(contact)}?compose=email`);
+    }}>
+    <div className="crm-form-field">
+      <span className="crm-form-label">Recipient</span>
+      <CrmSelect ariaLabel="Recipient" value={contact} options={people}
+        placeholder="Choose a contact" onChange={setContact}/>
+    </div>
+    {!senderAvailable && <p role="status">Connect a sending mailbox in Mail and services to write an email.</p>}
+    <p className="crm-dim">You can review the recipient and email before sending.</p>
+  </RecordPanel>;
+}
+
 function TriageBadges({ thread }: { thread: InboxThread }) {
   const state = thread.triage_state ?? DEFAULT_TRIAGE;
   const status = triageStatus(state);
-  const raised = state.priority === 'high' || state.priority === 'urgent';
-  const notes = noteCount(thread);
-  if (status === 'open' && !raised && !state.assignee_actor_id && notes === 0) return null;
-  return (
-    <div style={{ ...TOOL_ROW, fontSize: '0.6875rem' }}>
-      {raised && (
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-          <span className={`crm-live-dot ${state.priority === 'urgent' ? 'crm-live-dot-danger' : 'crm-live-dot-warn'}`} aria-hidden="true" />
-          {formatHumanLabel(state.priority)}
-        </span>
-      )}
-      {status !== 'open' && (
-        <span className={`crm-pill ${status === 'snoozed' ? 'crm-pill-warn' : ''}`} style={{ fontSize: '0.6875rem' }}>
-          {formatHumanLabel(status)}
-        </span>
-      )}
-      {state.assignee_actor_id && (
-        <span className="crm-chip" style={{ ...WRAP_PILL, fontSize: '0.6875rem' }}>
-          {state.assignee_actor_id}
-        </span>
-      )}
-      {notes > 0 && (
-        <span className="crm-pill" style={{ fontSize: '0.6875rem' }}>
-          <StickyNote size={10} aria-hidden="true" /> {notes} note{notes === 1 ? '' : 's'}
-        </span>
-      )}
-    </div>
-  );
+  const label = status !== 'open' ? status : state.priority;
+  return label === 'normal' ? null : <span className="crm-state">{formatHumanLabel(label)}</span>;
 }
 
 function TriageToolbar({
-  state,
+  owners, state,
   currentActorId,
   busy,
   onChange,
 }: {
+  owners:string[];
   state: TriageState;
   currentActorId: string;
   busy: boolean;
   onChange: (patch: TriagePatch, done: string) => void;
 }) {
+  const [other,setOther] = useState(false);
   const saved = state.assignee_actor_id ?? '';
   const [assignee, setAssignee] = useState(saved);
   useEffect(() => setAssignee(saved), [saved]);
@@ -1623,64 +1785,48 @@ function TriageToolbar({
       role="group"
       aria-label="Thread triage"
       aria-busy={busy}
-      style={{ ...TOOL_ROW, gap: '0.5rem', paddingBlock: '0.625rem', borderBlock: '1px solid var(--ds-line)' }}
+      style={{ display:"grid", gridTemplateColumns:"minmax(0,1fr)", gap: '0.375rem' }}
     >
-      <form onSubmit={handleAssign} style={TOOL_ROW}>
-        <input
-          aria-label="Assignee"
-          className="crm-input"
-          style={{ ...TOOL_CONTROL, width: '9rem' }}
-          placeholder="Unassigned"
-          value={assignee}
-          onChange={(e) => setAssignee(e.target.value)}
-        />
-        <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !next || next === saved}>
-          Assign
-        </button>
-        {saved !== currentActorId && (
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy} onClick={() => assign(currentActorId)}>
-            Assign to me
-          </button>
-        )}
-        {saved && (
-          <button
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            disabled={busy}
-            onClick={() => onChange({ assignee_actor_id: null }, 'unassigned.')}
-          >
-            Unassign
-          </button>
-        )}
-      </form>
+      <span className="crm-form-label">Owner</span>
+      <CrmSelect ariaLabel="Owner" value={other ? 'other' : saved} disabled={busy} placeholder="Unassigned"
+        options={[...new Set([...owners,currentActorId])].map(value=>({value,label:recordOwnerLabel(value,undefined)})).concat({value:'other',label:'Another owner…'})}
+        onChange={value=>{setOther(value==='other');if(value!=='other')assign(value)}} />
+      {other && <form onSubmit={handleAssign} className="crm-runs">
+        <input aria-label="Assignee" className="crm-input" style={TOOL_CONTROL} placeholder="Owner ID" value={assignee}
+          onChange={event=>setAssignee(event.target.value)} />
+        <Button type="submit" variant="secondary" disabled={busy || !next || next===saved}>Assign</Button>
+      </form>}
 
+      <span className="crm-form-label">Priority</span>
       <CrmSelect
         ariaLabel="Priority"
-        size="sm"
         disabled={busy}
         value={state.priority}
         options={TRIAGE_PRIORITY_OPTIONS}
         onChange={(val) => onChange({ priority: val as TriagePriority }, `priority set to ${val}.`)}
       />
 
+      <span className="crm-form-label">Snooze until</span>
       <CrmSelect
         ariaLabel="Snooze"
-        size="sm"
         disabled={busy}
         value=""
         placeholder={status === 'snoozed' ? formatWakeTime(state.snoozed_until) : 'Snooze...'}
         options={snoozeOptions}
         onChange={handleSnooze}
       />
+      <small className="crm-help">Two hours, tomorrow at 9:00, or next Monday at 9:00.</small>
+      <Button variant="secondary" disabled={busy || saved===currentActorId} onClick={()=>assign(currentActorId)}>Assign to me</Button>
+      <Button variant="secondary" disabled={busy || !saved} onClick={()=>onChange({assignee_actor_id:null},'unassigned.')}>Unassign</Button>
 
       {status === 'closed' ? (
-        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => onChange({ status: 'open', snoozed_until: null }, 'reopened.')}>
-          <ArchiveRestore size={13} aria-hidden="true" /> Reopen
-        </button>
+        <Button variant="secondary" disabled={busy} onClick={() => onChange({ status: 'open', snoozed_until: null }, 'reopened.')}>
+           Reopen
+        </Button>
       ) : (
-        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => onChange({ status: 'closed', snoozed_until: null }, 'closed.')}>
-          <Archive size={13} aria-hidden="true" /> Close
-        </button>
+        <Button variant="secondary" disabled={busy} onClick={() => onChange({ status: 'closed', snoozed_until: null }, 'closed.')}>
+           Close thread
+        </Button>
       )}
     </div>
   );
@@ -1742,26 +1888,18 @@ function InternalNotesPanel({
   };
 
   return (
-    <details
-      open
-      className="crm-card"
-      style={{ borderColor: 'color-mix(in srgb, var(--ds-warning) 40%, transparent)', overflowWrap: 'anywhere' }}
-    >
-      <summary style={{ cursor: 'pointer', fontSize: '0.875rem', fontWeight: 600 }}>
-        Internal Team Notes{count > 0 ? ` (${count})` : ''}{' '}
-        <span className="crm-pill crm-pill-warn" style={WRAP_PILL}>
-          Internal team only, never sent to buyer
-        </span>
-      </summary>
-      <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.625rem', marginTop: '0.625rem' }}>
+    <Card style={{ overflowWrap: 'anywhere' }}>
+      <CardHeader>
+        <CardTitle>Team notes{count > 0 ? ` (${count})` : ''}</CardTitle>
+        <CardDescription>The buyer never sees these</CardDescription>
+      </CardHeader>
+      <div className="crm-team-notes">
         {ordered.length > 0 && (
           <ul style={{ display: 'grid', gap: '0.5rem', maxHeight: '14rem', margin: 0, padding: 0, overflowY: 'auto', listStyle: 'none' }}>
             {ordered.map((note) => (
-              <li key={note.id} style={{ paddingLeft: '0.625rem', borderLeft: '2px solid var(--ds-warning)' }}>
-                <div className="crm-dim">
-                  <strong>{note.author_name || note.author_actor_id}</strong>, {formatRelativeTime(note.created_at)}
-                </div>
+              <li key={note.id}>
                 <NoteBody text={note.body_text} />
+                <div className="crm-help">{note.author_name || note.author_actor_id}, {formatRelativeTime(note.created_at)}</div>
               </li>
             ))}
           </ul>
@@ -1770,8 +1908,8 @@ function InternalNotesPanel({
           <textarea
             aria-label="Internal note"
             className="crm-textarea"
-            style={{ minHeight: '3.25rem', fontSize: '0.8125rem' }}
-            placeholder="Add context for your team. Use @name to mention someone."
+            rows={1} style={{ minHeight: '2.25rem' }}
+            placeholder="Add a note" title="Use @name to mention someone."
             value={draft}
             readOnly={saving}
             onChange={(e) => onDraftChange(e.target.value)}
@@ -1779,13 +1917,13 @@ function InternalNotesPanel({
           {error && <div className="crm-gate-callout" role="alert">{error}</div>}
           <div style={{ ...TOOL_ROW, justifyContent: 'space-between' }}>
             <span className="crm-dim">{mentions.length > 0 && `Mentions ${mentions.map((m) => `@${m}`).join(', ')}`}</span>
-            <button type="submit" className="crm-btn crm-btn-sm" disabled={saving || !draft.trim()}>
-              <StickyNote size={13} aria-hidden="true" /> {saving ? 'Adding...' : 'Add Internal Note'}
+            <button type="submit" className="crm-btn crm-btn-sm" style={{width:'100%'}} disabled={saving || !draft.trim()}>
+               {saving ? 'Posting…' : 'Post to team'}
             </button>
           </div>
         </form>
       </div>
-    </details>
+    </Card>
   );
 }
 
@@ -1794,33 +1932,29 @@ function CopilotDraftBar({
   onToneChange,
   drafting,
   disabled,
-  onDraft,
   draft,
 }: {
   tone: CopilotTone;
   onToneChange: (tone: CopilotTone) => void;
   drafting: boolean;
   disabled: boolean;
-  onDraft: () => void;
   draft?: CopilotDraft;
 }) {
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem' }}>
       <div style={TOOL_ROW}>
         <CrmSelect
-          ariaLabel="Copilot tone"
+          ariaLabel="Assistant tone" prefix="Tone" triggerLabel={COPILOT_TONES.find(option => option.value === tone)?.label}
           size="sm"
           value={tone}
-          options={COPILOT_TONES}
+          options={COPILOT_TONES.map(option=>({...option,label:'Tone · '+option.label}))} disabled={disabled}
           onChange={(val) => onToneChange(val as CopilotTone)}
         />
-        <button type="button" className="crm-btn crm-btn-sm" disabled={disabled} onClick={onDraft}>
-          <PenLine size={13} aria-hidden="true" /> {drafting ? 'Drafting...' : 'Draft with AI Copilot'}
-        </button>
+        {drafting && <span role="status">Drafting…</span>}
       </div>
       {draft && (
         <div
-          className="crm-card crm-card-agent"
+          className="crm-runs"
           role="status"
           style={{ gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.375rem', padding: '0.625rem 0.75rem', fontSize: '0.8125rem', overflowWrap: 'anywhere' }}
         >

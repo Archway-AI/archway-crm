@@ -1,54 +1,59 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useSettingsReview } from './SettingsReview';
+import { SettingsName, SettingsLoading } from './SettingsRows';
+import { Dialog, DialogFooter, DialogContent, DialogTitle, DialogDescription, SidePanel } from '@archwayai/ui/ui';
+import { Checkbox, Switch } from '@archwayai/ui/ui';
+import { agentStep, toolNames, stepQuestion } from './agent-access';
+import { PageActions } from '@archwayai/ui/frame';
+import { Notice } from './Notice';
+import { Badge, Disclosure, Button, Card, CardHeader, CardTitle, CardDescription, DataTable, EmptyState } from '@archwayai/ui/ui';
+import { SectionTabs, SettingsPanel } from './Settings';
+import { mayLeaveDraft, useDraftNavigation } from '@/lib/draft-navigation';
+
+import { useEffect, useState, useRef } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import {
-  Activity,
-  ArrowRight,
-  ArrowRightLeft,
-  Bot,
-  Calendar,
-  Check,
-  Copy,
-  KeyRound,
-  Link2,
-  Lock,
-  Mail,
-  OctagonAlert,
-  Play,
-  RefreshCw,
-  ShieldCheck,
-  Terminal,
-  Unlock,
-  Webhook,
-} from 'lucide-react';
-import { formatHumanLabel, formatRelativeTime } from '@/lib/format';
+import { Activity, Terminal } from 'lucide-react';
+import { formatShortDate, formatHumanLabel } from '@/lib/format';
+import { deliveryStatusLabel } from './delivery-status';
 import { AgentEvalBenchPanel } from './AgentEvalBenchPanel';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { ImapCaldavConnectorCard } from './ImapCaldavConnectorCard';
 
 const AUTONOMY_RUNG_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'shadow_mode', label: 'Rung 1: Shadow Mode', hint: 'Dry-run recommendations only' },
-  { value: 'human_approved', label: 'Rung 2: Human Approved', hint: 'Queues proposals for human review' },
-  { value: 'bounded_autonomous', label: 'Rung 3: Bounded Autonomous', hint: 'Executes within policy limits' },
+  { value: 'shadow_mode', label: 'Suggests only', hint: 'Shows what it would do. Changes nothing.' },
+  { value: 'human_approved', label: 'Acts after a yes', hint: 'Puts each change on Today for a person to approve.' },
+  { value: 'bounded_autonomous', label: 'Acts within limits', hint: 'Acts by itself inside the limits you set.' },
 ];
-import { GovernancePoliciesPanel } from './GovernancePoliciesPanel';
+import { McpConnectorsSection } from './GovernancePoliciesPanel';
 import { TranscriptConnectorsPanel } from './TranscriptConnectorsPanel';
 import { WorkerHealthCard } from './WorkerHealthCard';
 
-const SlackConnectorPanel = dynamic(
-  () => import('./SlackConnectorPanel').then((m) => m.SlackConnectorPanel),
-  { ssr: false },
-);
+const SlackConnectorPanel = dynamic(() => import('./SlackConnectorPanel').then((m) => m.SlackConnectorPanel), {
+  ssr: false,
+});
 const EnrichmentProvidersPanel = dynamic(
   () => import('./EnrichmentProvidersPanel').then((m) => m.EnrichmentProvidersPanel),
   { ssr: false },
 );
-const EnterpriseAdminPanel = dynamic(
-  () => import('./EnterpriseAdminPanel').then((m) => m.EnterpriseAdminPanel),
-  { ssr: false },
-);
+const EnterpriseAdminPanel = dynamic(() => import('./EnterpriseAdminPanel').then((m) => m.EnterpriseAdminPanel), {
+  ssr: false,
+});
+
+function eventLabel(name: string) {
+  const words = name.replace(/^crm_/, '').replaceAll('_', ' ');
+  return words ? words[0]!.toUpperCase() + words.slice(1) : '—';
+}
+
+const agentPermissions: Record<string,string> = {
+  crm_query_records:'Read companies, people and deals',
+  crm_log_activity:'Write notes and log activity',
+  crm_create_task:'Create tasks',
+  crm_draft_inbox_copilot_reply:'Draft email',
+  crm_advance_deal_stage:'Move deals',
+  crm_create_quote:'Draft quotes',
+};
 
 interface AgentPrincipalRow {
   id: string;
@@ -165,11 +170,45 @@ interface IntegrationsSnapshot {
   }>;
 }
 
+export function deliveryReason(message: unknown, validationHelp?: string) {
+  if (typeof message !== 'string' || !message.trim()) {
+    return validationHelp ?? 'The server refused the request.';
+  }
+  if (/^\s*[\[{]/.test(message)) {
+    return validationHelp ?? 'The server refused the request. Check the delivery details.';
+  }
+  return message
+    .replace(/https?:\/\/\S+/gi, '[address hidden]')
+    .replace(/\b(?:bearer|(?:signing[_ -]?)?secret|password|authorization|token|api[_ -]?key|signature)\b["']?\s*[:=][^\r\n]+/gi, '[credential hidden]')
+    .replace(/\bbearer\s+[A-Za-z0-9._~+/=-]{16,}/gi, '[credential hidden]')
+    .replace(/[A-Za-z0-9_-]{28,}/g, '[hidden]');
+}
+
+function keptDecisions(agent: AgentPrincipalRow) {
+  const { accepted_decisions_count: kept, declined_decisions_count: declined } = agent;
+  if (!Number.isSafeInteger(kept) || !Number.isSafeInteger(declined) || kept < 0 || declined < 0) return 'Unavailable';
+  return kept + declined ? kept + ' of ' + (kept + declined) : 'Not tested';
+}
+
+function agentTime(value: string, note = false) {
+  const date = new Date(value);
+  const today = new Date();
+  const time = date.toLocaleTimeString('en-GB', {hour:'numeric', minute:'2-digit'});
+  if (date.toDateString() === today.toDateString()) return note ? 'Today, ' + time : time;
+  today.setDate(today.getDate() - 1);
+  if (note && date.toDateString() === today.toDateString()) return 'Yesterday';
+  return date.toLocaleString('en-GB', {day:'numeric',month:'short',hour:'numeric',minute:'2-digit'});
+}
+
 export function GovernanceView({
   apiBaseUrl = 'https://api.crm.archwayai.com',
   initialData = null,
+  section = 'agents',
+  initialView,
 }: {
   apiBaseUrl?: string;
+  section?: string;
+  initialView?: string;
   initialData?: Record<string, unknown> | null;
 }) {
   const hasInitial = Boolean(initialData?.ok && Array.isArray(initialData.principals));
@@ -199,21 +238,26 @@ export function GovernanceView({
   const [integrations, setIntegrations] = useState<IntegrationsSnapshot | null>(initIntegrations);
   const [bccEmail, setBccEmail] = useState('');
   const [copiedBccId, setCopiedBccId] = useState<string | null>(null);
+  const { review, dialog } = useSettingsReview();
   const [loading, setLoading] = useState(!hasInitial);
   const [busy, setBusy] = useState(false);
   const [banner, setBanner] = useState<{ tone: 'ok' | 'warn' | 'err'; text: string } | null>(null);
 
   const [agentSlug, setAgentSlug] = useState('');
   const [agentName, setAgentName] = useState('');
-  const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('human_approved');
+  const [agentRung, setAgentRung] = useState<'shadow_mode' | 'human_approved' | 'bounded_autonomous'>('shadow_mode');
+  const [keyAccess,setKeyAccess] = useState("");
+  const [keyOwner,setKeyOwner] = useState('');
   const [mintedKey, setMintedKey] = useState<string | null>(null);
   const [agentTools, setAgentTools] = useState('');
+  const selectedTools = agentTools.split(/[\s,]+/).filter(Boolean);
   const [connectClient, setConnectClient] = useState<'mcp' | 'grok' | 'eve' | 'stdio' | 'estate'>('mcp');
   const [copiedSnippet, setCopiedSnippet] = useState(false);
 
   const [whName, setWhName] = useState('');
   const [whUrl, setWhUrl] = useState('');
   const [whEvents, setWhEvents] = useState('*');
+  const [destinationName, setDestinationName] = useState('');
   const [mintedWhSecret, setMintedWhSecret] = useState<string | null>(null);
   const [bootExtra, setBootExtra] = useState<{
     loaded: boolean;
@@ -240,11 +284,77 @@ export function GovernanceView({
         }
       : { loaded: false },
   );
-  const [govSection, setGovSection] = useState<'agents' | 'connectors' | 'runtime' | 'policies'>('agents');
-  const [v24Tab, setV24Tab] = useState<'none' | 'slack' | 'enrichment' | 'enterprise'>('slack');
 
+  const govSection =
+    section === 'runtime' ? 'runtime' : section === 'mailboxes' || section === 'connectors' ? 'connectors' : 'agents';
+  const services = ['Mail and calendar', 'Slack', 'Call transcripts', 'Company details', 'Other tools'];
+  const development = ['Event deliveries', 'Agents at work'];
+  const tabs = govSection === 'connectors' ? services : development;
+  const [view, setView] = useState(initialView && tabs.includes(initialView) ? initialView : tabs[0]!);
+  const [panel, setPanel] = useState<'agent' | 'mail' | 'copy' | 'hook' | null>(null);
+  const [testing, setTesting] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  function agentCount(rung: string) {
+    const count = principals.filter(agent => agent.autonomy_rung === rung).length;
+    return count === 1 ? '1 agent' : count + ' agents';
+  }
+  const selected = principals.find((a) => a.id === selectedId);
+  const [access, setAccess] = useState<Pick<AgentPrincipalRow, 'autonomy_rung'|'allowed_tools_json'> | null>(null);
+  const accessDirty = !!selected && !!access && (access.autonomy_rung !== selected.autonomy_rung ||
+    JSON.stringify(access.allowed_tools_json)!==JSON.stringify(selected.allowed_tools_json));
+  useDraftNavigation(accessDirty);
+  const saveAccess = async () => {
+    if (!selected || !access || !accessDirty || busy || selected.status==='killed') return;
+    const tools = access.allowed_tools_json;
+    if (!await review('Save changes')([
+      'Change access for ' + selected.display_name + '?',
+      'On its own · '+agentStep(access.autonomy_rung),
+      'May do · '+toolNames(tools),
+      'Changes per hour · '+(selected.max_mutations_per_hour ?? 'Not known'),
+      access.autonomy_rung==='bounded_autonomous' && 'This agent may act without asking within CRM rules.',
+      ...tools,
+    ].filter(Boolean).join('\n'))) return;
+    setBusy(true);
+    setBanner(null);
+    try {
+      const response=await fetch('/api/crm/agents/principals/'+encodeURIComponent(selected.id), {
+        method:'PATCH', headers:{'content-type':'application/json'},
+        body:JSON.stringify({autonomy_rung:access.autonomy_rung,allowed_tools:tools}),
+      });
+      const result=await response.json();
+      const updated: AgentPrincipalRow | undefined = result.principal;
+      if (!response.ok || !result.ok || !updated || updated.id!==selected.id ||
+          updated.autonomy_rung!==access.autonomy_rung || !Array.isArray(updated.allowed_tools_json) ||
+          JSON.stringify([...updated.allowed_tools_json].sort())!==JSON.stringify([...tools].sort())) {
+        setBanner({tone:'err',text:result.error?.message || 'Access was not confirmed. Refresh before trying again.'});
+        return;
+      }
+      setPrincipals(rows=>rows.map(row=>row.id===updated.id ? updated : row));
+      setSelectedId(null);
+      setBanner({tone:'ok',text:'Saved access for '+updated.display_name+'.'});
+    } catch {
+      setBanner({tone:'err',text:'Could not confirm the result. Refresh before trying again.'});
+    } finally { setBusy(false); }
+  };
+  const revokeTrigger = useRef<HTMLButtonElement | null>(null);
+  const [revoke, setRevoke] = useState(false);
+  const statusLabel = (status: string) =>
+    status === 'active' ? 'On' : status === 'killed' ? 'Revoked' : formatHumanLabel(status, 'Unknown');
+  const resetAgent = () => {
+    setPanel(null);
+    setAgentSlug('');
+    setAgentName('');
+    setAgentTools('');
+    setAgentRung('shadow_mode');
+    setBanner(null);
+  };
+  const [failure, setFailure] = useState(false);
+  useDraftNavigation(!!bccEmail && !panel);
+  const agentNameFor = (slug: string) =>
+    principals.find((p) => p.slug === slug)?.display_name || formatHumanLabel(slug);
   const loadAll = async () => {
     setLoading(true);
+    setFailure(false);
     try {
       const bootRes = await fetch('/api/crm/governance/bootstrap')
         .then((r) => (r.ok ? r.json() : null))
@@ -271,14 +381,29 @@ export function GovernanceView({
       }
       setBootExtra({ loaded: true });
       const [pRes, wRes, dRes, pbRes, lRes, rRes, iRes] = await Promise.all([
-        fetch('/api/crm/agents/principals').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/webhooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/webhooks/deliveries?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/playbooks').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/agents/leases').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/agents/runs?limit=20').then((r) => (r.ok ? r.json() : null)).catch(() => null),
-        fetch('/api/crm/integrations/status').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch('/api/crm/agents/principals')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/crm/webhooks')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/crm/webhooks/deliveries?limit=20')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/crm/playbooks')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/crm/agents/leases')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/crm/agents/runs?limit=20')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
+        fetch('/api/crm/integrations/status')
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null),
       ]);
+      if (!pRes?.ok || !Array.isArray(pRes.principals) || !iRes?.ok || !wRes?.ok || !dRes?.ok || !lRes?.ok || !rRes?.ok) setFailure(true);
       if (pRes?.ok && Array.isArray(pRes.principals)) setPrincipals(pRes.principals);
       if (wRes?.ok && Array.isArray(wRes.subscriptions)) setWebhooks(wRes.subscriptions);
       if (dRes?.ok && Array.isArray(dRes.deliveries)) setDeliveries(dRes.deliveries);
@@ -297,17 +422,11 @@ export function GovernanceView({
     }
     if (typeof window !== 'undefined') {
       const qs = new URLSearchParams(window.location.search);
+
       const connected = qs.get('connected');
-      const account = qs.get('account');
       const oauthErr = qs.get('oauth_error');
-      if (connected) {
-        setBanner({
-          tone: 'ok',
-          text: `Connected ${connected === 'google' ? 'Google Workspace' : 'Microsoft 365'}${account ? ` (${account})` : ''} into the sealed OAuth vault.`,
-        });
-      } else if (oauthErr) {
-        setBanner({ tone: 'err', text: `OAuth connection canceled or failed: ${oauthErr}` });
-      }
+      if (connected) setBanner({ tone: 'warn', text: 'Sign-in returned. Check the account below.' });
+      if (oauthErr) setBanner({ tone: 'err', text: 'Sign-in did not finish. Try connecting again.' });
     }
   }, []);
 
@@ -318,7 +437,7 @@ export function GovernanceView({
       const res = await fetch(`/api/crm/oauth/${provider}/start`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ scope_preset: 'mail_and_calendar', return_to: '/governance' }),
+        body: JSON.stringify({ scope_preset: 'mail_and_calendar', login_hint: workEmail.trim() || undefined, return_to: '/governance' }),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -328,17 +447,28 @@ export function GovernanceView({
       if (!res.ok || !json.ok || !json.authorize_url) {
         setBanner({
           tone: 'warn',
-          text: json.error?.message ?? `Configure ${provider === 'google' ? 'Google' : 'Microsoft'} OAuth client credentials on crm-api to connect.`,
+          text:
+            json.error?.message ??
+            `Configure ${provider === 'google' ? 'Google' : 'Microsoft'} OAuth client credentials on crm-api to connect.`,
         });
         return;
       }
       window.location.href = json.authorize_url;
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
   };
 
   const handleRevokeBinding = async (bindingRef: string) => {
+    const binding = integrations?.bindings.find(b=>b.binding_ref===bindingRef);
+    if (!await review('Disconnect account')([
+      'Disconnect '+(binding?.account_email || 'this account')+'?',
+      'CRM will pause its mailbox and calendar. Check which booking links rely on this calendar.',
+      'Connected account · '+(binding?.account_email || 'Not known'),
+      'Provider · '+(binding ? provider(binding.provider) : 'Not known'),
+    ].join('\n'))) return;
     setBusy(true);
     setBanner(null);
     try {
@@ -352,8 +482,10 @@ export function GovernanceView({
         setBanner({ tone: 'err', text: json.error?.message ?? 'Could not revoke OAuth binding.' });
         return;
       }
-      setBanner({ tone: 'ok', text: `Revoked ${bindingRef} and paused linked mailbox and calendar.` });
+      setBanner({ tone: 'ok', text: 'Disconnected the account and paused its mailbox and calendar.' });
       await loadAll();
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
@@ -385,7 +517,9 @@ export function GovernanceView({
         return;
       }
       setBccEmail('');
-      setBanner({ tone: 'ok', text: `Signed BCC mailbox ready for ${bccEmail.trim()}.` });
+      setPanel(null);
+      setSelectedAccount(bccEmail.trim().toLowerCase());
+      setBanner({ tone: 'ok', text: `Private copy address ready for ${bccEmail.trim()}.` });
       if (json.mailbox && integrations) {
         setIntegrations({
           ...integrations,
@@ -397,6 +531,8 @@ export function GovernanceView({
       } else {
         await loadAll();
       }
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
@@ -416,7 +552,12 @@ export function GovernanceView({
         setBanner({ tone: 'warn', text: json.error?.message ?? 'Mailbox sync failed.' });
         return;
       }
-      setBanner({ tone: 'ok', text: `Synced ${json.syncedCount ?? 0} new message(s) under privacy tier policy.` });
+      setBanner({
+        tone: 'ok',
+        text: json.syncedCount == null ? 'Sync finished.' : 'New messages synced · ' + json.syncedCount,
+      });
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
@@ -424,11 +565,20 @@ export function GovernanceView({
 
   const handleMintAgent = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!agentSlug.trim() || !agentName.trim()) return;
+    if (busy) return;
+    if (!agentSlug.trim() || !agentName.trim()) {
+      setBanner({ tone: 'err', text: 'Enter a name and a short name.' });
+      return;
+    }
+    if (
+      agentRung === 'bounded_autonomous' &&
+      !await review('Create agent')(stepQuestion(agentName, agentRung, selectedTools))
+    )
+      return;
     setBusy(true);
     setMintedKey(null);
     setBanner(null);
-    const allowedTools = agentTools.split(/[\s,]+/).filter(Boolean);
+    const allowedTools = selectedTools;
     try {
       const res = await fetch('/api/crm/agents/principals', {
         method: 'POST',
@@ -452,21 +602,18 @@ export function GovernanceView({
         return;
       }
       if (json.principal) setPrincipals((prev) => [json.principal!, ...prev]);
-      if (json.api_key) setMintedKey(json.api_key);
-      setAgentSlug('');
-      setAgentName('');
-      setAgentTools('');
-      setBanner(
-        allowedTools.length > 0
-          ? { tone: 'ok', text: 'Scoped agent principal minted. Copy the key below — it is never shown again.' }
-          : { tone: 'warn', text: 'Agent principal minted with no tools, so its key cannot call any MCP tool. REST reads, proposals and leases stay open. Copy the key below — it is never shown again.' },
-      );
+      if (json.api_key) { setKeyAccess(agentStep(json.principal?.autonomy_rung || agentRung)); setKeyOwner(json.principal?.display_name || agentName); setMintedKey(json.api_key); }
+      resetAgent();
+      setBanner(json.api_key ? null : { tone: 'warn', text: 'Agent created. No key was returned.' });
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
   };
 
   const handleTogglePrincipalStatus = async (p: AgentPrincipalRow, nextStatus: 'active' | 'paused' | 'killed') => {
+    if (p.status==='killed') return;
     setBusy(true);
     try {
       const res = await fetch(`/api/crm/agents/principals/${encodeURIComponent(p.id)}`, {
@@ -475,9 +622,16 @@ export function GovernanceView({
         body: JSON.stringify({ status: nextStatus }),
       });
       const json = (await res.json()) as { ok?: boolean; principal?: AgentPrincipalRow };
-      if (res.ok && json.principal) {
+      if (!res.ok || !json.ok || json.principal?.id !== p.id || json.principal.status !== nextStatus) {
+        setSelectedId(null);
+        setBanner({ tone: 'err', text: 'Access was not confirmed. Refresh before trying again.' });
+        return;
+      }
+      if (json.principal) {
         setPrincipals((prev) => prev.map((row) => (row.id === p.id ? json.principal! : row)));
       }
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
@@ -494,11 +648,13 @@ export function GovernanceView({
       });
       const json = (await res.json()) as { ok?: boolean; killed_count?: number; error?: { message?: string } };
       if (!res.ok || !json.ok) {
-        setBanner({ tone: 'err', text: json.error?.message ?? 'Kill switch failed.' });
+        setBanner({ tone: 'err', text: json.error?.message ?? 'Could not revoke access.' });
         return;
       }
-      setBanner({ tone: 'warn', text: `Kill switch executed: ${json.killed_count ?? 0} active agent principal(s) immediately revoked.` });
+      setBanner({ tone: 'warn', text: `Agents revoked in CRM · ${json.killed_count ?? 'count unavailable'}` });
       await loadAll();
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
@@ -507,6 +663,10 @@ export function GovernanceView({
   const handleCreateWebhook = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!whName.trim() || !whUrl.trim()) return;
+    const scope = whEvents.split(',').map(event => event.trim()).filter(Boolean);
+    const description = !scope.length || scope.includes('*') ? 'all events' :
+      scope.map(event => formatHumanLabel(event.replace(/^crm_/, ''))).join(', ');
+    if (!await review('Add web address')('Start sending ' + description + ' to ' + whName + '?\n' + whUrl.trim())) return;
     setBusy(true);
     setMintedWhSecret(null);
     setBanner(null);
@@ -528,51 +688,153 @@ export function GovernanceView({
         ok?: boolean;
         subscription?: WebhookSubRow;
         signing_secret?: string;
-        error?: { message?: string };
+        error?: { code?: string; message?: string };
       };
       if (!res.ok || !json.ok) {
-        setBanner({ tone: 'err', text: json.error?.message ?? 'Webhook creation blocked (check HTTPS & SSRF rules).' });
+        const validationHelp = 'Enter a full https:// address and check the event names.';
+        setBanner({
+          tone: 'err',
+          text: json.error?.code === 'INVALID_REQUEST'
+            ? validationHelp
+            : deliveryReason(json.error?.message, validationHelp),
+        });
         return;
       }
       if (json.subscription) setWebhooks((prev) => [json.subscription!, ...prev]);
-      if (json.signing_secret) setMintedWhSecret(json.signing_secret);
+      if (json.signing_secret) { setDestinationName(whName); setMintedWhSecret(json.signing_secret); }
+      setPanel(null);
+      setWhEvents('*');
       setWhName('');
       setWhUrl('');
-      setBanner({ tone: 'ok', text: 'Signed webhook subscription created.' });
+      setBanner(json.signing_secret ? null : { tone: 'warn', text: 'Event destination created. No signing secret was returned.' });
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeDestination = async (subscription: WebhookSubRow) => {
+    let host = 'Not known';
+    try { host = new URL(subscription.target_url).hostname; } catch { /* The name still identifies the destination. */ }
+    if (!await review('Remove', true)([
+      'Remove ' + subscription.name + '?',
+      'Destination · ' + host,
+      'This deletes the alert. Its events will stop going to this address. Only admins can remove it.',
+    ].join('\n'))) return;
+    setBusy(true);
+    try {
+      const response = await fetch('/api/crm/webhooks/' + encodeURIComponent(subscription.id), { method: 'DELETE' });
+      const result = await response.json();
+      if (response.ok && result?.ok) {
+        setWebhooks(rows => rows.filter(row => row.id !== subscription.id));
+        setBanner({tone: 'ok', text: 'Removed ' + subscription.name + '.'});
+      } else {
+        setBanner({tone: 'err', text: response.status === 403 ? 'Only admins can remove alerts.' : 'Could not remove this alert. Check the list before trying again.'});
+      }
+    } catch {
+      setBanner({tone: 'err', text: 'Removal unconfirmed. Refresh before trying again.'});
     } finally {
       setBusy(false);
     }
   };
 
   const handleReplayDelivery = async (deliveryId: string) => {
+    const delivery = deliveries.find(d => d.id === deliveryId);
+    if (!delivery) return;
+    const targets = webhooks.filter(w => w.name === delivery.subscription_name);
+    let address = 'Address unavailable';
+    if (targets.length === 1) {
+      try { address = new URL(targets[0]!.target_url).hostname; } catch { /* Keep the destination name. */ }
+    }
+    if (!await review('Review send again', false, true)('Event delivery', <>
+      <label className="crm-form-field"><span className="crm-form-label">Name</span><input className="crm-input" readOnly value={delivery.subscription_name}/></label>
+      <label className="crm-form-field"><span className="crm-form-label">Destination</span><input className="crm-input" readOnly value={address}/></label>
+      <label className="crm-form-field"><span className="crm-form-label crm-setting-label">Events</span><input className="crm-input" readOnly value={eventLabel(delivery.event_name)}/></label>
+      {delivery.status === 'failed'
+        ? <Notice error title="The last delivery failed.">{delivery.last_error && deliveryReason(delivery.last_error)}</Notice>
+        : <span>{deliveryStatusLabel(delivery.status)} {delivery.last_error && deliveryReason(delivery.last_error)}</span>}
+      <p>A second delivery can reach the same address. Check the destination before trying again. It may already have arrived. This can cause a duplicate.</p>
+      <Disclosure summary="For developers">HTTP status · {delivery.http_status ?? 'Not known'}</Disclosure>
+      <p className="crm-dim">The signing key appears once, when the destination is created.</p>
+    </>)) return;
+    if (!await review('Send again')('Send this event again?\nDestination · '+delivery.subscription_name+' · '+address+'\nIt may already have arrived. This can cause a duplicate.')) return;
     setBusy(true);
     try {
       const res = await fetch(`/api/crm/webhooks/deliveries/${encodeURIComponent(deliveryId)}/replay`, {
         method: 'POST',
       });
-      if (res.ok) await loadAll();
+      const result=await res.json().catch(()=>null);
+      if (res.ok && result?.ok) await loadAll();
+      else setBanner({ tone: 'err', text: deliveryReason(result?.error?.message) });
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
   };
 
+  const [holdNames, setHoldNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (govSection !== 'runtime' || view !== 'Agents at work') return;
+    const controller = new AbortController();
+    setHoldNames({});
+    for (const slug of new Set(leases.map(lease => lease.object_slug))) {
+      const values = leases.filter(lease => lease.object_slug === slug).map(lease => lease.record_id);
+      void fetch('/api/crm/objects/' + encodeURIComponent(slug) + '/query', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ filter: { op: 'in', field: 'id', values }, limit: values.length }),
+      }).then(async response => {
+        if (!response.ok) return;
+        const data = await response.json();
+        if (!data.ok || !Array.isArray(data.rows) || controller.signal.aborted) return;
+        const names: Record<string, string> = {};
+        for (const row of data.rows) {
+          if (!values.includes(row.id)) continue;
+          const name = row.name || row.title || [row.first_name, row.last_name].filter(Boolean).join(' ');
+          if (typeof name === 'string' && name.trim()) names[slug + '/' + row.id] = name;
+        }
+        setHoldNames(previous => ({ ...previous, ...names }));
+      }).catch(() => {}); // The record may be outside this operator’s access.
+    }
+    return () => controller.abort();
+  }, [govSection, view, leases]);
+
+  const holdName = (lease: AgentLeaseRow) => holdNames[lease.object_slug + '/' + lease.record_id];
+
   const handleReleaseLease = async (lease: AgentLeaseRow) => {
+    const holder = agentNameFor(lease.holder_agent_slug);
+    if (!await review('Release hold')([
+      'Release '+holder+'’s hold?',
+      holder+' may still be working on '+(holdName(lease) || 'this record')+'. Releasing the hold allows another agent to work on this record.',
+      'Record · '+(holdName(lease) || 'Not known')+' · '+formatHumanLabel(lease.object_slug),
+      'Held until · '+new Date(lease.expires_at).toLocaleString('en-GB',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'}),
+      'Purpose · '+lease.purpose,
+    ].join('\n'))) return;
     setBusy(true);
     try {
       const res = await fetch(
         `/api/crm/agents/leases/${encodeURIComponent(lease.object_slug)}/${encodeURIComponent(lease.record_id)}`,
         { method: 'DELETE' },
       );
-      if (res.ok) {
-        setLeases((prev) => prev.filter((l) => l.id !== lease.id));
-        setBanner({ tone: 'ok', text: `Released ${lease.object_slug} lease held by ${lease.holder_agent_slug}.` });
+      const outcome = await res.json().catch(() => null);
+      if (res.ok && outcome?.ok && outcome.released === true) {
+        setLeases(prev => prev.filter(l => l.id !== lease.id));
+        setBanner({ tone: 'ok', text: 'Released ' + lease.purpose + ' held by ' + agentNameFor(lease.holder_agent_slug) + '.' });
+      } else {
+        await loadAll();
+        setBanner({ tone: 'err', text: outcome?.error?.message || 'The hold changed. Check the refreshed record before trying again.' });
       }
+    } catch {
+      setBanner({ tone: 'err', text: 'Could not confirm the result. Refresh before trying again.' });
     } finally {
       setBusy(false);
     }
   };
 
-  const tokenPlaceholder = mintedKey ?? '$ARCHWAY_CRM_AGENT_KEY';
+  const tokenPlaceholder = '$ARCHWAY_CRM_AGENT_KEY';
   const connectSnippet =
     connectClient === 'mcp'
       ? JSON.stringify(
@@ -606,7 +868,7 @@ export function GovernanceView({
             `curl -X POST ${apiBaseUrl}/v1/mcp \\`,
             `  -H "Authorization: Bearer ${tokenPlaceholder}" \\`,
             `  -H "Content-Type: application/json" \\`,
-            `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm_create_record","arguments":{"object":"person","data":{"first_name":"Maya","last_name":"Chen","primary_email_norm":"maya@northstarroasters.com"}}}}'`,
+            `  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm_create_record","arguments":{"object":"person","data":{"first_name":"Maya","last_name":"Chen","primary_email_norm":"maya@example.com"}}}}'`,
           ].join('\n')
         : connectClient === 'eve'
           ? JSON.stringify(
@@ -662,887 +924,969 @@ export function GovernanceView({
     }
   };
 
+  const clearPanel = () => {
+    setPanel(null);
+    setWhName('');
+    setWhUrl('');
+    setWhEvents('*');
+    setBanner(null);
+  };
+  const developer = govSection === 'runtime';
+  type Account = {
+    address:string;
+    mail:IntegrationsSnapshot['mailboxes'];
+    calendars:IntegrationsSnapshot['calendars'];
+    bindings:IntegrationsSnapshot['bindings'];
+  };
+  const accounts = new Map<string,Account>();
+  function account(address:string, fallback:string) {
+    const key = address?.trim().toLowerCase() || fallback;
+    const row = accounts.get(key) ?? {address:address || 'Address unavailable',mail:[],calendars:[],bindings:[]};
+    accounts.set(key,row);
+    return row;
+  }
+  for (const m of integrations?.mailboxes ?? []) account(m.email_address,m.id).mail.push(m);
+  for (const b of integrations?.bindings ?? []) account(b.account_email,b.id).bindings.push(b);
+  for (const c of integrations?.calendars ?? []) account(c.calendar_email,c.id).calendars.push(c);
+  const [selectedAccount,setSelectedAccount] = useState<string|null>(null);
+  const [service, setService] = useState<'google' | 'microsoft' | null>(null);
+  const [workEmail, setWorkEmail] = useState('');
+  const managed = selectedAccount ? accounts.get(selectedAccount) : undefined;
+  const privacy = (tier:string) => tier==='metadata_only'?'Headers and timestamps only':
+    tier==='subject_and_metadata'?'Subject and names only':tier==='full_content'?'Whole message':formatHumanLabel(tier,'Not known');
+  const provider = (name: string) =>
+    name === 'local' ? 'CRM calendar' : name === 'bcc' ? 'Private copy' : name === 'imap_smtp' || name === 'imap' ? 'IMAP and SMTP' : name === 'google' ? 'Google Workspace' : name === 'microsoft' ? 'Microsoft 365' : formatHumanLabel(name);
   return (
-    <div className="crm-page crm-page-wide">
-      <div className="crm-settings-shell">
-        <aside className="crm-settings-nav" aria-label="Governance sections">
-          <div className="crm-settings-group">
-            <div className="crm-settings-group-label">Governance</div>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={govSection === 'agents'}
-              data-active={govSection === 'agents'}
-              className="crm-settings-nav-item"
-              onClick={() => setGovSection('agents')}
-            >
-              <span className="crm-settings-nav-item-left"><Bot size={14} /> Agents &amp; Evals</span>
-              <span className="crm-settings-nav-count">{principals.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={govSection === 'connectors'}
-              data-active={govSection === 'connectors'}
-              className="crm-settings-nav-item"
-              onClick={() => setGovSection('connectors')}
-            >
-              <span className="crm-settings-nav-item-left"><Mail size={14} /> Mailboxes &amp; Connectors</span>
-              <span className="crm-settings-nav-count">{integrations?.mailboxes.length ?? 0}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={govSection === 'runtime'}
-              data-active={govSection === 'runtime'}
-              className="crm-settings-nav-item"
-              onClick={() => setGovSection('runtime')}
-            >
-              <span className="crm-settings-nav-item-left"><Webhook size={14} /> Webhooks &amp; Runtime</span>
-              <span className="crm-settings-nav-count">{webhooks.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={govSection === 'policies'}
-              data-active={govSection === 'policies'}
-              className="crm-settings-nav-item"
-              onClick={() => setGovSection('policies')}
-            >
-              <span className="crm-settings-nav-item-left"><ShieldCheck size={14} /> Policies &amp; Enterprise</span>
-            </button>
-          </div>
-
-          <div className="crm-settings-group">
-            <div className="crm-settings-group-label">Workspace Settings</div>
-            <Link href="/catalog?tab=knowledge" className="crm-settings-nav-item">
-              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Knowledge &amp; Skills</span>
-            </Link>
-            <Link href="/catalog?tab=playbooks" className="crm-settings-nav-item">
-              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Playbooks</span>
-            </Link>
-            <Link href="/catalog?tab=rbac" className="crm-settings-nav-item">
-              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Roles &amp; RBAC</span>
-            </Link>
-            <Link href="/catalog" className="crm-settings-nav-item">
-              <span className="crm-settings-nav-item-left"><ArrowRight size={14} /> Commercial Catalog</span>
-            </Link>
-          </div>
-        </aside>
-
-        <div className="crm-settings-body">
-          <div className="crm-section-head">
-            <div>
-              <h1 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 600, letterSpacing: '-0.02em' }}>
-                Agent Governance, Webhooks &amp; Evals
-              </h1>
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-              <button type="button" className="crm-btn crm-btn-sm" disabled={loading || busy} onClick={() => void loadAll()}>
-                <RefreshCw size={13} /> Refresh
-              </button>
-              <button
-                type="button"
-                className="crm-btn crm-btn-danger crm-btn-sm"
-                disabled={busy}
-                onClick={handleKillAllAgents}
-              >
-                <OctagonAlert size={13} /> Kill All Agents
-              </button>
-            </div>
-          </div>
-
-          {banner && (
-            <div
-              className={
-                banner.tone === 'err'
-                  ? 'crm-gate-callout'
-                  : banner.tone === 'warn'
-                    ? 'crm-approval-callout'
-                    : 'crm-subtle-banner'
-              }
-              role="status"
-            >
-              <span>{banner.text}</span>
-              <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setBanner(null)}>
-                Dismiss
-              </button>
-            </div>
-          )}
-
-          {govSection === 'agents' && (
-            <>
-              <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Bot size={16} /> Agent Principals &amp; Autonomy Ladders
-          </h2>
-          <span className="crm-dim crm-mono">Scoped key format: acrm_ag.&lt;org&gt;.&lt;hex&gt;</span>
-        </div>
-
-        <form onSubmit={handleMintAgent} className="crm-form-panel">
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
-            <div className="crm-form-field">
-              <label htmlFor="gov-agent-slug" className="crm-form-label">Agent slug</label>
-              <input
-                id="gov-agent-slug"
-                className="crm-input crm-mono"
-                required
-                placeholder="e.g. sdr-inbound"
-                value={agentSlug}
-                onChange={(e) => setAgentSlug(e.target.value)}
-              />
-            </div>
-            <div className="crm-form-field">
-              <label htmlFor="gov-agent-name" className="crm-form-label">Display name</label>
-              <input
-                id="gov-agent-name"
-                className="crm-input"
-                required
-                placeholder="e.g. SDR Inbound Agent"
-                value={agentName}
-                onChange={(e) => setAgentName(e.target.value)}
-              />
-            </div>
-            <div className="crm-form-field">
-              <label htmlFor="gov-agent-tools" className="crm-form-label">Allowed MCP tools</label>
-              <input
-                id="gov-agent-tools"
-                className="crm-input crm-mono"
-                aria-label="Allowed MCP tools"
-                placeholder="Tools (empty = none)"
-                value={agentTools}
-                onChange={(e) => setAgentTools(e.target.value)}
-              />
-            </div>
-            <div className="crm-form-field">
-              <label htmlFor="gov-agent-rung" className="crm-form-label">Autonomy rung</label>
-              <CrmSelect
-                id="gov-agent-rung"
-                ariaLabel="Autonomy rung"
-                value={agentRung}
-                options={AUTONOMY_RUNG_OPTIONS}
-                onChange={(val) => setAgentRung(val as typeof agentRung)}
-              />
-            </div>
-            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
-              <KeyRound size={14} /> Mint Scoped Key
-            </button>
-          </div>
-        </form>
-
-        {mintedKey && (
-          <div className="crm-approval-callout">
-            <strong>Copy scoped agent API key now (shown once):</strong>
-            <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{mintedKey}</code>
-          </div>
-        )}
-
-        <div
-          style={{
-            border: '1px solid var(--ds-line)',
-            borderRadius: '10px',
-            padding: '0.875rem',
-            backgroundColor: 'var(--ds-ground)',
-            display: 'grid',
-            gap: '0.625rem',
-          }}
-        >
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4375rem', fontWeight: 600, fontSize: '0.875rem' }}>
-              <Terminal size={14} /> Connect Any Agent (94-tool MCP, A2A Agent Card, SDK &amp; stdio)
-            </div>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
-              <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/agent-card.json`} target="_blank" rel="noreferrer">
-                agent-card.json
-              </a>
-              <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/llms.txt`} target="_blank" rel="noreferrer">
-                llms.txt
-              </a>
-              <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/docs`} target="_blank" rel="noreferrer">
-                /v1/docs
-              </a>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Agent client templates">
-              {(
-                [
-                  ['mcp', 'OpenClaw / Hermes / MCP'],
-                  ['grok', 'Grok Bot / REST'],
-                  ['eve', 'Eve / Proposal Inbox'],
-                  ['stdio', 'Local stdio / SDK'],
-                  ['estate', 'Archway Estate'],
-                ] as const
-              ).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={connectClient === key}
-                  className="crm-chip-toggle"
-                  data-active={connectClient === key ? 'true' : undefined}
+    <div className="crm-setting-stack">
+      {dialog}
+      {govSection !== 'agents' && (
+        <>
+          {view !== services[1] && view !== services[3] && view !== services[4] && (
+            <PageActions title={developer ? 'Developers' : 'Mail and services'}>
+              {developer && view === development[0] ? (
+                <Button
+                  variant={panel ? 'secondary' : 'ink'}
+                  disabled={!!panel || !!mintedWhSecret}
                   onClick={() => {
-                    setConnectClient(key);
-                    setCopiedSnippet(false);
+                    setBanner(null);
+                    setPanel('hook');
                   }}
                 >
-                  {label}
-                </button>
-              ))}
-            </div>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={handleCopyConnect}>
-              {copiedSnippet ? <Check size={13} /> : <Copy size={13} />}
-              {copiedSnippet ? 'Copied' : 'Copy snippet'}
-            </button>
-          </div>
-
-          <pre
-            className="crm-mono"
-            style={{
-              margin: 0,
-              padding: '0.75rem',
-              borderRadius: '8px',
-              backgroundColor: 'var(--ds-card)',
-              border: '1px solid var(--ds-line)',
-              fontSize: '0.75rem',
-              lineHeight: 1.5,
-              overflowX: 'auto',
-              whiteSpace: 'pre-wrap',
-              wordBreak: 'break-word',
-            }}
-          >
-            {connectSnippet}
-          </pre>
-        </div>
-
-        <div className="crm-table-wrap">
-          <table className="crm-table">
-            <thead>
-              <tr>
-                <th>Agent</th>
-                <th>Autonomy Rung</th>
-                <th>Key Prefix</th>
-                <th>Acceptance</th>
-                <th>Status</th>
-                <th style={{ textAlign: 'right' }}>Controls</th>
-              </tr>
-            </thead>
-            <tbody>
-              {principals.length === 0 ? (
-                <tr>
-                  <td colSpan={6} className="crm-muted" style={{ textAlign: 'center', padding: '1rem' }}>
-                    No scoped agent principals yet. Mint one above to isolate MCP &amp; API agent traffic.
-                  </td>
-                </tr>
-              ) : (
-                principals.map((p) => (
-                  <tr key={p.id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>{p.display_name}</div>
-                      <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{p.slug}</div>
-                    </td>
-                    <td>
-                      <span className="crm-pill crm-pill-agent">{formatHumanLabel(p.autonomy_rung)}</span>
-                      {p.graduation_eligible && (
-                        <span className="crm-pill crm-pill-ok" style={{ marginLeft: '0.25rem' }}>Ready to graduate</span>
-                      )}
-                    </td>
-                    <td className="crm-mono crm-dim" style={{ fontSize: '0.75rem' }}>{p.key_prefix}</td>
-                    <td className="crm-num">
-                      {p.acceptance_rate_bps !== null ? `${(p.acceptance_rate_bps / 100).toFixed(1)}%` : '—'}
-                    </td>
-                    <td>
-                      <span className={`crm-pill ${p.status === 'active' ? 'crm-pill-ok' : p.status === 'killed' ? 'crm-pill-danger' : 'crm-pill-warn'}`}>
-                        {formatHumanLabel(p.status)}
-                      </span>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <div style={{ display: 'inline-flex', gap: '0.375rem' }}>
-                        {p.status === 'active' ? (
-                          <button type="button" className="crm-btn crm-btn-sm" onClick={() => handleTogglePrincipalStatus(p, 'paused')}>
-                            Pause
-                          </button>
-                        ) : (
-                          <button type="button" className="crm-btn crm-btn-sm" onClick={() => handleTogglePrincipalStatus(p, 'active')}>
-                            Restore
-                          </button>
-                        )}
-                        {p.status !== 'killed' && (
-                          <button type="button" className="crm-btn crm-btn-sm" onClick={() => handleTogglePrincipalStatus(p, 'killed')}>
-                            Kill
-                          </button>
-                        )}
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-      </section>
-
-      <AgentEvalBenchPanel
-        agents={principals}
-        onAgentUpdated={() => void loadAll()}
-        initialRuns={bootExtra.eval_runs as NonNullable<Parameters<typeof AgentEvalBenchPanel>[0]>['initialRuns']}
-        deferLoad={!bootExtra.loaded}
-      />
-            </>
+                  Add a web address
+                </Button>
+              ) : null}
+            </PageActions>
           )}
-
-          {govSection === 'runtime' && (
-            <>
-      <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
-          <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Webhook size={16} /> Outbound Signed Webhooks &amp; DLQ Replay
-          </h2>
-          <span className="crm-dim crm-mono">HMAC-SHA256, SSRF-guarded HTTPS</span>
+          <SectionTabs
+            label={developer ? 'Developers' : 'Mail and services'}
+            value={view}
+            items={developer ? development : services}
+            select={(next) => {
+              setView(next);
+              clearPanel();
+              setBccEmail('');
+              setMintedWhSecret(null);
+            }}
+          />
+        </>
+      )}
+      {loading && <SettingsLoading label="Settings" />}
+      {failure && (
+        <p role="alert">
+          Could not read all settings.{' '}
+          <Button variant="secondary" onClick={() => void loadAll()}>
+            Try again
+          </Button>
+        </p>
+      )}
+      {!panel && !mintedWhSecret && !mintedKey && banner && (
+        <div
+          className={
+            banner.tone === 'err'
+              ? 'crm-gate-callout'
+              : banner.tone === 'warn'
+                ? 'crm-approval-callout'
+                : 'crm-subtle-banner'
+          }
+          role="status"
+        >
+          <span>{banner.text}</span>
+          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setBanner(null)}>
+            Dismiss
+          </button>
         </div>
+      )}
 
-        <form onSubmit={handleCreateWebhook} className="crm-form-panel">
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
-            <div className="crm-form-field">
-              <label htmlFor="gov-wh-name" className="crm-form-label">Subscription name</label>
-              <input
-                id="gov-wh-name"
-                className="crm-input"
-                required
-                placeholder="e.g. Zapier Deal Won"
-                value={whName}
-                onChange={(e) => setWhName(e.target.value)}
-              />
-            </div>
-            <div className="crm-form-field">
-              <label htmlFor="gov-wh-url" className="crm-form-label">Endpoint URL</label>
-              <input
-                id="gov-wh-url"
-                className="crm-input"
-                type="url"
-                required
-                placeholder="https://hooks.example.com/crm"
-                value={whUrl}
-                onChange={(e) => setWhUrl(e.target.value)}
-              />
-            </div>
-            <div className="crm-form-field">
-              <label htmlFor="gov-wh-events" className="crm-form-label">Event filter</label>
-              <input
-                id="gov-wh-events"
-                className="crm-input crm-mono"
-                placeholder="* or crm_deal_*"
-                value={whEvents}
-                onChange={(e) => setWhEvents(e.target.value)}
-              />
-            </div>
-            <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
-              Add Subscription
-            </button>
-          </div>
-        </form>
-
-        {mintedWhSecret && (
-          <div className="crm-approval-callout">
-            <strong>Copy HMAC signing secret (shown once):</strong>
-            <code className="crm-mono" style={{ wordBreak: 'break-all', fontSize: '0.75rem' }}>{mintedWhSecret}</code>
-          </div>
-        )}
-
-        {webhooks.length > 0 && (
-          <div style={{ display: 'grid', gap: '0.375rem' }}>
-            {webhooks.map((w) => (
-              <div
-                key={w.id}
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '0.5rem',
-                  padding: '0.5rem 0.75rem',
-                  border: '1px solid var(--ds-line)',
-                  borderRadius: 'var(--ds-radius-sm)',
+      {govSection === 'agents' && (
+        <>
+          {testing ? (
+            <>
+              <AgentEvalBenchPanel
+                agents={principals}
+                initialAgent={testing}
+                accessBusy={busy}
+                onResume={id=>{
+                  const target=principals.find(p=>p.id===id && p.status==='paused');
+                  if(target) void handleTogglePrincipalStatus(target,'active');
                 }}
-              >
-                <div>
-                  <strong style={{ fontSize: '0.8125rem' }}>{w.name}</strong>
-                  <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>{w.target_url}</div>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className="crm-pill crm-mono">{w.event_types_json.join(', ')}</span>
-                  <span className={`crm-pill ${w.status === 'active' ? 'crm-pill-ok' : ''}`}>{w.status}</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        {deliveries.length > 0 && (
-          <div className="crm-table-wrap">
-            <table className="crm-table">
-              <thead>
-                <tr>
-                  <th>Event</th>
-                  <th>Subscription</th>
-                  <th>Status</th>
-                  <th>HTTP</th>
-                  <th>When</th>
-                  <th style={{ textAlign: 'right' }}>Replay</th>
-                </tr>
-              </thead>
-              <tbody>
-                {deliveries.map((d) => (
-                  <tr key={d.id}>
-                    <td className="crm-mono" style={{ fontSize: '0.75rem' }}>{d.event_name}</td>
-                    <td>{d.subscription_name}</td>
-                    <td>
-                      <span className={`crm-pill ${d.status === 'delivered' ? 'crm-pill-ok' : d.status === 'dead_letter' ? 'crm-pill-danger' : 'crm-pill-warn'}`}>
-                        {formatHumanLabel(d.status)}
-                      </span>
-                    </td>
-                    <td className="crm-num">{d.http_status ?? '—'}</td>
-                    <td className="crm-dim crm-num">{formatRelativeTime(d.created_at)}</td>
-                    <td style={{ textAlign: 'right' }}>
-                      <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleReplayDelivery(d.id)}>
-                        <Play size={11} /> Replay
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
-
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.875rem' }}>
-        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Lock size={16} /> Active Record Leases
-            </h2>
-            <span className="crm-dim crm-num">{leases.length} active</span>
-          </div>
-          {leases.length === 0 ? (
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              No active record leases. Bots call <span className="crm-mono">crm_claim_record</span> to avoid colliding on the same deal or buyer.
-            </p>
+                onAgentUpdated={() => void loadAll()}
+                initialRuns={
+                  bootExtra.eval_runs as NonNullable<Parameters<typeof AgentEvalBenchPanel>[0]>['initialRuns']
+                }
+                deferLoad={!bootExtra.loaded}
+              />
+            </>
           ) : (
-            <div style={{ display: 'grid', gap: '0.5rem' }}>
-              {leases.map((lease) => (
+            <>
+              <PageActions title="Agents">
+                <Button
+                  variant="ink"
+                  disabled={busy || !!panel || !!mintedKey || !!selected}
+                  onClick={() => {
+                    setBanner(null);
+                    setPanel('agent');
+                  }}
+                >
+                  New agent
+                </Button>
+              </PageActions>
+              <Dialog open={revoke} onOpenChange={setRevoke}>
+                <DialogContent
+                  onCloseAutoFocus={(event) => {
+                    event.preventDefault();
+                    revokeTrigger.current?.focus();
+                  }}
+                >
+                  <DialogTitle>Revoke all agents in CRM?</DialogTitle>
+                  <DialogDescription>
+                    This stops future access for every active and paused agent in this organization. Work already
+                    running can finish. To pause one temporarily, open its name.
+                  </DialogDescription>
+                  <DialogFooter>
+                    <Button variant="secondary" onClick={() => setRevoke(false)}>
+                      Cancel
+                    </Button>
+                    <button
+                      className="crm-btn crm-btn-danger"
+                      disabled={busy}
+                      onClick={() => {
+                        setRevoke(false);
+                        void handleKillAllAgents();
+                      }}
+                    >
+                      Revoke all access
+                    </button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
+              <p>Open an agent to pause it in CRM. Revoking all access stops every agent in this organization.</p>
+              {panel === 'agent' && (
+                <SettingsPanel
+                  title="New agent"
+                  action="Add and show key"
+                  dirty={!!(agentSlug || agentName || agentTools || agentRung !== 'shadow_mode')}
+                  busy={busy}
+                  error={banner?.text ?? null}
+                  close={resetAgent}
+                  submit={handleMintAgent}
+                >
+                  <p className="crm-help">{agentRung==='shadow_mode'?'It starts by suggesting only, so it cannot change records.':agentRung==='human_approved'?'A person must approve changes first.':'It may act within the limits below.'}</p>
+
+                  <div className="crm-paired-fields">
+                  <div className="crm-form-field">
+                    <label htmlFor="gov-agent-name" className="crm-form-label">
+                      Name
+                    </label>
+                    <input
+                      id="gov-agent-name"
+                      className="crm-input"
+                      required
+                      placeholder="e.g. SDR Inbound Agent"
+                      value={agentName}
+                      onChange={(e) => setAgentName(e.target.value)}
+                    />
+                  </div>
+                  <div className="crm-form-field">
+                    <label htmlFor="gov-agent-slug" className="crm-form-label">
+                      Short name
+                    </label>
+                    <input
+                      id="gov-agent-slug"
+                      className="crm-input crm-mono"
+                      required
+                      placeholder="e.g. sdr-inbound"
+                      value={agentSlug}
+                      onChange={(e) => setAgentSlug(e.target.value)}
+                    />
+                  </div>
+                  </div>
+                  <strong className="crm-form-label">May do</strong>
+                  {([
+                    ['crm_query_records','Read companies and people'],
+                    ['crm_log_activity','Write notes'],
+                    ['crm_draft_inbox_copilot_reply','Draft email'],
+                    ['crm_advance_deal_stage','Move deals'],
+                  ] as const).map(([tool,label]) => <label key={tool} className="crm-checkbox-label">
+                    <Checkbox checked={selectedTools.includes(tool)} onCheckedChange={checked =>
+                      setAgentTools((checked ? [...selectedTools, tool] : selectedTools.filter(value=>value!==tool)).join(', '))}/>
+                    {label}
+                  </label>)}
+                  <p className="crm-help">It can also read deals and custom records directly, without calling tools. With no tools, this key can still read records, propose changes and hold records through the API.</p>
+                  <p className="crm-help">The key is shown once, after you add it.</p>
+                  <details><summary>More</summary>
+                  <div className="crm-form-field">
+                    <label htmlFor="gov-agent-rung" className="crm-form-label">
+                      How far it may go
+                    </label>
+                    <CrmSelect
+                      id="gov-agent-rung"
+                      ariaLabel="How far it may go"
+                      value={agentRung}
+                      options={AUTONOMY_RUNG_OPTIONS}
+                      onChange={(val) => setAgentRung(val as typeof agentRung)}
+                    />
+                  </div>
+                    <label htmlFor="gov-agent-tools" className="crm-form-label">
+                      Tool names, separated by commas
+                    </label>
+                    <input
+                      id="gov-agent-tools"
+                      className="crm-input crm-mono"
+                      aria-label="Tool names"
+                      placeholder="Tools (empty = none)"
+                      value={agentTools}
+                      onChange={(e) => setAgentTools(e.target.value)}
+                    />
+                  </details>
+
+                </SettingsPanel>
+              )}
+              {mintedKey && (
+                <SidePanel title={`Save the key for ${keyOwner}`} onClose={() => setMintedKey(null)}
+                  footer={<div className="crm-panel-buttons">
+                  <Button
+                    variant="ink"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(mintedKey);
+                        setBanner({ tone: 'ok', text: 'Copied' });
+                      } catch {
+                        setBanner({ tone: 'warn', text: 'Select the key and copy it manually.' });
+                      }
+                    }}
+                  >
+                    Copy key
+                  </Button>
+                  <Button variant="secondary" onClick={() => setMintedKey(null)}>
+                    Done
+                  </Button>
+                  </div>}>
+                  <div className="crm-setting-stack">
+                    <Notice warning title="This key is shown once."/>
+                    <p>Copy it and save it in your credentials manager before closing.</p>
+                    {banner && <p role="status">{banner.text}</p>}
+                    <label className="crm-form-field">New connection key
+                      <input className="crm-input" readOnly value={mintedKey} onFocus={e=>e.target.select()}/>
+                    </label>
+                    <dl className="crm-plain-facts"><dt>Access</dt><dd>{keyAccess}</dd><dt>Agent</dt><dd>{keyOwner}</dd></dl>
+                    <p className="crm-help">Keep this key private. Never put it in browser code.</p>
+                  </div>
+                </SidePanel>
+              )}
+              {selected && access && (
+                <SidePanel
+                  title={selected.display_name}
+                  onClose={()=>{if(!busy && (!accessDirty || mayLeaveDraft())) setSelectedId(null)}}
+                  footer={<div className="crm-panel-buttons">
+                    {selected.status!=='killed' && <Button variant="ink" disabled={!accessDirty || busy} onClick={()=>void saveAccess()}>Save</Button>}
+                    <Button variant="secondary" disabled={busy || accessDirty} onClick={()=>{setTesting(selected.id);setSelectedId(null)}}>Run tests</Button>
+                    {selected.status!=='killed' && <Button variant="secondary" disabled={busy || accessDirty}
+                      onClick={()=>void handleTogglePrincipalStatus(selected,selected.status==='active'?'paused':'active')}>
+                      {selected.status==='active'?'Pause agent':'Resume agent'}
+                    </Button>}
+                  </div>}
+                >
+                  <div className="crm-setting-stack">
+                    {banner?.tone==='err' && <p role="alert">{banner.text}</p>}
+                    {selected.status!=='active' && <span>{statusLabel(selected.status)} {selected.killed_reason}</span>}
+                    <div className="crm-form-field"><span className="crm-form-label">How far it may go</span>
+                      <CrmSelect ariaLabel="How far it may go" disabled={busy || selected.status==='killed'}
+                        options={AUTONOMY_RUNG_OPTIONS} value={access.autonomy_rung}
+                        onChange={value=>setAccess({...access,autonomy_rung:value as AgentPrincipalRow['autonomy_rung']})}/>
+                    </div>
+                    <section className="crm-card crm-settings-rows crm-agent-permissions">
+                      <strong>May do</strong>
+                      {[...new Set([...Object.keys(agentPermissions),...(selected.allowed_tools_json ?? [])])].map(tool=>{
+                        const label=agentPermissions[tool] ?? tool;
+                        return <div key={tool}>
+                          <span>{label}</span>
+                          <Switch aria-label={label} disabled={busy || selected.status==='killed'} checked={access.allowed_tools_json.includes(tool)}
+                            onCheckedChange={checked=>setAccess({...access,allowed_tools_json:checked ?
+                              [...access.allowed_tools_json,tool] : access.allowed_tools_json.filter(t=>t!==tool)})}/>
+                        </div>;
+                      })}
+                    </section>
+                    <dl className="crm-card crm-plain-facts">
+                      <dt>Changes per hour</dt><dd>{selected.max_mutations_per_hour ?? "Not known"}</dd>
+                      <dt>Key starts with</dt><dd>{selected.key_prefix || 'Not known'}</dd>
+                      <dt>Last used</dt><dd>{selected.last_seen_at ? formatShortDate(selected.last_seen_at) : 'Not known'}</dd>
+                    </dl>
+
+                    <details><summary>More</summary>
+                    <span>
+                      Accepted · {selected.accepted_decisions_count ?? 'Not known'} · Declined · {selected.declined_decisions_count ?? 'Not known'}
+                    </span>
+                    <p>{selected.slug}</p>
+                    {selected.status !== 'killed' && (
+                      <button
+                        className="crm-btn"
+                        disabled={busy || accessDirty}
+                        onClick={async () => {
+                          setSelectedId(null);
+                          if (
+                            await review('Revoke access', true)(
+                              [
+                                `Revoke ${selected.display_name}’s access?`,
+                                `${selected.display_name} loses access to CRM. Work already running can finish. Resuming a paused agent is a separate action.`,
+                                'Agent · ' + selected.display_name,
+                                'May do · ' + toolNames(selected.allowed_tools_json),
+                                'Access now · ' + agentStep(selected.autonomy_rung),
+                              ].join('\n'),
+                            )
+                          )
+                            void handleTogglePrincipalStatus(selected, 'killed');
+                          else setSelectedId(selected.id);
+                        }}
+                      >
+                        Revoke access
+                      </button>
+                    )}
+                    </details>
+                  </div>
+                </SidePanel>
+              )}
+              {principals.length ? (
+                <DataTable
+                  label="Agents"
+                  rows={principals}
+                  rowId={(a) => a.id}
+                  columns={[
+                    {
+                      id: 'agent',
+                      width: '29%',
+                      label: 'Agent',
+                      phone: 'primary',
+                      cell: (a) => (
+                        <button className="crm-agent-name crm-settings-name" title={a.display_name} disabled={!!panel || busy} onClick={() => {if(accessDirty && !mayLeaveDraft())return;setAccess({autonomy_rung:a.autonomy_rung,allowed_tools_json:a.allowed_tools_json ?? []});setSelectedId(a.id);setBanner(null)}}>
+                          {a.display_name}
+                          {a.agent_profile && <small>{a.agent_profile === 'sdr' ? 'Sales development' : a.agent_profile === 'deal_desk' ? 'Deal desk' : formatHumanLabel(a.agent_profile)}</small>}
+                          {principals.some((b) => b.id !== a.id && b.display_name === a.display_name)
+                            ? ' · ' + a.slug
+                            : ''}
+                        </button>
+                      ),
+                    },
+                    { id: 'tools', label: 'May do', width: '31%', cell: (a) => toolNames(a.allowed_tools_json) },
+                    { id: 'step', label: 'On its own', phone: 'secondary', cell: (a) => <span style={{fontSize:14,color:'var(--ds-foreground)'}}>{agentStep(a.autonomy_rung)}</span> },
+                    { id: 'kept', label: 'Changes you kept', align:'right', width:'12%', cell: keptDecisions },
+                    {
+                      id: 'state',
+                      label: 'State',
+                      phone: 'state',
+                      cell: (a) => (
+                        <span className="crm-state" data-paused={a.status==='paused'} data-live={a.status==='active'}>
+                          {statusLabel(a.status)}
+                        </span>
+                      ),
+                    },
+                  ]}
+                />
+              ) : (
+                !loading && !failure && <p>No agents yet</p>
+              )}
+              {!selected && !panel && <section className="crm-card crm-settings-rows crm-ruled-settings">
+                <strong>How far each may go</strong>
+                {AUTONOMY_RUNG_OPTIONS.map((o) => (
+                  <div key={o.value}>
+                    <span>
+                      {o.label}
+                      <small>{o.hint}</small>
+                    </span>
+                    {!loading && !failure && <span className="crm-help">{agentCount(o.value)}</span>}
+                  </div>
+                ))}
+              </section>}
+              <div className="crm-panel-buttons" hidden={!!panel || !!selected}>
+                  <Button variant="secondary" disabled={busy || loading || !!selected} onClick={() => void loadAll()}>
+                    Refresh
+                  </Button>
+                <Button
+                  variant="secondary"
+                  disabled={busy || !!panel || !!selected}
+                  onClick={(event) => {
+                    revokeTrigger.current = event.currentTarget;
+                    setRevoke(true);
+                  }}
+                >
+                  Revoke all agents
+                </Button>
+              </div>
+              <details hidden={!!panel || !!selected}><summary>More</summary>
+                <div>
+                  <Button
+                    variant="secondary"
+                    disabled={!!panel || !!selected}
+                    onClick={() => setTesting(principals[0]?.id || 'starter')}
+                  >
+                    Agent tests
+                  </Button>
+                </div>
+                <strong>For developers</strong>
+
                 <div
-                  key={lease.id}
                   style={{
                     display: 'flex',
+                    flexWrap: 'wrap',
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: '0.5rem',
-                    paddingTop: '0.5rem',
-                    borderTop: '1px solid var(--ds-line)',
-                    fontSize: '0.8125rem',
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 600 }}>
-                      {lease.holder_agent_slug}, <span className="crm-mono">{lease.object_slug}</span>
-                    </div>
-                    <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                      {lease.purpose}, {lease.record_id.slice(0, 8)}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-sm"
-                    disabled={busy}
-                    onClick={() => handleReleaseLease(lease)}
+                  <div
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: '0.4375rem',
+                      fontWeight: 600,
+                      fontSize: '0.875rem',
+                    }}
                   >
-                    <Unlock size={12} /> Release
+                    <Terminal size={14} /> Connect Any Agent (94-tool MCP · A2A Agent Card · SDK &amp; stdio)
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', fontSize: '0.75rem' }}>
+                    <a
+                      className="crm-btn crm-btn-sm"
+                      href={`${apiBaseUrl}/v1/agent-card.json`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      agent-card.json
+                    </a>
+                    <a
+                      className="crm-btn crm-btn-sm"
+                      href={`${apiBaseUrl}/v1/llms.txt`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      llms.txt
+                    </a>
+                    <a className="crm-btn crm-btn-sm" href={`${apiBaseUrl}/v1/docs`} target="_blank" rel="noreferrer">
+                      /v1/docs
+                    </a>
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.5rem',
+                  }}
+                >
+                  <div
+                    style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}
+                    role="tablist"
+                    aria-label="Agent client templates"
+                  >
+                    {(
+                      [
+                        ['mcp', 'OpenClaw / Hermes / MCP'],
+                        ['grok', 'Grok Bot / REST'],
+                        ['eve', 'Eve / Proposal Inbox'],
+                        ['stdio', 'Local stdio / SDK'],
+                        ['estate', 'Archway Estate'],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        role="tab"
+                        aria-selected={connectClient === key}
+                        className="crm-chip-toggle"
+                        data-active={connectClient === key ? 'true' : undefined}
+                        onClick={() => {
+                          setConnectClient(key);
+                          setCopiedSnippet(false);
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <button type="button" className="crm-btn crm-btn-sm" onClick={handleCopyConnect}>
+                    {copiedSnippet ? 'Copied' : 'Copy snippet'}
                   </button>
                 </div>
-              ))}
-            </div>
-          )}
-        </section>
 
-        <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <ArrowRightLeft size={16} /> Cross-Bot Runs &amp; Handoffs
-            </h2>
-            <span className="crm-dim crm-mono">crm://agents/runs</span>
-          </div>
-          {agentRuns.length === 0 ? (
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-              No cross-bot traces yet. Agents log runs and handoffs via <span className="crm-mono">crm_log_handoff</span> to coordinate across bots.
-            </p>
+                <pre
+                  className="crm-mono"
+                  style={{
+                    margin: 0,
+                    padding: '0.75rem',
+                    borderRadius: '8px',
+                    backgroundColor: 'var(--ds-card)',
+                    border: '1px solid var(--ds-line)',
+                    fontSize: '0.75rem',
+                    lineHeight: 1.5,
+                    overflowX: 'auto',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {connectSnippet}
+                </pre>
+              </details>
+            </>
+          )}
+        </>
+      )}
+      {govSection === 'connectors' && (
+        <>
+          {view === services[0] && (
+            <>
+              <section className="crm-card crm-settings-rows crm-ruled-settings">
+                <span style={{fontWeight:500}}>Connect</span>
+                {(['google', 'microsoft'] as const).map((key) => (
+                  <div key={key}>
+                    <span>
+                      {provider(key)}
+                      <small>{key==='google'?'Send and save mail, read busy times, make meeting links':'Outlook mail, busy times, Teams links'}</small>
+                    </span>
+                    <Button className={integrations?.bindings.some(b=>b.provider===key && b.status==='active' && !b.last_error) ? 'crm-connected-service' : undefined} variant="secondary" disabled={busy || !!panel || !!service} onClick={() => {
+                      setSelectedAccount(null);
+                      setWorkEmail('');
+                      setService(key);
+                    }}>
+                      {integrations?.bindings.some(b => b.provider === key && b.status === 'active' && !b.last_error) ? 'Connected' : 'Connect'}
+                    </Button>
+                  </div>
+                ))}
+                <div>
+                  <span>Another mail service<small>IMAP, SMTP and CalDAV</small></span>
+                  <Button variant="secondary" disabled={!!service || !!panel || !!bccEmail} onClick={() => setPanel('mail')}>
+                    Set up
+                  </Button>
+                </div>
+                <div>
+                  <span>Copy address<small>No sign-in. Add a private address in copy to save a message.</small></span>
+                  <Button variant="secondary" disabled={!!service || !!panel} onClick={()=>setPanel('copy')}>Make my address</Button>
+                </div>
+              </section>
+              {panel === 'mail' && <ImapCaldavConnectorCard onClose={clearPanel} onConnected={() => void loadAll()} />}
+              {!integrations && !loading && <p role="alert">Mailbox status unavailable</p>}
+              {panel==='copy' && <SettingsPanel title="Connect a mailbox" action="Make an address"
+                dirty={!!bccEmail} busy={busy} error={banner?.tone==='err'?banner.text:null}
+                close={()=>{setBccEmail('');clearPanel();}} submit={handleAddBccMailbox}>
+                <strong>Private copy address</strong>
+                <label className="crm-form-field crm-form-label">Work email<input type="email" required className="crm-input" placeholder="Work email"
+                  value={bccEmail} onChange={e=>setBccEmail(e.target.value)}/></label>
+                <p>Keep this address private. CRM saves message details without the body.</p>
+              </SettingsPanel>}
+              {accounts.size > 0 && <DataTable label="Accounts" rows={[...accounts.entries()]} rowId={row=>row[0]}
+                columns={[
+                  {id:'email',label:'Mailbox',phone:'primary',cell:([key,a])=>
+                    <button className="crm-role-name" disabled={!!service || !!panel} aria-label={'Manage ' + a.address} onClick={()=>setSelectedAccount(key)}>
+                      {a.address}
+                      {!a.mail.length && a.calendars.map(c=><small key={c.id}>{provider(c.provider)}</small>)}
+                      {[...new Set([...a.bindings,...a.mail,...a.calendars].map(item=>
+                        'last_error' in item && item.last_error ? 'Check failed' :
+                        item.status === 'active' ? '' : formatHumanLabel(item.status,'Not known')))].filter(Boolean)
+                        .map(status => <small key={status}>{status}</small>)}
+                    </button>},
+                  {id:'privacy',label:'Saves',phone:'secondary',cell:([,a])=>a.mail.map(m=>privacy(m.privacy_tier)).join(', ') || '—'},
+                  {id:'sync',label:'Last sync',cell:()=> '—'},
+                ]}
+                rowActions={([,a])=><>
+                  {a.mail.filter(m=>m.provider!=='bcc' && m.status==='active').map(m=>
+                    <Button key={m.id} variant="secondary" disabled={busy} onClick={()=>void handleSyncMailbox(m.id)}>Sync</Button>)}
+                  {a.bindings.length===1 && a.bindings[0]?.status!=='revoked' && <Button variant="secondary" disabled={busy}
+                    onClick={()=>void handleRevokeBinding(a.bindings[0]!.binding_ref)}>Disconnect</Button>}
+                </>}
+              />}
+              {service && <SidePanel title="Connect a mailbox" onClose={()=>setService(null)}
+                footer={<Button variant="secondary" onClick={()=>setService(null)}>Done</Button>}>
+                <form className="crm-setting-stack" onSubmit={event=>{
+                  event.preventDefault();
+                  void handleStartOAuth(service);
+                }}>
+                  <div className="crm-form-field crm-form-label">Service
+                    <CrmSelect ariaLabel="Service" value={service} disabled={busy}
+                      options={['google','microsoft'].map(value=>({value,label:provider(value)}))}
+                      onChange={value=>setService(value==='google'?'google':'microsoft')}/>
+                  </div>
+                  <label className="crm-form-field crm-form-label">Work email
+                    <input className="crm-input" type="email" autoComplete="email" value={workEmail} onChange={e=>setWorkEmail(e.target.value)}/>
+                  </label>
+                  <p className="crm-dim">You will sign in at {service==='google'?'Google':'Microsoft'} and then return to CRM.</p>
+                  <button className="crm-btn" type="submit" disabled={busy}>Continue at {service==='google'?'Google':'Microsoft'}</button>
+                  {banner && <p role="status">{banner.text}</p>}
+                  {integrations?.mailboxes.some(m=>m.status==='active' && m.provider!=='bcc') && <span className="font-medium">Mail already connected</span>}
+                  {integrations?.mailboxes.filter(m=>m.status==='active' && m.provider!=='bcc').map(m=>
+                    <div key={m.id} className="crm-setting-stack">
+                      <span>{m.email_address}</span>
+                      <div className="crm-form-label">Save from each message<p className="text-sm font-normal">{privacy(m.privacy_tier)}</p></div>
+                      <Button type="button" variant="secondary" disabled={busy} onClick={()=>void handleSyncMailbox(m.id)}>Check sync</Button>
+                    </div>)}
+                  <Button type="button" variant="secondary" disabled={busy} onClick={()=>{setService(null);setPanel('copy')}}>Make a private copy address</Button>
+                </form>
+              </SidePanel>}
+              {managed && <SidePanel title="Mailbox" onClose={()=>setSelectedAccount(null)}
+                footer={<Button variant="secondary" onClick={()=>setSelectedAccount(null)}>Done</Button>}>
+                <div className="crm-setting-stack crm-mailbox-details">
+                  <div className="crm-help">{[...new Set([...managed.mail, ...managed.bindings, ...managed.calendars].map(item=>provider(item.provider)))].join(', ')}</div>
+                  {banner && <p role="status" className="crm-help"><span className="crm-pill-dot" aria-hidden="true" /> {banner.text}</p>}
+                  <label className="crm-form-field">Mailbox<input className="crm-input" readOnly value={managed.address} /></label>
+                  <div>Last check<p className="crm-help">Not known</p></div>
+                  {managed.mail.map(m=><div key={m.id}>
+                    <strong>{provider(m.provider)} · {formatHumanLabel(m.status)}</strong>
+                    <dl className="crm-plain-facts"><dt>Save from each message</dt><dd>{privacy(m.privacy_tier)}</dd></dl>
+                    {m.daily_send_cap!=null && <p>Daily limit · {m.daily_send_cap}</p>}
+                    {m.provider!=='bcc' && m.status==='active' &&
+                      <Button style={{width:"100%"}} variant={managed.mail.length === 1 ? "ink" : "secondary"} disabled={busy} onClick={()=>void handleSyncMailbox(m.id)}>Check sync</Button>}
+                          {m.bcc_address && (
+                            <div>
+                              <p style={{overflowWrap:"anywhere"}}>{m.bcc_address}</p>
+                              <Button
+                                variant="secondary"
+                                onClick={async () => {
+                                  try {
+                                    await navigator.clipboard.writeText(m.bcc_address!);
+                                    setCopiedBccId(m.id);
+                                    setTimeout(() => setCopiedBccId(null), 1500);
+                                  } catch {
+                                    setBanner({ tone: 'warn', text: 'Select the address and copy it by hand.' });
+                                  }
+                                }}
+                              >
+                                {copiedBccId === m.id ? 'Copied' : 'Copy'}
+                              </Button>
+                            </div>
+                          )}
+                  </div>)}
+                  <Button variant="secondary" disabled={loading || busy} onClick={()=>void loadAll()}>Refresh</Button>
+                  {managed.calendars.map(c=><p key={c.id}>Calendar · {c.timezone} · {formatHumanLabel(c.status)}</p>)}
+                  {managed.bindings.map(b=><div key={b.id}>
+                    {provider(b.provider)} · {b.last_error?'Check failed':formatHumanLabel(b.status)}
+                    {b.status!=='revoked' && <div><Button variant="secondary" disabled={busy}
+                      onClick={()=>void handleRevokeBinding(b.binding_ref)}>Disconnect</Button></div>}
+                  </div>)}
+                  {managed.mail.some(m => m.provider !== 'bcc' && m.status === 'active') &&
+                    !managed.mail.some(m => m.provider === 'bcc') &&
+                    <Button variant="secondary" disabled={busy || !!panel || !!bccEmail} onClick={() => {
+                      setSelectedAccount(null);
+                      setPanel('copy');
+                    }}>Make a private copy address</Button>}
+                </div>
+              </SidePanel>}
+            </>
+          )}
+          {view === services[1] && <SlackConnectorPanel deferLoad={false} />}
+          {view === services[2] && (
+            <TranscriptConnectorsPanel
+              apiBaseUrl={apiBaseUrl}
+              initialConfig={
+                bootExtra.transcript_config as NonNullable<
+                  Parameters<typeof TranscriptConnectorsPanel>[0]
+                >['initialConfig']
+              }
+            />
+          )}
+          {view === services[3] && <EnrichmentProvidersPanel deferLoad={false} />}
+          {view === services[4] && (
+            <>
+              <McpConnectorsSection initialJson={bootExtra.mcp_connectors} deferLoad={!bootExtra.loaded} />
+              <Disclosure summary="For developers">
+                <EnterpriseAdminPanel page="catalog" apiBaseUrl={apiBaseUrl} />
+              </Disclosure>
+            </>
+          )}
+        </>
+      )}
+      {developer && view === development[0] && (
+        <>
+          {panel === 'hook' && (
+            <SettingsPanel
+              title="Add a web address"
+              action="Add address"
+              dirty={!!whName || !!whUrl || whEvents !== '*'}
+              busy={busy}
+              close={clearPanel}
+              submit={handleCreateWebhook}
+              error={banner?.text ?? null}
+            >
+              <div
+                className="crm-form-grid"
+                style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}
+              >
+                <div className="crm-form-field">
+                  <label htmlFor="gov-wh-name" className="crm-form-label">
+                    Subscription name
+                  </label>
+                  <input
+                    id="gov-wh-name"
+                    className="crm-input"
+                    required
+                    placeholder="Signed deals"
+                    value={whName}
+                    onChange={(e) => setWhName(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="gov-wh-url" className="crm-form-label">
+                    Endpoint URL
+                  </label>
+                  <input
+                    id="gov-wh-url"
+                    className="crm-input"
+                    type="password"
+                    autoComplete="new-password"
+                    required
+                    placeholder="https://hooks.example.com/crm"
+                    value={whUrl}
+                    onChange={(e) => setWhUrl(e.target.value)}
+                  />
+                </div>
+                <div className="crm-form-field">
+                  <label htmlFor="gov-wh-events" className="crm-form-label">
+                    Event filter
+                  </label>
+                  <input
+                    id="gov-wh-events"
+                    className="crm-input crm-mono"
+                    placeholder="* or crm_deal_*"
+                    value={whEvents}
+                    onChange={(e) => setWhEvents(e.target.value)}
+                  />
+                </div>
+              </div>
+            </SettingsPanel>
+          )}
+          {mintedWhSecret && (
+            <SidePanel title={`Signing secret for ${destinationName}`} onClose={() => setMintedWhSecret(null)}>
+              <p>This value is shown once. Copy it before closing.</p>
+              {banner && <p role="status">{banner.text}</p>}
+              <code style={{ userSelect: 'all', overflowWrap: 'anywhere', display: 'block' }}>{mintedWhSecret}</code>
+              <Button
+                variant="secondary"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(mintedWhSecret);
+                    setBanner({ tone: 'ok', text: 'Copied' });
+                  } catch {
+                    setBanner({ tone: 'warn', text: 'Select the signing secret and copy it manually.' });
+                  }
+                }}
+              >
+                Copy
+              </Button>
+              <Button variant="secondary" onClick={() => setMintedWhSecret(null)}>
+                Done
+              </Button>
+            </SidePanel>
+          )}
+          {webhooks.length ? (
+            <DataTable
+              label="Event deliveries"
+              rows={webhooks}
+              rowActions={row => <Button variant="secondary" disabled={busy} onClick={() => void removeDestination(row)}>Remove</Button>}
+              rowId={(w) => w.id}
+              columns={[
+                { id: 'name', label: 'Name', phone: 'primary', cell: (w) => <><SettingsName name={w.name}/>{w.status !== 'active' && <small>{formatHumanLabel(w.status)}</small>}</> },
+                {
+                  id: 'address',
+                  label: 'Sends to',
+                  cell: (w) => {
+                    try {
+                      return new URL(w.target_url).origin;
+                    } catch {
+                      return '—';
+                    }
+                  },
+                },
+                {
+                  id: 'about',
+                  label: 'Events',
+                  phone: 'secondary',
+                  cell: (w) =>
+                    w.event_types_json.map((e) => (e === '*' ? 'All events' : formatHumanLabel(e).replace(/ [A-Z][a-z]+/g, word => word.toLowerCase()))).join(', '),
+                },
+              ]}
+            />
           ) : (
-            <div style={{ display: 'grid', gap: '0.5rem' }}>
-              {agentRuns.slice(0, 8).map((run) => (
-                <div
-                  key={run.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: '0.5rem',
-                    paddingTop: '0.5rem',
-                    borderTop: '1px solid var(--ds-line)',
-                    fontSize: '0.8125rem',
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 600 }}>
-                      {run.agent_slug}
-                      {run.handoff_to_agent ? ` → ${run.handoff_to_agent}` : ''}
-                    </div>
-                    <div className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                      {run.summary}
-                    </div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', flexShrink: 0 }}>
-                    <span className={`crm-pill ${run.status === 'handoff' ? 'crm-pill-agent' : run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
-                      {run.status}
-                    </span>
-                    <span className="crm-dim crm-num" style={{ fontSize: '0.6875rem' }}>
-                      {formatRelativeTime(run.created_at)}
-                    </span>
-                  </div>
-                </div>
-              ))}
-            </div>
+            !loading && !failure && <p>No web addresses yet</p>
           )}
-        </section>
-      </div>
-
-      <WorkerHealthCard
-        initialStatus={bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']}
-        deferLoad={!bootExtra.loaded}
-      />
-
-      <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-            <Activity size={16} /> Declarative Playbook Runs
-          </h2>
-          <span className="crm-dim crm-mono">Idempotent per event</span>
-        </div>
-        {playbookRuns.length === 0 ? (
-          <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-            No playbook runs logged yet. Playbooks fire automatically on Helpdesk VIP escalations, Deal Won / Paid checkout, and high-value rotting deals.
-          </p>
-        ) : (
-          <div style={{ display: 'grid', gap: '0.5rem' }}>
-            {playbookRuns.slice(0, 8).map((run) => (
-              <div
-                key={run.id}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '0.5rem',
-                  paddingTop: '0.5rem',
-                  borderTop: '1px solid var(--ds-line)',
-                  fontSize: '0.8125rem',
-                }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600 }}>{formatHumanLabel(run.playbook_slug)}</div>
-                  <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                    {run.trigger_event_name}, {(run.actions_executed_json ?? []).join(', ')}
-                  </div>
-                </div>
-                <span className={`crm-pill ${run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
-                  {run.status}
-                </span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-            </>
-          )}
-
-          {govSection === 'connectors' && (
-            <>
-      <section className="crm-card" style={{ display: 'grid', gap: '0.875rem' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-              <Mail size={16} /> Rep Mailboxes, Calendars &amp; OAuth Connectors
-            </h2>
-            <p className="crm-muted" style={{ margin: '0.25rem 0 0', fontSize: '0.8125rem' }}>
-              Connect Google Workspace or Microsoft 365 via AES-256-GCM sealed OAuth PKCE bindings, or use zero-OAuth signed Cloudflare BCC capture.
-            </p>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-            <span className={`crm-pill ${integrations?.oauth.vault_configured ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
-              Vault {integrations?.oauth.vault_configured ? 'Sealed' : 'Key needed'}
-            </span>
-            <span className="crm-pill crm-mono">
-              BCC {integrations?.mail_transport.reply_to_domain ?? 'inbound.crm.archwayai.com'}
-            </span>
-          </div>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 16rem), 1fr))', gap: '0.75rem' }}>
-          <div style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <strong style={{ fontSize: '0.875rem' }}>Google Workspace</strong>
-              <span className={`crm-pill ${integrations?.oauth.providers.google.configured ? 'crm-pill-ok' : ''}`}>
-                {integrations?.oauth.providers.google.configured ? 'OAuth Ready' : 'Env Required'}
-              </span>
-            </div>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-              Gmail 1:1 send/sync + live Google Calendar Free-Busy and automatic Meet invites.
-            </p>
-            <div>
-              <button
-                type="button"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                disabled={busy}
-                onClick={() => handleStartOAuth('google')}
-              >
-                <Link2 size={12} /> Connect Google Workspace
-              </button>
-            </div>
-          </div>
-
-          <div style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <strong style={{ fontSize: '0.875rem' }}>Microsoft 365</strong>
-              <span className={`crm-pill ${integrations?.oauth.providers.microsoft.configured ? 'crm-pill-ok' : ''}`}>
-                {integrations?.oauth.providers.microsoft.configured ? 'OAuth Ready' : 'Env Required'}
-              </span>
-            </div>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-              Microsoft Graph Outlook delta sync + live getSchedule availability and Teams booking invites.
-            </p>
-            <div>
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                disabled={busy}
-                onClick={() => handleStartOAuth('microsoft')}
-              >
-                <Link2 size={12} /> Connect Microsoft 365
-              </button>
-            </div>
-          </div>
-
-          <form
-            onSubmit={handleAddBccMailbox}
-            style={{ padding: '0.875rem', border: '1px solid var(--ds-line)', borderRadius: '10px', display: 'grid', gap: '0.5rem' }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <strong style={{ fontSize: '0.875rem' }}>Zero-OAuth Signed BCC</strong>
-              <span className="crm-pill crm-pill-ok">Active</span>
-            </div>
-            <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-              Generate a signed per-rep BCC capture address routed through the Cloudflare Email Worker.
-            </p>
-            <div style={{ display: 'flex', gap: '0.375rem' }}>
-              <input
-                className="crm-input"
-                type="email"
-                required
-                placeholder="rep@company.com"
-                value={bccEmail}
-                onChange={(e) => setBccEmail(e.target.value)}
-                style={{ fontSize: '0.75rem' }}
-              />
-              <button type="submit" className="crm-btn crm-btn-sm" disabled={busy || !bccEmail.trim()}>
-                Add
-              </button>
-            </div>
-          </form>
-        </div>
-
-        <ImapCaldavConnectorCard onConnected={() => void loadAll()} />
-
-        {(integrations?.bindings.length ?? 0) > 0 && (
-          <div style={{ display: 'grid', gap: '0.5rem', paddingTop: '0.25rem' }}>
-            <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Sealed OAuth Bindings</div>
-            {integrations!.bindings.map((b) => (
-              <div
-                key={b.id}
-                style={{
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '0.5rem',
-                  paddingTop: '0.5rem',
-                  borderTop: '1px solid var(--ds-line)',
-                  fontSize: '0.8125rem',
-                }}
-              >
-                <div>
-                  <strong>{b.account_email}</strong>, <span className="crm-mono">{b.binding_ref}</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
-                  <span className={`crm-pill ${b.status === 'active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>{b.status}</span>
-                  {b.status === 'active' && (
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      disabled={busy}
-                      onClick={() => handleRevokeBinding(b.binding_ref)}
-                    >
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '0.75rem' }}>
-          <div style={{ display: 'grid', gap: '0.5rem' }}>
-            <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600 }}>Connected Mailboxes ({integrations?.mailboxes.length ?? 0})</div>
-            {(integrations?.mailboxes.length ?? 0) === 0 ? (
-              <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>No rep mailboxes connected yet.</p>
-            ) : (
-              integrations!.mailboxes.map((m) => (
-                <div
-                  key={m.id}
-                  style={{
-                    display: 'grid',
-                    gap: '0.375rem',
-                    paddingTop: '0.5rem',
-                    borderTop: '1px solid var(--ds-line)',
-                    fontSize: '0.8125rem',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+          <Card>
+          <CardHeader><CardTitle className="crm-agent-card-title">Recent deliveries</CardTitle></CardHeader>
+          {!!deliveries.length && (
+            <DataTable
+              label="Recent deliveries"
+              rows={deliveries}
+              rowActions={r => <div style={{paddingRight:16}}><Button variant="secondary" disabled={busy} onClick={() => void handleReplayDelivery(r.id)}>Send again</Button></div>}
+              rowId={(r) => r.id}
+              columns={[
+                { id: 'event', label: 'Event', width:'44%', phone: 'primary', cell: (r) => eventLabel(r.event_name) },
+                { id: 'to', label: 'To', phone: 'secondary', cell: (r) => <SettingsName name={r.subscription_name}/> },
+                {
+                  id: 'status',
+                  label: 'Answer',
+                  phone: 'state',
+                  cell: (r) => (
                     <div>
-                      <strong>{m.email_address}</strong>{' '}
-                      <span className="crm-pill crm-mono">{m.provider}</span>{' '}
-                      <span className="crm-pill">{m.privacy_tier}</span>
+                      <Badge className="crm-delivery-state" tone={r.status === 'delivered' ? 'ok' : r.status === 'failed' ? 'err' : 'warn'}>
+                        {deliveryStatusLabel(r.status)}
+                      </Badge>
+                      {r.last_error && r.status !== 'delivered' && <p className="crm-dim">{deliveryReason(r.last_error)}</p>}
                     </div>
-                    <div style={{ display: 'flex', gap: '0.375rem' }}>
-                      {m.provider !== 'bcc' && m.status === 'active' && (
-                        <button type="button" className="crm-btn crm-btn-sm" disabled={busy} onClick={() => handleSyncMailbox(m.id)}>
-                          <RefreshCw size={11} /> Sync
-                        </button>
-                      )}
-                      {m.bcc_address && (
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-sm"
-                          onClick={async () => {
-                            try {
-                              await navigator.clipboard.writeText(m.bcc_address!);
-                              setCopiedBccId(m.id);
-                              setTimeout(() => setCopiedBccId(null), 1500);
-                            } catch {}
-                          }}
-                        >
-                          {copiedBccId === m.id ? <Check size={11} /> : <Copy size={11} />}
-                          {copiedBccId === m.id ? 'Copied BCC' : 'Copy BCC'}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  {m.bcc_address && (
-                    <div className="crm-dim crm-mono" style={{ fontSize: '0.6875rem', wordBreak: 'break-all' }}>
-                      {m.bcc_address}
-                    </div>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
-
-          <div style={{ display: 'grid', gap: '0.5rem' }}>
-            <div className="crm-dim" style={{ fontSize: '0.75rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Calendar size={12} /> Connected Calendars ({integrations?.calendars.length ?? 0})
-            </div>
-            {(integrations?.calendars.length ?? 0) === 0 ? (
-              <p className="crm-muted" style={{ margin: 0, fontSize: '0.75rem' }}>
-                No external calendars linked. Public booking links fall back to workspace working hours until Google or Microsoft Calendar is connected.
-              </p>
-            ) : (
-              integrations!.calendars.map((cal) => (
-                <div
-                  key={cal.id}
+                  ),
+                },
+                { id: 'when', label: 'When', cell: (r) => formatShortDate(r.created_at) },
+              ]}
+            />
+          )}
+          </Card>
+          {!!deliveries.length && <Disclosure summary="For developers">
+            {deliveries.map(row => <p key={row.id}>{row.subscription_name} · HTTP {row.http_status ?? 'Not known'} · Attempts {row.attempts ?? 'Not known'} of {row.max_attempts ?? 'Not known'}</p>)}
+          </Disclosure>}
+        </>
+      )}
+      {developer && view === development[1] && (
+        <>
+          <WorkerHealthCard
+              initialStatus={
+                bootExtra.worker_status as NonNullable<Parameters<typeof WorkerHealthCard>[0]>['initialStatus']
+              }
+              deferLoad={!bootExtra.loaded}
+          >
+            <Button variant="secondary" disabled={loading || busy} onClick={() => void loadAll()}>Refresh</Button>
+            <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                <h2
                   style={{
-                    display: 'flex',
+                    margin: 0,
+                    fontSize: '1rem',
+                    fontWeight: 600,
+                    display: 'inline-flex',
                     alignItems: 'center',
-                    justifyContent: 'space-between',
                     gap: '0.5rem',
-                    paddingTop: '0.5rem',
-                    borderTop: '1px solid var(--ds-line)',
-                    fontSize: '0.8125rem',
                   }}
                 >
-                  <div>
-                    <strong>{cal.calendar_email}</strong>
-                    <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
-                      {cal.provider}, {cal.timezone}
+                  <Activity size={16} /> Declarative Playbook Runs
+                </h2>
+                <span className="crm-dim crm-mono">Idempotent per event</span>
+              </div>
+              {playbookRuns.length === 0 ? (
+                <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
+                  No playbook runs logged yet. Playbooks fire automatically on Helpdesk VIP escalations, Deal Won / Paid
+                  checkout, and high-value rotting deals.
+                </p>
+              ) : (
+                <div style={{ display: 'grid', gap: '0.5rem' }}>
+                  {playbookRuns.slice(0, 8).map((run) => (
+                    <div
+                      key={run.id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '0.5rem',
+                        paddingTop: '0.5rem',
+                        borderTop: '1px solid var(--ds-line)',
+                        fontSize: '0.8125rem',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontWeight: 600 }}>{formatHumanLabel(run.playbook_slug)}</div>
+                        <div className="crm-dim crm-mono" style={{ fontSize: '0.75rem' }}>
+                          {run.trigger_event_name} · {(run.actions_executed_json ?? []).join(', ')}
+                        </div>
+                      </div>
+                      <span className={`crm-pill ${run.status === 'completed' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>
+                        {formatHumanLabel(run.status)}
+                      </span>
                     </div>
-                  </div>
-                  <span className={`crm-pill ${cal.status === 'active' ? 'crm-pill-ok' : 'crm-pill-warn'}`}>{cal.status}</span>
+                  ))}
                 </div>
-              ))
-            )}
-          </div>
-        </div>
-      </section>
-
-      <TranscriptConnectorsPanel
-        apiBaseUrl={apiBaseUrl}
-        initialConfig={bootExtra.transcript_config as NonNullable<Parameters<typeof TranscriptConnectorsPanel>[0]>['initialConfig']}
-        deferLoad={!bootExtra.loaded}
-      />
-
-      <SlackConnectorPanel deferLoad={false} />
-      <EnrichmentProvidersPanel deferLoad={false} />
-            </>
+              )}
+            </section>
+          </WorkerHealthCard>
+          <Card>
+            <CardHeader>
+              <CardTitle className="crm-agent-card-title">Records an agent is working on</CardTitle>
+              <CardDescription>Stops two agents from writing to the same record</CardDescription>
+            </CardHeader>
+          {leases.length ? (
+            <DataTable
+              label="Record holds"
+              rows={leases}
+              rowId={(r) => r.id}
+              columns={[
+                {
+                  id: 'record', width: '45%',
+                  label: 'Record',
+                  phone: 'primary',
+                  cell: (r) => (
+                    <Link className="crm-hold-name" title={r.purpose}
+                      href={'/records/' + encodeURIComponent(r.object_slug) + '/' + encodeURIComponent(r.record_id)}
+                    >
+                      {holdName(r) || '—'}
+                    </Link>
+                  ),
+                },
+                { id: 'agent', label: 'Agent', phone: 'secondary', cell: (r) => <span className="crm-hold-name">{agentNameFor(r.holder_agent_slug)}</span> },
+                { id: 'until', label: 'Until', phone: 'state', cell: (r) => <time style={{whiteSpace:'nowrap'}} dateTime={r.expires_at}>{agentTime(r.expires_at)}</time> },
+                {
+                  id: 'release', align: 'right',
+                  label: '',
+                  phone: 'value',
+                  cell: (r) => (
+                    <Button variant="secondary" disabled={busy} onClick={() => void handleReleaseLease(r)}>
+                      Release
+                    </Button>
+                  ),
+                },
+              ]}
+            />
+          ) : (
+            !loading && !failure && <EmptyState title="No current holds" />
           )}
-
-          {govSection === 'policies' && (
-            <>
-      <GovernancePoliciesPanel bootstrap={bootExtra.loaded ? bootExtra : null} deferLoad={!bootExtra.loaded} />
-
-      <section className="crm-card" style={{ display: 'grid', gap: '0.75rem' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
-              Enterprise Administration, Teams, Territories &amp; SSO
-            </h2>
-          </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }} role="tablist" aria-label="Platform and enterprise controls">
-            {([
-              ['enterprise', 'Teams, Territories, SSO & SCIM'],
-              ['slack', 'Slack Briefs & Approvals'],
-              ['enrichment', 'Enrichment & Embeddings'],
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                aria-selected={v24Tab === key}
-                className="crm-chip-toggle"
-                data-active={v24Tab === key ? 'true' : undefined}
-                onClick={() => setV24Tab((prev) => (prev === key ? 'none' : key))}
-              >
-                {label}
-              </button>
+          </Card>
+          <Card>
+            <CardHeader><CardTitle className="crm-agent-card-title">Notes agents left for each other</CardTitle></CardHeader>
+            <section className="crm-agent-notes">
+            {agentRuns.map((r) => (
+              <div key={r.id}>
+                <span>
+                  {agentNameFor(r.agent_slug)}
+                  {r.handoff_to_agent && ' to ' + agentNameFor(r.handoff_to_agent)}
+                  <small>{r.summary}</small>
+                </span>
+                <time style={{color:"var(--ds-dim)"}} dateTime={r.created_at} title={formatHumanLabel(r.status)}>
+                  {agentTime(r.created_at, true)}
+                </time>
+              </div>
             ))}
+          </section>
+          </Card>
+          <div className="crm-panel-buttons crm-agent-files">
+            Files for agents:
+            <a className="crm-btn" href={apiBaseUrl+'/v1/agent-card.json'}>agent-card.json</a>
+            <a className="crm-btn" href={apiBaseUrl+'/v1/llms.txt'}>llms.txt</a>
+            <a className="crm-btn" href={apiBaseUrl+'/v1/docs'}>API guide</a>
           </div>
-        </div>
-        {v24Tab === 'enterprise' && <EnterpriseAdminPanel apiBaseUrl={apiBaseUrl} deferLoad={false} />}
-        {v24Tab === 'slack' && <SlackConnectorPanel deferLoad={false} />}
-        {v24Tab === 'enrichment' && <EnrichmentProvidersPanel deferLoad={false} />}
-      </section>
-            </>
-          )}
-        </div>
-      </div>
+        </>
+      )}
     </div>
   );
 }

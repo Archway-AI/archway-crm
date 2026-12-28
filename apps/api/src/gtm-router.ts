@@ -465,7 +465,7 @@ export interface OriginBucketMetricRow {
   won_deals_count: number;
   won_revenue_cents: number;
   lost_deals_count: number;
-  win_rate_bps: number;
+  win_rate_bps: number | null;
   revenue_per_lead_cents: number;
   avg_won_days_in_motion: number | null;
   avg_lost_days_in_motion: number | null;
@@ -494,7 +494,7 @@ export interface OriginBucketAnalyticsReport {
   generated_at: string;
   motion_lanes: {
     high_count: number;
-    high_share_pct: number;
+    high_share_pct: number | null;
     target_high_share_pct: number;
     mid_count: number;
     low_count: number;
@@ -507,7 +507,7 @@ export interface OriginBucketAnalyticsReport {
     total_won_deals: number;
     total_lost_deals: number;
     total_won_revenue_cents: number;
-    overall_win_rate_bps: number;
+    overall_win_rate_bps: number | null;
   };
   buckets: OriginBucketMetricRow[];
   calibration_alerts: CalibrationAlert[];
@@ -704,7 +704,7 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     .map(([bucket, acc]) => {
       const meta = getOriginBucketMeta(bucket);
       const decided = acc.won_deals_count + acc.lost_deals_count;
-      const winRateBps = decided > 0 ? Math.round((acc.won_deals_count / decided) * 10000) : 0;
+      const winRateBps = decided > 0 ? Math.round((acc.won_deals_count / decided) * 10000) : null;
       const revPerLead = acc.leads_count > 0 ? Math.round(acc.won_revenue_cents / acc.leads_count) : 0;
       return {
         bucket,
@@ -733,12 +733,12 @@ export function computeOriginBucketAnalytics(source: OriginBucketSourceData): Or
     });
 
   const totalRouted = highCount + midCount + lowCount;
-  const highSharePct = totalRouted > 0 ? Math.round((highCount / totalRouted) * 100) : 0;
+  const highSharePct = totalRouted > 0 ? Math.round((highCount / totalRouted) * 100) : null;
   const decidedTotal = totalWonDeals + totalLostDeals;
-  const overallWinRateBps = decidedTotal > 0 ? Math.round((totalWonDeals / decidedTotal) * 10000) : 0;
+  const overallWinRateBps = decidedTotal > 0 ? Math.round((totalWonDeals / decidedTotal) * 10000) : null;
 
   const calibrationAlerts: CalibrationAlert[] = [];
-  if (totalRouted >= 5 && highSharePct > 15) {
+  if (totalRouted >= 5 && highSharePct != null && highSharePct > 15) {
     calibrationAlerts.push({
       severity: 'warn',
       code: 'HIGH_LANE_OVERLOADED',

@@ -1,8 +1,11 @@
 'use client';
 
+import { RecordPanel } from './RecordPanel';
+
 import { useEffect, useState } from 'react';
-import { Check, Flag, Lock, X } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import { formatHumanLabel } from '@/lib/format';
 
 const ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'linkedin_dm', label: 'LinkedIn Inbound DM' },
@@ -14,7 +17,7 @@ const ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'website_form', label: 'Website Lead Form' },
   { value: 'website_intent', label: 'Website Intent (archway.js)' },
   { value: 'mcp_install', label: 'MCP / CLI Install' },
-  { value: 'referral', label: 'Referral / Partner' },
+  { value: 'referral', label: 'Referral or partner' },
   { value: 'gmail_thread', label: 'Gmail Thread' },
   { value: 'cold_outbound', label: 'Outbound Sequence' },
   { value: 'other', label: 'Other / Direct' },
@@ -35,6 +38,7 @@ export function DealOutcomeDialog({
   open,
   dealId,
   dealTitle,
+  amount,
   defaultOutcome,
   existingCustomFields,
   onClose,
@@ -43,6 +47,7 @@ export function DealOutcomeDialog({
   open: boolean;
   dealId: string;
   dealTitle: string;
+  amount?: string;
   defaultOutcome: 'won' | 'lost';
   existingCustomFields?: Record<string, unknown> | null;
   onClose: () => void;
@@ -59,7 +64,7 @@ export function DealOutcomeDialog({
   const [winReason, setWinReason] = useState<string>(
     typeof cf.win_reason === 'string' ? cf.win_reason : '',
   );
-  const [originBucket, setOriginBucket] = useState<string>(lockedOrigin || 'website_form');
+  const [originBucket, setOriginBucket] = useState(lockedOrigin);
   const [competitor, setCompetitor] = useState<string>(
     typeof cf.competitor === 'string' ? cf.competitor : '',
   );
@@ -71,19 +76,11 @@ export function DealOutcomeDialog({
     setOutcome(defaultOutcome);
     setReasonForLoss(typeof cf.reason_for_loss === 'string' ? cf.reason_for_loss : '');
     setWinReason(typeof cf.win_reason === 'string' ? cf.win_reason : '');
-    setOriginBucket(lockedOrigin || 'website_form');
+    setOriginBucket(lockedOrigin);
     setCompetitor(typeof cf.competitor === 'string' ? cf.competitor : '');
     setErrorMsg(null);
   }, [open, dealId, defaultOutcome, lockedOrigin, cf.reason_for_loss, cf.win_reason, cf.competitor]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -103,7 +100,7 @@ export function DealOutcomeDialog({
           deal_outcome: outcome,
           reason_for_loss: outcome === 'lost' ? reasonForLoss.trim() : null,
           win_reason: outcome === 'won' ? winReason.trim() || null : null,
-          origin_bucket: lockedOrigin || originBucket,
+          origin_bucket: lockedOrigin || originBucket || undefined,
           competitor: competitor.trim() || null,
         }),
       });
@@ -119,39 +116,16 @@ export function DealOutcomeDialog({
       onRecorded?.(json.return_stroke);
       onClose();
     } catch {
-      setErrorMsg('Network error recording deal outcome.');
+      setErrorMsg('Could not confirm the outcome. Check the deal before trying again.');
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <div
-      className="crm-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Record closed deal return stroke"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
-      <div className="crm-modal" style={{ maxWidth: '34rem', width: '100%' }}>
-        <div className="crm-modal-header">
-          <div style={{ minWidth: 0 }}>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Flag size={15} />
-              <span>Close Outcome &amp; Return Stroke</span>
-            </h2>
-            <p className="crm-dim" style={{ margin: '0.1875rem 0 0', fontSize: '0.75rem' }}>
-              {dealTitle}
-            </p>
-          </div>
-          <button type="button" className="crm-btn crm-btn-sm" aria-label="Close dialog" onClick={onClose}>
-            <X size={14} />
-          </button>
-        </div>
-
-        <form onSubmit={handleSubmit} className="crm-modal-body" style={{ display: 'grid', gap: '0.875rem' }}>
+    <RecordPanel title={dealTitle}
+      submit={`Save as ${outcome}`} busy={saving} onClose={onClose} onSubmit={handleSubmit}>
+          <p className="crm-help">{amount && amount + '. '}This records the outcome. The stage stays the same.</p>
           {errorMsg && (
             <div
               className="crm-subtle-banner"
@@ -162,106 +136,77 @@ export function DealOutcomeDialog({
             </div>
           )}
 
-          <div style={{ display: 'grid', gap: '0.375rem' }}>
-            <span className="crm-form-label" style={{ margin: 0 }}>Deal outcome</span>
-            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }} role="group" aria-label="Deal outcome">
+          <div className="crm-outcome-choices" role="group" aria-label="Deal outcome">
               <button
                 type="button"
                 className="crm-chip-toggle"
+                aria-pressed={outcome === 'won'}
                 data-active={outcome === 'won' ? 'true' : undefined}
                 onClick={() => setOutcome('won')}
               >
-                Closed Won
+                Won
               </button>
               <button
                 type="button"
                 className="crm-chip-toggle"
+                aria-pressed={outcome === 'lost'}
                 data-active={outcome === 'lost' ? 'true' : undefined}
                 onClick={() => setOutcome('lost')}
               >
-                Closed Lost
+                Lost
               </button>
-            </div>
           </div>
 
           {outcome === 'lost' ? (
             <label className="crm-form-field">
-              <span className="crm-form-label">Reason for loss (buyer&apos;s own words, not a dropdown)</span>
+              <span className="crm-form-label">Why did we lose? In the buyer’s words</span>
               <textarea
                 className="crm-textarea"
                 rows={3}
                 required
-                placeholder='e.g. "We just renewed Salesforce for 18 months and cannot migrate before Q3."'
+                minLength={4}
                 value={reasonForLoss}
                 onChange={(e) => setReasonForLoss(e.target.value)}
               />
+              <span className="crm-dim">At least 4 characters.</span>
             </label>
           ) : (
             <label className="crm-form-field">
-              <span className="crm-form-label">Why did we win? (buyer&apos;s own words, optional)</span>
+              <span className="crm-form-label">Why did we win? In the buyer’s words</span>
               <textarea
                 className="crm-textarea"
                 rows={3}
-                placeholder='e.g. "Live 15-minute install plus native Slack approval cards replaced three separate tools."'
                 value={winReason}
                 onChange={(e) => setWinReason(e.target.value)}
               />
+              <span className="crm-dim">Optional</span>
             </label>
           )}
 
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 13rem), 1fr))', gap: '0.625rem' }}>
+            <label className="crm-form-field">
+              <span className="crm-form-label">{outcome === 'won' ? 'Who else they looked at' : 'Who they chose'}</span>
+              <input type="text" className="crm-input" maxLength={160} value={competitor}
+                onChange={event => setCompetitor(event.target.value)} />
+              <span className="crm-dim">Optional</span>
+            </label>
             <div className="crm-form-field">
-              <span className="crm-form-label" style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                {lockedOrigin ? <Lock size={11} /> : null}
-                <span>Immutable origin bucket</span>
-              </span>
+              <span className="crm-form-label">Where this deal came from</span>
               {lockedOrigin ? (
-                <div
-                  className="crm-input"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    backgroundColor: 'var(--ds-subtle)',
-                    color: 'var(--ds-ink-2)',
-                  }}
-                >
-                  <span className="crm-mono" style={{ fontSize: '0.8125rem' }}>{lockedOrigin}</span>
-                  <span className="crm-pill crm-pill-ok">Locked</span>
-                </div>
+                <>
+                  <div className="crm-outcome-origin"><Lock size={14} aria-hidden="true"/>
+                    {ORIGIN_BUCKET_OPTIONS.find(option => option.value === lockedOrigin)?.label ?? formatHumanLabel(lockedOrigin)}
+                  </div>
+                  <span className="crm-dim">Set when the deal was made. It cannot change.</span>
+                </>
               ) : (
-                <CrmSelect
-                  ariaLabel="Immutable origin bucket"
-                  value={originBucket}
-                  onChange={setOriginBucket}
-                  options={ORIGIN_BUCKET_OPTIONS}
-                />
+                <>
+                  <CrmSelect ariaLabel="Where this deal came from" value={originBucket} onChange={setOriginBucket}
+                    options={[{value:'', label:'Not known'}, ...ORIGIN_BUCKET_OPTIONS]}/>
+                  <span className="crm-dim">If the linked contact or company has an original source, CRM keeps it.</span>
+                </>
               )}
             </div>
 
-            <label className="crm-form-field">
-              <span className="crm-form-label">Primary competitor or status quo (optional)</span>
-              <input
-                type="text"
-                className="crm-input"
-                maxLength={160}
-                placeholder="e.g. HubSpot, Attio, Spreadsheets"
-                value={competitor}
-                onChange={(e) => setCompetitor(e.target.value)}
-              />
-            </label>
-          </div>
-
-          <div className="crm-modal-footer" style={{ padding: 0, paddingTop: '0.5rem' }}>
-            <button type="button" className="crm-btn" onClick={onClose}>
-              Skip for now
-            </button>
-            <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
-              <Check size={14} /> {saving ? 'Saving...' : 'Save Return Stroke'}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+    </RecordPanel>
   );
 }

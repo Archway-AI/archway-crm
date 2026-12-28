@@ -272,6 +272,16 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(acceptRoom.json.quote.status, 'accepted');
     assert.ok(events.emitted.some((e) => e.event.event_name === 'crm_deal_won'));
 
+    const rooms = await api('GET', '/v1/portals/tokens?kind=quote_room');
+    const issued = rooms.json.portals.find(row => row.id === quoteTok.json.portal.id);
+    assert.equal(issued.quote_title, getRoom.json.quote.title);
+    assert.equal(issued.version_num, getRoom.json.quote.version_num);
+    assert.equal(issued.company_name, getRoom.json.company?.name ?? null);
+    const revokeRoom = await api('DELETE', `/v1/portals/tokens/${issued.id}`);
+    assert.equal(revokeRoom.json.revoked, true);
+    const closed = await api('GET', `/v1/public/quotes/${rawQuoteToken}`, undefined, { unauth: true });
+    assert.equal(closed.status, 404);
+
     // Public B2B Lead Application Form -> deterministic routing + Lane 2 auto-reply
     const formTok = await api('POST', '/v1/portals/tokens', {
       kind: 'lead_form',
@@ -1121,6 +1131,13 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     });
     assert.equal(rotP1.status, 201);
     assert.equal(rotP2.status, 201);
+
+    const preview = await api('POST', '/v1/cadences/preview-batch', {
+      sequence_slug: 'wave_u_rotation_test',
+      person_ids: [rotP1.json.record.id, rotP2.json.record.id],
+    });
+    assert.equal(preview.status, 200);
+    assert.deepEqual(new Set(preview.json.assigned), new Set([rotP1.json.record.id, rotP2.json.record.id]));
 
     const batchEnroll = await api('POST', '/v1/cadences/enroll-batch', {
       sequence_slug: 'wave_u_rotation_test',

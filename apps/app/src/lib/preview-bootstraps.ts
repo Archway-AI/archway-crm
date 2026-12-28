@@ -1,11 +1,21 @@
-import { DEMO_DEALS, DEMO_METADATA, DEMO_PEOPLE } from './demo-data';
+import { DEMO_ADDITIONAL_THREADS, DEMO_DEALS, DEMO_METADATA, DEMO_PEOPLE, getDemoPipelineBoard } from './demo-data';
 
 export function getPreviewGovernanceBootstrap() {
   const now = Date.now();
   return {
     ok: true,
     previewMode: true,
-    principals: [] as Array<Record<string, unknown>>,
+    principals: ['active','killed'].map((status,i)=>({
+      id:'01890000-0000-7000-8000-00000000110'+i, org_id:'org_demo',
+      slug:i?'account-review':'sales-follow-up', display_name:i?'Account review':'Sales follow-up',
+      role:'rep', agent_profile:i?'analyst':'sdr', key_prefix:'preview',
+      autonomy_rung:'human_approved', allowed_tools_json:['crm_query_records','crm_create_task'],
+      max_mutations_per_hour:12, max_auto_deal_cents:0, accepted_decisions_count:8,
+      declined_decisions_count:2, total_decisions_count:10, acceptance_rate_bps:8000,
+      graduation_eligible:false, recommended_autonomy_rung:'human_approved',
+      status,killed_reason:i?'Access revoked':null,last_seen_at:null,created_by:'sample',
+      created_at:new Date(now-86400000).toISOString(),updated_at:new Date(now).toISOString(),
+    })),
     subscriptions: [] as Array<Record<string, unknown>>,
     deliveries: [] as Array<Record<string, unknown>>,
     runs: [
@@ -149,49 +159,53 @@ export function getPreviewGovernanceBootstrap() {
   };
 }
 
-export function getPreviewInboxBootstrap() {
-  return {
-    ok: true,
-    previewMode: true,
-    threads: [
+export const DEMO_INBOX_THREADS = [
+  {
+    thread_key: 'deal:01944444-3000-7000-8000-000000000001',
+    object_slug: 'deal',
+    record_id: '01944444-3000-7000-8000-000000000001',
+    record_title: 'Northstar Q1 Regional Wholesale Rollout',
+    contact_email: 'maya@example.com',
+    latest_direction: 'inbound',
+    latest_subject: 'Inbound reply from maya@example.com: Re: Quote v2 Net-30 terms',
+    latest_occurred_at: '2026-12-23T16:40:00Z',
+    message_count: 2,
+    messages: [
       {
-        thread_key: 'deal:01944444-3000-7000-8000-000000000001',
-        object_slug: 'deal',
-        record_id: '01944444-3000-7000-8000-000000000001',
-        record_title: 'Northstar Q1 Regional Wholesale Rollout',
-        contact_email: 'maya@northstarroasters.com',
-        latest_direction: 'inbound',
-        latest_subject: 'Inbound reply from maya@northstarroasters.com: Re: Quote v2 Net-30 terms',
-        latest_occurred_at: '2026-12-23T16:40:00Z',
-        message_count: 2,
-        messages: [
-          {
-            id: 'im-1',
-            direction: 'outbound',
-            summary: 'Email to maya@northstarroasters.com: Quote v2 Net-30 terms',
-            body_text: 'Hi Maya, attached is Quote v2 with 5% volume tier savings on 20 pallets.',
-            actor_id: 'alice',
-            actor_kind: 'user',
-            occurred_at: '2026-12-23T14:20:00Z',
-          },
-          {
-            id: 'im-2',
-            direction: 'inbound',
-            summary: 'Inbound reply from maya@northstarroasters.com: Re: Quote v2 Net-30 terms',
-            body_text: 'Looks great on our end. Send the Buyer Quote Room link so I can e-sign with PO-2026-884.',
-            actor_id: 'cloudflare-reply-worker',
-            actor_kind: 'sync',
-            occurred_at: '2026-12-23T16:40:00Z',
-          },
-        ],
+        id: 'im-1',
+        direction: 'outbound',
+        summary: 'Email to maya@example.com: Quote v2 Net-30 terms',
+        body_text: 'Hi Maya, attached is Quote v2 with 5% volume tier savings on 20 pallets.',
+        actor_id: 'alice',
+        actor_kind: 'user',
+        occurred_at: '2026-12-23T14:20:00Z',
+      },
+      {
+        id: 'im-2',
+        direction: 'inbound',
+        summary: 'Inbound reply from maya@example.com: Re: Quote v2 Net-30 terms',
+        body_text: 'Looks great on our end. Send the Buyer Quote Room link so I can e-sign with PO-2026-884.',
+        actor_id: 'cloudflare-reply-worker',
+        actor_kind: 'sync',
+        occurred_at: '2026-12-23T16:40:00Z',
       },
     ],
+  },
+  ...DEMO_ADDITIONAL_THREADS,
+];
+
+export function getPreviewInboxBootstrap() {
+  return {
+    integrations: { mail_transport: getPreviewGovernanceBootstrap().integrations.mail_transport },
+    ok: true,
+    previewMode: true,
+    threads: DEMO_INBOX_THREADS,
     templates: [
       {
         id: 'tpl-1',
         slug: 'quote_followup',
         name: 'Quote Room Follow-Up',
-        category: 'closing',
+        category: 'quote_send',
         subject_template: 'Quote ready for {{deal.title}}',
         body_template: 'Hi {{person.first_name}},\n\nYour quote for {{deal.title}} is ready for review.',
         variables_json: ['person.first_name', 'deal.title'],
@@ -209,7 +223,38 @@ export function getPreviewInboxBootstrap() {
     ],
     people: DEMO_PEOPLE,
     deals: DEMO_DEALS,
-    sequence_templates: [] as Array<Record<string, unknown>>,
+    sequence_templates: [
+        {
+          id: '01890000-0000-7000-8000-000000000801',
+          slug: 'post_demo_followup',
+          name: 'Post-Demo Wholesale Follow-up',
+          description: 'Three-step rep follow-up with automatic reply and deal-close stop.',
+          status: 'active',
+          stop_on_reply: true,
+          stop_on_deal_close: true,
+          steps_json: [
+            {
+              step_number: 1,
+              delay_days: 0,
+              subject: 'Next steps for {{company_name}}',
+              body_template: 'Hi {{first_name}},\n\nThanks for walking through wholesale rollouts for {{company_name}}. Sending over the quote room link shortly.',
+            },
+            {
+              step_number: 2,
+              delay_days: 3,
+              subject: 'Quick check-in on {{company_name}} timing',
+              body_template: 'Hi {{first_name}},\n\nAny questions from procurement or finance on the Net-30 tier?',
+            },
+            {
+              step_number: 3,
+              delay_days: 7,
+              subject: 'Should I keep the Q1 slot open?',
+              body_template: 'Hi {{first_name}},\n\nLet me know if {{company_name}} wants to hold allocation for Q1.',
+            },
+          ],
+          metrics: { enrolled: 14, active: 5, replied: 6, completed: 2, opted_out: 1, reply_rate_bps: 4286 },
+        },
+      ],
   };
 }
 
@@ -286,6 +331,7 @@ export function getPreviewReportsBootstrap(quarter = '2026-Q4') {
       bookings_confirmed: 11,
     },
     board: {
+      columns: getDemoPipelineBoard().columns,
       stages: [
         { slug: 'qualification', name: 'Qualification', probability_bps: 1500, deal_count: 2, raw_cents: 4_500_000, weighted_cents: 675_000 },
         { slug: 'sample_review', name: 'Sample Review', probability_bps: 3500, deal_count: 1, raw_cents: 3_200_000, weighted_cents: 1_120_000 },
@@ -317,6 +363,32 @@ export function getPreviewReportsBootstrap(quarter = '2026-Q4') {
         { channel: 'trade_show', touch_count: 6, deal_count: 3, closed_won_credit_cents: 10_200_000, open_pipeline_credit_cents: 6_400_000 },
         { channel: 'inbound_portal', touch_count: 5, deal_count: 3, closed_won_credit_cents: 5_500_000, open_pipeline_credit_cents: 4_500_000 },
       ],
+    },
+    funnel: {
+      active_forms: 1, active_trackers: 1, active_booking_links: 1,
+      form_and_portal_views: 55, bookings_confirmed: 11, hot_intent_signals: 2,
+      qualified_web_leads: 12, grade_a_leads: 3,
+      recent_signals: [],
+      top_forms: [
+        {id:'sample-form', slug:'wholesale', title:'Wholesale application', mode:'lead_form', access_count:32, last_accessed_at:new Date(Date.now()-3600000).toISOString()},
+        {id:'sample-booking', slug:'consultation', title:'A call with sales', mode:'booking_link', access_count:11, last_accessed_at:new Date(Date.now()-86400000).toISOString()},
+        {id:'sample-tracker', slug:'catalog', title:'Catalog visits', mode:'site_tracker', access_count:12, last_accessed_at:null},
+      ],
+      self_reported_sources: [{ bucket: 'Search', count: 5, tier_1_count: 1 }],
+    },
+    renewals: {
+      generated_at: new Date().toISOString(),
+      active_arr_cents: 12000000, implied_mrr_cents: 1000000,
+      expansion_pipeline_cents: 0, renewal_pipeline_cents: 0,
+      at_risk_renewal_arr_cents: 0, net_dollar_retention_bps: null, customer_count: 1,
+      retention_unavailable_reason: 'Currency unavailable.',
+      counts: {overdue: 0, next_30d: 1, next_60d: 0, next_90d: 0, total_upcoming: 1},
+      upcoming_renewals: [{
+        company_id:DEMO_DEALS[0]!.company_id, company_name:DEMO_DEALS[0]!.company_name,
+        deal_id:null, deal_title:null, owner_id:DEMO_DEALS[0]!.owner_id, arr_cents:12000000,
+        renewal_date:new Date(Date.now() + 21 * 86400000).toISOString().slice(0,10),
+        days_until_renewal:21, window:'30d', risk_level:'low', risk_reasons:[], has_open_renewal_deal:false,
+      }],
     },
     origin_buckets: {
       generated_at: new Date().toISOString(),
@@ -501,13 +573,13 @@ export function getPreviewReportsBootstrap(quarter = '2026-Q4') {
       at_risk_pipeline_cents: 17_300_000,
       gaps: [
         {
-          deal_id: '01890000-0000-7000-8000-000000000302',
+          deal_id: DEMO_DEALS[1]!.id,
           deal_title: 'Pacific Craft 2027 Annual Private Label Renewal',
-          company_id: '01944444-0000-7000-8000-000000000002',
+          company_id: DEMO_DEALS[1]!.company_id,
           company_name: 'Pacific Craft Grocers',
           stage_slug: 'negotiation',
           owner_id: 'alice',
-          primary_person_id: '01944444-0000-7000-8000-000000000102',
+          primary_person_id: DEMO_DEALS[1]!.primary_person_id,
           amount_cents: 12_500_000,
           close_date: '2027-01-15',
           stakeholder_count: 1,
@@ -518,13 +590,13 @@ export function getPreviewReportsBootstrap(quarter = '2026-Q4') {
           summary: 'Pacific Craft 2027 Annual Private Label Renewal: single-threaded (1 contact) · missing champion + economic_buyer',
         },
         {
-          deal_id: '01890000-0000-7000-8000-000000000301',
+          deal_id: DEMO_DEALS[0]!.id,
           deal_title: 'Northstar Q1 Regional Wholesale Rollout',
-          company_id: '01944444-0000-7000-8000-000000000001',
+          company_id: DEMO_DEALS[0]!.company_id,
           company_name: 'Northstar Roasters',
           stage_slug: 'proposal',
           owner_id: 'alice',
-          primary_person_id: '01944444-0000-7000-8000-000000000101',
+          primary_person_id: DEMO_DEALS[0]!.primary_person_id,
           amount_cents: 4_800_000,
           close_date: '2027-01-30',
           stakeholder_count: 1,

@@ -27,6 +27,7 @@ test('parseIncumbentCrmExport normalizes Salesforce, HubSpot, and Folk CRM expor
 
 test('renderQuotePdfBuffer generates a valid binary PDF 1.4 document with exact line items & totals', () => {
   const bytes = renderQuotePdfBuffer({
+    brandName: 'Fieldwork Goods', supportEmail: 'help@example.test',
     quoteTitle: 'Northstar Wholesale Quote',
     versionNum: 2,
     status: 'sent',
@@ -41,6 +42,38 @@ test('renderQuotePdfBuffer generates a valid binary PDF 1.4 document with exact 
   const text = new TextDecoder().decode(bytes);
   assert.ok(text.startsWith('%PDF-1.4\n'));
   assert.ok(text.includes('Northstar Roasters'));
-  assert.ok(text.includes('USD 48,000.00'));
+  assert.equal(text.split('Fieldwork Goods').length, 3);
+  assert.ok(text.includes('help@example.test'));
+  assert.ok(!text.includes('SKU-48'));
+  assert.ok(text.includes('Total  $48,000.00'));
+  assert.ok(text.includes('15 Jan 2027'));
+  assert.ok(text.includes('US dollars'));
   assert.ok(text.includes('%%EOF'));
+});
+
+test('quote PDF keeps all items across pages and omits an unspecified expiry', () => {
+  const bytes = renderQuotePdfBuffer({
+    quoteTitle: 'Delivery', versionNum: 1, status: 'sent', companyName: 'Example',
+    currency: 'USD', totalCents: 5000,
+    lineItems: Array.from({ length: 50 }, (_, i) => ({
+      name: 'Item ' + i, quantity: 1, unit_price_cents: 100, line_total_cents: 100,
+    })),
+  });
+  const text = new TextDecoder().decode(bytes);
+  assert.match(text, /Item 49/);
+  assert.doesNotMatch(text, /Valid through/i);
+  assert.ok(text.match(/\/Type \/Page\b/g).length > 1);
+});
+
+test('quote headings use semibold Instrument Sans and the middle dot has its own character mapping', () => {
+  const pdf = new TextDecoder().decode(renderQuotePdfBuffer({
+    brandName: 'Fieldwork', quoteTitle: 'Spring', versionNum: 7, status: 'sent',
+    companyName: 'Example', currency: 'USD', totalCents: 100, lineItems: [],
+  }));
+  assert.ok(pdf.includes('/InstrumentSans-Semibold'));
+  assert.ok(pdf.includes('/FontWeight 600'));
+  assert.ok(pdf.includes('<B7> <00B7>'));
+  for (const text of ['Fieldwork', 'Spring', 'Total  $1.00']) {
+    assert.ok(pdf.split('\n').some(line => line.includes('/F2 ') && line.includes('(' + text + ') Tj')));
+  }
 });

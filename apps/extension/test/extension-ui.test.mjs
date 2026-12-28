@@ -99,7 +99,7 @@ function crm(hits, calls, hold) {
 }
 
 /** Runs one extension page script against its own markup and a stubbed `chrome`. */
-async function open(page, { url, title = '', hits = () => [], hold = () => {} }) {
+async function open(page, { url, title = '', hits = () => [], hold = () => {}, baseUrl = 'https://crm.example.com' }) {
   const elements = new Map(
     [...PAGE_HTML[page].matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
   );
@@ -112,7 +112,7 @@ async function open(page, { url, title = '', hits = () => [], hold = () => {} })
       super({ ...options, fetch });
     }
   }
-  const config = { baseUrl: 'https://crm.example.com', bearerToken: 'fake_test_key' };
+  const config = { baseUrl, bearerToken: 'fake_test_key' };
   runExtensionScriptInContext(
     PAGE_SCRIPT_URL[page],
     {
@@ -161,6 +161,28 @@ const ALPHA = { url: 'https://directory.example/organization/alpha', title: 'Alp
 describe('popup company domain on a plain web page', () => {
   const save = (popup) => popup.click('clipper-form', 'submit');
 
+  it('keeps the captured contact and restores the save action after submission', async () => {
+    const popup = await open('popup', ALPHA);
+    popup.$('person-email').value = 'elena@example.test';
+    popup.$('person-first-name').value = 'Elena';
+    await save(popup);
+    assert.equal(popup.saves().length, 1);
+    assert.equal(popup.$('person-email').value, 'elena@example.test');
+    assert.equal(popup.$('person-first-name').value, 'Elena');
+    assert.equal(popup.$('save-clip-btn').textContent, 'Save contact');
+  });
+
+  it('links the returned company on the hosted CRM without redirecting custom installations', async () => {
+    const hosted = await open('popup', { ...ALPHA, baseUrl: apiClient.DEFAULT_BASE_URL });
+    hosted.$('company-name').value = 'Example';
+    await save(hosted);
+    assert.equal(hosted.$('saved-record').href, 'https://app.crm.archwayai.com/records/company/saved-company');
+    const custom = await open('popup', ALPHA);
+    custom.$('company-name').value = 'Example';
+    await save(custom);
+    assert.equal(custom.shown('saved-record'), false);
+  });
+
   it('offers the page host and stores no domain unless the person takes it', async () => {
     const popup = await open('popup', ALPHA);
 
@@ -185,7 +207,39 @@ describe('popup company domain on a plain web page', () => {
 
   const COMPANY_FIELDS = ['company-name', 'company-domain', 'company-industry', 'company-linkedin'];
   const filled = (popup) => COMPANY_FIELDS.map((id) => popup.$(id).value);
-  const PERSON = { 'person-full-name': 'Maya Patel', 'person-email': 'maya@acme.example' };
+  it('selects a source tab without losing the saved source address', async () => {
+    const popup = await open('popup', ALPHA);
+    await popup.click('source-gmail');
+    assert.equal(popup.$('origin-bucket-group').value, 'gmail_thread');
+    await popup.click('source-web');
+    assert.equal(popup.$('origin-bucket-group').value, 'website_intent');
+  });
+
+  it('keeps edited names and the selected source together', async () => {
+    const popup = await open('popup', ALPHA);
+    popup.$('person-first-name').value = 'Maya';
+    popup.$('person-last-name').value = 'Patel Lee';
+    popup.$('origin-bucket-group').value = 'linkedin_dm';
+    await popup.$('origin-bucket-group').dispatch('change');
+    await save(popup);
+    const saved = popup.saves()[0];
+    assert.equal(saved.person.full_name, 'Maya Patel Lee');
+    assert.equal(saved.person.last_name, 'Patel Lee');
+    assert.equal(saved.origin_bucket, 'linkedin_dm');
+  });
+
+  it('uses the corrected source address and refuses non-web links', async () => {
+    const popup = await open('popup', ALPHA);
+    popup.$('person-first-name').value = 'Maya';
+    popup.$('source-address').value = 'file:///private';
+    await save(popup);
+    assert.equal(popup.saves().length, 0);
+    popup.$('source-address').value = 'https://acme.example/team';
+    await save(popup);
+    assert.equal(popup.saves()[0].source_url, 'https://acme.example/team');
+  });
+
+  const PERSON = { 'person-first-name': 'Maya', 'person-last-name': 'Patel', 'person-email': 'maya@acme.example' };
 
   it('fills no company field from the page and keeps the page title in the note', async () => {
     const popup = await open('popup', { url: 'https://www.acme.example/team', title: 'Team - Acme Robotics' });
@@ -402,6 +456,22 @@ describe('sidebar save of a plain web page', () => {
     const sidebar = await open('sidepanel', { url: 'https://uk.linkedin.com/company/acme', title: 'Acme | LinkedIn' });
 
     assert.equal(sidebar.shown('sp-host-offer'), false);
+  });
+
+  it('switches mailbox panels without hiding uncertainty or discarding the unsent note', async () => {
+    const sidebar = await open('sidepanel', { ...ALPHA, hits: host });
+    sidebar.$('sp-note-summary').value = 'Call next week';
+    assert.equal(sidebar.shown('sp-ask-card'), false);
+    assert.equal(sidebar.$('sp-record-counts').textContent, 'Related deals · Not known · 0 open tasks');
+    await sidebar.click('sp-open-assistant');
+    assert.equal(sidebar.shown('sp-ask-card'), true);
+    assert.equal(sidebar.shown('sp-contact-panel'), false);
+    assert.equal(sidebar.$('sp-ask-target').textContent, 'Looking at ' + sidebar.$('sp-note-target').textContent);
+    assert.match(sidebar.$('sp-ask-target').textContent, /possible match/);
+    assert.equal(sidebar.$('sp-ask-company').textContent, 'Record other');
+    await sidebar.click('sp-back-contact');
+    assert.equal(sidebar.shown('sp-contact-panel'), true);
+    assert.equal(sidebar.$('sp-note-summary').value, 'Call next week');
   });
 
   it('labels a record found by the host as a possible match and still offers the save', async () => {

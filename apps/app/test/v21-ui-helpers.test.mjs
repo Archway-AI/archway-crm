@@ -78,6 +78,12 @@ describe('formatWorkerHealthSummary', () => {
   });
   const label = (value) => formatWorkerHealthSummary(value, NOW).label;
 
+  it('distinguishes a missing worker count from a reported zero', () => {
+    const summary = formatWorkerHealthSummary(heartbeat({webhooks_delivered:null, mailboxes_polled:0}), NOW);
+    assert.equal(summary.metrics.find(m => m.label === 'Webhooks Delivered').value, null);
+    assert.equal(summary.metrics.find(m => m.label === 'Mailboxes Polled').value, 0);
+  });
+
   it('reports healthy, degraded, and missing workers', () => {
     assert.equal(label(heartbeat()), 'Healthy');
     assert.equal(label(heartbeat({ status: 'degraded' })), 'Degraded');
@@ -97,7 +103,7 @@ describe('formatWorkerHealthSummary', () => {
       { label: 'Cadences Sent', value: 1 },
       { label: 'Mailboxes Polled', value: 2 },
       { label: 'Webhooks Delivered', value: 3 },
-      { label: 'Rotting Escalated', value: 4 },
+      { label: 'Stalled deals escalated', value: 4 },
     ]);
   });
 

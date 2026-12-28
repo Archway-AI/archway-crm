@@ -1,8 +1,21 @@
 'use client';
 
+import { ToastProvider, useToast } from '@archwayai/ui/ui';
+import { CustomValueInput } from './CustomValueInput';
+
+import { Notice } from './Notice';
+import { Disclosure } from '@archwayai/ui/ui';
+import { useDraftNavigation } from '@/lib/draft-navigation';
+import { saveReply } from '@/lib/save-reply';
+import { EditRecordDialog } from './EditRecordDialog';
+import { RelationshipHealthCard } from './RelationshipHealthCard';
+import { PageActions } from '@archwayai/ui/frame';
+import { Button, Checkbox, DataTable, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, EmptyState, SidePanel, FilterChips, Popover, PopoverTrigger, PopoverContent } from '@archwayai/ui/ui';
+
 import Link from 'next/link';
-import { useRouter } from 'next/navigation';
+import { useRouter, useSearchParams } from 'next/navigation';
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -12,46 +25,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import {
-  Activity,
-  Archive,
-  ArrowUpRight,
-  Bookmark,
-  Briefcase,
-  Building2,
-  Calendar,
-  CalendarDays,
-  Check,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Code2,
-  Columns3,
-  Copy,
-  DollarSign,
-  Download,
-  ExternalLink,
-  Filter,
-  GitMerge,
-  Globe,
-  ListPlus,
-  Mail,
-  PanelRightOpen,
-  Pencil,
-  Plus,
-  RotateCcw,
-  Search,
-  Send,
-  Share2,
-  Table2,
-  Tag,
-  Upload,
-  UserCheck,
-  X,
-  Gauge,
-  Database,
-  MessageSquare,
-} from 'lucide-react';
+import { BookUser, LockKeyhole, TriangleAlert, Archive, ArrowUpRight, Bookmark, Check, ChevronDown, ChevronLeft, ChevronRight, Columns3, Copy, ExternalLink, Filter, GitMerge, ListPlus, PanelRightOpen, Pencil, Plus, Search, Send, Share2, Gauge, UserCheck, X } from 'lucide-react';
 import { slugify, type FilterChip, type FilterNode } from '@archwayai/crm-contracts';
 import {
   buildFilterAstFromRules,
@@ -64,6 +38,8 @@ import {
 import {
   buildFilteredDirectoryCsv,
   cadenceSkipReason,
+  outcomeReview,
+  enrollmentReview,
   isInlineEditableField,
   parseInlineFieldValue,
   parseMoneyToCents,
@@ -74,7 +50,7 @@ import {
   computeCompanyImpliedMrrCents,
   computeCompanyRenewalBadge,
   computeDealWeightedCents,
-  computeDirectorySummary,
+  summariesByCurrency,
   nextInlineEditableField,
 } from '@/lib/directory-rollups';
 import {
@@ -85,10 +61,12 @@ import {
   type DirectoryMotionLaneFilter,
 } from '@/lib/directory-motion-lanes';
 import {
-  formatCurrencyCents,
+  knownCents, pipelineSum, percentFromBps, formatCurrencyCents,
   formatHumanLabel,
   formatShortDate,
+  formatWorkDate,
   recordDisplayTitle,
+  recordOwnerLabel,
 } from '@/lib/format';
 import {
   applyColumnOrder,
@@ -110,6 +88,8 @@ import { CsvImportWizardDialog } from './CsvImportWizardDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 import { CsvImportDialog } from './CsvImportDialog';
 import { DirectoryCalendarView } from './DirectoryCalendarView';
+import { recordActivitySummary } from './RecordEvents';
+import { suggestedFilters } from './DirectoryFilterBuilder';
 import { DirectoryFilterBuilder } from './DirectoryFilterBuilder';
 import { DuplicateMergeDialog } from './DuplicateMergeDialog';
 
@@ -117,6 +97,8 @@ interface CuratedListEntry {
   record_id: string;
   label: string;
   sublabel?: string;
+  type?: string;
+  owner?: string;
   warmth?: number;
   arr_cents?: number;
   values?: Record<string, string>;
@@ -148,31 +130,6 @@ interface ColumnDef {
   fieldType?: string;
 }
 
-const AVATAR_PALETTE: ReadonlyArray<{ bg: string; fg: string }> = [
-  { bg: 'color-mix(in srgb, var(--ds-info) 15%, var(--ds-card))', fg: 'var(--ds-info)' },
-  { bg: 'color-mix(in srgb, var(--ds-success) 15%, var(--ds-card))', fg: 'var(--ds-success)' },
-  { bg: 'color-mix(in srgb, #7c3aed 15%, var(--ds-card))', fg: '#7c3aed' },
-  { bg: 'color-mix(in srgb, var(--ds-warning) 16%, var(--ds-card))', fg: 'var(--ds-warning)' },
-  { bg: 'color-mix(in srgb, var(--ds-danger) 14%, var(--ds-card))', fg: 'var(--ds-danger)' },
-  { bg: 'var(--ds-subtle)', fg: 'var(--ds-foreground)' },
-];
-
-const CATEGORICAL_TONES: readonly PastelTone[] = ['blue', 'purple', 'amber', 'emerald', 'rose', 'slate'];
-
-function hashLabel(value: string): number {
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i += 1) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
-
-function avatarColors(label: string): { bg: string; fg: string } {
-  const key = label.trim().toLowerCase() || 'record';
-  return AVATAR_PALETTE[hashLabel(key) % AVATAR_PALETTE.length]!;
-}
-
 function entityMonogram(label: string): string {
   const cleaned = label.trim();
   if (!cleaned) return '??';
@@ -188,15 +145,6 @@ function entityMonogram(label: string): string {
   return first.slice(0, 2).toUpperCase() || '??';
 }
 
-function formatTeammateName(ownerId: string | null | undefined): string {
-  const raw = String(ownerId ?? '').trim();
-  if (!raw) return 'Unassigned';
-  if (/^[a-z0-9.-]+$/i.test(raw)) {
-    return raw.charAt(0).toUpperCase() + raw.slice(1);
-  }
-  return formatHumanLabel(raw);
-}
-
 function EntityAvatar({
   label,
   round = false,
@@ -206,14 +154,13 @@ function EntityAvatar({
   round?: boolean;
   size?: 'sm' | 'md';
 }) {
-  const colors = avatarColors(label);
   return (
     <span
       className="crm-brand-avatar"
       aria-hidden="true"
       style={{
-        backgroundColor: colors.bg,
-        color: colors.fg,
+        backgroundColor: "var(--ds-subtle)",
+        color: "var(--ds-foreground)",
         ...(round ? { borderRadius: '999px' } : {}),
         ...(size === 'md'
           ? {
@@ -230,43 +177,11 @@ function EntityAvatar({
   );
 }
 
-function TeammatePill({ ownerId }: { ownerId: string | null | undefined }) {
-  const raw = String(ownerId ?? '').trim();
-  if (!raw) {
-    return <span className="crm-dim">Unassigned</span>;
-  }
-  const name = formatTeammateName(raw);
-  const colors = avatarColors(name);
-  return (
-    <span
-      className="crm-pill"
-      style={{
-        padding: '0.125rem 0.5rem 0.125rem 0.1875rem',
-        backgroundColor: 'var(--ds-subtle)',
-        gap: '0.3125rem',
-      }}
-    >
-      <span
-        aria-hidden="true"
-        style={{
-          width: '1.0625rem',
-          height: '1.0625rem',
-          borderRadius: '999px',
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          fontSize: '0.625rem',
-          fontWeight: 700,
-          backgroundColor: colors.bg,
-          color: colors.fg,
-          flexShrink: 0,
-        }}
-      >
-        {name.slice(0, 1).toUpperCase()}
-      </span>
-      <span style={{ color: 'var(--ds-foreground)', fontWeight: 500 }}>{name}</span>
-    </span>
-  );
+function Teammate({ row }: { row: Record<string, unknown> }) {
+  const name = recordOwnerLabel(row.owner_id, row.owner_name);
+  if (name === 'Unassigned') return <span className="crm-dim">{name}</span>;
+  if (name === 'Name unavailable') return <span className="crm-dim">—</span>;
+  return <span className="crm-owner"><EntityAvatar label={name} round/>{name}</span>;
 }
 
 function lifecycleTone(stage: string): PastelTone {
@@ -314,55 +229,7 @@ function dealStatusTone(status: string): PastelTone {
   }
 }
 
-function consentTone(consent: string): PastelTone {
-  switch (consent.trim().toLowerCase()) {
-    case 'granted':
-      return 'emerald';
-    case 'withdrawn':
-    case 'revoked':
-    case 'do_not_contact':
-      return 'rose';
-    default:
-      return 'slate';
-  }
-}
 
-function categoricalTone(raw: string): PastelTone {
-  const key = raw.trim().toLowerCase();
-  if (!key || key === '—') return 'slate';
-  if (key.includes('beverage') || key.includes('food')) return 'amber';
-  if (key.includes('retail') || key.includes('commerce') || key.includes('growth')) return 'blue';
-  if (key.includes('hospitality') || key.includes('enterprise')) return 'purple';
-  if (key.includes('active') || key.includes('health') || key.includes('tier 1')) return 'emerald';
-  return CATEGORICAL_TONES[hashLabel(key) % CATEGORICAL_TONES.length]!;
-}
-
-function renderColumnIcon(objectSlug: string, key: string, fieldType?: string): ReactNode {
-  const props = { size: 13, 'aria-hidden': true as const, style: { opacity: 0.72, flexShrink: 0 } };
-  if (key === 'name') {
-    return objectSlug === 'person' ? <UserCheck {...props} /> : <Building2 {...props} />;
-  }
-  if (key === 'title') return <Briefcase {...props} />;
-  if (key === 'domain_norm') return <Globe {...props} />;
-  if (key === 'industry' || key === 'status' || key === 'consent_state') return <Tag {...props} />;
-  if (key === 'arr_cents' || key === 'amount_cents') return <DollarSign {...props} />;
-  if (key === 'stage_slug' || key === 'lifecycle_stage' || key === 'relationship_score') {
-    return <Activity {...props} />;
-  }
-  if (key === 'ai_score') return <Gauge {...props} />;
-  if (key === 'close_date') return <Calendar {...props} />;
-  if (key === 'primary_email_norm') return <Mail {...props} />;
-  if (key === 'owner_id') return <UserCheck {...props} />;
-  if (key.startsWith('custom:')) {
-    if (fieldType === 'money') return <DollarSign {...props} />;
-    if (fieldType === 'date' || fieldType === 'timestamptz') return <Calendar {...props} />;
-    if (fieldType === 'select') return <Tag {...props} />;
-    if (fieldType === 'email') return <Mail {...props} />;
-    if (fieldType === 'number') return <Activity {...props} />;
-    return <Briefcase {...props} />;
-  }
-  return <Tag {...props} />;
-}
 
 function warmthBarSpec(score: number): { filled: number; tone: 'cold' | 'fading' | 'warm' | 'strong' } {
   if (score >= 80) return { filled: 4, tone: 'strong' };
@@ -609,15 +476,6 @@ function recordLimit(viewMode: ViewMode, groupBy: string): number {
   return viewMode === 'calendar' || groupBy ? SUMMARY_LIMIT : TABLE_LIMIT;
 }
 
-function formatDealTotal(rows: Array<Record<string, unknown>>): string {
-  const byCurrency = new Map<string, number>();
-  for (const row of rows) {
-    const currency = String(row.currency ?? 'USD');
-    byCurrency.set(currency, (byCurrency.get(currency) ?? 0) + Number(row.amount_cents ?? 0));
-  }
-  return [...byCurrency].map(([currency, cents]) => formatCurrencyCents(cents, currency)).join(' + ');
-}
-
 const DEFAULT_CADENCE_STEPS: Array<Partial<CadenceStep>> = [
   {
     delay_hours: 0,
@@ -646,7 +504,79 @@ function toBulkCadenceSteps(steps: Array<Partial<CadenceStep>>): CadenceStep[] {
   }));
 }
 
-export function DirectoryView({
+function LatestActivity({slug, id, edit, health, children, compact, company, onCompany}: {
+  company: Record<string, unknown> | null;
+  compact?: boolean;
+  onCompany: (record: Record<string, unknown>) => void;
+  children: ReactNode;
+  slug: string; id: string; edit?: () => void; health?: () => void;
+}) {
+
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [entries, setEntries] = useState<{text:string; date:string}[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    setFailed(false);
+    const controller = new AbortController();
+    fetch(`/api/crm/objects/${encodeURIComponent(slug)}/records/${encodeURIComponent(id)}/context`,
+      {signal: controller.signal, cache: 'no-store'})
+      .then(async response => {
+        const result = await response.json();
+        if (!response.ok || !result.ok || !Array.isArray(result.activities)) throw new Error();
+        if (slug === 'company' && result.record?.id !== id) throw new Error();
+        if (!controller.signal.aborted && slug === 'company') {
+          onCompany(result.record);
+        }
+        if (!controller.signal.aborted) setEntries(result.activities.slice(0, 3).map(
+          (item: Record<string, unknown>) => ({
+            text: recordActivitySummary(item.summary) || formatHumanLabel(String(item.kind || 'Activity')),
+            date: item.occurred_at ? formatWorkDate(item.occurred_at) : '',
+          })));
+      })
+      .catch(() => {if (!controller.signal.aborted) setFailed(true);});
+    return () => controller.abort();
+  }, [slug, id, onCompany, attempt]);
+  return <section aria-label="Latest activity">
+    <div className="crm-section-head">
+      {compact && !entries?.length ? <span/> : <h3>Latest</h3>}
+      {!compact && <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+        <PopoverTrigger asChild><Button variant="ghost" aria-label={`More ${slug} actions`}>…</Button></PopoverTrigger>
+        <PopoverContent className="crm-view-options">
+          {slug === 'company' && <Button variant="secondary" size="sm" onClick={() => { setMenuOpen(false); edit?.(); }}>Edit owner</Button>}
+          {company && health && <>
+            <Button variant="secondary" size="sm" onClick={health}>Relationship health</Button>
+            <dl className="crm-plain-facts">
+              <dt>Yearly revenue</dt><dd>{company.arr_cents == null || !company.currency ? 'Not known' : formatCurrencyCents(Number(company.arr_cents), String(company.currency))}</dd>
+              <dt>Tracked since</dt><dd>{company.created_at ? formatShortDate(String(company.created_at)) : 'Not known'}</dd>
+            </dl>
+          </>}
+          {children}
+        </PopoverContent>
+      </Popover>}
+    </div>
+    {compact && children}
+    {failed ? <Notice error title="Could not load recent activity." action={
+      <Button variant="secondary" size="sm" onClick={() => setAttempt(n => n + 1)}>Try again</Button>
+    }>
+      {slug === 'company' && 'Edit needs the full company details. These could not be loaded.'}
+    </Notice> : !entries ? 'Loading…' :
+      entries.length ? entries.map(({text,date}, i) => <p key={i}>{text}{date && `, ${date}`}</p>) : compact ? null : 'No recent activity.'}
+  </section>;
+}
+
+function retryTime(header?: string | null) {
+  const value = header?.trim() || '60';
+  if (/^\d+$/.test(value) && Number.isSafeInteger(Number(value) * 1000)) return Date.now() + Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? date : Date.now() + 60_000;
+}
+
+export function DirectoryView(props: React.ComponentProps<typeof Directory>) {
+  return <ToastProvider><Directory {...props} /></ToastProvider>;
+}
+
+function Directory({
   activeSlug,
   objects,
   lists,
@@ -655,6 +585,11 @@ export function DirectoryView({
   initialRows,
   initialQuery,
   initialFilterAst,
+  initialSort = null,
+  initialHasMore = false,
+  canCreate = true,
+  initialReadError = '',
+  initialRetryAfter,
   dataSource,
   portalsBaseUrl = 'https://portals.crm.archwayai.com',
 }: {
@@ -667,11 +602,17 @@ export function DirectoryView({
   initialQuery: string;
   initialChips: FilterChip[];
   initialFilterAst: FilterNode | null;
+  initialSort?: unknown;
+  initialHasMore?: boolean;
+  canCreate?: boolean;
+  initialReadError?: string;
+  initialRetryAfter?: string | null;
   dataSource: 'live' | 'preview';
   portalsBaseUrl?: string;
 }) {
   const router = useRouter();
   const quickEditId = useId();
+  const toast = useToast();
   const activeObject = objects.find((o) => String(o.slug) === activeSlug);
   const isCustom = String(activeObject?.kind ?? '') === 'custom';
   const customFields = useMemo(
@@ -695,44 +636,131 @@ export function DirectoryView({
   );
 
   const [queryText, setQueryText] = useState(initialQuery);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [ruleSet, setRuleSet] = useState<FilterRuleSet>(() => parseFilterAstToRules(initialFilterAst, filterFields));
+  const [searchBase, setSearchBase] = useState<{ rules: FilterRuleSet; sort: unknown; viewSlug: string | null } | null>(
+    initialQuery ? { rules: { combinator: 'and', rules: [] }, sort: null, viewSlug: null } : null,
+  );
   const filterAst = useMemo(() => buildFilterAstFromRules(ruleSet, filterFields), [ruleSet, filterFields]);
+  const [expandedDay, setExpandedDay] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [groupBy, setGroupBy] = useState('');
   const [collapsedGroups, setCollapsedGroups] = useState<string[]>([]);
-  const [truncated, setTruncated] = useState(initialRows.length >= TABLE_LIMIT);
+  const [truncated, setTruncated] = useState(initialHasMore);
   const querySeq = useRef(0);
-  const lastSort = useRef<unknown>(null);
-  const [rows, setRows] = useState<Array<Record<string, unknown>>>(initialRows);
+  const lastSort = useRef<unknown>(initialSort);
+  const [rows, setRows] = useState<Array<Record<string, unknown>>>(() =>
+    dataSource === 'preview' && initialFilterAst
+      ? initialRows.filter((row) => evaluateRecordAgainstAst(row, initialFilterAst))
+      : initialRows,
+  );
   const [showAst, setShowAst] = useState(false);
+  const [readError, setReadError] = useState(initialReadError);
+  const accessDenied = readError === 'You don’t have access to these records.';
+  const [listRefused, setListRefused] = useState(accessDenied);
+  const allowNew = canCreate && !listRefused;
+  const [throttled, setThrottled] = useState<'records' | 'search' | null>(initialRetryAfter ? 'records' : null);
+  const [retryAt, setRetryAt] = useState(() => initialRetryAfter ? retryTime(initialRetryAfter) : 0);
+  useEffect(() => {
+    if (!retryAt) return;
+    let timer: number;
+    const check = () => {
+      const remaining = retryAt - Date.now();
+      if (remaining <= 0) setRetryAt(0);
+      else timer = window.setTimeout(check, Math.min(remaining, 60_000));
+    };
+    check();
+    return () => window.clearTimeout(timer);
+  }, [retryAt]);
   const [loading, setLoading] = useState(false);
-  const [csvOpen, setCsvOpen] = useState(false);
+  const [phoneFiltersOpen, setPhoneFiltersOpen] = useState(false);
+  const lastLimit = useRef(TABLE_LIMIT);
+  const params = useSearchParams();
+  const task = params.get('task');
+  const previousTask = useRef(task);
+  useEffect(() => {
+    const previous = previousTask.current;
+    previousTask.current = task;
+    if (!previous || task) return;
+    const id = previous === 'import' ? 'import-records' : 'record-views';
+    const frame = requestAnimationFrame(() => document.getElementById(id)?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [task]);
+  const csvOpen = task === 'import' && activeSlug !== 'lists';
+  const dupOpen = task === 'duplicates' && (activeSlug === 'company' || activeSlug === 'person');
+  const newRecordButton = useRef<HTMLButtonElement>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [dupOpen, setDupOpen] = useState(false);
+
+  const [captureOpen, setCaptureOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
-  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
   const [createdBanner, setCreatedBanner] = useState<{ slug: string; id: string; label: string } | null>(null);
   const [intakeLink, setIntakeLink] = useState<{ url: string; copied: boolean } | null>(null);
   const [mintingIntake, setMintingIntake] = useState(false);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkOwner, setBulkOwner] = useState('');
+  const [companyOwner, setCompanyOwner] = useState<string | null>('');
+  const [ownerMenu, setOwnerMenu] = useState(false);
+  const [customOwner, setCustomOwner] = useState(false);
   const [bulkStatusVal, setBulkStatusVal] = useState('');
-  const [bulkListSlug, setBulkListSlug] = useState('');
+  const [bulkListSlug, setBulkListSlug] = useState(params.get('addTo') ?? '');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkConfirmArchive, setBulkConfirmArchive] = useState(false);
+  const [ownerFailure, setOwnerFailure] = useState<{id:string; message:string} | null>(null);
+  const [companyChange, setCompanyChange] = useState<'owner' | 'type' | 'enrich' | null>(null);
+  const [patchResults, setPatchResults] = useState<Array<{title:string; result:string}>>([]);
   const [bulkNotice, setBulkNotice] = useState<string | null>(null);
-  const [selectedListSlug, setSelectedListSlug] = useState<string>(
-    lists[0] ? String(lists[0].slug) : '',
-  );
+  const [bulkReview, setBulkReview] = useState<{
+    title: string;
+    description: string;
+    confirm: string;
+    field?: 'consent_state' | 'status';
+    sequence?: boolean;
+    draftIndex?: number;
+    list?: boolean;
+    entries: Array<{id: string; title: string; company?: string; detail?: string}>;
+    submit?: () => Promise<void>;
+  } | null>(null);
+  const [bulkRooms, setBulkRooms] = useState<Array<{id: string; title: string; url: string | null}>>([]);
+  const selectedListSlug = params.get('list') ?? '';
 
   const [cadenceName, setCadenceName] = useState('');
   const [cadenceRuns, setCadenceRuns] = useState<CadenceRun[]>([]);
   const [sequenceTemplates, setSequenceTemplates] = useState<SequenceTemplateOption[]>([]);
   const [sequenceSlug, setSequenceSlug] = useState('');
   const [mailboxes, setMailboxes] = useState<MailboxOption[]>([]);
+  const [reviewSender, setReviewSender] = useState('');
+  const [reviewFirst, setReviewFirst] = useState(true);
+  const [plan, setPlan] = useState<{key:string; review?:ReturnType<typeof enrollmentReview>; error?:string} | null>(null);
+  const reviewEntries = bulkReview?.sequence ? bulkReview.entries : undefined;
+  const planKey = JSON.stringify([sequenceSlug, reviewSender, reviewEntries]);
+  const currentPlan = plan?.key === planKey ? plan : null;
+  const enrollment = currentPlan?.review;
+  useEffect(() => {
+    if (!reviewEntries || !sequenceSlug || reviewSender === 'choose') return;
+    const controller = new AbortController();
+    setPlan(null);
+    fetch('/api/crm/cadences/preview-batch', {
+      method:'POST', signal:controller.signal, headers:{'content-type':'application/json'},
+      body:JSON.stringify({sequence_slug:sequenceSlug, person_ids:reviewEntries.map(row => row.id),
+        mailbox_ids:reviewSender ? [reviewSender] : undefined}),
+    }).then(async response => {
+      const data = await response.json();
+      if (!response.ok || !data.ok || !Array.isArray(data.assigned) || !Array.isArray(data.skipped)) {
+        throw new Error(data.error?.message || 'Could not verify enrollment eligibility.');
+      }
+      const omitted = reviewEntries.filter(entry => entry.detail).map(entry => ({person_id:entry.id, reason:entry.detail!}));
+      const review = enrollmentReview(reviewEntries, data.assigned, [...data.skipped, ...omitted]);
+      if (!controller.signal.aborted) setPlan({key:planKey,review});
+    }).catch(error => {
+      if (!controller.signal.aborted) setPlan({key:planKey,error:error.message});
+    });
+    return () => controller.abort();
+  }, [planKey, reviewEntries, sequenceSlug, reviewSender]);
   const [mailboxId, setMailboxId] = useState('');
   const canEnroll = activeSlug === 'person' && selectedIds.length > 0;
 
+  const [removeView, setRemoveView] = useState<SavedViewRow | null>(null);
   const [savedViews, setSavedViews] = useState<SavedViewRow[]>(
     () =>
       initialViews
@@ -749,11 +777,15 @@ export function DirectoryView({
         })),
   );
   const [activeViewSlug, setActiveViewSlug] = useState<string | null>(null);
-  const [motionLaneFilter, setMotionLaneFilter] = useState<DirectoryMotionLaneFilter>('all');
+  const [motionLaneFilter, setMotionLaneFilter] = useState<DirectoryMotionLaneFilter>(() => {
+    const lane = params.get('lane');
+    return lane === 'HIGH' || lane === 'MID' || lane === 'LOW' || lane === 'PROMOTED' ? lane : 'all';
+  });
+  const activeView = savedViews.find(view => view.slug === activeViewSlug);
   const [savingViewOpen, setSavingViewOpen] = useState(false);
   const [newViewName, setNewViewName] = useState('');
   const [savingViewBusy, setSavingViewBusy] = useState(false);
-  const [rulesOpen, setRulesOpen] = useState(() => Boolean(initialFilterAst));
+  const [rulesOpen, setRulesOpen] = useState(false);
 
   useEffect(() => {
     if (activeSlug !== 'deal') return;
@@ -809,35 +841,40 @@ export function DirectoryView({
         { key: 'title', label: 'Deal', locked: true },
         { key: 'stage_slug', label: 'Stage' },
         { key: 'deal_health', label: 'Health' },
+        { key: 'close_date', label: 'Closes' },
+        { key: 'owner_id', label: 'Owner' },
+        { key: 'amount_cents', label: 'Amount', align: 'right' },
         { key: 'ai_score', label: 'Score' },
         { key: 'status', label: 'Status' },
-        { key: 'amount_cents', label: 'Amount', align: 'right' },
         { key: 'weighted_cents', label: 'Weighted', align: 'right' },
-        { key: 'close_date', label: 'Close date', align: 'right' },
-        { key: 'owner_id', label: 'Owner', align: 'right' },
       ];
     }
     if (activeSlug === 'company') {
       return [
         { key: 'name', label: 'Company', locked: true },
-        { key: 'ai_score', label: 'Score' },
+        { key: 'lifecycle_stage', label: 'Type' },
+        { key: 'last_contacted_at', label: 'Last contact' },
+        { key: 'owner_id', label: 'Owner' },
+        { key: 'open_deal_cents', label: 'Open deals', align: 'right' },
+        { key: 'purchases_12m_cents', label: 'Last 12 months', align: 'right' },
         { key: 'domain_norm', label: 'Domain' },
         { key: 'industry', label: 'Industry' },
-        { key: 'arr_cents', label: 'ARR', align: 'right' },
-        { key: 'implied_mrr_cents', label: 'Implied MRR', align: 'right' },
-        { key: 'renewal_window', label: 'Renewal' },
-        { key: 'lifecycle_stage', label: 'Lifecycle' },
-        { key: 'owner_id', label: 'Connected to', align: 'right' },
+        { key: 'renewal_window', label: 'Renewal date' },
+        { key: 'ai_score', label: 'Score' },
+        { key: 'arr_cents', label: 'Yearly revenue', align: 'right' },
+        { key: 'implied_mrr_cents', label: 'Monthly estimate', align: 'right' },
       ];
     }
     if (activeSlug === 'person') {
       return [
         { key: 'name', label: 'Person', locked: true },
-        { key: 'relationship_score', label: 'Score' },
-        { key: 'title', label: 'Title' },
+        { key: 'company_name', label: 'Company' },
         { key: 'primary_email_norm', label: 'Email' },
-        { key: 'consent_state', label: 'Consent' },
-        { key: 'owner_id', label: 'Connected to', align: 'right' },
+        { key: 'consent_state', label: 'May we email?' },
+        { key: 'owner_id', label: 'Owner' },
+        { key: 'last_contacted_at', label: 'Last contact', align: 'right' },
+        { key: 'title', label: 'Job title' },
+        { key: 'relationship_score', label: 'Score' },
       ];
     }
     return [
@@ -849,7 +886,7 @@ export function DirectoryView({
         money: f.field_type === 'money',
         fieldType: String(f.field_type ?? 'text'),
       })),
-      { key: 'owner_id', label: 'Owner', align: 'right' },
+      { key: 'owner_id', label: 'Owner' },
     ];
   }, [activeSlug, customFields]);
 
@@ -864,7 +901,13 @@ export function DirectoryView({
   const [sortField, setSortField] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [focusedRowIdx, setFocusedRowIdx] = useState<number>(-1);
+  const [previewCompany, setPreviewCompany] = useState<Record<string, unknown> | null>(null);
+  const [companyEdit, setCompanyEdit] = useState<Record<string, unknown> | null>(null);
+  const [healthRecord, setHealthRecord] = useState<{id:string; title:string; owner:string} | null>(null);
   const [previewRecordId, setPreviewRecordId] = useState<string | null>(null);
+  useEffect(() => { setPreviewCompany(null); }, [previewRecordId]);
+  const [manualCustomOwner, setManualCustomOwner] = useState(false);
+  const [openAfterEdit, setOpenAfterEdit] = useState(false);
   const [previewEditMode, setPreviewEditMode] = useState(false);
   const [previewDraft, setPreviewDraft] = useState<QuickEditDraft | null>(null);
   const [previewSaving, setPreviewSaving] = useState(false);
@@ -907,7 +950,12 @@ export function DirectoryView({
       return;
     }
     const saved = readColumnLayout(activeSlug);
-    const next = saved ?? { order: [], widths: {}, hidden: [] };
+    const hidden = activeSlug === 'company'
+      ? ['arr_cents', 'ai_score', 'domain_norm', 'industry', 'implied_mrr_cents', 'renewal_window']
+      : activeSlug === 'person'
+        ? ['relationship_score', 'title']
+        : activeSlug === 'deal' ? ['ai_score', 'status', 'weighted_cents'] : [];
+    const next = saved ?? { order: [], widths: {}, hidden };
     layoutRef.current = next;
     setColumnOrder(next.order);
     setColWidths(next.widths);
@@ -945,9 +993,11 @@ export function DirectoryView({
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     }).catch(() => null);
-    if (res && res.ok) {
+    const reply = await saveReply(res);
+    if (!reply?.columns_config) return setBulkNotice('Column changes were not saved to the shared view.');
+    {
       setSavedViews((prev) =>
-        prev.map((v) => (v.slug === viewSlug ? { ...v, columns_config_json: payload } : v)),
+        prev.map((v) => (v.slug === viewSlug ? { ...v, columns_config_json: reply.columns_config as typeof payload } : v)),
       );
     }
   };
@@ -965,7 +1015,7 @@ export function DirectoryView({
     void persistViewColumns();
   };
 
-  const moveColumn = (key: string, delta: -1 | 1) => {
+  const moveColumn = (key: string, delta: number) => {
     const movableKeys = allColumns.filter((c) => !c.locked).map((c) => c.key);
     const idx = movableKeys.indexOf(key);
     const targetIdx = idx + delta;
@@ -1104,11 +1154,36 @@ export function DirectoryView({
     [activeSlug, rows],
   );
 
+  const [category, setCategory] = useState(params.get('category') ?? (activeSlug === 'deal' && !initialFilterAst ? 'open' : ''));
+  const [owner, setOwner] = useState(params.get('owner') ?? '');
+  const categoryField = activeSlug === 'company' ? 'lifecycle_stage' : activeSlug === 'person' ? 'consent_state' : 'status';
+  const categoryOrder = activeSlug === 'company' ? ['customer', 'prospect', 'churned']
+    : activeSlug === 'person' ? ['granted', 'unknown', 'withdrawn'] : ['open', 'won', 'lost'];
+  const categoryCounts = new Map<string, number>();
+  for (const row of rows) {
+    const value = row[categoryField];
+    if (typeof value === 'string' && value) categoryCounts.set(value, (categoryCounts.get(value) ?? 0) + 1);
+  }
+  const categories = [...new Set([...categoryOrder, ...categoryCounts.keys()])]
+    .filter(value => activeSlug === "person" || activeSlug === "deal" || categoryCounts.has(value) || value === category);
+  const filterLabels: Record<string, string> = {
+    customer: 'Customers', prospect: 'Prospects', churned: 'Former',
+    granted: 'Allows email', unknown: 'Not asked', withdrawn: 'Opted out',
+  };
+  const owners = [...new Set(rows.map(row => String(row.owner_id ?? '')).filter(Boolean))];
+  const ownerOptions = owners.map(value => ({value, label:recordOwnerLabel(value,
+    rows.find(row => row.owner_id === value && row.owner_name)?.owner_name)}));
+  const ownerChoices = ownerOptions.map(({value, label}) => ({
+    value,
+    text: label === 'Name unavailable' || ownerOptions.some(other => other.value !== value && (other.label === label || other.value === label))
+      ? value : label,
+  }));
   const sortedRows = useMemo(() => {
+    const scoped = rows.filter(row => (!category || row[categoryField] === category) && (!owner || row.owner_id === owner));
     const laneScoped =
       activeSlug === 'person' || activeSlug === 'company'
-        ? filterRecordsByMotionLane(rows, motionLaneFilter)
-        : rows;
+        ? filterRecordsByMotionLane(scoped, motionLaneFilter)
+        : scoped;
     if (!sortField) return laneScoped;
     const copy = [...laneScoped];
     const readSortVal = (row: Record<string, unknown>): string | number => {
@@ -1140,17 +1215,38 @@ export function DirectoryView({
       return sortDir === 'asc' ? cmp : -cmp;
     });
     return copy;
-  }, [activeSlug, motionLaneFilter, rows, sortDir, sortField]);
+  }, [activeSlug, motionLaneFilter, rows, sortDir, sortField, category, categoryField, owner]);
 
   const effectiveFocusedIdx =
     focusedRowIdx >= 0 && sortedRows.length > 0 ? Math.min(focusedRowIdx, sortedRows.length - 1) : -1;
   const focusedRow = effectiveFocusedIdx >= 0 ? sortedRows[effectiveFocusedIdx]! : null;
   const focusedRecordId = focusedRow ? String(focusedRow.id) : null;
 
-  const directorySummary = useMemo(
-    () => computeDirectorySummary(activeSlug, sortedRows),
-    [activeSlug, sortedRows],
-  );
+  const totals = useMemo(() => summariesByCurrency(activeSlug, sortedRows), [activeSlug, sortedRows]);
+  const excludedDeals = sortedRows.length - totals.reduce((count, group) => count + group.count, 0);
+  const selectedRows = sortedRows.filter(row => selectedIds.includes(String(row.id)));
+  const previewSelectedRows = (limit = selectedRows.length) => selectedRows.slice(0, limit).map(row => ({
+    id: String(row.id), title: recordDisplayTitle(activeSlug, row),
+  }));
+  const grid = useRef<HTMLDivElement>(null);
+  const [gridWidth, setGridWidth] = useState(0);
+  useEffect(() => {
+    const element = grid.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => setGridWidth(entry!.contentRect.width));
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [activeSlug, viewMode, sortedRows.length, readError]);
+
+  const companyPanel = activeSlug === 'company' && !!(previewRecordId || companyEdit || healthRecord || createOpen);
+  const fitted = !!gridWidth && (gridWidth < 760 || companyPanel || !!bulkReview || !!previewRecordId || createOpen || captureOpen);
+  let available = gridWidth - 40 - (isCustom ? 112 : 0);
+  const phoneCompany = activeSlug === 'company' && gridWidth > 0 && gridWidth < 540;
+  const tableColumns = fitted ? visibleColumns.filter(col => {
+    if (companyPanel && ['last_contacted_at','open_deal_cents'].includes(col.key)) return false;
+    available -= colWidths[col.key] ?? (col.locked ? 275 : col.key === 'primary_email_norm' ? 260 : 150);
+    return col.locked || (!phoneCompany && available >= 0);
+  }) : visibleColumns;
 
   const previewIndex = useMemo(
     () => (previewRecordId ? sortedRows.findIndex((r) => String(r.id) === previewRecordId) : -1),
@@ -1162,6 +1258,10 @@ export function DirectoryView({
     [previewRow, activeSlug],
   );
 
+  const draftChanged = previewEditMode && previewDraft && previewRow &&
+    JSON.stringify(previewDraft) !== JSON.stringify(buildQuickEditDraft(previewRow, customFields));
+  useDraftNavigation(Boolean(draftChanged));
+  const mayDiscard = () => !draftChanged || window.confirm('Discard your unsaved changes?');
   const exitPreviewEdit = () => {
     setPreviewEditMode(false);
     setPreviewEditError(null);
@@ -1169,12 +1269,15 @@ export function DirectoryView({
   };
 
   const openPreviewEdit = (row: Record<string, unknown>) => {
+    setOpenAfterEdit(false);
+    setManualCustomOwner(false);
     setPreviewDraft(buildQuickEditDraft(row, customFields));
     setPreviewEditError(null);
     setPreviewEditMode(true);
   };
 
   const closePreview = () => {
+    if (!mayDiscard()) return;
     setPreviewRecordId(null);
     exitPreviewEdit();
   };
@@ -1187,27 +1290,7 @@ export function DirectoryView({
     let patch: Record<string, unknown> = {};
 
     if (activeSlug === 'company') {
-      if (!previewDraft.name.trim()) {
-        setPreviewEditError('Company name is required.');
-        return;
-      }
-      let arrCents: number | null = null;
-      if (previewDraft.arr.trim()) {
-        const parsed = parseMoneyToCents(previewDraft.arr);
-        if (!parsed.ok) {
-          setPreviewEditError(parsed.error);
-          return;
-        }
-        arrCents = parsed.cents;
-      }
-      patch = {
-        name: previewDraft.name.trim(),
-        domain_norm: previewDraft.domain_norm.trim() || null,
-        industry: previewDraft.industry.trim() || null,
-        lifecycle_stage: previewDraft.lifecycle_stage || 'prospect',
-        arr_cents: arrCents,
-        owner_id: previewDraft.owner_id.trim() || null,
-      };
+      patch = { owner_id: previewDraft.owner_id.trim() || null };
     } else if (activeSlug === 'person') {
       if (
         !previewDraft.first_name.trim() &&
@@ -1252,7 +1335,7 @@ export function DirectoryView({
       }
     } else {
       if (!previewDraft.display_name.trim()) {
-        setPreviewEditError('Display name is required.');
+        setPreviewEditError('Name is required.');
         return;
       }
       const nextVals: Record<string, unknown> = {};
@@ -1307,7 +1390,7 @@ export function DirectoryView({
           details?: { violations?: Array<{ message?: string }> };
         };
       } | null;
-      if (!res.ok || (json && json.ok === false)) {
+      if (!res.ok || !json?.ok || !json.record) {
         const violationMsg = json?.error?.details?.violations
           ?.map((v) => v.message)
           .filter(Boolean)
@@ -1317,23 +1400,17 @@ export function DirectoryView({
         );
         return;
       }
-      const updatedRecord: Record<string, unknown> = json?.record
-        ? { ...previewRow, ...json.record }
-        : {
-            ...previewRow,
-            ...patch,
-            ...(isCustom && patch.values_json
-              ? {
-                  values_json: {
-                    ...((previewRow.values_json as Record<string, unknown> | undefined) ?? {}),
-                    ...(patch.values_json as Record<string, unknown>),
-                  },
-                }
-              : {}),
-          };
+      if (json.record.id != null && String(json.record.id) !== pId) {
+        setPreviewEditError('The saved record could not be verified. Check the record before trying again.');
+        return;
+      }
+      const updatedRecord = { ...previewRow, ...json.record };
       setRows((prev) => prev.map((r) => (String(r.id) === pId ? updatedRecord : r)));
       exitPreviewEdit();
       setBulkNotice(`Updated ${recordDisplayTitle(activeSlug, updatedRecord)}.`);
+      if (isCustom && openAfterEdit && String(json.record.id) === pId) {
+        router.push('/records/' + encodeURIComponent(activeSlug) + '/' + encodeURIComponent(pId));
+      }
     } catch {
       setPreviewEditError('Network error saving changes.');
     } finally {
@@ -1406,7 +1483,7 @@ export function DirectoryView({
       const value = String(readRecordField(row, activeGroupField.key) ?? '');
       byValue.set(value, [...(byValue.get(value) ?? []), row]);
     }
-    const order = activeGroupField.options ?? [];
+    const order = activeGroupField.key === 'lifecycle_stage' ? ['customer', 'prospect', 'churned'] : activeGroupField.options ?? [];
     const rank = (value: string) => {
       if (!value) return order.length + 1;
       const known = order.indexOf(value);
@@ -1435,12 +1512,19 @@ export function DirectoryView({
 
   const runQuery = async (
     nextFilter: FilterNode | null,
-    { sort = null, limit = recordLimit(viewMode, groupBy) }: { sort?: unknown; limit?: number } = {},
+    { sort = null, limit = recordLimit(viewMode, groupBy), keepSelection = false }: { sort?: unknown; limit?: number; keepSelection?: boolean } = {},
   ) => {
+    if (!accessDenied) setReadError('');
     const seq = ++querySeq.current;
     lastSort.current = sort;
+    lastLimit.current = limit;
+    if (retryAt) {
+      setThrottled('records');
+      return;
+    }
+    setThrottled(null);
     setLoading(true);
-    setSelectedIds([]);
+    if (!keepSelection) setSelectedIds([]);
     setBulkConfirmArchive(false);
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/query`, {
@@ -1453,13 +1537,21 @@ export function DirectoryView({
         previewMode?: boolean;
         rows?: Array<Record<string, unknown>>;
         nextCursor?: unknown;
-        error?: { message?: string };
+        error?: { code?: string; message?: string };
       };
       if (seq !== querySeq.current) return;
-      if (!res.ok || !json.ok || !Array.isArray(json.rows)) {
-        setBulkNotice(json.error?.message ?? `Could not run this filter (${res.status}).`);
+      if (res.status === 429 || json.error?.code === 'RATE_LIMIT_EXCEEDED') {
+        setThrottled('records');
+        setRetryAt(retryTime(res.headers.get('Retry-After')));
         return;
       }
+      if (!res.ok || !json.ok || !Array.isArray(json.rows)) {
+        if (res.status === 401 || res.status === 403) setListRefused(true);
+        setReadError([401,403].includes(res.status) ? 'You don’t have access to these records.' : 'Could not load these records.');
+        return;
+      }
+      setListRefused(false);
+      setReadError('');
       // The preview route ignores `in` and strict date ranges, so apply kernel semantics to its full demo set here.
       const isPreview = json.previewMode && dataSource === 'preview';
       setRows(
@@ -1467,7 +1559,7 @@ export function DirectoryView({
       );
       setTruncated(Boolean(json.nextCursor));
     } catch {
-      if (seq === querySeq.current) setBulkNotice('Network error running this filter.');
+      if (seq === querySeq.current) setReadError('Could not load these records.');
     } finally {
       if (seq === querySeq.current) setLoading(false);
     }
@@ -1487,14 +1579,14 @@ export function DirectoryView({
 
   const kbdHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   kbdHandlerRef.current = (event: KeyboardEvent) => {
-    if (activeSlug === 'lists') return;
+    if (healthRecord || companyEdit || activeSlug === 'lists' || document.querySelector('.crm-record-form')) return;
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
     if (hasOpenModalDialog() || csvOpen || dupOpen || createOpen || editingCell || actionsOpen) return;
 
     if (event.key === 'Escape') {
       if (previewEditMode) {
         event.preventDefault();
-        exitPreviewEdit();
+        if (mayDiscard()) exitPreviewEdit();
         return;
       }
       if (previewRecordId) {
@@ -1514,7 +1606,7 @@ export function DirectoryView({
     const key = event.key.toLowerCase();
 
     if (key === 'c') {
-      if (previewEditMode) return;
+      if (previewEditMode || !allowNew) return;
       event.preventDefault();
       closePreview();
       setCreateOpen(true);
@@ -1524,6 +1616,7 @@ export function DirectoryView({
     if (viewMode !== 'table' || sortedRows.length === 0) return;
 
     if (key === 'j' || key === 'k') {
+      if (!mayDiscard()) return;
       event.preventDefault();
       const nextIdx =
         key === 'j'
@@ -1594,7 +1687,7 @@ export function DirectoryView({
       event.preventDefault();
       if (previewRow) {
         if (previewEditMode) {
-          exitPreviewEdit();
+          if (mayDiscard()) exitPreviewEdit();
         } else {
           openPreviewEdit(previewRow);
         }
@@ -1615,32 +1708,13 @@ export function DirectoryView({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  useEffect(() => {
-    if (!actionsOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (actionsMenuRef.current && !actionsMenuRef.current.contains(event.target as Node)) {
-        setActionsOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setActionsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [actionsOpen]);
-
   const applyRuleSet = async (next: FilterRuleSet) => {
     const onlyCombinatorChanged = next.rules === ruleSet.rules;
     setActiveViewSlug(null);
+    setSearchBase(null);
+    setQueryText('');
     setRuleSet(next);
     if (next.rules.length === 0) {
-      setQueryText('');
       setShowAst(false);
     }
     if (onlyCombinatorChanged && next.rules.length < 2) return;
@@ -1654,6 +1728,7 @@ export function DirectoryView({
   };
 
   const changeViewMode = (next: ViewMode) => {
+    setExpandedDay(null);
     setViewMode(next);
     if (next === 'calendar') {
       setSelectedIds([]);
@@ -1672,8 +1747,10 @@ export function DirectoryView({
     setCollapsedGroups((prev) => (prev.includes(value) ? prev.filter((v) => v !== value) : [...prev, value]));
   };
 
-  const handleNlSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleNlSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (retryAt) return;
+    setThrottled(null);
     setActiveViewSlug(null);
     setLoading(true);
     try {
@@ -1682,12 +1759,24 @@ export function DirectoryView({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ object_slug: activeSlug, query: queryText }),
       });
+      if (res.status === 429) {
+        setThrottled('search');
+        setRetryAt(retryTime(res.headers.get('Retry-After')));
+        return;
+      }
       const json = (await res.json()) as { ok?: boolean; filter?: FilterNode | null; sort?: unknown };
       if (res.ok && json.ok) {
         const next = parseFilterAstToRules(json.filter, filterFields);
+        if (activeSlug === 'deal' && next.rules.some(rule => rule.kind === 'condition' && rule.field === 'status')) setCategory('');
+        setSearchBase(searchBase ?? { rules: ruleSet, sort: lastSort.current, viewSlug: activeViewSlug });
         setRuleSet(next);
         await runQuery(buildFilterAstFromRules(next, filterFields), { sort: json.sort });
+      } else {
+        if (res.status === 401 || res.status === 403) setListRefused(true);
+        setReadError([401,403].includes(res.status) ? 'You don’t have access to these records.' : 'Could not apply this filter.');
       }
+    } catch {
+      setReadError('Could not apply this filter.');
     } finally {
       setLoading(false);
     }
@@ -1695,15 +1784,31 @@ export function DirectoryView({
 
   const clearAllFilters = async () => {
     setActiveViewSlug(null);
+    setCategory('');
+    setOwner('');
     setMotionLaneFilter('all');
     setRuleSet({ combinator: 'and', rules: [] });
+    setSearchBase(null);
     setQueryText('');
     setShowAst(false);
     await runQuery(null);
   };
 
+  const clearSearch = async () => {
+    if (!searchBase) return;
+    setQueryText('');
+    setActiveViewSlug(searchBase.viewSlug);
+    setRuleSet(searchBase.rules);
+    setSearchBase(null);
+    if (searchBase.rules.rules.length === 0) setShowAst(false);
+    await runQuery(buildFilterAstFromRules(searchBase.rules, filterFields), { sort: searchBase.sort });
+    searchInput.current?.focus();
+  };
+
   const applySavedView = async (view: SavedViewRow) => {
     setActiveViewSlug(view.slug);
+    if (activeSlug === 'deal') setCategory('');
+    setSearchBase(null);
     const nextRules = parseFilterAstToRules(view.filter_ast_json, filterFields);
     setRuleSet(nextRules);
     if (nextRules.rules.length === 0) setShowAst(false);
@@ -1729,6 +1834,7 @@ export function DirectoryView({
     const nextViewMode = view.view_type === 'calendar' ? 'calendar' : 'table';
     setGroupBy(nextGroupBy);
     setCollapsedGroups([]);
+    setExpandedDay(null);
     setViewMode(nextViewMode);
 
     if (view.sort_json?.field) {
@@ -1765,12 +1871,16 @@ export function DirectoryView({
             ...(queryText.trim() ? { query: queryText.trim() } : {}),
           },
           columns_config: columnsConfigPayload,
-          visibility: 'workspace',
+          visibility: 'private',
         }),
       });
       const json = (await res.json()) as { ok?: boolean; view?: SavedViewRow; error?: { message?: string } };
       if (!res.ok || !json.ok || !json.view) {
         setBulkNotice(json.error?.message ?? `Could not save view (${res.status}).`);
+        return;
+      }
+      if (json.view.visibility !== 'private') {
+        setBulkNotice('Private visibility could not be confirmed. Check this view before sharing.');
         return;
       }
       const savedViewWithCols: SavedViewRow = {
@@ -1781,18 +1891,27 @@ export function DirectoryView({
       setActiveViewSlug(savedViewWithCols.slug);
       setNewViewName('');
       setSavingViewOpen(false);
-      setBulkNotice(`Saved view "${savedViewWithCols.name}" with shared column layout.`);
+      setBulkNotice(dataSource === 'preview' ? 'Sample view created on this page.' : `Saved view "${savedViewWithCols.name}".`);
+    } catch {
+      setBulkNotice('Could not save this view.');
     } finally {
       setSavingViewBusy(false);
     }
   };
 
   const handleDeleteView = async (slug: string) => {
+    setRemoveView(null);
+    setActionsOpen(false);
     const res = await fetch(`/api/crm/views/${encodeURIComponent(slug)}`, { method: 'DELETE' }).catch(() => null);
-    if (res && res.ok) {
+    if (!(await saveReply(res))) return setBulkNotice('Could not delete the view.');
+    {
       setSavedViews((prev) => prev.filter((v) => v.slug !== slug));
       if (activeViewSlug === slug) {
-        setActiveViewSlug(null);
+        setGroupBy('');
+        setExpandedDay(null);
+        setViewMode('table');
+        setSortField(null);
+        await clearAllFilters();
       }
     }
   };
@@ -1821,6 +1940,17 @@ export function DirectoryView({
     );
   };
 
+  const closeChange = () => {
+    if (bulkBusy) return;
+    if (companyChange && patchResults.length) setSelectedIds([]);
+    setCompanyChange(null);
+    setCompanyOwner('');
+    setCustomOwner(false);
+    setPatchResults([]);
+    setBulkOwner('');
+    setBulkStatusVal('');
+  };
+
   const saveInlinePatch = async (
     recordId: string,
     patch: Record<string, unknown>,
@@ -1828,7 +1958,8 @@ export function DirectoryView({
   ) => {
     const undo = (message: string) => {
       setRows((prev) => prev.map((r) => (String(r.id) === recordId ? revert(r) : r)));
-      setBulkNotice(message);
+      if ('owner_id' in patch) setOwnerFailure({id:recordId, message});
+      else setBulkNotice(message);
     };
     try {
       const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(recordId)}`, {
@@ -1836,9 +1967,12 @@ export function DirectoryView({
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(patch),
       });
-      if (!res.ok) {
-        const errJson = (await res.json().catch(() => null)) as { error?: { message?: string } } | null;
+      const errJson = await res.json().catch(() => null);
+      if (!res.ok || !errJson?.ok || errJson.record?.id !== recordId) {
         undo(errJson?.error?.message ?? `Inline update rejected (${res.status}).`);
+      } else {
+        const row = rows.find(item => item.id === recordId);
+        if (row) toast({title: recordDisplayTitle(activeSlug, {...row, ...errJson.record}) + ' is saved', tone:'ink'});
       }
     } catch {
       undo('Network error saving inline edit.');
@@ -1850,7 +1984,11 @@ export function DirectoryView({
     if (!cell) return;
     setEditingCell(null);
     const { recordId, field } = cell;
-    const rawVal = (overrideVal ?? cell.value).trim();
+    const input = (overrideVal ?? cell.value).trim();
+    if (input === cell.initial.trim()) return;
+    const rawVal = field === 'owner_id' && !cell.isCustom
+      ? ownerChoices.find(choice => choice.text === input)?.value ?? input
+      : input;
     const row = rows.find((r) => String(r.id) === recordId);
     // Saving an unchanged deal would still run its stage gate and add an audit event.
     if (!row || rawVal === cell.initial.trim()) return;
@@ -1904,7 +2042,7 @@ export function DirectoryView({
         body: JSON.stringify({ kind: 'lead_form', slug: 'wholesale-intake', expires_in_hours: 720 }),
       });
       const json = (await res.json()) as { ok?: boolean; portal_url?: string; portal_path?: string };
-      if (!res.ok || !json.ok || (!json.portal_url && !json.portal_path)) return;
+      if (!res.ok || !json.ok || (!json.portal_url && !json.portal_path)) return setBulkNotice('Could not create an intake link.');
       const url = json.portal_url ?? `${portalsBaseUrl.replace(/\/+$/, '')}${json.portal_path}`;
       let copied = false;
       try {
@@ -1914,31 +2052,88 @@ export function DirectoryView({
         copied = false;
       }
       setIntakeLink({ url, copied });
+    } catch {
+      setBulkNotice('Could not create an intake link.');
     } finally {
       setMintingIntake(false);
     }
   };
 
-  const navTabs = [
-    { slug: 'deal', label: 'Deals' },
-    { slug: 'company', label: 'Companies' },
-    { slug: 'person', label: 'People' },
-    { slug: 'lists', label: `Lists (${lists.length})` },
-    ...objects
-      .filter((o) => o.kind === 'custom')
-      .map((o) => ({ slug: String(o.slug), label: String(o.plural_name) })),
-  ];
-
-  const placeholderBySlug: Record<string, string> = {
-    deal: 'Ask naturally: e.g. "open deals > $25k in proposal closing this quarter"',
-    company: 'Ask naturally: e.g. "customer companies arr>$500k" or "industry:Retail"',
-    person: 'Ask naturally: e.g. "warm intros warmest" or "email:@northstarroasters.com"',
-  };
-
-  const activeList = lists.find((l) => String(l.slug) === selectedListSlug) ?? lists[0] ?? null;
-  const activeListColumns = (activeList?.columns as string[] | undefined) ?? [];
-  const activeListEntries = (activeList?.entries as CuratedListEntry[] | undefined) ?? [];
-  const activeListTarget = activeList ? String(activeList.target_object_slug ?? 'company') : 'company';
+  const singular = activeSlug === 'person' ? 'person' : String(activeObject?.singular_name ?? formatHumanLabel(activeSlug)).toLowerCase();
+  const plural = activeSlug === 'person' ? 'People' : String(activeObject?.plural_name ?? formatHumanLabel(activeSlug));
+  const activeList = lists.find((l) => String(l.slug) === selectedListSlug) ?? null;
+  const activeListTarget = String(activeList?.target_object_slug ?? 'company');
+  const [members, setMembers] = useState<CuratedListEntry[] | string | null>(null);
+  useEffect(() => {
+    setRemoval(null);
+    setMembers(null);
+    if (!activeList || dataSource === 'preview') return;
+    const controller = new AbortController();
+    async function loadMembers() {
+      try {
+        const res = await fetch(`/api/crm/lists/${encodeURIComponent(selectedListSlug)}/entries`, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        if (res.status === 401 || res.status === 403) {
+          setMembers('You don’t have access to this list.');
+          return;
+        }
+        const body = await res.json();
+        if (!res.ok || !body.ok || !Array.isArray(body.entries)) throw new Error();
+        if (!controller.signal.aborted) setMembers(body.entries.map((row: Record<string, unknown>) => ({
+          record_id: row.record_id,
+          label: recordDisplayTitle(activeListTarget, row),
+          sublabel: row.domain_norm || row.primary_email_norm,
+          type: row.lifecycle_stage ? formatHumanLabel(String(row.lifecycle_stage)) : undefined,
+          owner: row.owner_id || row.owner_name ? recordOwnerLabel(row.owner_id, row.owner_name) : undefined,
+          arr_cents: row.arr_cents,
+          values: row.entry_values_json,
+        })));
+      } catch {
+        if (!controller.signal.aborted) setMembers('Could not load this list.');
+      }
+    }
+    void loadMembers();
+    return () => controller.abort();
+  }, [activeList, activeListTarget, selectedListSlug, dataSource]);
+  const [removedSamples, setRemovedSamples] = useState<Record<string,string[]>>({});
+  const [removal, setRemoval] = useState<CuratedListEntry | null>(null);
+  const [removing, setRemoving] = useState(false);
+  const [removeError, setRemoveError] = useState('');
+  async function removeEntry(entry: CuratedListEntry) {
+    if (removing || !Array.isArray(members) && dataSource !== 'preview') return;
+    setRemoving(true);
+    setRemoveError('');
+    try {
+      if (dataSource === 'preview') {
+        setRemovedSamples(old => ({...old, [selectedListSlug]: [...(old[selectedListSlug] ?? []), entry.record_id]}));
+      } else {
+        const response = await fetch('/api/crm/lists/' + encodeURIComponent(selectedListSlug) +
+          '/entries/' + encodeURIComponent(entry.record_id), {method:'DELETE'});
+        if (response.status === 403 || response.status === 401) {
+          setRemoveError('You don’t have permission to edit this list.');
+          return;
+        }
+        const result = await response.json();
+        if (!response.ok || !result.ok || result.removed !== true) throw new Error();
+        setMembers(old => old === members && Array.isArray(old) ? old.filter(row => row.record_id !== entry.record_id) : old);
+      }
+      setRemoval(null);
+    } catch {
+      setRemoveError('Could not remove this record from the list. Check the list before trying again.');
+    } finally {
+      setRemoving(false);
+    }
+  }
+  const activeListEntries = dataSource === 'preview'
+    ? ((activeList?.entries as CuratedListEntry[] | undefined) ?? []).filter(row => !removedSamples[selectedListSlug]?.includes(row.record_id))
+    : members;
+  const activeListColumns = Array.isArray(activeListEntries)
+    ? [...new Set(activeListEntries.flatMap(row => Object.keys(row.values ?? {})))]
+    : [];
+  const listKind = (target: string) => String(objects.find(object => object.slug === target)?.plural_name ??
+    ({company:'Companies',person:'People',deal:'Deals'} as Record<string,string>)[target] ?? formatHumanLabel(target));
   const allVisibleIds = (
     recordGroups?.filter((g) => !collapsedGroups.includes(g.value)).flatMap((g) => g.rows) ?? sortedRows
   ).map((r) => String(r.id));
@@ -1958,20 +2153,23 @@ export function DirectoryView({
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const runBulkPatch = async (patch: Record<string, unknown>, label: string) => {
-    if (selectedIds.length === 0) return;
+  const runBulkPatch = async (patch: Record<string, unknown>, label: string, ids = selectedIds) => {
+    if (ids.length === 0) return;
     setBulkBusy(true);
     setBulkNotice(null);
+    const confirmed = new Map<string, Record<string, unknown>>();
     let updated = 0;
     let failed = 0;
     try {
-      for (const id of selectedIds) {
+      for (const id of ids) {
         const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
           method: 'PATCH',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(patch),
         }).catch(() => null);
-        if (res && res.ok) {
+        const saved = (await saveReply(res))?.record as Record<string, unknown> | undefined;
+        if (saved && saved.id === id) {
+          confirmed.set(id, saved);
           updated += 1;
         } else {
           failed += 1;
@@ -1979,15 +2177,20 @@ export function DirectoryView({
       }
       if (updated > 0) {
         setRows((prev) =>
-          prev.map((r) => (selectedIds.includes(String(r.id)) ? { ...r, ...patch } : r)),
+          prev.map((r) => (confirmed.get(String(r.id)) ?? r)),
         );
       }
       setBulkNotice(
-        `${label}: updated ${updated} record${updated === 1 ? '' : 's'}${failed > 0 ? ` (${failed} blocked)` : ''}.`,
+        `${label}: updated ${updated} record${updated === 1 ? '' : 's'}${failed > 0 ? ` (${failed} not confirmed)` : ''}.`,
       );
-      setSelectedIds([]);
-      setBulkOwner('');
-      setBulkStatusVal('');
+      setPatchResults(ids.map(id => {
+        const row = rows.find(item => item.id === id);
+        const saved = confirmed.get(id);
+        return {title:row ? recordDisplayTitle(activeSlug, row) : id, result: !saved ? 'Update not confirmed' : 'Updated' + ('consent_state' in patch ? ' · ' + String(saved.consent_state ?? 'Status unavailable') : '')};
+      }));
+      if (!companyChange) setSelectedIds([]);
+      if (!companyChange) setBulkOwner('');
+      if (!companyChange) setBulkStatusVal('');
     } finally {
       setBulkBusy(false);
     }
@@ -2000,7 +2203,7 @@ export function DirectoryView({
     let enriched = 0;
     const updates = new Map<string, Record<string, unknown>>();
     try {
-      for (const id of selectedIds) {
+      for (const id of companyChange ? selectedRows.map(row => String(row.id)) : selectedIds) {
         const row = rows.find((r) => String(r.id) === id);
         const body =
           activeSlug === 'company'
@@ -2012,11 +2215,11 @@ export function DirectoryView({
           body: JSON.stringify(body),
         }).catch(() => null);
         if (res && res.ok) {
-          enriched += 1;
           const json = (await res.json().catch(() => null)) as {
-            enrichment?: { industry?: string; title?: string };
+            ok?: boolean; enrichment?: { industry?: string; title?: string };
           } | null;
-          if (json?.enrichment) {
+          if (json?.ok && json.enrichment) {
+            enriched += 1;
             const patch: Record<string, unknown> = {};
             if (activeSlug === 'company' && json.enrichment.industry) patch.industry = json.enrichment.industry;
             if (activeSlug === 'person' && json.enrichment.title) patch.title = json.enrichment.title;
@@ -2032,12 +2235,17 @@ export function DirectoryView({
           }),
         );
       }
+      setPatchResults(selectedRows.map(row => ({title:recordDisplayTitle(activeSlug, row),
+        result:updates.has(String(row.id)) ? 'Enriched' : 'No update confirmed'})));
       setBulkNotice(`Enriched ${enriched} ${activeSlug} record${enriched === 1 ? '' : 's'}.`);
-      setSelectedIds([]);
+      if (!companyChange) setSelectedIds([]);
     } finally {
       setBulkBusy(false);
     }
   };
+
+  const bulkDraftText = (title: string) =>
+    `Hi there,\n\nReaching out directly with a quick note tailored to ${title}. Happy to share a 1:1 buyer brief or jump on a 15-minute walkthrough if helpful.\n\nBest,\nYour Archway Team`;
 
   const runBulkQueueTodayDrafts = async () => {
     if (selectedIds.length === 0) return;
@@ -2045,13 +2253,13 @@ export function DirectoryView({
     setBulkNotice(null);
     let queued = 0;
     try {
-      const targetRows = rows.filter((r) => selectedIds.includes(String(r.id))).slice(0, 10);
+      const targetRows = selectedRows.slice(0, 10);
       for (const row of targetRows) {
         const id = String(row.id);
         const title = recordDisplayTitle(activeSlug, row);
         const lane = resolveRecordMotionLane(row);
         const origin = resolveRecordOriginBucket(row);
-        const res = await fetch('/api/crm/agent/proposals', {
+        const res = await fetch('/api/crm/agent-proposals', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -2064,16 +2272,16 @@ export function DirectoryView({
             ...(activeSlug === 'person' ? { person_id: id } : {}),
             headline: `Follow up (${lane} lane): ${title}`,
             rationale: `Queued from /directory/${activeSlug} bulk action.${origin ? ` Immutable origin bucket: ${origin}.` : ''}`,
-            draft_reply_subject: `Quick follow-up — ${title}`,
-            draft_reply_text: `Hi there,\n\nReaching out directly with a quick note tailored to ${title}. Happy to share a 1:1 buyer brief or jump on a 15-minute walkthrough if helpful.\n\nBest,\nYour Archway Team`,
+            draft_reply_subject: `Quick follow-up - ${title}`,
+            draft_reply_text: bulkDraftText(title),
             payload: { motion_lane: lane, origin_bucket: origin ?? 'other' },
           }),
         }).catch(() => null);
-        if (res?.ok) queued += 1;
+        if ((await saveReply(res))?.proposal) queued += 1;
       }
       setBulkNotice(
         queued > 0
-          ? `Queued ${queued} human-approval outreach draft${queued === 1 ? '' : 's'} onto /today.`
+          ? `Queued ${queued} drafts for review in Today. ${targetRows.length - queued} could not be confirmed.`
           : 'Could not queue Today drafts right now.',
       );
       setSelectedIds([]);
@@ -2082,40 +2290,34 @@ export function DirectoryView({
     }
   };
 
-  const runBulkEnrollMultiInbox = async () => {
-    if (selectedIds.length === 0 || activeSlug !== 'person') return;
+  const runBulkEnrollMultiInbox = async (ids: string[], template: SequenceTemplateOption, skipped: number) => {
+    if (ids.length === 0 || activeSlug !== 'person') return;
     setBulkBusy(true);
     setBulkNotice(null);
     try {
-      const tplRes = await fetch('/api/crm/sequence-templates')
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null);
-      const activeTemplates = Array.isArray(tplRes?.templates)
-        ? (tplRes.templates as Array<{ slug?: string; status?: string }>).filter((t) => (t.status ?? 'active') === 'active' && t.slug)
-        : [];
-      const sequenceSlug = activeTemplates[0]?.slug ?? 'post_sample_followup';
-      const res = await fetch('/api/crm/cadences/enroll-batch', {
+      const res = await fetch(reviewFirst ? '/api/crm/cadences/enroll-reviewed' : '/api/crm/cadences/enroll-batch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
-          sequence_slug: sequenceSlug,
-          person_ids: selectedIds.slice(0, 50),
+          sequence_slug: template.slug,
+          person_ids: ids,
+          mailbox_ids: reviewSender ? [reviewSender] : undefined,
         }),
-      });
-      const json = (await res.json().catch(() => null)) as {
+      }).catch(() => null);
+      const json = (await res?.json().catch(() => null)) as {
         ok?: boolean;
         enrolled_count?: number;
         skipped_count?: number;
         mailbox_summary?: Array<{ assigned_now?: number }>;
         error?: { message?: string };
       } | null;
-      if (!res.ok || !json?.ok) {
-        setBulkNotice(json?.error?.message ?? 'Could not enroll selected contacts in sequence.');
+      if (!res?.ok || !json?.ok || !Number.isInteger(json.enrolled_count) || !Number.isInteger(json.skipped_count)) {
+        setBulkNotice(json?.error?.message ?? 'Could not confirm these enrollments. Check Sequences before trying again.');
         return;
       }
-      const usedInboxes = (json.mailbox_summary ?? []).filter((m) => Number(m.assigned_now ?? 0) > 0).length;
+      const usedInboxes = json.mailbox_summary?.filter((m) => Number(m.assigned_now ?? 0) > 0).length;
       setBulkNotice(
-        `Enrolled ${json.enrolled_count ?? 0} contacts in ${sequenceSlug} across ${Math.max(1, usedInboxes)} sender ${usedInboxes === 1 ? 'mailbox' : 'mailboxes'}${json.skipped_count ? ` (${json.skipped_count} skipped)` : ''}.`,
+        `Enrolled ${json.enrolled_count} contacts in ${template.name}. ${skipped + json.skipped_count!} skipped. ${ids.length - json.enrolled_count! - json.skipped_count!} failed.${usedInboxes == null ? '' : ` ${usedInboxes} sender mailboxes used.`}`,
       );
       setSelectedIds([]);
     } finally {
@@ -2127,13 +2329,10 @@ export function DirectoryView({
     if (selectedIds.length === 0 || (activeSlug !== 'company' && activeSlug !== 'deal')) return;
     setBulkBusy(true);
     setBulkNotice(null);
-    let created = 0;
-    let firstUrl: string | null = null;
+    setBulkRooms([]);
+    const results: typeof bulkRooms = [];
     try {
-      const ids = selectedIds.slice(0, 5);
-      for (const id of ids) {
-        const row = rows.find((r) => String(r.id) === id);
-        const title = row ? recordDisplayTitle(activeSlug, row) : 'Account';
+      for (const {id, title} of previewSelectedRows(5)) {
         const res = await fetch('/api/crm/abm/rooms', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
@@ -2143,40 +2342,41 @@ export function DirectoryView({
             welcome_note: `Prepared directly for ${title}. Review pricing, milestones, and next steps below.`,
           }),
         }).catch(() => null);
-        const json = res?.ok ? ((await res.json().catch(() => null)) as { room_url?: string } | null) : null;
-        if (res?.ok) {
-          created += 1;
-          if (!firstUrl && json?.room_url) firstUrl = json.room_url;
-        }
+        const json = await saveReply(res);
+        const address = typeof json?.portal_url === 'string' && URL.canParse(json.portal_url) ? new URL(json.portal_url) : null;
+        const url = address?.protocol === 'https:' ? address.href : null;
+        results.push({id, title, url});
       }
-      setBulkNotice(
-        created > 0
-          ? `Launched ${created} 1:1 ABM Buyer Room${created === 1 ? '' : 's'}${firstUrl ? ` (${firstUrl})` : ''}.`
-          : 'Could not launch ABM Buyer Rooms right now.',
-      );
+      setBulkRooms(results);
       setSelectedIds([]);
     } finally {
       setBulkBusy(false);
     }
   };
 
-  const runBulkAddToList = async () => {
-    const targetList = bulkListSlug || (eligibleLists[0] ? String(eligibleLists[0].slug) : '');
-    if (!targetList || selectedIds.length === 0) return;
+  const targetList = eligibleListOptions.find(option => option.value === bulkListSlug) ?? eligibleListOptions[0];
+  const runBulkAddToList = async (entries: Array<{id: string; title: string}>) => {
+    if (!targetList || !entries.length) return;
     setBulkBusy(true);
     setBulkNotice(null);
-    let added = 0;
+    const failed: typeof entries = [];
+    let skipped = 0;
     try {
-      for (const id of selectedIds) {
-        const res = await fetch(`/api/crm/lists/${encodeURIComponent(targetList)}/entries`, {
+      for (const entry of entries) {
+        const res = await fetch(`/api/crm/lists/${encodeURIComponent(targetList.value)}/entries`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ record_id: id, values: {} }),
+          body: JSON.stringify({ record_id: entry.id, add_only: true }),
         }).catch(() => null);
-        if (res && res.ok) added += 1;
+        const result = await saveReply(res);
+        if (result?.skipped === true) skipped++;
+        else if (!result?.entry) failed.push(entry);
       }
-      setBulkNotice(`Added ${added} record${added === 1 ? '' : 's'} to list ${targetList}.`);
-      setSelectedIds([]);
+      const added = entries.length - failed.length - skipped;
+      setBulkNotice(`Added ${added} of ${entries.length} to ${targetList.label}.` +
+        (skipped ? ` Skipped ${skipped} already on the list.` : '') +
+        (failed.length ? ' Could not confirm: ' + failed.map(entry => entry.title).join(', ') : ''));
+      setSelectedIds(failed.map(entry => entry.id));
     } finally {
       setBulkBusy(false);
     }
@@ -2188,8 +2388,8 @@ export function DirectoryView({
   const cadenceTemplate = cadenceRuns.find((r) => r.cadence_slug === cadenceSlug && r.steps_json?.length);
   const cadenceSteps = toBulkCadenceSteps(cadenceTemplate?.steps_json ?? DEFAULT_CADENCE_STEPS);
 
-  const runBulkEnroll = async () => {
-    if (selectedIds.length === 0 || cadenceSlug.length < 2) return;
+  const runBulkEnroll = async (ids: string[], senderId: string) => {
+    if (ids.length === 0 || cadenceSlug.length < 2) return;
     setBulkBusy(true);
     setBulkNotice(null);
     let enrolled = 0;
@@ -2199,7 +2399,7 @@ export function DirectoryView({
     const skip = (reason: keyof typeof SKIP_LABELS) => skipped.set(reason, (skipped.get(reason) ?? 0) + 1);
     try {
       const { active, runs } = await loadCadenceOptions();
-      const mailbox = active.find((m) => m.id === mailboxId) ?? (mailboxId ? undefined : active[0]);
+      const mailbox = active.find((m) => m.id === senderId);
       if (!mailbox) {
         setBulkNotice('No active mailbox is available. Connect or resume a rep mailbox, then enroll again.');
         return;
@@ -2207,7 +2407,7 @@ export function DirectoryView({
       const alreadyActive = new Set(
         runs.filter((r) => r.cadence_slug === cadenceSlug && (r.status === 'active' || r.status === 'paused')).map((r) => String(r.person_id)),
       );
-      for (const id of selectedIds) {
+      for (const id of ids) {
         if (alreadyActive.has(id)) {
           skip('already_enrolled');
           continue;
@@ -2234,11 +2434,11 @@ export function DirectoryView({
             ...(sequenceTemplate ? { sequence_slug: sequenceTemplate.slug } : { steps: cadenceSteps }),
           }),
         }).catch(() => null);
-        if (res?.ok) {
+        if ((await saveReply(res))?.run) {
           enrolled += 1;
         } else {
           failed += 1;
-          const errJson = (await res?.json().catch(() => null)) as { error?: { message?: string } } | null | undefined;
+          const errJson = (res?.bodyUsed ? null : await res?.json().catch(() => null)) as { error?: { message?: string } } | null | undefined;
           firstError ||= errJson?.error?.message ?? (res ? `Enrollment rejected (${res.status}).` : 'Network error.');
         }
       }
@@ -2273,7 +2473,7 @@ export function DirectoryView({
         const res = await fetch(`/api/crm/objects/${encodeURIComponent(activeSlug)}/records/${encodeURIComponent(id)}`, {
           method: 'DELETE',
         }).catch(() => null);
-        if (res && res.ok) {
+        if (await saveReply(res)) {
           archivedIds.push(id);
         } else {
           failed += 1;
@@ -2294,11 +2494,29 @@ export function DirectoryView({
 
   const renderRecordRow = (row: Record<string, unknown>) => {
     const id = String(row.id);
+    if (ownerFailure?.id !== id) return recordRow(row);
+    return <Fragment key={id}>
+      <tr><td colSpan={tableColumns.length + (isCustom ? 2 : 1)}>
+        <Notice title="Owner was not changed." error warning>{ownerFailure.message}</Notice>
+      </td></tr>
+      {recordRow(row)}
+      <tr><td colSpan={tableColumns.length + (isCustom ? 2 : 1)}>
+        <Button size="sm" variant="secondary" style={{width:'100%'}} onClick={() => {
+          setOwnerFailure(null);
+          const initial = String(row.owner_id ?? '');
+          setEditingCell({recordId:id, field:'owner_id', initial, value:initial});
+        }}>Try again</Button>
+      </td></tr>
+    </Fragment>;
+  };
+
+  const recordRow = (row: Record<string, unknown>) => {
+    const id = String(row.id);
     const href = `/records/${activeSlug}/${id}`;
     const isChecked = selectedIds.includes(id);
     const isPreviewed = previewRecordId === id;
     const isFocused = focusedRecordId === id;
-    const rowHighlightStyle = isPreviewed && !isFocused
+    const rowHighlightStyle = editingCell?.recordId === id || (isPreviewed && !isFocused)
       ? { backgroundColor: 'color-mix(in srgb, var(--ds-brand) 7%, var(--ds-card))' }
       : undefined;
 
@@ -2313,11 +2531,11 @@ export function DirectoryView({
     const renderQuickPreviewTrigger = (titleLabel: string) => (
       <button
         type="button"
-        className="crm-btn crm-btn-ghost crm-btn-sm"
+        className={isCustom ? "crm-btn crm-btn-sm" : "crm-btn crm-btn-ghost crm-btn-sm"}
         aria-label={`Quick preview ${titleLabel}`}
         aria-pressed={isPreviewed}
         title="Quick preview (P)"
-        style={{
+        style={isCustom ? undefined : {
           minHeight: '1.5rem',
           padding: '0.125rem 0.375rem',
           color: isPreviewed ? 'var(--ds-brand)' : 'var(--ds-dim)',
@@ -2330,13 +2548,13 @@ export function DirectoryView({
           if (idx >= 0) setFocusedRowIdx(idx);
           if (previewRecordId === id) {
             closePreview();
-          } else {
+          } else if (mayDiscard()) {
             setPreviewRecordId(id);
             exitPreviewEdit();
           }
         }}
       >
-        <PanelRightOpen size={13} aria-hidden="true" />
+        {['company','person','deal'].includes(activeSlug) ? <PanelRightOpen size={13} aria-hidden="true" /> : 'Quick look'}
       </button>
     );
 
@@ -2355,18 +2573,22 @@ export function DirectoryView({
         editingCell?.recordId === id && editingCell.field === field;
       if (isEditing) {
         return (
+          <span className={field === 'owner_id' ? 'crm-owner-editor' : undefined}>
           <input
+            list={field === 'owner_id' ? 'crm-owner-options' : undefined}
             aria-label={`Edit ${field}`}
             className="crm-input"
             type={opts.type === 'date' ? 'date' : 'text'}
             inputMode={opts.type === 'money' ? 'decimal' : undefined}
             style={{
-              minHeight: '1.75rem',
+              minHeight: '2.25rem',
               width: opts.type === 'money' ? '6.75rem' : opts.type === 'date' ? '8.75rem' : '8.5rem',
-              fontSize: '0.75rem',
+              fontSize: '0.875rem',
               padding: '0.1875rem 0.4375rem',
             }}
-            value={editingCell.value}
+            value={field === 'owner_id' && editingCell.value === editingCell.initial
+              ? ownerChoices.find(choice => choice.value === editingCell.initial)?.text ?? editingCell.value
+              : editingCell.value}
             autoFocus
             onChange={(e) => setEditingCell({ ...editingCell, value: e.target.value })}
             onBlur={() => commitInlineEdit()}
@@ -2399,22 +2621,26 @@ export function DirectoryView({
               }
             }}
           />
+          {field === 'owner_id' && <ChevronDown size={14} aria-hidden/>}
+          </span>
         );
       }
       return (
+        <>
         <button
           type="button"
           className={`crm-inline-trigger group ${opts.className ?? ''}`}
           title="Click to edit inline"
           data-inline-edit
           onClick={() => {
-            const initial = opts.initial ?? (display === '—' ? '' : display);
+            const initial = opts.initial ?? (display === '-' ? '' : display);
             setEditingCell({ recordId: id, field, value: initial, initial, isCustom: opts.isCustomField });
           }}
         >
           {opts.displayNode ?? display}
           {pencil}
         </button>
+        </>
       );
     };
 
@@ -2454,7 +2680,7 @@ export function DirectoryView({
           onClick={() => setEditingCell({ recordId: id, field, value: currentVal, initial: currentVal })}
         >
           {badge?.tone ? (
-            <span className="crm-pastel-tag" data-tone={badge.tone}>
+            <span >
               {formatHumanLabel(currentVal)}
             </span>
           ) : (
@@ -2470,7 +2696,7 @@ export function DirectoryView({
       const stageSlug = String(row.stage_slug ?? '');
       const stageOptions = pipelineStages[String(row.pipeline_slug ?? '')] ?? stageSlugs;
       const status = String(row.status ?? 'open');
-      const amountCents = Number(row.amount_cents ?? 0);
+      const amountCents = knownCents(row.amount_cents) ? Number(row.amount_cents) : null;
       const ownerId = row.owner_id ? String(row.owner_id) : '';
       const renderDealCell = (col: ColumnDef): ReactNode => {
         switch (col.key) {
@@ -2478,16 +2704,11 @@ export function DirectoryView({
             return (
               <td key={col.key}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-                    <EntityAvatar label={dealTitle} />
-                    <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
-                      {dealTitle}
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0, flex: 1 }}>
+                    <Link href={href} className="crm-table-name" title={dealTitle}>
+                      {Boolean(row.company_name) && <span>{String(row.company_name)}</span>}
+                      <span className={row.company_name ? 'crm-muted' : undefined}>{dealTitle}</span>
                     </Link>
-                    {Boolean(row.is_rotting) && (
-                      <span className="crm-pastel-tag crm-num" data-tone="rose" style={{ fontSize: '0.6875rem' }}>
-                        {String(row.days_in_stage)}d
-                      </span>
-                    )}
                   </span>
                   {renderQuickPreviewTrigger(dealTitle)}
                 </div>
@@ -2506,7 +2727,7 @@ export function DirectoryView({
                   : renderInlineText('stage_slug', formatHumanLabel(stageSlug), {
                       initial: stageSlug,
                       displayNode: (
-                        <span className="crm-pastel-tag" data-tone={dealStageTone(stageSlug)}>
+                        <span>
                           {formatHumanLabel(stageSlug)}
                         </span>
                       ),
@@ -2536,11 +2757,11 @@ export function DirectoryView({
             );
           case 'amount_cents':
             return (
-              <td key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
+              <td key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 400, whiteSpace: 'nowrap' }}>
                 {renderInlineText(
                   'amount_cents',
-                  formatCurrencyCents(amountCents, String(row.currency ?? 'USD')),
-                  { type: 'money', initial: (amountCents / 100).toFixed(2) },
+                  amountCents == null ? 'No amount' : formatCurrencyCents(amountCents, String(row.currency ?? '')),
+                  { type: 'money', className: 'crm-edit-amount', initial: amountCents == null ? '' : (amountCents / 100).toFixed(2) },
                 )}
               </td>
             );
@@ -2548,7 +2769,7 @@ export function DirectoryView({
             const weighted = computeDealWeightedCents(row);
             return (
               <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                {formatCurrencyCents(weighted, String(row.currency ?? 'USD'))}
+                {amountCents == null ? 'No amount' : formatCurrencyCents(weighted, String(row.currency ?? ''))}
               </td>
             );
           }
@@ -2558,24 +2779,30 @@ export function DirectoryView({
               status: typeof row.status === 'string' ? row.status : 'open',
               stageSlug: typeof row.stage_slug === 'string' ? row.stage_slug : '',
               daysInStage: typeof row.days_in_stage === 'number' ? row.days_in_stage : undefined,
-              isRotting: Boolean(row.is_rotting),
+              isRotting: typeof row.is_rotting === 'boolean' ? row.is_rotting : undefined,
+              rottingDays: row.rotting_days == null ? undefined : Number(row.rotting_days),
               committeeCount: typeof row.linked_count === 'number' ? row.linked_count : undefined,
               amountCents: typeof row.amount_cents === 'number' ? row.amount_cents : undefined,
               closeDate: typeof row.close_date === 'string' ? row.close_date : null,
             });
-            const tone: PastelTone =
-              health.band === 'healthy' ? 'emerald' : health.band === 'watch' ? 'amber' : 'rose';
+            const stalled = row.is_rotting === true;
+            const days = typeof row.days_in_stage === 'number' ? Math.floor(row.days_in_stage) : null;
+            const limit = Number(row.rotting_days);
+            const label = stalled && days !== null
+              ? days + ' days' + (limit > 0 ? ', limit ' + limit : ' in stage')
+              : stalled ? 'Overdue' : health.band === 'healthy' ? 'On track' : health.label.charAt(0) + health.label.slice(1).toLowerCase();
             return (
               <td key={col.key}>
-                <span className="crm-pastel-tag" data-tone={tone} title={health.topCue}>
-                  {health.label} ({health.score})
+                <span className="crm-state" data-tone={stalled || health.band === 'at_risk' ? 'bad' : health.band === 'watch' ? 'warn' : 'ok'}
+                  title={health.label + ' (' + health.score + ') · ' + health.topCue}>
+                  {label}
                 </span>
               </td>
             );
           }
           case 'close_date':
             return (
-              <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+              <td key={col.key} style={{ whiteSpace: 'nowrap' }}>
                 {renderInlineText(
                   'close_date',
                   formatShortDate(row.close_date ? String(row.close_date) : null),
@@ -2585,28 +2812,27 @@ export function DirectoryView({
             );
           case 'owner_id':
             return (
-              <td key={col.key} style={{ textAlign: 'right' }}>
-                {renderInlineText('owner_id', ownerId || '—', {
+              <td key={col.key}>
+                {renderInlineText('owner_id', ownerId || '-', {
                   initial: ownerId,
-                  displayNode: <TeammatePill ownerId={ownerId} />,
+                  displayNode: <Teammate row={row} />,
                 })}
               </td>
             );
           default:
-            return <td key={col.key}>—</td>;
+            return <td key={col.key}>-</td>;
         }
       };
       return (
         <tr key={id} data-record-id={id} data-kbd-active={isFocused ? 'true' : undefined} style={rowHighlightStyle}>
           <td>
-            <input
-              type="checkbox"
+            <Checkbox
               aria-label={`Select ${dealTitle}`}
               checked={isChecked}
-              onChange={() => toggleSelectRow(id)}
+              onCheckedChange={() => toggleSelectRow(id)}
             />
           </td>
-          {visibleColumns.map(renderDealCell)}
+          {tableColumns.map(renderDealCell)}
         </tr>
       );
     }
@@ -2621,18 +2847,32 @@ export function DirectoryView({
         switch (col.key) {
           case 'name':
             return (
-              <td key={col.key}>
+              <td key={col.key} className="crm-company-name">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
                     <EntityAvatar label={companyName} />
-                    <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
-                      {companyName}
+                    <Link href={href} className="crm-table-name" title={companyName}>
+                      <span>{companyName}</span>
                     </Link>
                   </span>
                   {renderQuickPreviewTrigger(companyName)}
                 </div>
+                <span className="crm-company-row-description crm-dim">
+                  {formatHumanLabel(lifecycle)}, {phoneCompany ? renderInlineText('owner_id', ownerId || '-', {
+                    initial: ownerId, displayNode: recordOwnerLabel(row.owner_id, row.owner_name),
+                  }) : recordOwnerLabel(row.owner_id, row.owner_name)}
+                </span>
+                <span className="crm-company-row-value" aria-label="Open deal amount">
+                  {row.open_deal_cents == null ? '—' : formatCurrencyCents(Number(row.open_deal_cents), String(row.currency ?? ''))}
+                </span>
               </td>
             );
+          case 'last_contacted_at':
+            return <td key={col.key}>{row.last_contacted_at ? formatWorkDate(row.last_contacted_at) : '—'}</td>;
+          case 'open_deal_cents':
+          case 'purchases_12m_cents':
+            return <td key={col.key} className="crm-num crm-align-end">{row[col.key] == null
+              ? '—' : formatCurrencyCents(Number(row[col.key]), String(row.currency ?? ''))}</td>;
           case 'ai_score':
             return (
               <td key={col.key}>
@@ -2642,22 +2882,22 @@ export function DirectoryView({
           case 'domain_norm': {
             const domainVal = String(row.domain_norm ?? '').trim();
             return (
-              <td key={col.key} className="crm-mono crm-muted">
-                {renderInlineText('domain_norm', domainVal || '—', { initial: domainVal })}
+              <td key={col.key} className="crm-muted">
+                {renderInlineText('domain_norm', domainVal || '-', { initial: domainVal })}
               </td>
             );
           }
           case 'industry':
             return (
               <td key={col.key}>
-                {renderInlineText('industry', industry || '—', {
+                {renderInlineText('industry', industry || '-', {
                   initial: industry,
                   displayNode: industry ? (
-                    <span className="crm-pastel-tag" data-tone={categoricalTone(industry)}>
+                    <span >
                       {industry}
                     </span>
                   ) : (
-                    <span className="crm-dim">—</span>
+                    <span className="crm-dim">-</span>
                   ),
                 })}
               </td>
@@ -2667,8 +2907,8 @@ export function DirectoryView({
               <td key={col.key} className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
                 {renderInlineText(
                   'arr_cents',
-                  row.arr_cents ? formatCurrencyCents(arrCents, String(row.currency ?? 'USD')) : '—',
-                  { type: 'money', initial: row.arr_cents ? (arrCents / 100).toFixed(2) : '' },
+                  row.arr_cents != null ? formatCurrencyCents(arrCents, String(row.currency ?? '')) : '-',
+                  { type: 'money', initial: row.arr_cents != null ? (arrCents / 100).toFixed(2) : '' },
                 )}
               </td>
             );
@@ -2676,7 +2916,7 @@ export function DirectoryView({
             const mrr = computeCompanyImpliedMrrCents(row);
             return (
               <td key={col.key} className="crm-num crm-muted" style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                {mrr > 0 ? `${formatCurrencyCents(mrr, String(row.currency ?? 'USD'))}/mo` : '—'}
+                {mrr > 0 ? `${formatCurrencyCents(mrr, String(row.currency ?? ''))}/mo` : '-'}
               </td>
             );
           }
@@ -2685,11 +2925,11 @@ export function DirectoryView({
             return (
               <td key={col.key}>
                 {badge ? (
-                  <span className="crm-pastel-tag" data-tone={badge.tone}>
+                  <span >
                     {badge.label}
                   </span>
                 ) : (
-                  <span className="crm-dim">—</span>
+                  <span className="crm-dim">-</span>
                 )}
               </td>
             );
@@ -2712,35 +2952,35 @@ export function DirectoryView({
             );
           case 'owner_id':
             return (
-              <td key={col.key} style={{ textAlign: 'right' }}>
-                {renderInlineText('owner_id', ownerId || '—', {
+              <td key={col.key}>
+                {renderInlineText('owner_id', ownerId || '-', {
                   initial: ownerId,
-                  displayNode: <TeammatePill ownerId={ownerId} />,
+                  displayNode: <Teammate row={row} />,
                 })}
               </td>
             );
           default:
-            return <td key={col.key}>—</td>;
+            return <td key={col.key}>-</td>;
         }
       };
       return (
         <tr key={id} data-record-id={id} data-kbd-active={isFocused ? 'true' : undefined} style={rowHighlightStyle}>
           <td>
-            <input
-              type="checkbox"
+            <Checkbox
               aria-label={`Select ${companyName}`}
               checked={isChecked}
-              onChange={() => toggleSelectRow(id)}
+              onCheckedChange={() => toggleSelectRow(id)}
             />
           </td>
-          {visibleColumns.map(renderCompanyCell)}
+          {tableColumns.map(renderCompanyCell)}
         </tr>
       );
     }
 
     if (activeSlug === 'person') {
       const personName = recordDisplayTitle('person', row);
-      const consent = String(row.consent_state ?? 'unknown');
+      const consent = String(row.consent_state ?? '');
+      const companyName = typeof row.company_name === 'string' && row.company_name.trim() ? row.company_name : null;
       const ownerId = row.owner_id ? String(row.owner_id) : '';
       const renderPersonCell = (col: ColumnDef): ReactNode => {
         switch (col.key) {
@@ -2750,8 +2990,9 @@ export function DirectoryView({
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
                     <EntityAvatar label={personName} round />
-                    <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
-                      {personName}
+                    <Link href={href} className="crm-table-name" title={personName}>
+                      <span>{personName}</span>
+                      {typeof row.title === 'string' && row.title && <small>{row.title}</small>}
                     </Link>
                   </span>
                   {renderQuickPreviewTrigger(personName)}
@@ -2764,57 +3005,60 @@ export function DirectoryView({
                 <AiReasoningCell row={row} objectSlug="person" recordHref={href} mode="score" />
               </td>
             );
+          case 'company_name':
+            return <td key={col.key}>{
+              row.company_id ? <Link href={`/records/company/${encodeURIComponent(String(row.company_id))}`}>
+                {companyName ?? 'Linked company'}
+              </Link> : companyName ?? 'Unavailable'
+            }</td>;
           case 'title':
             return (
               <td key={col.key} className="crm-muted">
-                {renderInlineText('title', String(row.title ?? '—'))}
+                {renderInlineText('title', String(row.title ?? '-'))}
               </td>
             );
           case 'primary_email_norm':
             return (
-              <td key={col.key} className="crm-mono">
-                {String(row.primary_email_norm ?? '—')}
+              <td key={col.key} >
+                {String(row.primary_email_norm ?? '-')}
               </td>
             );
           case 'consent_state':
             return (
               <td key={col.key}>
-                {renderInlineSelect(
-                  'consent_state',
-                  consent,
-                  [
-                    { value: 'granted', label: 'Granted' },
-                    { value: 'unknown', label: 'Unknown' },
-                    { value: 'withdrawn', label: 'Withdrawn' },
-                  ],
-                  { tone: consentTone(consent) },
-                )}
+                <span className="crm-state" data-tone={consent === 'granted' ? 'ok' : consent === 'unknown' ? 'warn' : 'neutral'}>{
+                  consent === 'granted' ? 'Allowed' : consent === 'withdrawn' ? 'Opted out' :
+                    consent === 'unknown' ? 'Not asked' : consent ? formatHumanLabel(consent) : '—'
+                }</span>
               </td>
             );
+          case 'last_contacted_at':
+            return <td key={col.key} style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
+              {row.last_contacted_at ? formatShortDate(String(row.last_contacted_at)) : '—'}
+            </td>;
           case 'owner_id':
             return (
-              <td key={col.key} style={{ textAlign: 'right' }}>
-                {renderInlineText('owner_id', ownerId || '—', {
+              <td key={col.key}>
+                {renderInlineText('owner_id', ownerId || '-', {
                   initial: ownerId,
-                  displayNode: <TeammatePill ownerId={ownerId} />,
+                  displayNode: <Teammate row={row} />,
                 })}
               </td>
             );
           default:
-            return <td key={col.key}>—</td>;
+            return <td key={col.key}>-</td>;
         }
       };
       return (
         <tr key={id} data-record-id={id} data-kbd-active={isFocused ? 'true' : undefined} style={rowHighlightStyle}>
           <td>
-            <input
-              type="checkbox"
+            <Checkbox
               aria-label={`Select ${personName}`}
               checked={isChecked}
-              onChange={() => toggleSelectRow(id)}
+              onCheckedChange={() => toggleSelectRow(id)}
             />
           </td>
-          {visibleColumns.map(renderPersonCell)}
+          {tableColumns.map(renderPersonCell)}
         </tr>
       );
     }
@@ -2828,22 +3072,21 @@ export function DirectoryView({
           <td key={col.key}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', minWidth: 0 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-                <EntityAvatar label={customTitle} />
-                <Link href={href} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}>
-                  {customTitle}
+
+                <Link href={href} className="crm-table-name" title={customTitle}>
+                  <span>{customTitle}</span>
                 </Link>
               </span>
-              {renderQuickPreviewTrigger(customTitle)}
             </div>
           </td>
         );
       }
       if (col.key === 'owner_id') {
         return (
-          <td key={col.key} style={{ textAlign: 'right' }}>
-            {renderInlineText('owner_id', ownerId || '—', {
+          <td key={col.key}>
+            {renderInlineText('owner_id', ownerId || '-', {
               initial: ownerId,
-              displayNode: <TeammatePill ownerId={ownerId} />,
+              displayNode: <Teammate row={row} />,
             })}
           </td>
         );
@@ -2863,7 +3106,7 @@ export function DirectoryView({
               ? isSelect
                 ? formatHumanLabel(String(v))
                 : String(v)
-              : '—';
+              : '-';
         return (
           <td
             key={col.key}
@@ -2882,29 +3125,23 @@ export function DirectoryView({
               type: isMoney ? 'money' : f?.field_type === 'date' ? 'date' : 'text',
               initial: isMoney && typeof v === 'number' ? (v / 100).toFixed(2) : v ? String(v) : '',
               isCustomField: true,
-              displayNode:
-                isSelect && v !== undefined && v !== null ? (
-                  <span className="crm-pastel-tag" data-tone={categoricalTone(String(v))}>
-                    {formatted}
-                  </span>
-                ) : undefined,
             })}
           </td>
         );
       }
-      return <td key={col.key}>—</td>;
+      return <td key={col.key}>-</td>;
     };
     return (
       <tr key={id} data-record-id={id} data-kbd-active={isFocused ? 'true' : undefined} style={rowHighlightStyle}>
         <td>
-          <input
-            type="checkbox"
+          <Checkbox
             aria-label={`Select ${customTitle}`}
             checked={isChecked}
-            onChange={() => toggleSelectRow(id)}
+            onCheckedChange={() => toggleSelectRow(id)}
           />
         </td>
-        {visibleColumns.map(renderCustomCell)}
+        {tableColumns.map(renderCustomCell)}
+        {isCustom && <td>{renderQuickPreviewTrigger(customTitle)}</td>}
       </tr>
     );
   };
@@ -2912,7 +3149,9 @@ export function DirectoryView({
   const renderSortHeader = (col: ColumnDef) => {
     const active = sortField === col.key;
     const isPinned = Boolean(col.locked || pinnedCols.includes(col.key));
-    const widthPx = colWidths[col.key];
+    const widthPx = fitted
+      ? (col.locked ? undefined : colWidths[col.key] ?? (col.key === 'primary_email_norm' ? 260 : 150))
+      : colWidths[col.key] ?? (col.locked ? (activeSlug === 'company' ? 345 : 280) : undefined);
     return (
       <th
         key={col.key}
@@ -2966,13 +3205,10 @@ export function DirectoryView({
           <button
             type="button"
             className="crm-sort-btn"
-            title={!col.locked ? 'Click to sort. Drag header to reorder' : 'Click to sort'}
+            title={!col.locked ? 'Click to sort · Drag header to reorder' : 'Click to sort'}
             onClick={() => toggleSort(col.key)}
           >
-            <span className="crm-col-head-icon">
-              {renderColumnIcon(activeSlug, col.key, col.fieldType)}
-              <span>{col.label}</span>
-            </span>
+            <span>{col.label}</span>
             {active && <span className="crm-mono" style={{ fontSize: '0.6875rem' }}>{sortDir === 'asc' ? '▲' : '▼'}</span>}
           </button>
         </div>
@@ -2981,7 +3217,7 @@ export function DirectoryView({
           role="separator"
           aria-orientation="vertical"
           aria-label={`Resize ${col.label} column`}
-          title="Drag to resize. Double-click to reset width"
+          title="Drag to resize · Double-click to reset width"
           data-resizing={resizingCol === col.key ? 'true' : undefined}
           onPointerDown={(e) => startResizeColumn(col.key, e)}
           onDoubleClick={(e) => {
@@ -2994,139 +3230,121 @@ export function DirectoryView({
       </th>
     );
   };
+  function showTask(next: 'import' | 'duplicates' | null) {
+    const url = new URL(location.href);
+    if (next) {
+      for (const [key,value] of Object.entries({ q:queryText, owner, category, lane:motionLaneFilter === 'all' ? '' : motionLaneFilter })) {
+        if (value) url.searchParams.set(key, value);
+        else url.searchParams.delete(key);
+      }
+      history.replaceState(null, '', url);
+      url.searchParams.set('task', next);
+      history.pushState(null, '', url);
+    } else {
+      url.searchParams.delete('task');
+      history.replaceState(null, '', url);
 
+    }
+  }
+
+  if (listRefused && !sortedRows.length) return <section role="alert">
+    <PageActions title={plural}><Link className="crm-btn" href="/today">Go to Today</Link></PageActions>
+    <EmptyState icon={<LockKeyhole/>} title="You do not have access to this page"
+      description={accessDenied ? 'Ask your administrator for access.' : readError || 'Checking access…'} primaryLabel="Try again"
+      onPrimary={() => void runQuery(filterAst, {sort:lastSort.current, limit:lastLimit.current})}/>
+  </section>;
+
+  if (csvOpen || dupOpen) return <div className="crm-page crm-import-page">
+    {!csvOpen ? null : activeSlug === 'company' || activeSlug === 'person' || activeSlug === 'deal' ? (
+      <CsvImportWizardDialog
+        objectSlug={activeSlug}
+        open={csvOpen}
+        onClose={() => showTask(null)}
+        onImported={(summary) => {
+          setBulkNotice(summary);
+          void runQuery(filterAst);
+        }}
+      />
+    ) : (
+      <CsvImportDialog
+        objectSlug={activeSlug}
+        open={csvOpen}
+        onClose={() => showTask(null)}
+        onImported={() => runQuery(filterAst)}
+      />
+    )}
+
+    <DuplicateMergeDialog
+      open={dupOpen}
+      objectSlug={activeSlug}
+      onClose={() => showTask(null)}
+      onMerged={(winnerId, loserId, winningFields) => {
+        setRows((prev) =>
+          prev
+            .filter((r) => String(r.id) !== loserId)
+            .map((r) => (String(r.id) === winnerId ? { ...r, ...winningFields } : r)),
+        );
+        setBulkNotice('Merged two records into one.');
+      }}
+    />
+  </div>;
+  const keepLoaded = accessDenied && sortedRows.length > 0;
+  const compactTools = companyPanel && gridWidth >= 540;
+  const ownerFilter = owners.length > 0 && <CrmSelect size="sm" ariaLabel="Owner on this page" prefix="Owner" value={owner}
+                options={[{value:'',label:'Everyone'}, ...owners.map(value => ({value,label:formatHumanLabel(value)}))]}
+                onChange={value => {setOwner(value); setSelectedIds([]);}} />;
+  const directoryActions = <>
+    {activeSlug === 'company' && <div className="crm-company-phone-controls">
+      <Button variant="ghost" aria-expanded={phoneFiltersOpen} aria-controls="crm-directory-tools"
+        onClick={() => {setPhoneFiltersOpen(open => !open); setMoreOpen(false);}}>Filter and view</Button>
+      <Button variant="ghost" onClick={() => {setMoreOpen(false); showTask('import');}}>Import</Button>
+      <Button variant="ghost" disabled={!sortedRows.length} onClick={() => {setMoreOpen(false); handleExportCsv();}}>Export</Button>
+    </div>}
+    {isCustom && !owner && ownerFilter}
+    {isCustom && viewMode === 'table' && <Button variant="ghost" onClick={() => {
+      setMoreOpen(false);
+      changeViewMode('calendar');
+    }}>Calendar</Button>}
+    {(activeSlug === 'company' || activeSlug === 'person') && <Button variant="ghost" onClick={() => {
+      setMoreOpen(false);
+      showTask('duplicates');
+    }}><GitMerge size={13} aria-hidden/> Duplicates</Button>}
+    <Button variant="ghost" disabled={mintingIntake} onClick={() => {
+      setMoreOpen(false);
+      void handleShareIntakeLink();
+    }}><Share2 size={13} aria-hidden/> {mintingIntake ? 'Creating Intake Link...' : 'Share Intake Link'}</Button>
+    {(activeSlug === 'company' || activeSlug === 'person') && <Button variant="ghost" onClick={() => {
+      setMoreOpen(false);
+      setCaptureOpen(true);
+    }}>Review suggested contacts</Button>}
+  </>;
   return (
-    <div className="crm-page crm-page-wide">
-      <div className="crm-underline-bar">
-        <div className="crm-underline-tabs" role="tablist" aria-label="CRM Directory Objects">
-          {navTabs.map((t) => (
-            <Link
-              key={t.slug}
-              href={`/directory/${t.slug}`}
-              className="crm-underline-tab"
-              data-active={activeSlug === t.slug}
-            >
-              {t.label}
-            </Link>
-          ))}
-        </div>
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', paddingBottom: '0.5rem' }}>
-          {activeSlug !== 'lists' && (
-            <>
-              <div className="crm-tabs" role="group" aria-label="Directory view mode">
-                {([
-                  ['table', 'Table', Table2],
-                  ['calendar', 'Calendar', CalendarDays],
-                ] as const).map(([mode, label, Icon]) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className="crm-tab"
-                    data-active={viewMode === mode}
-                    aria-pressed={viewMode === mode}
-                    onClick={() => changeViewMode(mode)}
-                  >
-                    <Icon size={13} aria-hidden="true" />
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <div className="crm-menu-anchor" ref={actionsMenuRef}>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-sm"
-                  aria-haspopup="menu"
-                  aria-expanded={actionsOpen}
-                  onClick={() => setActionsOpen((open) => !open)}
-                >
-                  Actions
-                  <ChevronDown size={13} aria-hidden="true" />
-                </button>
-                {actionsOpen && (
-                  <div className="crm-menu-popover" role="menu" aria-label="Directory actions">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="crm-menu-item"
-                      onClick={() => {
-                        setActionsOpen(false);
-                        setCsvOpen(true);
-                      }}
-                    >
-                      <Upload size={13} aria-hidden="true" />
-                      <span>Import CSV</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="crm-menu-item"
-                      disabled={sortedRows.length === 0}
-                      onClick={() => {
-                        setActionsOpen(false);
-                        handleExportCsv();
-                      }}
-                    >
-                      <Download size={13} aria-hidden="true" />
-                      <span>Export CSV ({sortedRows.length})</span>
-                    </button>
-                    {(activeSlug === 'company' || activeSlug === 'person') && (
-                      <>
-                        <div className="crm-menu-divider" role="separator" />
-                        <button
-                          type="button"
-                          role="menuitem"
-                          className="crm-menu-item"
-                          onClick={() => {
-                            setActionsOpen(false);
-                            setDupOpen(true);
-                          }}
-                        >
-                          <GitMerge size={13} aria-hidden="true" />
-                          <span>Duplicates</span>
-                        </button>
-                      </>
-                    )}
-                    <div className="crm-menu-divider" role="separator" />
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="crm-menu-item"
-                      disabled={mintingIntake}
-                      onClick={() => {
-                        setActionsOpen(false);
-                        void handleShareIntakeLink();
-                      }}
-                    >
-                      <Share2 size={13} aria-hidden="true" />
-                      <span>{mintingIntake ? 'Creating Intake Link...' : 'Share Intake Link'}</span>
-                    </button>
-                  </div>
-                )}
-              </div>
-              <button
-                type="button"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                onClick={() => setCreateOpen(true)}
-              >
-                <Plus size={13} /> New{' '}
-                {activeSlug === 'person'
-                  ? 'Contact'
-                  : activeSlug === 'company'
-                    ? 'Company'
-                    : activeSlug === 'deal'
-                      ? 'Deal'
-                      : String(activeObject?.singular_name ?? formatHumanLabel(activeSlug))}
-              </button>
-            </>
-          )}
-          <span className="crm-pill" style={{ backgroundColor: 'var(--ds-card)' }}>
-            <span className={`crm-live-dot ${dataSource === 'live' ? '' : 'crm-live-dot-warn'}`} aria-hidden="true" />
-            {dataSource === 'live' ? 'Live' : 'Preview'}
-          </span>
-        </div>
-      </div>
-
+    <div className="crm-page crm-page-wide" data-directory={activeSlug} data-custom={isCustom || undefined}>
+      {activeSlug !== 'lists' && (
+        <PageActions title={plural}>
+          {!(isCustom && previewRow && !previewEditMode) && <Popover open={moreOpen} onOpenChange={setMoreOpen}>
+            <PopoverTrigger asChild><Button variant="ghost" size="sm" aria-label="More">…</Button></PopoverTrigger>
+            <PopoverContent className="crm-view-options">{directoryActions}</PopoverContent>
+          </Popover>}
+          <Button id="import-records" className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
+            variant="secondary" onClick={() => showTask('import')}>Import</Button>
+          <Button className={activeSlug === 'company' ? 'crm-directory-desktop-action' : undefined}
+            variant="secondary" disabled={!sortedRows.length} onClick={handleExportCsv}>Export</Button>
+          {allowNew && <Button ref={newRecordButton} variant={createOpen || previewRecordId || rulesOpen || colsOpen || actionsOpen || selectedIds.length > 0 || (viewMode === 'calendar' && expandedDay) ? 'secondary' : 'ink'} onClick={() => setCreateOpen(true)}>New {singular}</Button>}
+        </PageActions>
+      )}
+      <Dialog open={!!removeView} onOpenChange={open => {if (!open) setRemoveView(null);}}>
+        {removeView && <DialogContent>
+          <DialogTitle>Remove {removeView.name}?</DialogTitle>
+          <dl className="crm-plain-facts crm-remove-view"><dt>Return to</dt><dd>{removeView.slug === activeViewSlug ? `All ${plural.toLowerCase()}` : 'Current view'}</dd>
+            <dt>Records</dt><dd>{rows.length} loaded, all kept</dd></dl>
+          <DialogDescription className="crm-help">Removing the saved view keeps the records.</DialogDescription>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setRemoveView(null)}>Cancel</Button>
+            <Button variant="danger" onClick={() => void handleDeleteView(removeView.slug)}>Remove view</Button>
+          </DialogFooter>
+        </DialogContent>}
+      </Dialog>
       {intakeLink && (
         <div
           className="crm-subtle-banner"
@@ -3190,13 +3408,13 @@ export function DirectoryView({
           }}
         >
           <span>
-            Created <strong>{createdBanner.label}</strong>.{' '}
-            <Link
+            {dataSource === 'preview' ? 'Sample created for this page' : 'Created'} <strong>{createdBanner.label}</strong>.{' '}
+            {dataSource === 'live' && <Link
               href={`/records/${createdBanner.slug}/${createdBanner.id}`}
               style={{ color: 'inherit', fontWeight: 600, textDecoration: 'underline' }}
             >
-              Open Record 360
-            </Link>
+              Open record
+            </Link>}
           </span>
           <button
             type="button"
@@ -3209,191 +3427,109 @@ export function DirectoryView({
         </div>
       )}
 
-      {(activeSlug === 'person' || activeSlug === 'company') && (
-        <AutoCaptureQueueCard compact onAccepted={() => void runQuery(filterAst)} />
-      )}
 
       {activeSlug === 'lists' ? (
         lists.length === 0 ? (
-          <div className="crm-empty-card">
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>No curated lists yet</h2>
-            <p className="crm-muted" style={{ margin: 0, maxWidth: '28rem' }}>
-              Create a curated list or sync a segment from Connections to organize accounts and contacts.
-            </p>
-          </div>
+          <EmptyState icon={<ListPlus/>} title="No lists yet" description="Sync a group from Connections."
+            primaryHref="/directory/company" primaryLabel="Browse companies"/>
+        ) : !activeList ? (
+          <DataTable label="Lists" compactColumns={['list','count']} rows={lists} rowId={row => String(row.slug)}
+            onOpen={row => { setMembers(null); router.push('/directory/lists?list=' + encodeURIComponent(String(row.slug))); }}
+            rowLabel={row => String(row.name)}
+            columns={[
+              {id:'list', label:'List', width:'44%', phone:'primary', cell:row => String(row.name),
+                detail:row => row.description ? String(row.description) : Array.isArray(row.columns) && row.columns.length
+                  ? 'Own columns: ' + row.columns.join(', ') : null},
+              {id:'type', label:'Holds', phone:'secondary', cell:row => listKind(String(row.target_object_slug))},
+              {id:'count', label:'Records', phone:'value', align:'right', cell:row => String(row.entry_count ?? '—')},
+              {id:'creator', label:'Made by', cell:row => row.created_by_name ? String(row.created_by_name) : '—'},
+              {id:'changed', label:'Changed', align:'right', cell:row => row.updated_at ? formatShortDate(String(row.updated_at)) : '—'},
+            ]}/>
         ) : (
-          <div style={{ display: 'grid', gap: '0.875rem' }}>
-            <div className="crm-section-head">
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-                {lists.map((l) => {
-                  const lSlug = String(l.slug);
-                  const isActive = lSlug === String(activeList?.slug ?? '');
-                  return (
-                    <button
-                      key={lSlug}
-                      type="button"
-                      className="crm-chip-toggle"
-                      data-active={isActive ? 'true' : undefined}
-                      aria-pressed={isActive}
-                      onClick={() => setSelectedListSlug(lSlug)}
-                    >
-                      <span>{String(l.name)}</span>
-                      <span className="crm-num" style={isActive ? undefined : { opacity: 0.78 }}>
-                        {String(l.entry_count ?? 0)}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              <span className="crm-dim">Custom list columns scoped to this list only</span>
-            </div>
-
-            {activeList && activeListEntries.length > 0 ? (
-              <div className="crm-table-bleed">
-                <table className="crm-table">
-                  <thead>
-                    <tr>
-                      <th>
-                        <span className="crm-col-head-icon">
-                          {renderColumnIcon(activeListTarget, 'name')}
-                          <span>{formatHumanLabel(activeListTarget)}</span>
-                        </span>
-                      </th>
-                      {activeListColumns.map((col) => (
-                        <th key={col} style={{ color: 'var(--ds-info)' }}>
-                          <span className="crm-col-head-icon">
-                            <Tag size={13} aria-hidden="true" style={{ opacity: 0.8, flexShrink: 0 }} />
-                            <span>{col}</span>
-                          </span>
-                        </th>
-                      ))}
-                      <th>
-                        <span className="crm-col-head-icon">
-                          <Activity size={13} aria-hidden="true" style={{ opacity: 0.72, flexShrink: 0 }} />
-                          <span>Score</span>
-                        </span>
-                      </th>
-                      {activeListTarget === 'company' && (
-                        <th style={{ textAlign: 'right' }}>
-                          <span className="crm-col-head-icon">
-                            <DollarSign size={13} aria-hidden="true" style={{ opacity: 0.72, flexShrink: 0 }} />
-                            <span>ARR</span>
-                          </span>
-                        </th>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activeListEntries.map((entry) => (
-                      <tr key={entry.record_id}>
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-                            <EntityAvatar label={entry.label} round={activeListTarget === 'person'} />
-                            <div style={{ minWidth: 0 }}>
-                              <Link
-                                href={`/records/${activeListTarget}/${entry.record_id}`}
-                                style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--ds-foreground)' }}
-                              >
-                                {entry.label}
-                              </Link>
-                              {entry.sublabel && <div className="crm-dim crm-mono">{entry.sublabel}</div>}
-                            </div>
-                          </div>
-                        </td>
-                        {activeListColumns.map((col) => {
-                          const val = entry.values?.[col] ?? '—';
-                          return (
-                            <td key={col}>
-                              <span className="crm-pastel-tag" data-tone={categoricalTone(val)}>
-                                {val}
-                              </span>
-                            </td>
-                          );
-                        })}
-                        <td>
-                          {entry.warmth !== undefined ? (
-                            <AiReasoningCell
-                              row={{
-                                id: entry.record_id,
-                                name: entry.label,
-                                domain_norm: activeListTarget === 'company' ? entry.sublabel : undefined,
-                                primary_email_norm: activeListTarget === 'person' ? entry.sublabel : undefined,
-                                relationship_score: entry.warmth,
-                                arr_cents: entry.arr_cents,
-                              }}
-                              objectSlug="person"
-                              recordHref={`/records/${activeListTarget}/${entry.record_id}`}
-                              mode="score"
-                            />
-                          ) : (
-                            <span className="crm-dim">—</span>
-                          )}
-                        </td>
-                        {activeListTarget === 'company' && (
-                          <td className="crm-num" style={{ textAlign: 'right', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                            {entry.arr_cents ? formatCurrencyCents(entry.arr_cents) : <span className="crm-dim">—</span>}
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <div className="crm-table-footer">
-                  <span className="crm-num">
-                    {activeListEntries.length} records in {String(activeList.name)}
-                  </span>
-                  <Link
-                    href={`/directory/${activeListTarget}`}
-                    style={{ color: 'var(--ds-foreground)', fontWeight: 500, textDecoration: 'none' }}
-                  >
-                    Browse all {activeListTarget === 'company' ? 'Companies' : activeListTarget === 'person' ? 'People' : `${activeListTarget}s`} →
-                  </Link>
-                </div>
-              </div>
+          <div className="crm-list-controls">
+            <PageActions title={String(activeList.name)} back={{label:'Lists',href:'/directory/lists'}}>
+              <Button variant="secondary" onClick={() => router.push('/directory/' + encodeURIComponent(activeListTarget) +
+                '?addTo=' + encodeURIComponent(selectedListSlug))}>Add records</Button>
+            </PageActions>
+            {Array.isArray(activeListEntries) && activeListEntries.length > 0 && <p className="crm-dim">
+              {activeListEntries.length} {activeListEntries.length === 1 ? formatHumanLabel(activeListTarget).toLowerCase() : listKind(activeListTarget).toLowerCase()}.
+              {activeListColumns.length > 0 && ' ' + new Intl.ListFormat('en').format(activeListColumns.map(name => '“' + name + '”')) +
+                (activeListColumns.length === 1 ? ' belongs' : ' belong') + ' to this list only.'}
+            </p>}
+            <Dialog open={!!removal} onOpenChange={open => {if (!open && !removing) setRemoval(null);}}>
+              {removal && <DialogContent>
+                <DialogTitle>Remove {removal.label} from {String(activeList.name)}?</DialogTitle>
+                <DialogDescription>The record stays in CRM. Its values for this list will be lost.
+                  {dataSource === 'preview' && ' This changes the sample only for this visit.'}</DialogDescription>
+                {removeError && <p role="alert">{removeError}</p>}
+                <DialogFooter>
+                  <Button variant="secondary" disabled={removing} onClick={() => setRemoval(null)}>Cancel</Button>
+                  <Button variant="danger" disabled={removing} onClick={() => void removeEntry(removal)}>Remove from list</Button>
+                </DialogFooter>
+              </DialogContent>}
+            </Dialog>
+            {typeof activeListEntries === 'string' ? (
+              <p role="alert">{activeListEntries}</p>
+            ) : !activeListEntries || activeListEntries.length > 0 ? (
+              <DataTable<CuratedListEntry>
+                label={String(activeList.name)}
+                rows={activeListEntries ?? []}
+                state={activeListEntries ? 'ready' : 'loading'}
+                loadingRows={5}
+                rowId={row => row.record_id}
+                rowLabel={row => row.label}
+                rowActions={row => <Button variant="ghost" size="sm" aria-label={'Remove ' + row.label + ' from list'}
+                  onClick={() => {setRemoveError('');setRemoval(row);}}><X size={14}/></Button>}
+                onOpen={row => router.push(`/records/${encodeURIComponent(activeListTarget)}/${encodeURIComponent(row.record_id)}`)}
+                columns={[
+                  { id: 'record', width:'26%', label: formatHumanLabel(activeListTarget), phone: 'primary', cell: row =>
+                    <span style={{display:'flex', alignItems:'center', gap:8, fontWeight:400}} title={[row.sublabel, row.arr_cents != null ? formatCurrencyCents(row.arr_cents) : null].filter(Boolean).join(' · ')}><EntityAvatar label={row.label} round={activeListTarget === 'person'}/> {row.label}</span> },
+                  ...(activeListTarget === 'company' ? [
+                    {id:'type', label:'Type', phone:'secondary' as const, cell:(row:CuratedListEntry) => row.type ?? '—'},
+                    {id:'owner', label:'Owner', phone:'state' as const, cell:(row:CuratedListEntry) => row.owner ?
+                      <span style={{display:'inline-flex',alignItems:'center',gap:8}}><EntityAvatar label={row.owner} round/>{row.owner}</span> : '—'},
+                  ] : []),
+                  ...activeListColumns.map((key, index) => ({
+                    phone: index === 0 ? 'value' as const : 'extra' as const,
+                    id: 'field-' + key, label: key.includes('_') ? formatHumanLabel(key) : key,
+                    cell: (row: CuratedListEntry) => String(row.values?.[key] ?? '—'),
+                  })),
+                ]}
+              />
             ) : (
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 18rem), 1fr))', gap: '1rem' }}>
-                {lists.map((l) => (
-                  <div key={String(l.slug)} className="crm-card">
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <strong>{String(l.name)}</strong>
-                      <span className="crm-pill crm-num">{String(l.entry_count ?? 0)}</span>
-                    </div>
-                    <div className="crm-dim">
-                      Slug: <span className="crm-mono">{String(l.slug)}</span>, target:{' '}
-                      <span className="crm-mono">{String(l.target_object_slug)}</span>
-                    </div>
-                    <div>
-                      <Link href={`/directory/${String(l.target_object_slug)}`} className="crm-btn crm-btn-sm">
-                        Open {formatHumanLabel(String(l.target_object_slug))} →
-                      </Link>
-                    </div>
-                  </div>
-                ))}
-              </div>
+              <p role="status">No entries yet. Select records and choose Add to List. <Link href={`/directory/${activeListTarget}`}>Browse records</Link></p>
             )}
           </div>
         )
       ) : (
         <>
-          <section className="crm-card" aria-label="Natural language filter and saved views">
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                <button
-                  type="button"
-                  className="crm-chip-toggle"
-                  data-active={activeViewSlug === null && motionLaneFilter === 'all' ? 'true' : undefined}
-                  aria-pressed={activeViewSlug === null && motionLaneFilter === 'all'}
-                  onClick={() => void clearAllFilters()}
-                >
-                  All {activeSlug === 'company' ? 'Companies' : activeSlug === 'person' ? 'People' : activeSlug === 'deal' ? 'Deals' : formatHumanLabel(activeSlug)}
-                </button>
+          <section style={readError && !rulesOpen && !keepLoaded ? {display:"none"} : undefined} className="crm-list-controls" aria-label="Filter and saved views">
+            <div className="crm-list-tools" id="crm-directory-tools" data-phone-open={phoneFiltersOpen}>
+              {(!isCustom || categories.length > 0) && <FilterChips label="Filter loaded records" value={category} options={[
+                ...(activeSlug === 'deal' ? [] : [{value:'', label:'All', count:rows.length}]),
+                ...categories.map(value => ({value, label:filterLabels[value] ?? formatHumanLabel(value), count:categoryCounts.get(value) ?? 0})),
+              ]} onValueChange={value => {setCategory(value); setSelectedIds([]);}} />}
+              {!compactTools && (activeSlug !== 'deal' || viewMode === 'table') && <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
+                <PopoverTrigger asChild><Button id="record-views" variant="secondary" aria-label="Views"><span className="crm-select-prefix">View</span> <span>{savedViews.find(item => item.slug === activeViewSlug)?.name ?? 'All'}</span> <ChevronDown size={12}/></Button></PopoverTrigger>
+                <PopoverContent align="start" className="crm-view-options crm-saved-views" data-saving={savingViewOpen}>
+                <Button variant="ghost" className="crm-view-choice" onClick={() => void clearAllFilters()}>
+                  All {plural.toLowerCase()}{!activeView && <Check size={13}/>}
+                </Button>
+                {savedViews.map(view => <Button key={view.slug} variant="ghost" className="crm-view-choice"
+                  aria-pressed={view.slug === activeViewSlug} onClick={() => void applySavedView(view)}>
+                  {view.name}{view.slug === activeViewSlug && <Check size={13}/>}
+                </Button>)}
                 {motionLaneCounts && (
-                  <>
+                  <Popover>
+                    <PopoverTrigger asChild><Button variant="ghost" className="crm-view-choice" aria-label="Lead score">
+                      Lead score <span className="crm-dim">{motionLaneFilter === 'all' ? 'High, Medium, Low' : formatHumanLabel(motionLaneFilter)}</span>
+                    </Button></PopoverTrigger>
+                    <PopoverContent className="crm-view-options">
                     {(
                       [
-                        { id: 'HIGH', label: `HIGH Manual (${motionLaneCounts.HIGH})` },
-                        { id: 'MID', label: `MID Assisted (${motionLaneCounts.MID})` },
-                        { id: 'LOW', label: `LOW Nurture (${motionLaneCounts.LOW})` },
+                        { id: 'HIGH', label: `Manual (${motionLaneCounts.HIGH})` },
+                        { id: 'MID', label: `Assisted (${motionLaneCounts.MID})` },
+                        { id: 'LOW', label: `Nurture (${motionLaneCounts.LOW})` },
                         { id: 'PROMOTED', label: `Promoted (${motionLaneCounts.PROMOTED})` },
                       ] as const
                     ).map((laneOpt) => {
@@ -3415,300 +3551,149 @@ export function DirectoryView({
                         </button>
                       );
                     })}
-                  </>
+                    </PopoverContent>
+                  </Popover>
                 )}
-                {savedViews.map((v) => {
-                  const isActive = activeViewSlug === v.slug;
-                  return (
-                    <span
-                      key={v.slug}
-                      className="crm-chip-toggle"
-                      data-active={isActive ? 'true' : undefined}
-                    >
-                      <button
-                        type="button"
-                        aria-pressed={isActive}
-                        style={{
-                          all: 'unset',
-                          cursor: 'pointer',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          gap: '0.3125rem',
-                        }}
-                        onClick={() => void applySavedView(v)}
-                      >
-                        <Bookmark size={11} />
-                        {v.name}
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Delete view ${v.name}`}
-                        style={{
-                          all: 'unset',
-                          cursor: 'pointer',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          opacity: 0.72,
-                        }}
-                        onClick={() => void handleDeleteView(v.slug)}
-                      >
-                        <X size={11} />
-                      </button>
-                    </span>
-                  );
-                })}
                 {savingViewOpen ? (
-                  <form onSubmit={handleSaveCurrentView} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
+                  <form onSubmit={handleSaveCurrentView} className="crm-runs crm-save-view">
+                    <strong>Save a private view</strong>
+                    <span>{plural} {ruleSet.rules.length > 0 && `· ${ruleSet.rules.length} filters`} {queryText}</span>
+                    <label className="crm-form-field">Name
                     <input
                       aria-label="New saved view name"
                       className="crm-input"
-                      style={{ minHeight: 'var(--crm-ctrl-sm)', width: '10.5rem', fontSize: '0.75rem' }}
+                      style={{ width: '100%' }}
                       placeholder="View name..."
                       value={newViewName}
                       onChange={(e) => setNewViewName(e.target.value)}
                       autoFocus
                     />
-                    <button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingViewBusy || !newViewName.trim()}>
-                      Save
+                    </label>
+                    <dl className="crm-plain-facts"><dt>Show as</dt><dd>{formatHumanLabel(viewMode)}</dd>
+                      <dt>Columns</dt><dd>{visibleColumns.map(column => column.label).join(', ')}</dd>
+                      <dt>Visible to</dt><dd>Only you</dd></dl>
+                    <div className="crm-panel-buttons"><button type="submit" className="crm-btn crm-btn-primary crm-btn-sm" disabled={savingViewBusy || !newViewName.trim()}>
+                      Save view
                     </button>
-                    <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" onClick={() => setSavingViewOpen(false)}>
+                    <button type="button" className="crm-btn crm-btn-sm" onClick={() => setSavingViewOpen(false)}>
                       Cancel
-                    </button>
+                    </button></div>
                   </form>
                 ) : (
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-ghost crm-btn-sm"
-                    onClick={() => setSavingViewOpen(true)}
-                  >
-                    <Plus size={12} /> Save View
-                  </button>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                {viewMode === 'table' && (
-                  <div className="crm-group-picker">
-                    <span className="crm-form-label">Group by</span>
-                    <CrmSelect
-                      ariaLabel="Group by"
-                      size="sm"
-                      align="right"
-                      value={groupBy}
-                      options={groupByOptions}
-                      style={{ minWidth: '7.5rem' }}
-                      onChange={changeGroupBy}
-                    />
+                  <div className="crm-runs crm-view-form">
+                    <label className="crm-form-field">Save these filters as
+                      <input className="crm-input" placeholder="Name of the view" value={newViewName}
+                        onChange={event => setNewViewName(event.target.value)}/>
+                    </label>
+                    <div className="crm-section-head">
+                      <Button variant="secondary" size="sm" onClick={() => setSavingViewOpen(true)}>Save view</Button>
+                      {activeView && <Button variant="ghost" size="sm" aria-label={'Delete view ' + activeView.name}
+                        onClick={() => setRemoveView(activeView)}>Delete this view</Button>}
+                    </div>
+                    {viewMode === 'table' && groupFields.length > 0 && (
+                      <CrmSelect prefix="Group by" ariaLabel="Group by" size="sm" value={groupBy}
+                        options={groupByOptions.map(option => option.value ? option : {...option, label:'No grouping'})}
+                        onChange={changeGroupBy}/>
+                    )}
                   </div>
                 )}
-                <button
-                  type="button"
-                  className="crm-chip-toggle"
-                  data-active={rulesOpen || ruleSet.rules.length > 0 ? 'true' : undefined}
-                  aria-expanded={rulesOpen || ruleSet.rules.length > 0}
-                  onClick={() => setRulesOpen((v) => !v)}
-                >
-                  <Filter size={12} />
-                  {ruleSet.rules.length > 0 ? `Rules (${ruleSet.rules.length})` : 'Filter rules'}
-                </button>
-                <button
-                  type="button"
-                  className="crm-btn crm-btn-sm"
-                  aria-expanded={colsOpen}
-                  onClick={() => setColsOpen((v) => !v)}
-                >
-                  <Columns3 size={13} /> Columns ({visibleColumns.length}/{allColumns.length})
-                </button>
-              </div>
+                </PopoverContent>
+              </Popover>}
+              {!compactTools && viewMode === 'table' && <Popover open={colsOpen} onOpenChange={setColsOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="secondary">Columns</Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="crm-view-options crm-column-options">
+                  <div className="crm-section-head">
+                    <h2>Columns</h2>
+                  </div>
+                  <p className="crm-muted">
+                    Drag to move. Drag a table edge to resize.
+                    {activeViewSlug && ' Changes apply to the current saved view.'}
+                  </p>
+                  {allColumns.map(col => {
+                    const movable = allColumns.filter(column => !column.locked);
+                    const index = movable.findIndex(column => column.key === col.key);
+                    return <div key={col.key} className="crm-column-option" draggable={!col.locked}
+                      onDragStart={event => event.dataTransfer.setData('application/x-crm-column',col.key)}
+                      onDragOver={event => { if (!col.locked) event.preventDefault(); }}
+                      onDrop={event => {
+                        event.preventDefault();
+                        const key = event.dataTransfer.getData('application/x-crm-column');
+                        const from = movable.findIndex(column => column.key === key);
+                        if (from >= 0 && index >= 0 && index !== from) moveColumn(key, index - from);
+                      }}>
+                      <label>
+                        <Checkbox disabled={col.locked}
+                          checked={col.locked || isColVisible(col.key)} onCheckedChange={() => toggleColumn(col.key)} />
+                        {col.label}
+                      </label>
+                    </div>;
+                  })}
+                  <div className="crm-section-head">
+                    <Button variant="secondary" size="sm" onClick={() => {
+                      commitColumnLayout({widths:{}});
+                      void persistViewColumns();
+                    }}>Reset widths</Button>
+                    <CrmSelect prefix="Group" ariaLabel="Group columns by" size="sm" value={groupBy} options={groupByOptions.map(option => option.value ? option : {...option, label:'No grouping'})} onChange={changeGroupBy}/>
+                  </div>
+                  <Disclosure summary="More">
+                    <Button variant="ghost" size="sm" onClick={resetColumnLayout}>Reset widths and order</Button>
+                    <p className="crm-muted">Use the arrow controls to move columns without dragging.</p>
+                    {allColumns.filter(col => !col.locked).map((col, index, movable) => <div className="crm-section-head" key={col.key}>
+                      <span>{col.label}</span>
+                      <div className="crm-panel-buttons">
+                        <Button variant="ghost" size="sm" disabled={!index} aria-label={`Move ${col.label} column left`} onClick={() => moveColumn(col.key, -1)}><ChevronLeft size={14}/></Button>
+                        <Button variant="ghost" size="sm" disabled={index === movable.length - 1} aria-label={`Move ${col.label} column right`} onClick={() => moveColumn(col.key, 1)}><ChevronRight size={14}/></Button>
+                      </div>
+                    </div>)}
+                  </Disclosure>
+                </PopoverContent>
+              </Popover>}
+              {!compactTools && (!isCustom || viewMode === 'calendar') && <Button variant="secondary" onClick={() => changeViewMode(viewMode === 'table' ? 'calendar' : 'table')}>
+                <span className="crm-select-prefix">Show as</span> {viewMode === 'calendar' ? 'Calendar' : 'Table'} <ChevronDown size={12}/>
+              </Button>}
+              {(!isCustom || owner) && ownerFilter}
+              <form className="crm-list-search" onSubmit={handleNlSubmit}>
+                <input ref={searchInput} className="crm-input" type="search" value={queryText} onChange={e => setQueryText(e.target.value)}
+                  placeholder={`Find a ${singular}`} aria-label={`Find a ${singular}`} />
+                <button type="submit" className="crm-btn crm-btn-ghost" aria-label="Search records" disabled={loading}><Search size={14}/></button>
+              </form>
+              <Popover open={rulesOpen} onOpenChange={setRulesOpen}>
+                <PopoverTrigger asChild>
+                  <Button variant="secondary"><Filter size={13} /> Filter {ruleSet.rules.length || ''}</Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="crm-view-options crm-filter-options">
+                  {rulesOpen && <DirectoryFilterBuilder
+                    fields={filterFields}
+                    ruleSet={ruleSet}
+                    sampleRows={initialRows}
+                    recordLabel={plural.toLowerCase()}
+                    onChange={next => {
+                      setRulesOpen(false);
+                      void applyRuleSet(next);
+                    }}
+                  />}
+            {ruleSet.rules.length > 0 && !loading && !!sortedRows.length && viewMode === "table" && <Disclosure className="crm-receipt" open={showAst} onToggle={event => setShowAst(event.currentTarget.open)} summary="For developers">
+              <pre className="crm-mono">{JSON.stringify(filterAst, null, 2)}</pre>
+            </Disclosure>}
+                  {readError && <p role="alert">{readError}</p>}
+                </PopoverContent>
+              </Popover>
             </div>
 
-            {colsOpen && (() => {
-              const movableCols = allColumns.filter((c) => !c.locked);
-              return (
-                <div
-                  style={{
-                    display: 'grid',
-                    gap: '0.5rem',
-                    padding: '0.625rem 0.75rem',
-                    borderRadius: '6px',
-                    border: '1px solid var(--ds-line)',
-                    backgroundColor: 'var(--ds-subtle)',
-                    fontSize: '0.75rem',
-                  }}
-                >
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.5rem',
-                    }}
-                  >
-                    <span className="crm-dim">
-                      Visible columns. Drag headers or use arrows to reorder. Double-click a divider to reset width.
-                    </span>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-ghost crm-btn-sm"
-                      onClick={resetColumnLayout}
-                    >
-                      <RotateCcw size={12} aria-hidden="true" />
-                      <span>Reset layout</span>
-                    </button>
-                  </div>
-                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                    {allColumns.map((col) => {
-                      const movableIdx = col.locked ? -1 : movableCols.findIndex((c) => c.key === col.key);
-                      return (
-                        <div
-                          key={col.key}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '0.25rem',
-                            padding: '0.1875rem 0.4375rem',
-                            border: '1px solid var(--ds-line)',
-                            borderRadius: 'var(--ds-radius-sm)',
-                            backgroundColor: 'var(--ds-card)',
-                            opacity: col.locked ? 0.72 : 1,
-                          }}
-                        >
-                          <label
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '0.3125rem',
-                              cursor: col.locked ? 'not-allowed' : 'pointer',
-                            }}
-                          >
-                            <input
-                              type="checkbox"
-                              disabled={col.locked}
-                              checked={col.locked || isColVisible(col.key)}
-                              onChange={() => toggleColumn(col.key)}
-                            />
-                            <span>{col.label}</span>
-                          </label>
-                          {!col.locked && (
-                            <span
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                marginLeft: '0.125rem',
-                                paddingLeft: '0.1875rem',
-                                borderLeft: '1px solid var(--ds-line)',
-                              }}
-                            >
-                              <button
-                                type="button"
-                                className="crm-btn crm-btn-ghost crm-btn-sm"
-                                style={{ minHeight: '1.25rem', padding: '0 0.125rem' }}
-                                disabled={movableIdx <= 0}
-                                aria-label={`Move ${col.label} column left`}
-                                title="Move left"
-                                onClick={() => moveColumn(col.key, -1)}
-                              >
-                                <ChevronLeft size={12} aria-hidden="true" />
-                              </button>
-                              <button
-                                type="button"
-                                className="crm-btn crm-btn-ghost crm-btn-sm"
-                                style={{ minHeight: '1.25rem', padding: '0 0.125rem' }}
-                                disabled={movableIdx < 0 || movableIdx >= movableCols.length - 1}
-                                aria-label={`Move ${col.label} column right`}
-                                title="Move right"
-                                onClick={() => moveColumn(col.key, 1)}
-                              >
-                                <ChevronRight size={12} aria-hidden="true" />
-                              </button>
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              );
-            })()}
-
-            <form onSubmit={handleNlSubmit} style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-              <div
-                style={{
-                  flex: 1,
-                  minWidth: '16rem',
-                  minHeight: 'var(--crm-ctrl-sm)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '0.5rem',
-                  padding: '0 0.75rem',
-                  border: '1px solid var(--crm-line-control)',
-                  borderRadius: 'var(--ds-radius-sm)',
-                  backgroundColor: 'var(--ds-ground)',
-                }}
-              >
-                <Search size={14} style={{ color: 'var(--ds-info)', flexShrink: 0 }} />
-                <input
-                  value={queryText}
-                  onChange={(e) => setQueryText(e.target.value)}
-                  placeholder={placeholderBySlug[activeSlug] ?? `Filter ${activeSlug} (e.g. tier:enterprise)`}
-                  style={{
-                    width: '100%',
-                    minHeight: 'calc(var(--crm-ctrl-sm) - 2px)',
-                    border: 0,
-                    outline: 'none',
-                    background: 'transparent',
-                    color: 'var(--ds-foreground)',
-                    fontSize: '0.8125rem',
-                  }}
-                />
-              </div>
-              <button type="submit" className="crm-btn crm-btn-sm" disabled={loading}>
-                <Search size={14} /> Filter
-              </button>
-            </form>
-
-            {(rulesOpen || ruleSet.rules.length > 0) && (
-              <DirectoryFilterBuilder
-                fields={filterFields}
-                ruleSet={ruleSet}
-                sampleRows={initialRows}
-                onChange={(next) => void applyRuleSet(next)}
-              />
-            )}
-
-            {ruleSet.rules.length > 0 && (
-              <div style={{ display: 'grid', gap: '0.5rem' }}>
-                <div>
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-ghost crm-btn-sm crm-dim"
-                    onClick={() => setShowAst((v) => !v)}
-                    aria-expanded={showAst}
-                  >
-                    <Code2 size={12} aria-hidden="true" />
-                    {showAst ? 'Hide filter query' : 'Inspect filter query'}
-                  </button>
-                </div>
-                {showAst && (
-                  <pre
-                    className="crm-mono"
-                    style={{
-                      margin: 0,
-                      padding: '0.75rem',
-                      borderRadius: '6px',
-                      backgroundColor: 'var(--ds-subtle)',
-                      fontSize: '0.75rem',
-                      overflowX: 'auto',
-                    }}
-                  >
-                    {JSON.stringify(filterAst, null, 2)}
-                  </pre>
-                )}
-              </div>
-            )}
+            {searchBase && !loading && !readError && sortedRows.length > 0 && ruleSet.rules.length > 0 && <div className="crm-panel-buttons">
+              <span className="crm-help">Suggested filters</span>
+              {suggestedFilters(ruleSet, filterFields).map((label, index) => <span key={index} className="crm-pill crm-suggested">{label}</span>)}
+              <Button style={{marginInlineStart:'auto'}} variant="secondary" onClick={() => setRulesOpen(true)}>Edit filters</Button>
+              <Button variant="secondary" disabled={loading} onClick={() => void applyRuleSet({...ruleSet, rules:[...ruleSet.rules]})}>Apply filters</Button>
+            </div>}
           </section>
 
+          {recordGroups && <Notice title={`Showing loaded ${plural.toLowerCase()}.`}
+            action={<Button variant="secondary" disabled={!sortedRows.length} onClick={handleExportCsv}>Export CSV</Button>}>
+            Export uses only the rows and columns loaded in this view. {sortedRows.length} shown of {rows.length} loaded.
+          </Notice>}
           {bulkNotice && (
             <div className="crm-subtle-banner" role="status">
               <span>{bulkNotice}</span>
@@ -3717,14 +3702,84 @@ export function DirectoryView({
               </button>
             </div>
           )}
+          {(companyChange || patchResults.length > 0) && <SidePanel
+            title={companyChange ? `Change ${selectedRows.length} ${selectedRows.length === 1 ? 'company' : 'companies'}` : 'Update results'}
+            onClose={closeChange} footer={<div className="crm-panel-buttons">
+              {companyChange && <Button variant={patchResults.length ? 'secondary' : 'ink'} disabled={bulkBusy || patchResults.length > 0 || !selectedRows.length ||
+                (companyChange === 'owner' ? companyOwner?.trim() === '' : companyChange === 'type' && !bulkStatusVal)}
+                onClick={() => {
+                  const ids = selectedRows.map(row => String(row.id));
+                  if (companyChange === 'enrich') void runBulkEnrich();
+                  else if (companyChange === 'owner') void runBulkPatch({owner_id:companyOwner?.trim() ?? null}, companyOwner === null ? 'Remove owner' : 'Assign owner', ids);
+                  else void runBulkPatch({lifecycle_stage:bulkStatusVal}, 'Lifecycle update', ids);
+                }}>Apply to {selectedRows.length} {selectedRows.length === 1 ? 'company' : 'companies'}</Button>}
+              <Button variant="secondary" disabled={bulkBusy} onClick={closeChange}>Cancel</Button>
+            </div>}>
+            {companyChange && <>
+              <dl className="crm-plain-facts crm-selection-facts"><dt>Selected</dt><dd>{selectedRows.length} {selectedRows.length === 1 ? 'company' : 'companies'}</dd>
+                <dt>Scope</dt><dd>Selected visible rows</dd></dl>
+              <label className="crm-form-field"><span className="crm-form-label">What to change</span>
+                <CrmSelect ariaLabel="What to change" value={companyChange} disabled={bulkBusy || patchResults.length > 0}
+                  options={[{value:'owner',label:'Owner'},{value:'type',label:'Type'},{value:'enrich',label:'Fill in company details'}]}
+                  onChange={value => setCompanyChange(value as typeof companyChange)} />
+              </label>
+              {companyChange === 'owner' && <label className="crm-form-field"><span className="crm-bulk-owner-label">Owner</span>
+                <CrmSelect ariaLabel="Owner for selected records" disabled={bulkBusy || patchResults.length > 0}
+                  value={customOwner ? 'custom' : companyOwner === null ? 'none' : companyOwner ? 'id:' + companyOwner : ''}
+                  options={[...ownerOptions.map(({value,label}) => ({value:'id:' + value, label})),
+                    {value:'none',label:'No owner'}, {value:'custom',label:'Other owner…'}]}
+                  onChange={value => {
+                    setCustomOwner(value === 'custom');
+                    setCompanyOwner(value === 'none' ? null : value === 'custom' ? '' : value.slice(3));
+                  }} placeholder="Choose an owner"/>
+              </label>}
+              {companyChange === 'owner' && customOwner && <input className="crm-input" aria-label="Owner identifier"
+                disabled={bulkBusy || patchResults.length > 0} value={companyOwner ?? ''} onChange={event => setCompanyOwner(event.target.value)} />}
+              {companyChange !== 'type' && <Button variant="secondary" disabled={bulkBusy || patchResults.length > 0} onClick={() => setCompanyChange('type')}>Change type</Button>}
+              {companyChange === 'type' && <CrmSelect ariaLabel="Bulk lifecycle stage" value={bulkStatusVal}
+                disabled={bulkBusy || patchResults.length > 0} options={BULK_LIFECYCLE_OPTIONS} onChange={setBulkStatusVal}/>}
+              {companyChange !== 'enrich' && <Button variant="secondary" disabled={bulkBusy || patchResults.length > 0} onClick={() => setCompanyChange('enrich')}>Fill in company details</Button>}
+            </>}
+            {patchResults.length > 0 && <>
+
+              <div className="crm-work-table"><table className="crm-table"><thead><tr><th>{formatHumanLabel(activeSlug)}</th><th>Result</th></tr></thead>
+                <tbody>{patchResults.map(({title,result}, index) => <tr key={index}><td>{title}</td><td><span className={result === 'Updated' ? 'crm-result-ok' : 'crm-result-error'}>{result}</span></td></tr>)}</tbody>
+              </table></div>
+            </>}
+          </SidePanel>}
+          {bulkRooms.length > 0 && <SidePanel title="Create buyer room links" onClose={() => setBulkRooms([])}
+            footer={<div className="crm-panel-buttons">
+              {bulkRooms[0]?.url && <a className="crm-btn" href={bulkRooms[0].url} target="_blank" rel="noreferrer">Open first room</a>}
+              <Button variant="secondary" onClick={() => setBulkRooms([])}>Done</Button>
+            </div>}>
+            <Notice title="Anyone with a link can open the room.">Share each link only with the intended buyer.</Notice>
+            <p>CRM uses up to the first 5 selected {activeSlug === 'company' ? 'companies' : 'deals'}.</p>
+            <div className="crm-work-table"><table className="crm-table" aria-label="Room results" style={{overflowWrap:'anywhere'}}>
+              <thead><tr><th scope="col">{activeSlug === 'company' ? 'Company' : 'Deal'}</th><th scope="col">Result</th></tr></thead>
+              <tbody>{bulkRooms.map(({id, title, url}) => <tr key={id}>
+                <td>{title}</td>
+                <td style={{width:'55%'}}>{url ? (
+                  <span className="crm-panel-buttons">
+                    <Button variant="secondary" size="sm" onClick={() => void navigator.clipboard.writeText(url)
+                      .then(() => setBulkNotice(`Copied the buyer room link for ${title}.`))
+                      .catch(() => setBulkNotice(`Could not copy the link for ${title}. You can still open it.`))}>Copy link</Button>
+                    <a className="crm-btn crm-btn-sm" href={url} target="_blank" rel="noreferrer">Open</a>
+                  </span>
+                ) : <span className="crm-result-error">Could not create. Check the record before trying again.</span>}</td>
+              </tr>)}</tbody>
+            </table></div>
+            <p className="crm-help">Share a room only with the people who need it.</p>
+          </SidePanel>}
 
           {selectedIds.length > 0 && (
             <div className="crm-bulk-bar" role="region" aria-label="Bulk record actions">
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                <strong className="crm-num">{selectedIds.length} selected</strong>
+                <span>{selectedRows.length} selected{selectedRows.length !== selectedIds.length
+                  ? ` · ${selectedIds.length - selectedRows.length} outside this view` : ''}</span>
                 <button
                   type="button"
                   className="crm-btn crm-btn-ghost crm-btn-sm"
+                  disabled={bulkBusy}
                   onClick={() => {
                     setSelectedIds([]);
                     setBulkConfirmArchive(false);
@@ -3734,7 +3789,31 @@ export function DirectoryView({
                 </button>
               </div>
 
-              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
+              <div className="crm-panel-buttons" aria-label="Actions for selected records">
+                {activeSlug === 'company' ?
+                  <Popover open={ownerMenu} onOpenChange={setOwnerMenu}>
+                    <PopoverTrigger asChild><Button variant="secondary" size="sm" disabled={bulkBusy}>Owner <ChevronDown size={12}/></Button></PopoverTrigger>
+                    <PopoverContent align="start" className="crm-view-options crm-deal-menu">
+                      {[...ownerOptions, {value:null, label:'No owner'}].map(({value,label}) =>
+                        <Button key={value ?? 'no-owner'} variant="ghost" onClick={() => {
+                          setOwnerMenu(false);
+                          setCompanyOwner(value);
+                          setCustomOwner(false);
+                          setCompanyChange('owner');
+                        }}>{label}</Button>)}
+                      {!owners.length && <Button variant="ghost" onClick={() => {
+                        setOwnerMenu(false);
+                        setCustomOwner(true);
+                        setCompanyChange('owner');
+                      }}>Other owner…</Button>}
+                    </PopoverContent>
+                  </Popover> :
+                <Popover>
+                  <PopoverTrigger asChild><Button variant="secondary" size="sm" disabled={bulkBusy}>Owner</Button></PopoverTrigger>
+                  <PopoverContent align="end" className="crm-view-options">
+                    {owners.length > 0 && <CrmSelect ariaLabel="Owner for selected records" size="sm"
+                      value={bulkOwner} options={owners.map(value => ({value, label:formatHumanLabel(value)}))}
+                      onChange={setBulkOwner} placeholder="Choose an owner"/>}
                 <form
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
                   onSubmit={(e) => {
@@ -3743,61 +3822,86 @@ export function DirectoryView({
                     void runBulkPatch({ owner_id: bulkOwner.trim() }, 'Assign owner');
                   }}
                 >
+                  <Disclosure summary="For developers">
                   <input
                     className="crm-input"
                     style={{ minHeight: 'var(--crm-ctrl-sm)', width: '8.5rem', fontSize: '0.75rem', backgroundColor: 'var(--ds-card)' }}
-                    placeholder="Owner ID..."
+                    placeholder="Account identifier"
+                    aria-label="Owner identifier"
                     value={bulkOwner}
                     onChange={(e) => setBulkOwner(e.target.value)}
                   />
+                  </Disclosure>
                   <button type="submit" className="crm-btn crm-btn-sm" disabled={bulkBusy || !bulkOwner.trim()}>
                     <UserCheck size={12} /> Assign
                   </button>
                 </form>
-
-                {(activeSlug === 'company' || activeSlug === 'person') && (
-                  <>
-                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkEnrich}>
-                      <Database size={12} /> Enrich Selected
-                    </button>
-                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkQueueTodayDrafts()}>
-                      Queue Today Drafts
-                    </button>
-                  </>
-                )}
-                {(activeSlug === 'company' || activeSlug === 'deal') && (
-                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkCreateAbmRooms()}>
-                    Launch 1:1 Buyer Rooms
-                  </button>
-                )}
-                {activeSlug === 'person' && (
-                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => void runBulkEnrollMultiInbox()}>
-                    Multi-Inbox Sequence
-                  </button>
-                )}
-
-                {activeSlug === 'company' && (
+                  </PopoverContent>
+                </Popover>}
+                {activeSlug === 'company' && <Button variant="secondary" size="sm" disabled={bulkBusy} onClick={() => setCompanyChange('type')}>Lifecycle</Button>}
+                {eligibleLists.length > 0 && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <CrmSelect
-                      ariaLabel="Bulk lifecycle stage"
-                      size="sm"
-                      placeholder="Lifecycle..."
-                      value={bulkStatusVal}
-                      options={BULK_LIFECYCLE_OPTIONS}
-                      style={{ minWidth: '8.25rem' }}
-                      onChange={setBulkStatusVal}
-                    />
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      disabled={bulkBusy || !bulkStatusVal}
-                      onClick={() => void runBulkPatch({ lifecycle_stage: bulkStatusVal }, 'Lifecycle update')}
-                    >
-                      Apply
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={() => setBulkReview({
+                      title: `Add ${selectedIds.length} ${selectedIds.length === 1 ? singular : plural.toLowerCase()} to a list`,
+                      description: '', list: true,
+                      confirm: 'Add to list', entries: previewSelectedRows().map((entry, index) => ({...entry, company: String(selectedRows[index]?.company_name ?? '—')})),
+                    })}>
+                      Add to list
                     </button>
                   </div>
                 )}
 
+                {(activeSlug === 'company' || activeSlug === 'deal') && (
+                  <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy || !selectedRows.length} onClick={() => setBulkReview({
+                    title: 'Create buyer room links?',
+                    description: 'Create rooms for up to five selected records. Anyone with a working link can open its room.',
+                    confirm: 'Create links',
+                    entries: previewSelectedRows(5),
+                    submit: runBulkCreateAbmRooms,
+                  })}>
+                    Create buyer rooms
+                  </button>
+                )}
+                {(activeSlug === 'company' || activeSlug === 'person') &&
+                  <Button variant="secondary" size="sm" disabled={bulkBusy} onClick={() => activeSlug === 'company' ? setCompanyChange('enrich') : void runBulkEnrich()}>Fill missing details</Button>}
+                {activeSlug === 'person' && (
+                  <button type="button" className="crm-btn crm-btn-sm"
+                    disabled={bulkBusy || !selectedRows.length || !sequenceTemplates.length} onClick={() => {
+                      setReviewSender('');
+                      setReviewFirst(true);
+                      setPlan(null);
+                      setBulkReview({
+                        title: 'Enroll selected people', sequence:true,
+                        description: '', confirm: 'Enroll',
+                        entries: previewSelectedRows(50).map((entry,index) => {
+                          const person = selectedRows[index]!;
+                          const reason = person.consent_state != null && cadenceSkipReason(person);
+                          return {...entry, detail:reason ? SKIP_LABELS[reason] : undefined};
+                        }),
+                      });
+                    }}>
+                    Add to sequence
+                  </button>
+                )}
+
+                <Popover>
+                  <PopoverTrigger asChild><Button variant="secondary" size="sm" disabled={bulkBusy}>More</Button></PopoverTrigger>
+                  <PopoverContent align="end" className="crm-view-options crm-bulk-options">
+
+
+                {(activeSlug === 'company' || activeSlug === 'person') && (
+                  <>
+                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy || !selectedRows.length} onClick={() => setBulkReview({
+                      title: 'Queue reply drafts', draftIndex: 0,
+                      description: 'Drafts wait for approval in Today. CRM uses up to the first 10 selected, loaded rows.',
+                      confirm: `Queue ${Math.min(10, selectedRows.length)} ${selectedRows.length === 1 ? 'draft' : 'drafts'}`,
+                      entries: previewSelectedRows(10).map((row, index) => ({...row, company: String(selectedRows[index]?.company_name ?? (activeSlug === 'company' ? row.title : 'Unavailable')), detail: bulkDraftText(row.title)})),
+                      submit: runBulkQueueTodayDrafts,
+                    })}>
+                      Queue drafts
+                    </button>
+                  </>
+                )}
                 {activeSlug === 'person' && (
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
                     <CrmSelect
@@ -3813,7 +3917,13 @@ export function DirectoryView({
                       type="button"
                       className="crm-btn crm-btn-sm"
                       disabled={bulkBusy || !bulkStatusVal}
-                      onClick={() => void runBulkPatch({ consent_state: bulkStatusVal }, 'Consent update')}
+                      onClick={() => setBulkReview({
+                        title: 'Change email consent', field: 'consent_state',
+                        description: `Set consent to ${formatHumanLabel(bulkStatusVal)}. Email still depends on consent, suppression, and mailbox checks.`,
+                        confirm: 'Update consent',
+                        entries: previewSelectedRows(),
+                        submit: () => runBulkPatch({consent_state:bulkStatusVal}, 'Consent update', selectedRows.map(row => String(row.id))),
+                      })}
                     >
                       Apply
                     </button>
@@ -3825,7 +3935,18 @@ export function DirectoryView({
                     style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.25rem' }}
                     onSubmit={(e) => {
                       e.preventDefault();
-                      void runBulkEnroll();
+                      const sender = mailboxId ? mailboxes.find(box => box.id === mailboxId) : mailboxes[0];
+                      if (!sender) {
+                        setBulkNotice('Select an active sending mailbox before starting a sequence.');
+                        return;
+                      }
+                      setBulkReview({
+                        title: 'Start this sequence?',
+                        description: `All eligible people use ${sender.email_address}. Steps without approval can send on schedule.`,
+                        confirm: 'Start sequence',
+                        entries: previewSelectedRows(),
+                        submit: () => runBulkEnroll(selectedRows.map(row => String(row.id)), sender.id),
+                      });
                     }}
                   >
                     {sequenceTemplates.length > 0 && (
@@ -3898,93 +4019,183 @@ export function DirectoryView({
                       type="button"
                       className="crm-btn crm-btn-sm"
                       disabled={bulkBusy || !bulkStatusVal}
-                      onClick={() => void runBulkPatch({ status: bulkStatusVal }, 'Status update')}
+                      onClick={() => setBulkReview({
+                        ...outcomeReview(sortedRows.map(row => ({id:String(row.id), title:recordDisplayTitle(activeSlug, row)})), selectedIds),
+                        field: 'status',
+                        description: 'The pipeline stage stays the same.',
+                        confirm: 'Change outcome',
+                      })}
                     >
                       Apply
                     </button>
                   </div>
                 )}
 
-                {eligibleLists.length > 0 && (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <CrmSelect
-                      ariaLabel="Target curated list"
-                      size="sm"
-                      value={bulkListSlug || String(eligibleLists[0]!.slug)}
-                      options={eligibleListOptions}
-                      style={{ minWidth: '10rem', maxWidth: '15rem' }}
-                      onChange={setBulkListSlug}
-                    />
-                    <button type="button" className="crm-btn crm-btn-sm" disabled={bulkBusy} onClick={runBulkAddToList}>
-                      <ListPlus size={12} /> Add to List
-                    </button>
-                  </div>
-                )}
-
-                {bulkConfirmArchive ? (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-danger crm-btn-sm"
-                      disabled={bulkBusy}
-                      onClick={runBulkArchive}
-                    >
-                      Confirm Archive ({selectedIds.length})
-                    </button>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-ghost crm-btn-sm"
-                      onClick={() => setBulkConfirmArchive(false)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="crm-btn crm-btn-sm"
-                    style={{ color: 'var(--ds-danger)' }}
-                    disabled={bulkBusy}
-                    onClick={() => setBulkConfirmArchive(true)}
-                  >
-                    <Archive size={12} /> Archive
-                  </button>
-                )}
+                  </PopoverContent>
+                </Popover>
+                <Button variant="secondary" size="sm" disabled={bulkBusy} onClick={() => setBulkConfirmArchive(true)}>
+                  Archive
+                </Button>
               </div>
+              {bulkReview && <SidePanel title={bulkReview.title} onClose={() => {if (!bulkBusy) setBulkReview(null);}}
+                footer={<div className="crm-panel-buttons">
+                    <Button variant="ink" disabled={bulkBusy || !bulkReview.entries.length || (bulkReview.sequence && (!enrollment?.ids.length || !sequenceTemplate)) || (bulkReview.list && (!targetList || selectedIds.length !== bulkReview.entries.length))} onClick={() => {
+                      const {submit} = bulkReview;
+                      setBulkReview(null);
+                      if (bulkReview.sequence && enrollment && sequenceTemplate) {
+                        void runBulkEnrollMultiInbox(enrollment.ids,sequenceTemplate,selectedIds.length - enrollment.ids.length);
+                      } else if (bulkReview.field) {
+                        void runBulkPatch({[bulkReview.field]:bulkStatusVal}, bulkReview.confirm, bulkReview.entries.map(entry => entry.id));
+                      } else if (bulkReview.list) void runBulkAddToList(bulkReview.entries);
+                      else void submit?.();
+                    }}>{bulkReview.sequence ? enrollment?.confirm ?? "Enroll" : bulkReview.field ? 'Update ' + bulkReview.entries.length + (bulkReview.field === 'status'
+                      ? bulkReview.entries.length === 1 ? ' deal' : ' deals'
+                      : bulkReview.entries.length === 1 ? ' person' : ' people') : bulkReview.confirm}</Button>
+                    <Button variant="secondary" onClick={() => setBulkReview(null)}>Cancel</Button>
+                  </div>}>
+                  {bulkReview.list ? <>
+                    {selectedIds.length !== bulkReview.entries.length && <Notice title="Some selected records are outside this view.">Clear the selection and select visible records before adding them.</Notice>}
+                    <div className="crm-work-table"><table className="crm-table">
+                      <thead><tr><th>Selected {singular.toLowerCase()}</th>{activeSlug !== 'company' && <th>Company</th>}</tr></thead>
+                      <tbody>{bulkReview.entries.map(entry => <tr key={entry.id}>
+                        <td>{entry.title}</td>{activeSlug !== 'company' && <td>{entry.company}</td>}
+                      </tr>)}</tbody>
+                    </table></div>
+                    <span className="crm-form-label crm-list-label">List</span>
+                    <CrmSelect ariaLabel="List" value={targetList?.value ?? ''} options={eligibleListOptions} onChange={setBulkListSlug}/>
+                  </> : bulkReview.sequence ? <>
+                    <dl className="crm-plain-facts">
+                      <dt>Selected</dt><dd>{bulkReview.entries.map(entry => entry.title).join(', ')}</dd>
+                      <dt>Sequence</dt><dd>{sequenceTemplate?.name ?? 'Not chosen'}</dd>
+                      <dt>Mailbox</dt><dd>{reviewSender ? mailboxOptions.find(option => option.value === reviewSender)?.label || 'Not chosen' : 'Available mailboxes'}</dd>
+                    </dl>
+                    <Notice title="Starting a sequence can send email."/>
+                    <p className="crm-muted">The multi-mailbox option uses the selected sequence for up to 50 selected people.
+                      {!reviewFirst && ' Emails can send on schedule without your approval.'}</p>
+                    <div className="crm-form-field"><span>Send from</span>
+                    <CrmSelect ariaLabel="Send from" value={reviewSender ? 'one' : 'many'}
+                      options={[{value:'many', label:'Use available mailboxes'}, {value:'one',label:'One mailbox'}]}
+                      onChange={mode => setReviewSender(mode === 'one' ? 'choose' : '')}/></div>
+                    <div className="crm-form-field"><span>Choose sequence</span>
+                    <CrmSelect ariaLabel="Choose sequence" value={sequenceSlug} options={sequenceTemplateOptions.slice(1)} onChange={setSequenceSlug}/></div>
+                    {reviewSender && <>
+                      <div className="crm-form-field"><span>Choose mailbox</span>
+                      <CrmSelect ariaLabel="Choose mailbox" value={reviewSender}
+                        options={[{value:'choose',label:'Choose mailbox'}, ...mailboxOptions]} onChange={setReviewSender}/></div>
+                      {!mailboxOptions.length && <p>No active mailbox is available.</p>}
+                    </>}
+                    <label className="crm-checkbox-label"><Checkbox checked={reviewFirst} onCheckedChange={e => setReviewFirst(e === true)}/> Review each email first</label>
+                    {currentPlan?.error ? <p role="alert">{currentPlan.error}</p> : sequenceTemplate && !enrollment && reviewSender !== 'choose' ?
+                      <p role="status">Checking eligibility…</p> : null}
+                    {selectedIds.length > bulkReview.entries.length && <p>{selectedIds.length - bulkReview.entries.length} outside this batch will be skipped.</p>}
+                    {!!enrollment?.skipped.length && <div role="status">
+                      <strong>{enrollment.skipped.length} skipped</strong>
+                      <ul>{enrollment.skipped.map((reason, index) => <li key={index}>{reason}</li>)}</ul>
+                    </div>}
+                  </> : bulkReview.field ? <>
+                    {bulkReview.field === 'consent_state' ? <dl className="crm-plain-facts">
+                      <dt>Selected</dt><dd>{bulkReview.entries.length} {bulkReview.entries.length === 1 ? 'person' : 'people'}</dd>
+                      <dt>People</dt><dd>{bulkReview.entries.map(entry => entry.title).join(', ')}</dd>
+                    </dl> : <div className="crm-work-table"><table className="crm-table">
+                      <thead><tr><th>Selected deal</th><th>Outcome now</th></tr></thead>
+                      <tbody>{bulkReview.entries.map(entry => {
+                        const row = selectedRows.find(item => item.id === entry.id);
+                        const value = row?.[bulkReview.field!];
+                        return <tr key={entry.id}><td>{entry.title}</td><td>{value ? formatHumanLabel(String(value)) : '—'}</td></tr>;
+                      })}</tbody>
+                    </table></div>}
+                    <span className={bulkReview.field === 'consent_state' ? 'crm-form-label' : undefined}>{bulkReview.field === 'status' ? 'Outcome' : 'Email consent'}</span>
+                    <CrmSelect ariaLabel={bulkReview.field === 'status' ? 'New outcome' : 'New consent'}
+                      options={bulkReview.field === 'status' ? BULK_DEAL_STATUS_OPTIONS : BULK_CONSENT_OPTIONS.map(option =>
+                        option.value === 'withdrawn' ? {...option, label: 'Opted out'} : option)}
+                      value={bulkStatusVal} onChange={setBulkStatusVal}/>
+                     {bulkReview.field === 'status' ? <p>The pipeline stage stays the same.</p> :
+                      <Notice title={bulkStatusVal === 'withdrawn' ? 'This stops future sequence email.' : 'This changes email consent.'}>
+                        Applies to everyone selected. Suppression and mailbox checks still apply.
+                      </Notice>}
+                    {bulkReview.field === 'consent_state' && <p className="crm-help">Review any failed updates before sending to these contacts.</p>}
+                  </> : bulkReview.draftIndex !== undefined ? <>
+                    <Notice title="Drafts wait for approval in Today."/>
+                    <p className="crm-muted" style={{fontSize:13}}>CRM uses up to the first 10 selected, loaded rows.</p>
+                  </> : <p>{bulkReview.description}</p>}
+                  {bulkReview.draftIndex !== undefined ? <>
+                    <div className="crm-work-table"><table className="crm-table"><thead><tr><th>Buyer</th><th>Company</th></tr></thead>
+                      <tbody>{bulkReview.entries.map((entry, index) => <tr key={entry.id}>
+                        <td><button type="button" className="crm-draft-buyer" aria-pressed={bulkReview.draftIndex === index}
+                          aria-label={'Preview draft for ' + entry.title} onClick={() => setBulkReview({...bulkReview, draftIndex:index})}>
+                          {activeSlug === 'company' ? 'Company record' : entry.title}
+                        </button></td><td>{entry.company}</td>
+                      </tr>)}</tbody>
+                    </table></div>
+                    <div aria-live="polite">
+                      <span className="crm-form-label">Example draft · {bulkReview.entries[bulkReview.draftIndex]?.title}</span>
+                      <p className="crm-bulk-draft">{bulkReview.entries[bulkReview.draftIndex]?.detail}</p>
+                    </div>
+                  </> : bulkReview.field || bulkReview.list || bulkReview.sequence ? null : <ul className="crm-bulk-review-list">{bulkReview.entries.map(entry => <li key={entry.id}>
+                    <strong>{entry.title}</strong>
+                    {entry.detail && <p className="crm-bulk-draft">{entry.detail}</p>}
+                  </li>)}</ul>}
+              </SidePanel>}
+              <Dialog open={bulkConfirmArchive} onOpenChange={open => {if (!bulkBusy) setBulkConfirmArchive(open);}}>
+                <DialogContent>
+                  <DialogTitle>Archive {selectedRows.length === 1 && selectedIds.length === 1
+                    ? recordDisplayTitle(activeSlug, selectedRows[0]!) : selectedIds.length + ' ' + plural.toLowerCase()}?</DialogTitle>
+                  <DialogDescription>{selectedIds.length === 1
+                    ? 'It leaves active lists, pipeline and search. Its history is kept, and you can bring it back from Archived.'
+                    : <>{selectedRows.map(row => recordDisplayTitle(activeSlug, row)).join(', ')} will move to Archived. Their history is kept. You can restore them in CRM settings.</>}</DialogDescription>
+                  <DialogFooter>
+                    <Button variant="secondary" disabled={bulkBusy} onClick={() => setBulkConfirmArchive(false)}>Cancel</Button>
+                    <Button variant="ink" disabled={bulkBusy} onClick={runBulkArchive}>{bulkBusy ? 'Archiving…' : selectedIds.length === 1 ? 'Archive' : `Archive ${selectedIds.length} ${plural.toLowerCase()}`}</Button>
+                  </DialogFooter>
+                </DialogContent>
+              </Dialog>
             </div>
           )}
 
-          {!loading && sortedRows.length === 0 ? (
-            <div className="crm-empty-card">
-              <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>
-                No matching {activeSlug === 'company' ? 'companies' : activeSlug === 'person' ? 'people' : `${activeSlug}s`}
-              </h2>
-              <p className="crm-muted" style={{ margin: 0 }}>
-                Remove a filter chip above, clear all filters, or import records from a CSV.
-              </p>
-              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem', marginTop: '0.25rem' }}>
-                {(ruleSet.rules.length > 0 || activeViewSlug) && (
-                  <button type="button" className="crm-btn crm-btn-primary" onClick={clearAllFilters}>
-                    Clear filters
-                  </button>
-                )}
-                <button type="button" className="crm-btn" onClick={() => setCsvOpen(true)}>
-                  <Upload size={14} /> Import CSV
-                </button>
-              </div>
+          {throttled && (
+            <div className="crm-subtle-banner crm-read-notice" role="alert">
+              <TriangleAlert size={15} color="var(--ds-warning)" aria-hidden="true" />
+              <span><strong>CRM is receiving too many requests.</strong> Wait a moment before refreshing this list.</span>
+              <Button variant="secondary" disabled={Boolean(retryAt) || loading}
+                onClick={() => throttled === 'search' ? void handleNlSubmit() :
+                  void runQuery(filterAst, { sort: lastSort.current, limit: lastLimit.current })}>
+                Refresh
+              </Button>
             </div>
+          )}
+          {keepLoaded && <Notice title={readError} action={<Button variant="secondary" onClick={() => void runQuery(filterAst, {sort:lastSort.current, limit:lastLimit.current})}>Try again</Button>}>
+            Ask your administrator for access. Showing the previous results.
+          </Notice>}
+          {throttled && !rows.length ? null : readError && !keepLoaded ? (
+            <EmptyState icon={<TriangleAlert/>} title={readError === 'Could not load these records.' ? plural + ' did not load' : readError}
+              description="Your records are safe. We could not reach CRM just now." primaryLabel="Try again" onPrimary={() => void runQuery(filterAst, {sort: lastSort.current, limit: lastLimit.current})} />
+          ) : !loading && sortedRows.length === 0 ? (
+            searchBase ?
+              <EmptyState icon={<Search aria-hidden="true" />} title={activeSlug === 'company' ? 'No company matches' : 'No matching records'}
+                description="Check the spelling, or remove a filter." secondaryLabel="Clear search" onSecondary={clearSearch}
+                primaryLabel={searchBase.rules.rules.length || category || owner || motionLaneFilter !== 'all' ? 'Clear filters' : undefined}
+                onPrimary={clearAllFilters} /> :
+            ruleSet.rules.length || activeViewSlug || category || owner || queryText || motionLaneFilter !== 'all' ?
+              <EmptyState title="No matching records" primaryLabel="Clear filters" onPrimary={clearAllFilters} /> :
+              <EmptyState icon={activeSlug === "company" ? <BookUser/> : undefined} title={`Add your first ${plural.toLowerCase()}`} description="Bring them from a file or add them one by one."
+                primaryLabel={allowNew ? `New ${singular}` : undefined} onPrimary={allowNew ? () => setCreateOpen(true) : undefined} secondaryLabel="Import a file" onSecondary={() => showTask('import')} />
           ) : viewMode === 'calendar' ? (
             <DirectoryCalendarView
+              expandedDay={expandedDay}
+              setExpandedDay={setExpandedDay}
               objectSlug={activeSlug}
-              rows={rows}
+              rows={sortedRows}
               dateFields={calendarFields}
               loading={loading}
               truncated={truncated}
             />
           ) : (
-            <div className="crm-table-bleed">
+            <div ref={grid} className="crm-table-bleed" data-fitted={fitted} data-plain={phoneCompany && !phoneFiltersOpen && !selectedIds.length}>
+              <datalist id="crm-owner-options">{ownerChoices.map(({value,text}) =>
+                <option key={value} value={text}/>)}</datalist>
               <table
                 className="crm-table"
+                aria-busy={loading || undefined}
                 onKeyDown={handleGridKeyDown}
                 onDoubleClick={(e) => {
                   // The trigger covers only the text, so a double-click on cell padding opens it too.
@@ -3995,15 +4206,16 @@ export function DirectoryView({
               >
                 <thead>
                   <tr>
-                    <th style={{ width: '2.25rem' }}>
-                      <input
-                        type="checkbox"
+                    <th className="crm-select-all" style={{ width: '2.25rem' }}>
+                      <Checkbox
                         aria-label={`Select all ${activeSlug}`}
                         checked={allSelected}
-                        onChange={toggleSelectAll}
+                        disabled={loading}
+                        onCheckedChange={toggleSelectAll}
                       />
                     </th>
-                    {visibleColumns.map(renderSortHeader)}
+                    {tableColumns.map(renderSortHeader)}
+                    {isCustom && <th aria-label="Quick look"/>}
                   </tr>
                 </thead>
                 {!loading && recordGroups ? (
@@ -4012,7 +4224,7 @@ export function DirectoryView({
                     return (
                       <tbody key={group.value} className="crm-group">
                         <tr className="crm-group-row">
-                          <td colSpan={visibleColumns.length + 1}>
+                          <td colSpan={tableColumns.length + (isCustom ? 2 : 1)}>
                             <button
                               type="button"
                               className="crm-group-toggle"
@@ -4020,10 +4232,9 @@ export function DirectoryView({
                               onClick={() => toggleGroup(group.value)}
                             >
                               {collapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
-                              <span className="crm-group-name">{group.label}</span>
-                              <span className="crm-pill crm-num">{group.rows.length}</span>
+                              <span className="crm-group-name">{groupBy === 'owner_id' ? recordOwnerLabel(group.value, group.rows[0]?.owner_name) : groupBy === 'lifecycle_stage' ? filterLabels[group.value] ?? group.label : group.label} · {group.rows.length} shown</span>
                               {activeSlug === 'deal' && (
-                                <span className="crm-group-total crm-num">{formatDealTotal(group.rows)}</span>
+                                <span className="crm-group-total crm-num">{pipelineSum(group.rows, 'amount_cents')}</span>
                               )}
                             </button>
                           </td>
@@ -4035,20 +4246,13 @@ export function DirectoryView({
                 ) : (
                   <tbody>
                     {loading
-                      ? [0, 1, 2].map((idx) => (
+                      ? Array.from({length:9}, (_, index) => index).map((idx) => (
                           <tr key={`skel-${idx}`} aria-hidden="true">
-                            <td />
-                            {visibleColumns.map((col) => (
-                              <td key={col.key}>
-                                <div
-                                  className="crm-skeleton-bar"
-                                  style={{
-                                    width: col.locked ? '11rem' : '5.5rem',
-                                    marginLeft: col.align === 'right' ? 'auto' : undefined,
-                                  }}
-                                />
-                              </td>
-                            ))}
+                            <td colSpan={tableColumns.length + (isCustom ? 2 : 1)}>
+                              <div className="crm-directory-loading">
+                                <span/><span style={{width: `${50 + (idx * 17) % 50}%`}}/><span/><span/>
+                              </div>
+                            </td>
                           </tr>
                         ))
                       : sortedRows.map(renderRecordRow)}
@@ -4056,47 +4260,41 @@ export function DirectoryView({
                 )}
               </table>
               <div className="crm-table-footer">
-                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem' }}>
-                  <span className="crm-num">
-                    {loading
-                      ? 'Loading records...'
-                      : truncated
-                        ? `Showing the first ${sortedRows.length} records${recordGroups ? ' (group totals reflect loaded rows)' : ''}`
-                        : `Showing 1–${sortedRows.length} of ${sortedRows.length} ${sortedRows.length === 1 ? 'record' : 'records'}`}
-                  </span>
-                  {!loading && activeSlug === 'deal' && directorySummary.count > 0 && (
-                    <span className="crm-pill crm-num">
-                      <span>Sum {formatCurrencyCents(directorySummary.totalAmountCents)}</span>{' '}
-                      <span>Avg {formatCurrencyCents(directorySummary.avgAmountCents)}</span>{' '}
-                      <span>Wt {formatCurrencyCents(directorySummary.weightedPipelineCents)}</span>
-                    </span>
-                  )}
-                  {!loading && activeSlug === 'company' && directorySummary.count > 0 && (
-                    <span className="crm-pill crm-num">
-                      <span>ARR {formatCurrencyCents(directorySummary.totalArrCents)}</span>{' '}
-                      <span>MRR {formatCurrencyCents(directorySummary.totalImpliedMrrCents)}/mo</span>{' '}
-                      <span>{directorySummary.customerCount} customers</span>
-                    </span>
-                  )}
-                </div>
-                <span className="crm-kbd-hint-bar" style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
-                  <span>
-                    <kbd className="crm-kbd">J</kbd>/<kbd className="crm-kbd">K</kbd> navigate
-                  </span>{' '}
-                  <span>
-                    <kbd className="crm-kbd">P</kbd> preview
-                  </span>{' '}
-                  <span>
-                    <kbd className="crm-kbd">E</kbd> quick edit
-                  </span>{' '}
-                  <span>
-                    <kbd className="crm-kbd">C</kbd> new
-                  </span>
-                </span>
+                <span role={loading ? 'status' : undefined}>{loading ? '' : activeSlug === 'company' ? `1 to ${sortedRows.length} of ${rows.length} loaded · Filters use loaded companies` : `${sortedRows.length} shown, ${rows.length} loaded`}</span>
+                {!loading && activeSlug === 'deal' && <>
+                  {excludedDeals > 0 && <span>{excludedDeals} excluded from totals (missing amount or currency)</span>}
+                  {totals.map(total => {
+                    const money = (value: number) => formatCurrencyCents(value, total.currency);
+                    return <span key={total.currency} title={total.currency + ' · Average ' + money(total.avgAmountCents)}>
+                      {total.count} {total.count === 1 ? 'deal' : 'deals'}, {money(total.totalAmountCents)}, expected {money(total.weightedPipelineCents)}
+                    </span>;
+                  })}
+                </>}
+                {!loading && truncated && lastLimit.current < SUMMARY_LIMIT && <Button size="sm" variant="secondary"
+                  onClick={() => void runQuery(filterAst, {sort:lastSort.current, limit: Math.min(lastLimit.current + TABLE_LIMIT, SUMMARY_LIMIT), keepSelection:true})}>
+                  Show more
+                </Button>}
               </div>
             </div>
           )}
 
+          {editingCell?.field === 'owner_id' && <div className="crm-owner-hint">
+            <span>Editing the owner of {recordDisplayTitle(activeSlug, rows.find(row => String(row.id) === editingCell.recordId) ?? {})}</span>
+            <span>Enter to save · Esc to cancel</span>
+          </div>}
+          {!readError && (activeSlug === 'company' || activeSlug === 'person') && (
+            <AutoCaptureQueueCard compact directory open={captureOpen} onOpenChange={setCaptureOpen} onAccepted={() => void runQuery(filterAst)} />
+          )}
+
+          {healthRecord && <SidePanel title={healthRecord.title} onClose={() => setHealthRecord(null)}
+            footer={<Button variant="secondary" onClick={() => setHealthRecord(null)}>Close</Button>}>
+            <RelationshipHealthCard objectSlug="company" recordId={healthRecord.id} owner={healthRecord.owner}/>
+            <Link className="crm-btn" style={{width:'100%'}} href={'/records/company/' + encodeURIComponent(healthRecord.id)}>Open record</Link>
+          </SidePanel>}
+          {companyEdit && activeObject && <EditRecordDialog open slug="company" objectMeta={activeObject}
+            record={companyEdit} ownerOptions={ownerOptions}
+            onClose={() => setCompanyEdit(null)}
+            onSaved={record => setRows(previous => previous.map(row => row.id === record.id ? {...row,...record} : row))}/>}
           {previewRow && previewGrade && (() => {
             const pId = String(previewRow.id);
             const pTitle = recordDisplayTitle(activeSlug, previewRow);
@@ -4121,166 +4319,7 @@ export function DirectoryView({
               previewDraft?.stage_slug ?? String(previewRow.stage_slug ?? ''),
             );
 
-            return (
-              <div
-                style={{
-                  position: 'fixed',
-                  inset: 0,
-                  zIndex: 58,
-                  backgroundColor: 'var(--crm-scrim)',
-                  display: 'flex',
-                  justifyContent: 'flex-end',
-                }}
-                onClick={(e) => {
-                  if (e.target === e.currentTarget) closePreview();
-                }}
-              >
-                <aside
-                  role="dialog"
-                  aria-modal="false"
-                  aria-label={`Quick preview: ${pTitle}`}
-                  style={{
-                    width: 'min(26rem, 100vw)',
-                    height: '100%',
-                    backgroundColor: 'var(--ds-card)',
-                    borderLeft: '1px solid var(--crm-line-control)',
-                    boxShadow: 'var(--ds-shadow-float)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    minWidth: 0,
-                  }}
-                >
-                  {/* Drawer header */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'flex-start',
-                      justifyContent: 'space-between',
-                      gap: '0.75rem',
-                      padding: '1rem 1.125rem',
-                      borderBottom: '1px solid var(--ds-line)',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.6875rem', minWidth: 0 }}>
-                      <EntityAvatar label={pTitle} round={activeSlug === 'person'} size="md" />
-                      <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
-                        <h2
-                          style={{
-                            margin: 0,
-                            fontSize: '0.9375rem',
-                            fontWeight: 600,
-                            lineHeight: 1.25,
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {pTitle}
-                        </h2>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
-                          <span className="crm-pastel-tag" data-tone="slate" style={{ fontSize: '0.6875rem' }}>
-                            {formatHumanLabel(activeSlug)}
-                          </span>
-                          <span
-                            className="crm-dim"
-                            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                          >
-                            {pSubtitle}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.125rem', flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
-                        style={{ minHeight: '1.75rem', padding: '0.125rem 0.25rem' }}
-                        disabled={!hasPrev}
-                        aria-label="Previous record"
-                        title="Previous record (K)"
-                        onClick={() => {
-                          if (hasPrev) {
-                            const prevIdx = previewIndex - 1;
-                            setFocusedRowIdx(prevIdx);
-                            setPreviewRecordId(String(sortedRows[prevIdx]!.id));
-                            exitPreviewEdit();
-                          }
-                        }}
-                      >
-                        <ChevronLeft size={15} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
-                        style={{ minHeight: '1.75rem', padding: '0.125rem 0.25rem' }}
-                        disabled={!hasNext}
-                        aria-label="Next record"
-                        title="Next record (J)"
-                        onClick={() => {
-                          if (hasNext) {
-                            const nextIdx = previewIndex + 1;
-                            setFocusedRowIdx(nextIdx);
-                            setPreviewRecordId(String(sortedRows[nextIdx]!.id));
-                            exitPreviewEdit();
-                          }
-                        }}
-                      >
-                        <ChevronRight size={15} aria-hidden="true" />
-                      </button>
-                      <button
-                        type="button"
-                        className="crm-btn crm-btn-ghost crm-btn-sm"
-                        style={{ minHeight: '1.75rem', padding: '0.125rem 0.3125rem' }}
-                        aria-label="Close quick preview"
-                        onClick={closePreview}
-                      >
-                        <X size={15} aria-hidden="true" />
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Quick action strip */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      flexWrap: 'wrap',
-                      alignItems: 'center',
-                      gap: '0.5rem',
-                      padding: '0.75rem 1.125rem',
-                      borderBottom: '1px solid var(--ds-line)',
-                      backgroundColor: 'var(--ds-subtle)',
-                    }}
-                  >
-                    <Link href={pHref} className="crm-btn crm-btn-primary crm-btn-sm" style={{ flex: 1 }}>
-                      <span>Open full Record 360</span>
-                      <ArrowUpRight size={13} aria-hidden="true" />
-                    </Link>
-                    <button
-                      type="button"
-                      className="crm-btn crm-btn-sm"
-                      aria-pressed={previewEditMode}
-                      title="Quick Edit (E)"
-                      style={
-                        previewEditMode
-                          ? {
-                              borderColor: 'color-mix(in srgb, var(--ds-brand) 42%, transparent)',
-                              backgroundColor: 'color-mix(in srgb, var(--ds-brand) 10%, var(--ds-card))',
-                              color: 'var(--ds-brand)',
-                            }
-                          : undefined
-                      }
-                      onClick={() => {
-                        if (previewEditMode) {
-                          exitPreviewEdit();
-                        } else {
-                          openPreviewEdit(previewRow);
-                        }
-                      }}
-                    >
-                      <Pencil size={13} aria-hidden="true" />
-                      <span>{previewEditMode ? 'Cancel Edit' : 'Quick Edit'}</span>
-                    </button>
+            const askButton = (
                     <button
                       type="button"
                       className="crm-btn crm-btn-sm"
@@ -4295,111 +4334,105 @@ export function DirectoryView({
                         });
                       }}
                     >
-                      <MessageSquare size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
-                      <span>Ask Revenue Agent</span>
+                      <span>Ask</span>
                     </button>
-                  </div>
-
-                  {/* Scrollable details */}
-                  <div
-                    style={{
-                      flex: 1,
-                      overflowY: 'auto',
-                      padding: '1rem 1.125rem',
-                      display: 'grid',
-                      gap: '1rem',
-                      alignContent: 'start',
-                    }}
-                  >
-                    {/* AI Fit & Reasoning summary */}
-                    <section
-                      aria-label="AI score and reasoning"
-                      style={{
-                        display: 'grid',
-                        gap: '0.625rem',
-                        padding: '0.875rem',
-                        border: '1px solid var(--ds-line)',
-                        borderRadius: 'var(--ds-radius-md)',
-                        backgroundColor: 'var(--ds-subtle)',
+            );
+            return (
+              <SidePanel title={isCustom && previewEditMode ? 'Edit ' + pTitle : pTitle} recordKey={pId}
+                onClose={() => {if (!previewSaving) closePreview();}} footer={previewEditMode ? undefined :
+                <div className="crm-panel-buttons">
+                    {!isCustom &&
+                    <Link href={pHref} className="crm-btn crm-btn-primary crm-btn-sm" style={{ flex: 1 }}>
+                      <span>{activeSlug === 'company' ? 'Open company' : 'Open record'}</span>
+                    </Link>}
+                    <button
+                      type="button"
+                      className="crm-btn crm-btn-sm"
+                      aria-pressed={previewEditMode}
+                      disabled={activeSlug === 'company' && previewCompany?.id !== pId}
+                      title={activeSlug === 'company' ? 'Edit company details' : 'Edit (E)'}
+                      style={
+                        previewEditMode
+                          ? {
+                              borderColor: 'color-mix(in srgb, var(--ds-brand) 42%, transparent)',
+                              backgroundColor: 'color-mix(in srgb, var(--ds-brand) 10%, var(--ds-card))',
+                              color: 'var(--ds-brand)',
+                            }
+                          : undefined
+                      }
+                      onClick={() => {
+                        if (previewEditMode) {
+                          if (mayDiscard()) exitPreviewEdit();
+                        } else {
+                          if (activeSlug === 'company') {
+                            if (previewCompany?.id !== pId || !mayDiscard()) return;
+                            setPreviewRecordId(null);
+                            setCompanyEdit(previewCompany);
+                          } else openPreviewEdit(previewRow);
+                        }
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-                        <span
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: '0.375rem',
-                            fontSize: '0.75rem',
-                            fontWeight: 600,
-                            color: 'var(--ds-foreground)',
-                          }}
-                        >
-                          <Gauge size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
-                          Fit &amp; Momentum
-                        </span>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                          <span className="crm-pastel-tag crm-num" data-tone={previewGrade.tone} style={{ fontWeight: 600 }}>
-                            Grade {previewGrade.grade}, {previewGrade.score}/100
-                          </span>
-                          <span className="crm-pastel-tag" data-tone={previewGrade.tone}>
-                            {previewGrade.warmth}
-                          </span>
-                        </div>
-                      </div>
+                      <span>{previewEditMode ? 'Discard' : 'Edit'}</span>
+                    </button>
+                    {isCustom ? <Button variant="secondary" onClick={closePreview}>Close</Button> : askButton}
+                </div>
+              }>
+                <div className="crm-list-controls">
+                  {!isCustom && <><div className="crm-panel-buttons">
+                    <span className="crm-muted" style={{marginRight:'auto'}}>{previewIndex + 1} of {sortedRows.length}</span>
 
-                      <div className="crm-warmth-track" aria-hidden="true">
-                        {[0, 1, 2, 3].map((idx) => (
-                          <span
-                            key={idx}
-                            className="crm-warmth-seg"
-                            data-tone={idx < pWarmth.filled ? pWarmth.tone : undefined}
-                          />
-                        ))}
-                      </div>
-
-                      <p style={{ margin: 0, fontSize: '0.8125rem', lineHeight: 1.45, color: 'var(--ds-foreground)' }}>
-                        {previewGrade.summary}
-                      </p>
-
-                      <div style={{ display: 'grid', gap: '0.3125rem' }}>
-                        {previewGrade.factors.map((factor) => (
-                          <div
-                            key={factor.label}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'space-between',
-                              gap: '0.5rem',
-                              fontSize: '0.75rem',
-                            }}
-                          >
-                            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
-                              {factor.label}
-                            </span>
-                            <span className="crm-pastel-tag crm-num" data-tone={factor.tone} style={{ fontSize: '0.6875rem' }}>
-                              {factor.value}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-
-                    {/* Key properties or Quick Edit form */}
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={!hasPrev}
+                        aria-label="Previous record"
+                        title="Previous record (K)"
+                        onClick={() => {
+                          if (hasPrev && mayDiscard()) {
+                            const prevIdx = previewIndex - 1;
+                            setFocusedRowIdx(prevIdx);
+                            setPreviewRecordId(String(sortedRows[prevIdx]!.id));
+                            exitPreviewEdit();
+                          }
+                        }}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        className="crm-btn crm-btn-sm"
+                        disabled={!hasNext}
+                        aria-label="Next record"
+                        title="Next record (J)"
+                        onClick={() => {
+                          if (hasNext && mayDiscard()) {
+                            const nextIdx = previewIndex + 1;
+                            setFocusedRowIdx(nextIdx);
+                            setPreviewRecordId(String(sortedRows[nextIdx]!.id));
+                            exitPreviewEdit();
+                          }
+                        }}
+                      >
+                        Next
+                      </button>
+                  </div>
+                  <span className="crm-muted">{pSubtitle}</span></>
+                    }
                     <section
                       aria-label={previewEditMode ? 'Quick edit record properties' : 'Key record properties'}
                       style={{ display: 'grid', gap: '0.625rem' }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
                         <h3 style={{ margin: 0, fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>
-                          {previewEditMode ? 'Quick Edit' : 'Key properties'}
+                          {previewEditMode && !isCustom ? `Edit ${pTitle}` : null}
                         </h3>
-                        {previewEditMode && (
+                        {previewEditMode && !isCustom && (
                           <span className="crm-dim">Changes save directly to record</span>
                         )}
                       </div>
 
                       {previewEditMode && previewDraft ? (
-                        <form className="crm-form-panel" onSubmit={handlePreviewEditSave}>
+                        <form className={isCustom ? "crm-record-form" : "crm-form-panel"} onSubmit={handlePreviewEditSave}>
                           {previewEditError && (
                             <div className="crm-gate-callout" role="alert">
                               {previewEditError}
@@ -4408,98 +4441,22 @@ export function DirectoryView({
 
                           {activeSlug === 'company' && (
                             <>
-                              <div className="crm-form-field">
-                                <label htmlFor={`${quickEditId}-co-name`} className="crm-form-label">
-                                  Name
-                                </label>
-                                <input
-                                  id={`${quickEditId}-co-name`}
-                                  required
-                                  autoFocus
-                                  className="crm-input"
-                                  value={previewDraft.name}
-                                  onChange={(e) =>
-                                    setPreviewDraft((d) => (d ? { ...d, name: e.target.value } : d))
-                                  }
-                                />
-                              </div>
-                              <div className="crm-form-field">
-                                <label htmlFor={`${quickEditId}-co-domain`} className="crm-form-label">
-                                  Domain
-                                </label>
-                                <input
-                                  id={`${quickEditId}-co-domain`}
-                                  className="crm-input crm-mono"
-                                  placeholder="northstarroasters.com"
-                                  value={previewDraft.domain_norm}
-                                  onChange={(e) =>
-                                    setPreviewDraft((d) => (d ? { ...d, domain_norm: e.target.value } : d))
-                                  }
-                                />
-                              </div>
-                              <div className="crm-form-field">
-                                <label htmlFor={`${quickEditId}-co-industry`} className="crm-form-label">
-                                  Industry
-                                </label>
-                                <input
-                                  id={`${quickEditId}-co-industry`}
-                                  className="crm-input"
-                                  placeholder="Specialty Beverage"
-                                  value={previewDraft.industry}
-                                  onChange={(e) =>
-                                    setPreviewDraft((d) => (d ? { ...d, industry: e.target.value } : d))
-                                  }
-                                />
-                              </div>
-                              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.625rem' }}>
-                                <div className="crm-form-field">
-                                  <label htmlFor={`${quickEditId}-co-lifecycle`} className="crm-form-label">
-                                    Lifecycle
-                                  </label>
-                                  <CrmSelect
-                                    id={`${quickEditId}-co-lifecycle`}
-                                    ariaLabel="Lifecycle"
-                                    size="sm"
-                                    value={previewDraft.lifecycle_stage}
-                                    options={withCurrentSelectOption(
-                                      QUICK_EDIT_LIFECYCLE_OPTIONS,
-                                      previewDraft.lifecycle_stage,
-                                    )}
-                                    onChange={(val) =>
-                                      setPreviewDraft((d) => (d ? { ...d, lifecycle_stage: val } : d))
-                                    }
-                                  />
-                                </div>
-                                <div className="crm-form-field">
-                                  <label htmlFor={`${quickEditId}-co-arr`} className="crm-form-label">
-                                    ARR ({String(previewRow.currency ?? 'USD')})
-                                  </label>
-                                  <input
-                                    id={`${quickEditId}-co-arr`}
-                                    type="text"
-                                    inputMode="decimal"
-                                    className="crm-input crm-num"
-                                    placeholder="450000"
-                                    value={previewDraft.arr}
-                                    onChange={(e) =>
-                                      setPreviewDraft((d) => (d ? { ...d, arr: e.target.value } : d))
-                                    }
-                                  />
-                                </div>
-                              </div>
+                              <dl className="crm-plain-facts">
+                                <dt>Company</dt><dd>{pTitle}</dd>
+                                <dt>Type</dt><dd>{previewRow.lifecycle_stage ? formatHumanLabel(String(previewRow.lifecycle_stage)) : 'Not known'}</dd>
+                              </dl>
                               <div className="crm-form-field">
                                 <label htmlFor={`${quickEditId}-co-owner`} className="crm-form-label">
                                   Owner
                                 </label>
-                                <input
-                                  id={`${quickEditId}-co-owner`}
-                                  className="crm-input"
-                                  placeholder="Unassigned"
+                                <CrmSelect id={`${quickEditId}-co-owner`} ariaLabel="Owner"
+                                  options={withCurrentSelectOption([{value:'', label:'No owner'}, ...ownerOptions], previewDraft.owner_id)}
                                   value={previewDraft.owner_id}
-                                  onChange={(e) =>
-                                    setPreviewDraft((d) => (d ? { ...d, owner_id: e.target.value } : d))
-                                  }
-                                />
+                                  onChange={value => setPreviewDraft(d => d ? {...d, owner_id:value} : d)}/>
+                                <Disclosure summary="For developers">
+                                  <input className="crm-input" aria-label="Owner identifier" value={previewDraft.owner_id}
+                                    onChange={e => { const value = e.target.value; setPreviewDraft(d => d ? {...d, owner_id:value} : d); }}/>
+                                </Disclosure>
                               </div>
                             </>
                           )}
@@ -4557,7 +4514,7 @@ export function DirectoryView({
                                   id={`${quickEditId}-p-email`}
                                   type="email"
                                   className="crm-input crm-mono"
-                                  placeholder="name@company.com"
+                                  placeholder="name@example.com"
                                   value={previewDraft.primary_email_norm}
                                   onChange={(e) =>
                                     setPreviewDraft((d) =>
@@ -4658,7 +4615,7 @@ export function DirectoryView({
                               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '0.625rem' }}>
                                 <div className="crm-form-field">
                                   <label htmlFor={`${quickEditId}-d-amount`} className="crm-form-label">
-                                    Amount ({String(previewRow.currency ?? 'USD')})
+                                    Amount ({String(previewRow.currency ?? '') || 'currency not set'})
                                   </label>
                                   <input
                                     id={`${quickEditId}-d-amount`}
@@ -4708,7 +4665,7 @@ export function DirectoryView({
                             <>
                               <div className="crm-form-field">
                                 <label htmlFor={`${quickEditId}-x-name`} className="crm-form-label">
-                                  Display name
+                                  Name
                                 </label>
                                 <input
                                   id={`${quickEditId}-x-name`}
@@ -4748,7 +4705,6 @@ export function DirectoryView({
                                         <CrmSelect
                                           id={inputId}
                                           ariaLabel={fLabel}
-                                          size="sm"
                                           value={val}
                                           options={opts}
                                           onChange={setCustomVal}
@@ -4767,7 +4723,6 @@ export function DirectoryView({
                                       <CrmSelect
                                         id={inputId}
                                         ariaLabel={fLabel}
-                                        size="sm"
                                         value={val}
                                         options={QUICK_EDIT_BOOLEAN_OPTIONS}
                                         onChange={setCustomVal}
@@ -4782,23 +4737,22 @@ export function DirectoryView({
                                       {fLabel}
                                       {fType === 'money' ? ' (USD)' : ''}
                                     </label>
-                                    <input
+                                    {fType === 'money' || fType === 'date' ? (
+                                      <CustomValueInput id={inputId} kind={fType} value={val} onChange={setCustomVal} />
+                                    ) : <input
                                       id={inputId}
                                       type={
-                                        fType === 'date'
-                                          ? 'date'
-                                          : fType === 'number'
+                                        fType === 'number'
                                             ? 'number'
                                             : fType === 'email'
                                               ? 'email'
                                               : 'text'
                                       }
-                                      inputMode={fType === 'money' ? 'decimal' : undefined}
                                       step={fType === 'number' ? 'any' : undefined}
-                                      className={`crm-input ${fType === 'money' || fType === 'number' || fType === 'date' ? 'crm-num' : ''}`}
+                                      className={`crm-input ${fType === 'number' ? 'crm-num' : ''}`}
                                       value={val}
                                       onChange={(e) => setCustomVal(e.target.value)}
-                                    />
+                                    />}
                                   </div>
                                 );
                               })}
@@ -4806,114 +4760,64 @@ export function DirectoryView({
                                 <label htmlFor={`${quickEditId}-x-owner`} className="crm-form-label">
                                   Owner
                                 </label>
-                                <input
-                                  id={`${quickEditId}-x-owner`}
-                                  className="crm-input"
-                                  placeholder="Unassigned"
-                                  value={previewDraft.owner_id}
-                                  onChange={(e) =>
-                                    setPreviewDraft((d) => (d ? { ...d, owner_id: e.target.value } : d))
-                                  }
-                                />
+                                <CrmSelect id={`${quickEditId}-x-owner`} ariaLabel="Owner"
+                                  options={[...withCurrentSelectOption([{value:'', label:'Unassigned'}, ...ownerOptions], previewDraft.owner_id),
+                                    {value:'__manual__',label:'Enter owner ID'}]}
+                                  value={manualCustomOwner ? '__manual__' : previewDraft.owner_id}
+                                  onChange={value => {
+                                    setManualCustomOwner(value === '__manual__');
+                                    if (value !== '__manual__') setPreviewDraft(d => d ? {...d, owner_id:value} : d);
+                                  }}/>
+                                {manualCustomOwner && <input className="crm-input" aria-label="Owner identifier"
+                                  value={previewDraft.owner_id} onChange={event => {
+                                    const value = event.target.value;
+                                    setPreviewDraft(d => d ? {...d,owner_id:value} : d);
+                                  }}/>}
+                                <label className="crm-checkbox-label">
+                                  <Checkbox checked={openAfterEdit} onCheckedChange={event => setOpenAfterEdit(event === true)}/>
+                                  Open after saving
+                                </label>
                               </div>
                             </>
                           )}
 
-                          <div
-                            style={{
-                              display: 'flex',
-                              alignItems: 'center',
-                              justifyContent: 'flex-end',
-                              gap: '0.5rem',
-                              paddingTop: '0.25rem',
-                            }}
-                          >
-                            <button
-                              type="button"
-                              className="crm-btn crm-btn-ghost crm-btn-sm"
-                              disabled={previewSaving}
-                              onClick={exitPreviewEdit}
-                            >
-                              Cancel
-                            </button>
-                            <button
-                              type="submit"
-                              className="crm-btn crm-btn-primary crm-btn-sm"
-                              disabled={previewSaving}
-                            >
-                              <Check size={13} aria-hidden="true" />
-                              <span>{previewSaving ? 'Saving...' : 'Save changes'}</span>
-                            </button>
+                          <div className="crm-panel-buttons">
+                            <Button type="submit" variant="ink" disabled={previewSaving}>{previewSaving ? 'Saving…' : 'Save'}</Button>
+                            <Button type="button" variant="secondary" disabled={previewSaving} onClick={() => {if (mayDiscard()) exitPreviewEdit();}}>
+                              {isCustom ? 'Cancel' : 'Discard'}
+                            </Button>
                           </div>
                         </form>
                       ) : (
-                        <dl className="crm-dl">
+                        <dl className={isCustom ? 'crm-plain-facts' : activeSlug === 'company' ? 'crm-plain-facts crm-bordered' : 'crm-dl'}>
                         {activeSlug === 'company' && (
                           <>
-                            <dt>Domain</dt>
-                            <dd className="crm-mono">{String(previewRow.domain_norm ?? '—')}</dd>
-                            <dt>Industry</dt>
-                            <dd>
-                              {previewRow.industry ? (
-                                <span className="crm-pastel-tag" data-tone={categoricalTone(String(previewRow.industry))}>
-                                  {String(previewRow.industry)}
-                                </span>
-                              ) : (
-                                '—'
-                              )}
-                            </dd>
-                            <dt>ARR</dt>
-                            <dd className="crm-num" style={{ fontWeight: 600 }}>
-                              {previewRow.arr_cents
-                                ? formatCurrencyCents(Number(previewRow.arr_cents), String(previewRow.currency ?? 'USD'))
-                                : '—'}
-                            </dd>
-                            <dt>Lifecycle</dt>
-                            <dd>
-                              <span
-                                className="crm-pastel-tag"
-                                data-tone={lifecycleTone(String(previewRow.lifecycle_stage ?? 'prospect'))}
-                              >
-                                {formatHumanLabel(String(previewRow.lifecycle_stage ?? 'prospect'))}
-                              </span>
-                            </dd>
-                            <dt>Connected to</dt>
-                            <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
-                            </dd>
-                            {Boolean(previewRow.created_at) && (
-                              <>
-                                <dt>Tracked since</dt>
-                                <dd className="crm-num crm-muted">{formatShortDate(String(previewRow.created_at))}</dd>
-                              </>
-                            )}
+                            <dt>Type</dt><dd>{previewRow.lifecycle_stage ? formatHumanLabel(String(previewRow.lifecycle_stage)) : 'Not known'}</dd>
+                            <dt>Owner</dt><dd>{recordOwnerLabel(previewRow.owner_id, previewRow.owner_name)}</dd>
+                            <dt>Bought, 12 months</dt><dd>{previewRow.purchases_12m_cents == null || !previewRow.currency ? 'Not known' : formatCurrencyCents(Number(previewRow.purchases_12m_cents), String(previewRow.currency))}</dd>
+                            <dt>Open deals</dt><dd>{previewRow.open_deal_cents == null || !previewRow.currency ? 'Not known' : formatCurrencyCents(Number(previewRow.open_deal_cents), String(previewRow.currency))}</dd>
+                            <dt>Last contact</dt><dd>{previewRow.last_contacted_at ? formatWorkDate(previewRow.last_contacted_at) : 'Not known'}</dd>
+                            <dt>Industry</dt><dd>{String(previewRow.industry || 'Not known')}</dd>
                           </>
                         )}
 
                         {activeSlug === 'person' && (
                           <>
                             <dt>Title</dt>
-                            <dd>{String(previewRow.title ?? '—')}</dd>
+                            <dd>{String(previewRow.title ?? '-')}</dd>
                             <dt>Email</dt>
-                            <dd className="crm-mono crm-dl-nowrap">{String(previewRow.primary_email_norm ?? '—')}</dd>
+                            <dd className="crm-mono crm-dl-nowrap">{String(previewRow.primary_email_norm ?? '-')}</dd>
                             <dt>Warmth</dt>
                             <dd className="crm-num">
-                              <span className="crm-pastel-tag" data-tone={previewGrade.tone}>
-                                {Number(previewRow.relationship_score ?? previewGrade.score)}/100, {previewGrade.warmth}
-                              </span>
+                                {Number(previewRow.relationship_score ?? previewGrade.score)}/100 · {previewGrade.warmth}
                             </dd>
                             <dt>Consent</dt>
                             <dd>
-                              <span
-                                className="crm-pastel-tag"
-                                data-tone={consentTone(String(previewRow.consent_state ?? 'unknown'))}
-                              >
                                 {formatHumanLabel(String(previewRow.consent_state ?? 'unknown'))}
-                              </span>
                             </dd>
                             <dt>Connected to</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <Teammate row={previewRow} />
                             </dd>
                             {Boolean(previewRow.last_contacted_at) && (
                               <>
@@ -4936,34 +4840,24 @@ export function DirectoryView({
                             )}
                             <dt>Stage</dt>
                             <dd>
-                              <span
-                                className="crm-pastel-tag"
-                                data-tone={dealStageTone(String(previewRow.stage_slug ?? ''))}
-                              >
                                 {formatHumanLabel(String(previewRow.stage_slug ?? ''))}
-                              </span>
                             </dd>
                             <dt>Status</dt>
                             <dd>
-                              <span
-                                className="crm-pastel-tag"
-                                data-tone={dealStatusTone(String(previewRow.status ?? 'open'))}
-                              >
                                 {formatHumanLabel(String(previewRow.status ?? 'open'))}
-                              </span>
                             </dd>
                             <dt>Amount</dt>
                             <dd className="crm-num" style={{ fontWeight: 600 }}>
-                              {formatCurrencyCents(
-                                Number(previewRow.amount_cents ?? 0),
-                                String(previewRow.currency ?? 'USD'),
+                              {previewRow.amount_cents == null ? 'No amount' : formatCurrencyCents(
+                                Number(previewRow.amount_cents),
+                                String(previewRow.currency ?? ''),
                               )}
                             </dd>
                             {Boolean(previewRow.probability_bps) && (
                               <>
                                 <dt>Win prob.</dt>
                                 <dd className="crm-num">
-                                  {Math.round(Number(previewRow.probability_bps) / 100)}%
+                                  {percentFromBps(Number(previewRow.probability_bps))}%
                                 </dd>
                               </>
                             )}
@@ -4975,18 +4869,13 @@ export function DirectoryView({
                               <>
                                 <dt>Stage age</dt>
                                 <dd className="crm-num">
-                                  <span
-                                    className="crm-pastel-tag"
-                                    data-tone={previewRow.is_rotting ? 'rose' : 'slate'}
-                                  >
-                                    {String(previewRow.days_in_stage)}d{previewRow.is_rotting ? ', at risk' : ''}
-                                  </span>
+                                    {String(previewRow.days_in_stage)}d{previewRow.is_rotting ? ' · at risk' : ''}
                                 </dd>
                               </>
                             )}
                             <dt>Owner</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <Teammate row={previewRow} />
                             </dd>
                           </>
                         )}
@@ -5007,25 +4896,19 @@ export function DirectoryView({
                                       : f.field_type === 'date'
                                         ? formatShortDate(String(v))
                                         : String(v)
-                                    : '—';
+                                    : '-';
                               return (
                                 <div key={fSlug} style={{ display: 'contents' }}>
                                   <dt>{String(f.label ?? fSlug)}</dt>
                                   <dd className={isMoney || f.field_type === 'date' ? 'crm-num' : ''}>
-                                    {isSelect && v !== undefined && v !== null ? (
-                                      <span className="crm-pastel-tag" data-tone={categoricalTone(String(v))}>
-                                        {text}
-                                      </span>
-                                    ) : (
-                                      text
-                                    )}
+                                    {text}
                                   </dd>
                                 </div>
                               );
                             })}
                             <dt>Owner</dt>
                             <dd>
-                              <TeammatePill ownerId={previewRow.owner_id ? String(previewRow.owner_id) : null} />
+                              <Teammate row={previewRow} />
                             </dd>
                           </>
                         )}
@@ -5033,7 +4916,13 @@ export function DirectoryView({
                       )}
                     </section>
 
-                    {/* Cited sources */}
+                    {isCustom && !previewEditMode && <Link className="crm-btn" href={pHref}>Open record</Link>}
+                    {!(isCustom && previewEditMode) && <>
+                    <LatestActivity compact={isCustom} key={pId} id={pId} slug={activeSlug}
+                      company={previewCompany?.id === pId ? previewCompany : null} onCompany={setPreviewCompany} edit={() => openPreviewEdit(previewRow)}
+                      health={() => {if (mayDiscard()) {setPreviewRecordId(null); exitPreviewEdit(); setHealthRecord({id:pId,title:pTitle,owner:recordOwnerLabel(previewRow.owner_id,previewRow.owner_name)});}}}>
+                    <Disclosure summary={isCustom ? 'More' : 'Sources and score'}>
+                    {isCustom && <div className="crm-panel-buttons">{directoryActions}{askButton}</div>}
                     <section aria-label="Grounded sources" style={{ display: 'grid', gap: '0.5rem' }}>
                       <h3 style={{ margin: 0, fontSize: '0.75rem', fontWeight: 600, color: 'var(--ds-muted)' }}>
                         Grounded sources ({previewGrade.sources.length})
@@ -5079,75 +4968,97 @@ export function DirectoryView({
                         ))}
                       </div>
                     </section>
-                  </div>
+                    {/* AI Fit & Reasoning summary */}
+                    <section
+                      aria-label="AI score and reasoning"
+                      style={{
+                        display: 'grid',
+                        gap: '0.625rem',
+                        padding: '0.875rem',
+                        border: '1px solid var(--ds-line)',
+                        borderRadius: 'var(--ds-radius-md)',
+                        backgroundColor: 'var(--ds-subtle)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
+                        <span
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '0.375rem',
+                            fontSize: '0.75rem',
+                            fontWeight: 600,
+                            color: 'var(--ds-foreground)',
+                          }}
+                        >
+                          <Gauge size={13} aria-hidden="true" style={{ color: 'var(--ds-info)' }} />
+                          Fit &amp; Momentum
+                        </span>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                          <span className="crm-num" style={{ fontWeight: 600 }}>
+                            Grade {previewGrade.grade} · {previewGrade.score}/100
+                          </span>
+                          <span className="crm-num">
+                            {previewGrade.warmth}
+                          </span>
+                        </div>
+                      </div>
 
-                  {/* Drawer footer */}
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.75rem',
-                      padding: '0.625rem 1.125rem',
-                      borderTop: '1px solid var(--ds-line)',
-                      backgroundColor: 'var(--ds-subtle)',
-                      fontSize: '0.75rem',
-                      color: 'var(--ds-dim)',
-                    }}
-                  >
-                    <span className="crm-num">
-                      {previewIndex + 1} / {sortedRows.length}, <span className="crm-mono">{pId.slice(0, 8)}</span>
-                    </span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                      <kbd className="crm-kbd">E</kbd>
-                      <span>{previewEditMode ? 'cancel edit' : 'edit'}</span>{' '}
-                      <kbd className="crm-kbd">Esc</kbd>
-                      <span>{previewEditMode ? 'back' : 'close'}</span>
-                    </span>
-                  </div>
-                </aside>
-              </div>
+                      <div className="crm-warmth-track" aria-hidden="true">
+                        {[0, 1, 2, 3].map((idx) => (
+                          <span
+                            key={idx}
+                            className="crm-warmth-seg"
+                            data-tone={idx < pWarmth.filled ? pWarmth.tone : undefined}
+                          />
+                        ))}
+                      </div>
+
+                      <p style={{ margin: 0, fontSize: '0.8125rem', lineHeight: 1.45, color: 'var(--ds-foreground)' }}>
+                        {previewGrade.summary}
+                      </p>
+
+                      <div style={{ display: 'grid', gap: '0.3125rem' }}>
+                        {previewGrade.factors.map((factor) => (
+                          <div
+                            key={factor.label}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: '0.5rem',
+                              fontSize: '0.75rem',
+                            }}
+                          >
+                            <span className="crm-muted" style={{ fontSize: '0.75rem' }}>
+                              {factor.label}
+                            </span>
+                            <span className="crm-num" style={{ fontSize: '0.6875rem' }}>
+                              {factor.value}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                    </Disclosure>
+                    </LatestActivity>
+                    </>}
+                </div>
+              </SidePanel>
             );
           })()}
 
-          {activeSlug === 'company' || activeSlug === 'person' || activeSlug === 'deal' ? (
-            <CsvImportWizardDialog
-              objectSlug={activeSlug}
-              open={csvOpen}
-              onClose={() => setCsvOpen(false)}
-              onImported={(summary) => {
-                setBulkNotice(summary);
-                void runQuery(filterAst);
-              }}
-            />
-          ) : (
-            <CsvImportDialog
-              objectSlug={activeSlug}
-              open={csvOpen}
-              onClose={() => setCsvOpen(false)}
-              onImported={() => runQuery(filterAst)}
-            />
-          )}
 
-          <DuplicateMergeDialog
-            open={dupOpen}
-            objectSlug={activeSlug}
-            onClose={() => setDupOpen(false)}
-            onMerged={(winnerId, loserId, winningFields) => {
-              setRows((prev) =>
-                prev
-                  .filter((r) => String(r.id) !== loserId)
-                  .map((r) => (String(r.id) === winnerId ? { ...r, ...winningFields } : r)),
-              );
-              setBulkNotice(`Merged duplicate record into winner ${winnerId.slice(0, 8)}.`);
-            }}
-          />
 
           <CreateRecordDialog
             open={createOpen}
-            initialObjectSlug={activeSlug}
+            initialObjectSlug={activeSlug} ownerOptions={ownerOptions} allowSwitchObject={!isCustom}
+            customOptions={field => resolveCustomSelectOptions(field, rows, '').filter(option => option.value)}
             objects={objects}
-            onClose={() => setCreateOpen(false)}
+            onClose={() => {
+              setCreateOpen(false);
+              requestAnimationFrame(() => newRecordButton.current?.focus());
+            }}
             onCreated={(createdSlug, rec) => {
               const label = recordDisplayTitle(createdSlug, rec);
               if (rec.id) {
@@ -5155,7 +5066,7 @@ export function DirectoryView({
               }
               if (createdSlug === activeSlug) {
                 setRows((prev) => [rec, ...prev.filter((r) => String(r.id) !== String(rec.id))]);
-                void runQuery(filterAst);
+                if (dataSource === 'live') void runQuery(filterAst);
               }
             }}
           />

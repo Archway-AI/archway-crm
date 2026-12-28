@@ -147,7 +147,7 @@ function renderTimeline(activities) {
     empty.className = 'list-item';
     const copy = document.createElement('span');
     copy.className = 'list-item-sub';
-    copy.textContent = 'No recent activities logged yet.';
+    copy.textContent = Array.isArray(activities) ? 'No recent activities logged yet.' : 'Recent activity is unavailable.';
     empty.appendChild(copy);
     list.appendChild(empty);
     return;
@@ -164,18 +164,13 @@ function renderTimeline(activities) {
     title.className = 'list-item-title';
     title.textContent = String(act.summary || act.kind || 'Activity');
 
-    const badge = document.createElement('span');
-    badge.className = 'pill';
-    badge.textContent = String(act.kind || 'note');
-
+    const date = document.createElement('time');
+    const when = Date.parse(act.occurred_at);
+    date.textContent = Number.isFinite(when)
+      ? new Date(when).toLocaleDateString('en-GB',{day:'numeric',month:'short'}) : '—';
     header.appendChild(title);
-    header.appendChild(badge);
+    header.appendChild(date);
     li.appendChild(header);
-
-    const sub = document.createElement('span');
-    sub.className = 'list-item-sub';
-    sub.textContent = act.occurred_at ? String(act.occurred_at).slice(0, 10) : '';
-    li.appendChild(sub);
 
     list.appendChild(li);
   }
@@ -183,6 +178,11 @@ function renderTimeline(activities) {
 
 function clearActiveRecord(messageTitle, messageDetail, variant = '') {
   state.activeRecord = null;
+  $('sp-ask-target').textContent = 'No record selected';
+  $('sp-ask-company').textContent = '';
+  $('sp-match-name').textContent = '';
+  $('sp-ask-answer').classList.add('hidden');
+  $('sp-ask-actions').classList.add('hidden');
   $('sp-record-body').classList.add('hidden');
   $('sp-relationship-badge').classList.add('hidden');
   $('sp-note-target').textContent = 'No record selected';
@@ -206,7 +206,6 @@ function renderRecord360(objectSlug, recordId, context360, relationshipScore) {
     rec.primary_email_norm || rec.email || null,
     rec.domain_norm || rec.domain || null,
     rec.industry || null,
-    rec.lifecycle_stage ? `Stage: ${rec.lifecycle_stage}` : null,
   ].filter(Boolean);
 
   state.activeRecord = {
@@ -220,17 +219,30 @@ function renderRecord360(objectSlug, recordId, context360, relationshipScore) {
   $('sp-record-body').classList.remove('hidden');
 
   $('sp-record-name').textContent = String(title);
-  $('sp-record-meta').textContent = metaBits.join(' • ') || `${objectSlug} record`;
+  $('sp-record-meta').textContent = metaBits.join(' · ') || `${objectSlug} record`;
   $('sp-record-slug-pill').textContent = objectSlug;
-  $('sp-note-target').textContent = `${objectSlug}: ${String(title).slice(0, 28)}`;
+  $('sp-note-target').textContent = String(title);
+  $('sp-ask-target').textContent = 'Looking at ' + title;
+  const company = objectSlug === 'company' ? title : rec.company_name || context360?.company?.name || '';
+  $('sp-ask-company').textContent = company;
+  $('sp-match-name').textContent = company;
+  $('sp-ask-answer').classList.add('hidden');
+  $('sp-ask-actions').classList.add('hidden');
 
   const deals = Array.isArray(context360?.related?.deals) ? context360.related.deals : [];
   const openTasks = Array.isArray(context360?.tasks)
     ? context360.tasks.filter((t) => t.status !== 'completed' && t.status !== 'cancelled')
     : [];
 
-  $('sp-metric-deals').textContent = String(deals.length);
-  $('sp-metric-tasks').textContent = String(openTasks.length);
+  $('sp-record-counts').textContent = [
+    rec.lifecycle_stage,
+    Array.isArray(context360?.related?.deals)
+      ? `${deals.length} related deal${deals.length === 1 ? '' : 's'}`
+      : 'Related deals · Not known',
+    Array.isArray(context360?.tasks)
+      ? `${openTasks.length} open task${openTasks.length === 1 ? '' : 's'}`
+      : 'Open tasks · Not known',
+  ].filter(Boolean).join(' · ');
 
   renderRelationshipBadge(relationshipScore ?? context360?.relationship_score ?? null);
   renderTimeline(context360?.activities);
@@ -239,7 +251,7 @@ function renderRecord360(objectSlug, recordId, context360, relationshipScore) {
 /** Draws one record, unless a later lookup has started. */
 async function showRecord(client, seq, objectSlug, recordId, fallback, score) {
   const [ctx360, relScore] = await Promise.all([
-    client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: fallback, activities: [], tasks: [] })),
+    client.getRecord360(objectSlug, recordId, { compact: true }).catch(() => ({ record: fallback })),
     score ? Promise.resolve(score) : client.getRelationshipScore(objectSlug, recordId).catch(() => null),
   ]);
 
@@ -253,11 +265,12 @@ function markPossibleMatch(host) {
   setBanner(
     $('sp-record-status'),
     'is-warn',
-    `Possible match for ${host}`,
-    'Found by the site address only. It may be another company.',
+    'Possible company match',
+    `Possible match for ${host}. Site only. It may be another company.`,
   );
   $('sp-unmatched-actions').classList.remove('hidden');
   $('sp-note-target').textContent += ' (possible match)';
+  $('sp-ask-target').textContent += ' (possible match)';
 }
 
 async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
@@ -277,7 +290,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     return;
   }
 
-  setBanner($('sp-record-status'), '', 'Searching Archway CRM…', term);
+  clearActiveRecord('Searching Archway CRM…', term);
   $('sp-record-body').classList.add('hidden');
   $('sp-unmatched-actions').classList.add('hidden');
   const host = term.toLowerCase() === state.pageHost ? state.pageHost : undefined;
@@ -286,6 +299,12 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
     const client = new ArchwayCrmExtensionClient(state.config);
     const lookup = await client.lookupDuplicate({ email, domain, query });
     if (seq !== state.lookupSeq) return;
+    const choices = $('matches');
+    choices.replaceChildren?.(...lookup.matches.map(hit => {
+      const option = document.createElement('option');
+      option.value = hit.name || hit.full_name || hit.title || hit.record_id;
+      return option;
+    }));
     const primary = lookup.person || lookup.company || lookup.matches[0] || null;
     if (!primary || !primary.record_id) {
       clearActiveRecord(
@@ -304,7 +323,7 @@ async function lookupAndLoadRecord({ email = '', domain = '', query = '' }) {
   } catch (err) {
     if (seq !== state.lookupSeq) return;
     const detail = err instanceof ArchwayApiError
-      ? `${err.code}: ${err.message}`
+      ? err.message
       : (err?.message || 'Unable to load Record 360');
     clearActiveRecord('Lookup failed', detail, 'is-error');
   }
@@ -391,11 +410,11 @@ async function handleQuickClip() {
     }
     setBanner($('sp-clip-status'), outcome.complete ? 'is-success' : 'is-warn', outcome.title, outcome.detail);
   } catch (err) {
-    const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Clip failed');
+    const detail = err instanceof ArchwayApiError ? err.message : (err?.message || 'Clip failed');
     setBanner($('sp-clip-status'), 'is-error', 'Quick clip failed', detail);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Save Current Page to Archway CRM';
+    btn.textContent = 'Clip contact';
   }
 }
 
@@ -437,7 +456,7 @@ async function handleLogNote(event) {
       renderTimeline(refreshed.activities);
     }
   } catch (err) {
-    const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Note failed');
+    const detail = err instanceof ArchwayApiError ? err.message : (err?.message || 'Note failed');
     setBanner(statusEl, 'is-error', 'Failed to log note', detail);
   } finally {
     submitBtn.disabled = false;
@@ -482,9 +501,20 @@ async function handleAskSubmit(event) {
           }
         : {}),
     };
+    const target = state.activeRecord;
     const res = await client.askQuick(question, context);
+    if (target !== state.activeRecord) {
+      setBanner(statusEl, 'is-warn', 'The record changed', 'Check the selected record before asking again.');
+      return;
+    }
     const text = res?.answer_markdown || res?.answer || 'No response text returned.';
-    answerEl.textContent = String(text);
+    const heading = document.createElement('strong');
+    heading.textContent = 'Answer';
+    answerEl.textContent = '';
+    answerEl.appendChild(heading);
+    const answer = document.createElement('p');
+    answer.textContent = String(text);
+    answerEl.appendChild(answer);
     answerEl.classList.remove('hidden');
 
     const proposed = Array.isArray(res?.proposed_actions) ? res.proposed_actions : [];
@@ -494,9 +524,12 @@ async function handleAskSubmit(event) {
         const li = document.createElement('li');
         li.className = 'list-item';
 
+        const label = document.createElement('strong');
+        label.textContent = 'Suggested action';
+        li.appendChild(label);
         const title = document.createElement('span');
         title.className = 'list-item-title';
-        title.textContent = String(act.title || act.kind || 'Suggested Action');
+        title.textContent = String(act.title || act.kind?.replaceAll('_', ' ') || 'Suggested action');
         li.appendChild(title);
 
         if (act.rationale || act.summary) {
@@ -510,15 +543,26 @@ async function handleAskSubmit(event) {
       actionsEl.classList.remove('hidden');
     }
   } catch (err) {
-    const detail = err instanceof ArchwayApiError ? `${err.code}: ${err.message}` : (err?.message || 'Ask failed');
+    const detail = err instanceof ArchwayApiError ? err.message : (err?.message || 'Ask failed');
     setBanner(statusEl, 'is-error', 'Ask & Act failed', detail);
   } finally {
     submitBtn.disabled = false;
-    submitBtn.textContent = 'Ask Archway';
+    submitBtn.textContent = 'Ask Assistant';
   }
 }
 
+function showAssistant(open) {
+  for (const id of ['sp-contact-panel', 'sp-search-card', 'sp-record-card', 'sp-note-card', 'sp-open-assistant']) {
+    $(id).classList.toggle('hidden', open);
+  }
+  $('sp-ask-card').classList.toggle('hidden', !open);
+  $('sp-heading').textContent = open ? 'Assistant in your mailbox' : 'CRM in your mailbox';
+  $(open ? 'sp-ask-input' : 'sp-open-assistant').focus?.();
+}
+
 function bindEvents() {
+  $('sp-open-assistant').addEventListener('click', () => showAssistant(true));
+  $('sp-back-contact').addEventListener('click', () => showAssistant(false));
   $('sp-settings-toggle-btn').addEventListener('click', () => {
     const panel = $('sp-settings-panel');
     const isHidden = panel.classList.toggle('hidden');
@@ -533,6 +577,9 @@ function bindEvents() {
     syncActiveTab();
   });
 
+  $('sp-lookup-input').addEventListener('input', () => {
+    $('sp-match-name').textContent = '';
+  });
   $('sp-lookup-form').addEventListener('submit', (event) => {
     event.preventDefault();
     const raw = $('sp-lookup-input').value.trim();

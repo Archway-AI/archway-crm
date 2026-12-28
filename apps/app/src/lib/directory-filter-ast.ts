@@ -70,10 +70,10 @@ const STANDARD_FIELDS: Record<string, FilterField[]> = {
     { key: 'name', label: 'Company', type: 'text' },
     { key: 'domain_norm', label: 'Domain', type: 'text' },
     { key: 'industry', label: 'Industry', type: 'text' },
-    { key: 'arr_cents', label: 'ARR', type: 'money' },
+    { key: 'arr_cents', label: 'Yearly recurring revenue', type: 'money' },
     {
       key: 'lifecycle_stage',
-      label: 'Lifecycle',
+      label: 'Type',
       type: 'select',
       options: ['prospect', 'customer', 'partner', 'churned'],
     },

@@ -1,8 +1,12 @@
 'use client';
 
+import { Notice } from './Notice';
+import { useSettingsReview } from './SettingsReview';
+import { Button, SidePanel } from '@archwayai/ui/ui';
+import { formatHumanLabel } from '@/lib/format';
 import Link from 'next/link';
 import { useState } from 'react';
-import { Check, Code2, Copy, Download, ExternalLink, FileCode2, GitCompare, Play, Rocket, Upload } from 'lucide-react';
+import { Check, Copy, GitCompare, Rocket } from 'lucide-react';
 
 interface SimulatedJourneyStep {
   step: number;
@@ -12,6 +16,7 @@ interface SimulatedJourneyStep {
 }
 
 interface SimulatedJourneyResult {
+  previewMode?: boolean;
   person_id: string;
   company_name: string;
   origin_bucket: string;
@@ -31,11 +36,47 @@ interface GtmDiffEntry {
   summary: string;
 }
 
+export function previewSettings(bundle: Record<string, unknown>, changes: GtmDiffEntry[]) {
+  const brand = (bundle.portal_branding as {brand_name?:string} | undefined)?.brand_name;
+  const rows: {label:string; action:'add'|'update'|'keep'; summary?:string}[] = [];
+  const includes: string[] = [];
+  const sections = [
+    ['portal_branding','Buyer page design'], ['gtm_scoring_rules','Lead scoring'],
+    ['pipelines','Pipelines'], ['sequence_templates','Sequences'],
+    ['playbook_rules','Playbooks'], ['knowledge_files','Knowledge'],
+  ] as const;
+  const remaining = new Set(changes);
+  for (const [section, label] of sections) {
+    const value = bundle[section];
+    if (!value || (Array.isArray(value) && !value.length)) continue;
+    includes.push(label.toLowerCase());
+    const entries = Array.isArray(value) ? value : [{slug:section,name:label}];
+    for (const item of entries) {
+      const key = String(item.slug ?? item.path).trim();
+      const change = changes.find(c=>remaining.has(c) && c.section===section && c.key===key);
+      if (change) remaining.delete(change);
+      rows.push({label:item.name || key,action:change?.action ?? 'keep',summary:change?.summary});
+    }
+  }
+  for (const change of remaining) rows.push({...change,label:change.key});
+  return { name:brand ? brand+' settings' : 'Workspace settings', rows, includes: new Intl.ListFormat('en').format(includes) };
+}
+
 interface GtmDiffState {
+  preview?: ReturnType<typeof previewSettings>;
   has_changes: boolean;
-  content_sha256: string;
+  sample?: boolean;
+  content_sha256?: string;
   summary: { added: number; updated: number; unchanged: number };
   changes: GtmDiffEntry[];
+}
+
+export function journeyOutcome(result: SimulatedJourneyResult) {
+  const lane = formatHumanLabel(result.motion_lane);
+  const routing = result.promoted ? 'Promoted to ' + lane : 'Routing · ' + lane;
+  const draft = result.proposal_queued ? 'Draft queued in Today.' : 'No draft was queued.';
+  if (result.previewMode) return 'Preview only. No records or drafts were created. ' + result.company_name + ' · ' + routing + ' (' + result.score + '/100).';
+  return result.company_name + ' · ' + routing + ' (' + result.score + '/100). ' + draft;
 }
 
 const SAMPLE_GTM_BUNDLE = {
@@ -68,6 +109,7 @@ export function GtmGitOpsPanel({
   apiBaseUrl: string;
   portalsBaseUrl: string;
 }) {
+  const {review,dialog} = useSettingsReview();
   const [bundleJson, setBundleJson] = useState(() => JSON.stringify(SAMPLE_GTM_BUNDLE, null, 2));
   const [sha256, setSha256] = useState<string | null>(null);
   const [diff, setDiff] = useState<GtmDiffState | null>(null);
@@ -80,6 +122,8 @@ export function GtmGitOpsPanel({
   const [simResult, setSimResult] = useState<SimulatedJourneyResult | null>(null);
 
   const handleSimulateJourney = async () => {
+    if (!await review('Create test records')('Create live records and run routing? This can send alerts and queue a draft for approval in Today.')) return;
+    setSimResult(null);
     setSimulating(true);
     setErrorMsg(null);
     setNotice(null);
@@ -95,7 +139,7 @@ export function GtmGitOpsPanel({
         return;
       }
       setSimResult(json);
-      setNotice(`Verified 3-step live buyer journey for ${json.company_name}. Promoted to ${json.motion_lane} lane (${json.score}/100) and queued draft on /today.`);
+      setNotice(journeyOutcome(json));
     } catch {
       setErrorMsg('Network error running live buyer journey test.');
     } finally {
@@ -175,19 +219,13 @@ jobs:
         error?: { message?: string };
       } | null;
       if (!res.ok || !json?.ok || !json.bundle) {
-        if (res.status === 503 || res.status === 401 || res.status === 404) {
-          setBundleJson(JSON.stringify(SAMPLE_GTM_BUNDLE, null, 2));
-          setSha256('preview_bundle_v1');
-          setNotice('Loaded preview GTM bundle template. Connect live admin CRM credentials to export live workspace config.');
-          return;
-        }
         setErrorMsg(json?.error?.message ?? `Could not export GTM bundle (${res.status}).`);
         return;
       }
       setBundleJson(JSON.stringify(json.bundle, null, 2));
       setSha256(json.content_sha256 ?? null);
       setDiff(null);
-      setNotice('Exported live workspace GTM bundle. Commit gtm-config.json to Git for versioned GTM CI/CD.');
+      setNotice('Workspace settings exported.');
     } catch {
       setErrorMsg('Network error exporting GTM bundle.');
     } finally {
@@ -208,6 +246,7 @@ jobs:
   const handleDiff = async () => {
     const parsed = parseEditorJson();
     if (!parsed) return;
+    setDiff(null);
     setLoading('diff');
     setErrorMsg(null);
     setNotice(null);
@@ -223,28 +262,15 @@ jobs:
         error?: { message?: string };
       } | null;
       if (!res.ok || !json?.ok || !json.diff) {
-        if (res.status === 503 || res.status === 401 || res.status === 404) {
-          setDiff({
-            has_changes: true,
-            content_sha256: 'preview_diff',
-            summary: { added: 0, updated: 2, unchanged: 0 },
-            changes: [
-              { section: 'portal_branding', key: 'portal_branding', action: 'update', summary: 'Portal branding updated (Archway AI, #0f766e)' },
-              { section: 'gtm_scoring_rules', key: 'gtm_scoring_rules', action: 'update', summary: 'GTM ICP scoring updated (Tier 1 >= 76, 5 key buyer paths)' },
-            ],
-          });
-          setNotice('Previewed dry-run diff locally. Connect live admin CRM credentials to diff against your workspace.');
-          return;
-        }
         setErrorMsg(json?.error?.message ?? `Diff failed (${res.status}).`);
         return;
       }
-      setDiff(json.diff);
-      setSha256(json.diff.content_sha256);
+      setDiff({...json.diff,preview:previewSettings(parsed,json.diff.changes)});
+      setSha256(json.diff.content_sha256 ?? null);
       setNotice(
         json.diff.has_changes
-          ? `Dry-run complete: ${json.diff.summary.added} added, ${json.diff.summary.updated} updated, ${json.diff.summary.unchanged} unchanged.`
-          : 'Workspace already matches this GTM bundle with zero drift.',
+          ? `Preview · ${json.diff.summary.added} added, ${json.diff.summary.updated} updated, ${json.diff.summary.unchanged} unchanged.`
+          : 'No settings would change.',
       );
     } catch {
       setErrorMsg('Network error running GTM bundle diff.');
@@ -256,6 +282,7 @@ jobs:
   const handleApply = async () => {
     const parsed = parseEditorJson();
     if (!parsed) return;
+    if (diff?.sample || !diff?.has_changes || !window.confirm(`Apply ${diff.summary.added} additions and ${diff.summary.updated} updates to this workspace?`)) return;
     setLoading('apply');
     setErrorMsg(null);
     setNotice(null);
@@ -275,9 +302,9 @@ jobs:
         setErrorMsg(json?.error?.message ?? `Apply failed (${res.status}).`);
         return;
       }
-      if (json.diff) setDiff(json.diff);
+      setDiff(null);
       if (json.content_sha256) setSha256(json.content_sha256);
-      setNotice('Applied GTM config bundle idempotently to workspace.');
+      setNotice('Workspace settings saved.');
     } catch {
       setErrorMsg('Network error applying GTM bundle.');
     } finally {
@@ -286,32 +313,11 @@ jobs:
   };
 
   return (
-    <section className="crm-card">
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-start', justifyContent: 'space-between', gap: '0.5rem' }}>
-        <div style={{ flex: '1 1 20rem', minWidth: 0 }}>
-          <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-            <FileCode2 size={15} />
-            <span>Git-Backed GTM Config-as-Code &amp; Site Dogfood Kit</span>
-          </h2>
-          <p className="crm-dim" style={{ margin: '0.125rem 0 0' }}>
-            Export branding, ICP scoring, pipelines, sequences, playbooks, and knowledge files as a single Git-tracked JSON bundle. Preview diffs before applying.
-          </p>
-        </div>
-        <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem', flexShrink: 0 }}>
-          {sha256 && <span className="crm-pill crm-mono">sha256:{sha256.slice(0, 10)}</span>}
-          <span className="crm-pill crm-pill-agent">GTM CI/CD</span>
-        </div>
-      </div>
-
-      {notice && (
-        <div
-          className="crm-subtle-banner"
-          role="status"
-          style={{ backgroundColor: 'var(--ds-success-soft)', color: 'var(--ds-success)' }}
-        >
-          <span>{notice}</span>
-        </div>
-      )}
+    <section className="crm-setting-stack">
+      {dialog}
+      <strong>Workspace setup</strong>
+      <p>Review buyer page design, scoring, pipelines, sequences, playbooks and guides before applying settings.</p>
+      {notice && <p role="status">{notice}</p>}
       {errorMsg && (
         <div
           className="crm-subtle-banner"
@@ -322,53 +328,24 @@ jobs:
         </div>
       )}
 
-      {/* Live 15-Second Buyer Journey Simulator (Wave T) */}
-      <div
-        style={{
-          border: '1px solid var(--ds-line)',
-          borderRadius: '10px',
-          padding: '0.875rem',
-          backgroundColor: 'var(--ds-subtle)',
-          display: 'grid',
-          gridTemplateColumns: 'minmax(0, 1fr)',
-          gap: '0.625rem',
-        }}
-      >
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <div style={{ minWidth: 0, flex: '1 1 18rem' }}>
-            <strong style={{ fontSize: '0.875rem', display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-              <Play size={13} style={{ color: 'var(--ds-brand)' }} />
-              <span>Live 15-Second Buyer Journey Simulator</span>
-            </strong>
-            <p className="crm-muted" style={{ margin: '0.125rem 0 0', fontSize: '0.75rem' }}>
-              Runs a live 3-step smoke test through GTM Capture, /pricing + /security intent promotion, and /today approval queue.
-            </p>
-          </div>
-          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-            <button
-              type="button"
-              className="crm-btn crm-btn-primary crm-btn-sm"
-              disabled={simulating}
-              onClick={() => void handleSimulateJourney()}
-            >
-              <Play size={12} /> {simulating ? 'Running Smoke Test...' : 'Run Live Journey Test'}
-            </button>
-            {simResult?.record_url && (
-              <Link href={simResult.record_url} className="crm-btn crm-btn-sm">
-                <ExternalLink size={12} /> Open Record 360
-              </Link>
-            )}
-          </div>
+      <div className="crm-settings-rows">
+        <div>
+          <span>Test the buyer journey
+            <small>Creates live records and checks routing. This can send alerts and queue a draft for approval in Today.</small>
+          </span>
+          <Button variant="secondary" disabled={simulating} onClick={() => void handleSimulateJourney()}>
+            {simulating ? 'Creating…' : 'Run journey simulation'}
+          </Button>
         </div>
-
+        {simResult?.record_url && <Link href={simResult.record_url}>Open record</Link>}
         {simResult && (
           <div style={{ display: 'grid', gap: '0.375rem' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-              <span className="crm-pill crm-pill-ok">Origin locked: {simResult.origin_bucket}</span>
+              <span className="crm-pill crm-pill-ok">Original source · {formatHumanLabel(simResult.origin_bucket)}</span>
               <span className="crm-pill crm-pill-agent">
-                {simResult.initial_lane} to {simResult.motion_lane} ({simResult.score}/100)
+                {formatHumanLabel(simResult.initial_lane)} to {formatHumanLabel(simResult.motion_lane)} ({simResult.score}/100)
               </span>
-              {simResult.proposal_queued && <span className="crm-pill">Today Draft Queued</span>}
+              <span>{simResult.proposal_queued ? simResult.previewMode ? 'Preview · Draft queued in Today' : 'Draft queued in Today' : 'No draft was queued.'}</span>
             </div>
             <div style={{ display: 'grid', gap: '0.3125rem' }}>
               {simResult.steps.map((s) => (
@@ -385,12 +362,13 @@ jobs:
                     fontSize: '0.75rem',
                   }}
                 >
-                  <Check size={13} style={{ color: 'var(--ds-success)', flexShrink: 0, marginTop: '0.125rem' }} />
+                  <span>{s.step===3 && !simResult.proposal_queued && s.status==='passed'?'Not queued':formatHumanLabel(s.status)}</span>
                   <div style={{ minWidth: 0 }}>
                     <strong>
                       {s.step}. {s.title}
                     </strong>{' '}
-                    <span className="crm-muted">{s.detail}</span>
+                    <span className="crm-muted">{s.status!=='passed' ? s.detail : s.step===3 && !simResult.proposal_queued ? 'No draft was queued.' :
+                      s.step===2 && !simResult.promoted ? 'Routing · '+formatHumanLabel(simResult.motion_lane) : s.detail}</span>
                   </div>
                 </div>
               ))}
@@ -399,65 +377,63 @@ jobs:
         )}
       </div>
 
-      <div className="crm-form-panel" style={{ gap: '0.625rem' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-          <span className="crm-form-label" style={{ margin: 0 }}>archway.gtm.bundle.v1 (JSON)</span>
-          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-            <button type="button" className="crm-btn crm-btn-sm" disabled={loading !== null} onClick={() => void handleExport()}>
-              <Code2 size={12} /> {loading === 'export' ? 'Exporting...' : 'Export Live Bundle'}
-            </button>
-            <button type="button" className="crm-btn crm-btn-sm" onClick={handleDownload}>
-              <Download size={12} /> Download JSON
-            </button>
-            <button type="button" className="crm-btn crm-btn-sm" disabled={loading !== null} onClick={() => void handleDiff()}>
-              <GitCompare size={12} /> {loading === 'diff' ? 'Diffing...' : 'Preview Diff'}
-            </button>
-            <button type="button" className="crm-btn crm-btn-primary crm-btn-sm" disabled={loading !== null} onClick={() => void handleApply()}>
-              <Upload size={12} /> {loading === 'apply' ? 'Applying...' : 'Apply Bundle'}
-            </button>
-          </div>
+      <div className="crm-settings-rows">
+        <div>
+          <span>Settings file</span>
+          <Button variant="secondary" disabled={loading !== null} onClick={() => void handleDiff()}>
+            {loading === 'diff' ? 'Checking…' : 'Preview changes'}
+          </Button>
         </div>
-
+        <details><summary>For developers</summary>
+        <Button variant="secondary" disabled={loading !== null} onClick={() => void handleExport()}>Export workspace settings</Button>
+        <Button variant="secondary" onClick={handleDownload}>Download JSON</Button>
+        {sha256 && <code>{sha256}</code>}
         <textarea
           aria-label="GTM Config-as-Code JSON bundle"
           className="crm-textarea crm-mono"
           style={{ minHeight: '10rem', fontSize: '0.75rem', lineHeight: 1.45 }}
           value={bundleJson}
-          onChange={(e) => setBundleJson(e.target.value)}
-        />
+          disabled={loading !== null}
+          onChange={(e) => { setBundleJson(e.target.value); setDiff(null); setSha256(null); setNotice(null); }}
+        /></details>
 
-        {diff && (
-          <div
-            style={{
-              padding: '0.75rem',
-              borderRadius: '8px',
-              border: '1px solid var(--ds-line)',
-              backgroundColor: 'var(--ds-subtle)',
-              display: 'grid',
-              gap: '0.375rem',
-            }}
-          >
-            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', fontSize: '0.8125rem' }}>
-              <strong>Dry-Run Diff Summary</strong>
-              <span className="crm-pill crm-pill-ok">+{diff.summary.added} added</span>
-              <span className="crm-pill crm-pill-agent">~{diff.summary.updated} updated</span>
-              <span className="crm-pill">{diff.summary.unchanged} unchanged</span>
+        {diff && <SidePanel title="Review settings before applying" onClose={()=>{if(!loading)setDiff(null);}}
+          footer={<div className="crm-panel-buttons">
+            <Button variant="ink" disabled={!!loading||!!diff.sample||!diff.has_changes} onClick={()=>void handleApply()}>Apply settings</Button>
+            <Button variant="secondary" disabled={!!loading} onClick={()=>setDiff(null)}>Cancel</Button>
+          </div>}>
+          <div className="crm-setting-stack">
+            <div>
+              <strong style={{fontWeight:500}}>{diff.sample ? 'Sample settings · Applying is unavailable' : diff.preview?.name}</strong>
+              {diff.preview?.includes && <p className="crm-dim">Includes {diff.preview.includes}.</p>}
             </div>
-            {diff.changes.length === 0 ? (
-              <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Zero drift detected against live workspace.</span>
-            ) : (
-              <ul style={{ margin: 0, paddingLeft: '1.125rem', display: 'grid', gap: '0.25rem', fontSize: '0.75rem' }}>
-                {diff.changes.map((c, idx) => (
-                  <li key={`${c.section}:${c.key}:${idx}`}>
-                    <span className="crm-mono">[{c.action.toUpperCase()}]</span> {c.summary}
-                  </li>
-                ))}
-              </ul>
-            )}
+            {diff.preview?.rows.length ? <table className="crm-table">
+              <thead><tr><th>Setting</th><th>Change</th></tr></thead>
+              <tbody>{diff.preview.rows.map((row,index)=><tr key={index}>
+                <td>{row.label}</td><td>{formatHumanLabel(row.action)}</td>
+              </tr>)}</tbody>
+            </table> : <p>No changes to apply.</p>}
+            <Notice warning title="This is a preview."/>
+            {diff.changes.length>0 && <details><summary>More</summary>
+              {diff.changes.map((change,i)=><p key={i}>{change.summary}</p>)}
+            </details>}
+            {errorMsg && <p role="alert">{errorMsg}</p>}
+            <Button variant="secondary" onClick={async()=>{
+              try { await navigator.clipboard.writeText(bundleJson); setNotice('Export copied.'); }
+              catch { setErrorMsg('Could not copy the export.'); }
+            }}>Copy export</Button>
+            {notice==='Export copied.' && <span role="status">{notice}</span>}
+            <Button variant="secondary" disabled={!!loading} onClick={()=>{
+              setDiff(null);
+              document.getElementById('starter-packs')?.scrollIntoView();
+            }}>Choose a starter pack</Button>
+            <Button variant="secondary" disabled={simulating||!!loading} onClick={()=>{setDiff(null);void handleSimulateJourney();}}>Run journey simulation</Button>
+            <small>Simulation creates live records and can send alerts. Applying settings is separate.</small>
           </div>
-        )}
+        </SidePanel>}
       </div>
 
+      <details><summary>Website and deployment code</summary>
       {/* Turnkey Website Dogfood Kit (GTM-05) & GitHub Actions GTM CI/CD */}
       <div
         style={{
@@ -481,7 +457,7 @@ jobs:
               style={{ maxWidth: '100%' }}
               onClick={() => setBlueprintTab('site')}
             >
-              <Rocket size={12} /> Site Dogfood Kit
+              <Rocket size={12} /> Website code
             </button>
             <button
               type="button"
@@ -525,6 +501,7 @@ jobs:
           <code>{blueprintTab === 'ci' ? githubActionsCiYaml : dogfoodSnippet}</code>
         </pre>
       </div>
+      </details>
     </section>
   );
 }

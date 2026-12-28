@@ -48,6 +48,7 @@ test('verifyConsoleJwt verifies RS256 at+jwt against JWKS and maps Console roles
       org_id: 'org_archway',
       org_role: 'editor',
       actor_kind: 'person',
+      email: 'alice@example.test',
       client_id: 'crm-studio',
       scope: 'profile crm:write',
       iat: nowSec - 5,
@@ -66,6 +67,7 @@ test('verifyConsoleJwt verifies RS256 at+jwt against JWKS and maps Console roles
   if (verified.ok) {
     assert.equal(verified.orgId, 'org_archway');
     assert.equal(verified.subject, 'usr_alice');
+    assert.equal(verified.email, 'alice@example.test');
     assert.equal(verified.crmRole, 'rep');
   }
 

@@ -1,5 +1,8 @@
+import { approvalCard } from './slack-decision.js';
+import { applicationMessage, bookingMessage, quoteMessage } from './buyer-messages.js';
 import { createHash } from 'node:crypto';
-import { Hono } from 'hono';
+import { replyApproval } from './proposal-review.js';
+import { Hono, type Context } from 'hono';
 import { compress } from 'hono/compress';
 import {
   acceptPublicQuoteSchema,
@@ -191,7 +194,6 @@ import {
   ArchwayKbBridge,
   askRevenueAgent,
   assembleMeetingBrief,
-  buildApprovalCardSlackBlocks,
   buildDealAlertSlackBlocks,
   buildMeetingPrepSlackBlocks,
   cancelRepCadenceRun,
@@ -288,6 +290,7 @@ import {
   normalizeOriginBucket,
   type GtmOriginBucket,
 } from './gtm-router.js';
+import { annualDiscount } from '@archwayai/crm-contracts';
 import {
   computeEstimatorTotals,
   extractViewedSkippedCallPrepContext,
@@ -1773,7 +1776,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     sendSlackNotification: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['sendSlackNotification']>>[1]) => {
       const blocks =
         input.event_kind === 'approval_card' && input.proposal_id
-          ? buildApprovalCardSlackBlocks({
+          ? approvalCard({
               id: input.proposal_id,
               headline: input.headline,
               rationale: input.body_markdown,
@@ -3792,8 +3795,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       to: [recipient],
       from: cfg.mailFrom,
       replyTo,
-      subject: `Quote v${quote.version_num}: ${quote.title}`,
-      text: `Please review Quote v${quote.version_num} (${quote.currency} ${(Number(quote.total_cents) / 100).toFixed(2)}). Reply directly to this email to discuss terms.`,
+      ...quoteMessage(quote),
       category: 'quote_proposal',
       idempotencyKey: `quote_direct_${String(quote.id)}_v${String(quote.version_num)}`,
     });
@@ -4115,7 +4117,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot edit lists');
     const parsed = listEntryRequestSchema.parse(await c.req.json());
-    const entry = await cfg.repo.upsertListEntry(actor, c.req.param('slug'), parsed.record_id, parsed.entry_values);
+    const entry = await cfg.repo.upsertListEntry(actor, c.req.param('slug'), parsed.record_id, parsed.entry_values, parsed.add_only);
+    if (!entry) return c.json({ ok: true, skipped: true });
     return c.json({ ok: true, entry }, 201);
   });
 
@@ -5416,7 +5419,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const verified = verifySignedPortalToken(c.req.param('token'), portalSecret);
     if (!verified.ok) return c.json({ ok: false, error: { code: 'INVALID_PORTAL_TOKEN', message: 'Invalid portal token' } }, 401);
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
+    const branding = await phase2.getPortalBranding(verified.orgId);
     const pdf = renderQuotePdfBuffer({
+      brandName: branding.brand_name,
+      supportEmail: branding.support_email,
       quoteTitle: String(room.quote.title),
       versionNum: Number(room.quote.version_num),
       status: String(room.quote.status),
@@ -5449,7 +5455,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const parsed = acceptPublicQuoteSchema.parse(await c.req.json());
     const room = await phase2.getPublicQuoteRoom(verified.orgId, verified.tokenSha256);
     const quoteId = String(room.quote.id);
-    const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId).catch(() => []);
+    const existingSigners = await dealRoom.listQuoteSigners(verified.orgId, quoteId);
 
     let finalSigners = existingSigners;
     if (existingSigners.length > 0) {
@@ -5567,8 +5573,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await mailTransport.send({
       to: [parsed.signer_email],
       from: cfg.mailFrom,
-      subject: `Confirmation: Accepted ${String(out.quote.title)}`,
-      text: `Thank you ${parsed.signer_name}. Your acceptance of Quote v${out.quote.version_num} (${out.quote.currency} ${(Number(out.quote.total_cents) / 100).toFixed(2)}) has been recorded.`,
+      ...quoteMessage(out.quote, parsed.signer_name),
       category: 'quote_proposal',
       idempotencyKey: `quote_accept_${String(out.quote.id)}`,
     });
@@ -6055,7 +6060,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             try {
               const slackConn = await v24.getSlackConnection(routeCtx);
               if (!slackConn?.enabled) return;
-              const blocks = buildApprovalCardSlackBlocks({
+              const blocks = approvalCard({
                 id: String(proposal.id),
                 headline: String(proposal.headline),
                 rationale: qual.slackAlertText,
@@ -6098,21 +6103,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     if (portalCfg.disable_auto_reply !== true) {
-      const replySubject =
-        typeof portalCfg.auto_reply_subject === 'string' && portalCfg.auto_reply_subject.trim()
-          ? portalCfg.auto_reply_subject.trim()
-          : `We received your inquiry for ${inferredCompany}`;
-      const replyBody =
-        typeof portalCfg.auto_reply_body === 'string' && portalCfg.auto_reply_body.trim()
-          ? portalCfg.auto_reply_body.trim()
-          : `Hi ${parsed.first_name}, thank you for contacting us. ${routed.assignedOwnerId} will reach out shortly.${
-              bookingHandoffUrl ? `\n\nWant to lock in a time now? Book directly here: ${bookingHandoffUrl}` : ''
-            }`;
       await mailTransport.send({
         to: [parsed.email],
         from: cfg.mailFrom,
-        subject: replySubject,
-        text: replyBody,
+        ...applicationMessage(portalCfg, inferredCompany, parsed.first_name, bookingHandoffUrl),
         category: 'form_auto_reply',
         idempotencyKey: `form_reply_${String(routed.person.id)}_${String(portal.id)}`,
       });
@@ -6245,10 +6239,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     await mailTransport.send({
       to: [parsed.guest_email],
       from: cfg.mailFrom,
-      subject: `Meeting Confirmed (${parsed.duration_minutes} min)`,
-      text: `Hi ${parsed.guest_name}, your meeting is confirmed for ${parsed.slot_start_at} (${parsed.timezone}).${
-        calendarEvent?.meetingLink ? `\n\nJoin link: ${calendarEvent.meetingLink}` : ''
-      }`,
+      ...bookingMessage(parsed.guest_name, parsed.duration_minutes, parsed.slot_start_at, parsed.timezone, calendarEvent?.meetingLink),
       category: 'booking_confirmation',
       idempotencyKey: `booking_${String(out.booking.id)}`,
     });
@@ -6606,7 +6597,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
               try {
                 const slackConn = await v24.getSlackConnection(routeCtx);
                 if (!slackConn?.enabled) return;
-                const blocks = buildApprovalCardSlackBlocks({
+                const blocks = approvalCard({
                   id: queuedIntentProposalId,
                   headline: `Tier 1 Intent (${signal.score}/100): ${resolvedCompanyName ?? primaryEmail ?? 'Website buyer'}`,
                   rationale: signal.slackAlertText,
@@ -6663,7 +6654,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const cfgJson = (portal.config_json as Record<string, unknown> | undefined) ?? {};
     const preset = typeof cfgJson.preset === 'string' ? cfgJson.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(cfgJson.packages, preset);
-    const annualDiscountPct = Math.max(0, Math.min(40, Math.round(Number(cfgJson.annual_discount_pct ?? 15) || 15)));
+    const annualDiscountPct = annualDiscount(cfgJson.annual_discount_pct);
     const safeBookingUrl = sanitizePublicHttpsUrl(cfgJson.booking_url);
     return c.json({
       ok: true,
@@ -6712,7 +6703,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const preset = typeof portalCfg.preset === 'string' ? portalCfg.preset : 'saas_pricing';
     const packages = resolveEstimatorPackages(portalCfg.packages, preset);
-    const annualDiscountPct = Math.max(0, Math.min(40, Math.round(Number(portalCfg.annual_discount_pct ?? 15) || 15)));
+    const annualDiscountPct = annualDiscount(portalCfg.annual_discount_pct);
     const totals = computeEstimatorTotals(packages, parsed.selections, parsed.billing_cycle, annualDiscountPct);
     if (totals.line_items.length === 0) {
       throw new CrmDomainError(422, 'INVALID_SELECTIONS', 'Select at least one valid package to generate an estimate');
@@ -6934,7 +6925,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           try {
             const slackConn = await v24.getSlackConnection(routeCtx);
             if (!slackConn?.enabled) return;
-            const blocks = buildApprovalCardSlackBlocks({
+            const blocks = approvalCard({
               id: String(proposal.id),
               headline: String(proposal.headline),
               rationale: qual.slackAlertText,
@@ -8334,7 +8325,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, runs, health: summarizeCadenceRunHealth(runs) });
   });
 
-  app.post('/v1/cadences/enroll-batch', async (c) => {
+  const batchEnrollment = async (c: Context<{ Variables: ApiVariables }>, mode: 'preview' | 'review' | 'enroll') => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') {
       throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enroll batch cadences');
@@ -8363,9 +8354,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const [mailboxes, existingRuns, eligibilityFlags, personRecords] = await Promise.all([
       phase2.listMailboxes(actor),
-      listCadenceRuns(workerDeps, actor.orgId).catch(() => []),
-      phase2.getCommercialEligibilityFlags(actor, personIds).catch(() => ({} as Record<string, { is_existing_customer: boolean; has_open_critical_support: boolean }>)),
-      cfg.repo.getRecordsByIds(actor, 'person', personIds.slice(0, 100)).catch(() => [] as Record<string, unknown>[]),
+      listCadenceRuns(workerDeps, actor.orgId),
+      phase2.getCommercialEligibilityFlags(actor, personIds),
+      cfg.repo.getRecordsByIds(actor, 'person', personIds.slice(0, 100)),
     ]);
 
     const people = personRecords
@@ -8404,11 +8395,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
       outboundInterlocked: isAutomatedOutboundInterlocked(),
     });
 
+    if (mode === 'preview') {
+      return c.json({ok:true, assigned:plan.assignments.map(row => row.person_id), skipped:plan.skipped});
+    }
+
     const steps = tpl.steps_json.map((step) => ({
       delay_hours: step.delay_days * 24,
       subject: step.subject,
       body_text: step.body_template,
-      requires_approval: false,
+      requires_approval: mode === 'review',
     }));
 
     const enrolled: Array<{ run_id: string; person_id: string; email: string; mailbox_id: string; mailbox_email: string }> = [];
@@ -8450,7 +8445,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
       },
       201,
     );
-  });
+  };
+  app.post('/v1/cadences/preview-batch', c => batchEnrollment(c, 'preview'));
+  app.post('/v1/cadences/enroll-reviewed', c => batchEnrollment(c, 'review'));
+  app.post('/v1/cadences/enroll-batch', c => batchEnrollment(c, 'enroll'));
 
   app.post('/v1/cadences/enroll', async (c) => {
     const actor = c.get('actor');
@@ -8874,24 +8872,31 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const payload = (proposal.payload_json as Record<string, unknown> | undefined) ?? {};
     const recipient = typeof payload.from_email === 'string' ? payload.from_email : '';
     const replyText = parsed.edited_reply_text ?? (proposal.draft_reply_text ? String(proposal.draft_reply_text) : '');
-    const replySubject = proposal.draft_reply_subject ? String(proposal.draft_reply_subject) : `Re: ${String(proposal.headline)}`;
+    if (parsed.expected_recipient !== undefined && parsed.expected_recipient !== recipient) {
+      throw new CrmDomainError(409, 'RECIPIENT_CHANGED', 'The recipient changed. Review the proposal again.');
+    }
+    const replySubject = parsed.edited_reply_subject ??
+      (proposal.draft_reply_subject ? String(proposal.draft_reply_subject) : `Re: ${String(proposal.headline)}`);
 
     if (String(proposal.risk) === 'high' && cfg.ledger) {
       const warrant = parsed.warrant_token ?? c.req.header('x-archway-warrant') ?? undefined;
+      const message = recipient && replyText && String(proposal.kind) !== 'opt_out_compliance'
+        ? replyApproval(actor.orgId, proposalId, recipient, replySubject, replyText) : null;
+      const requestApproval = () => cfg.ledger!.propose({
+        action: 'crm.agent_proposal.execute',
+        target: `proposal:${proposalId}`,
+        subject: actor.actorId,
+        input: {
+          proposal_id: proposalId,
+          kind: String(proposal.kind),
+          intent: String(proposal.intent),
+          ...(message?.input ?? { recipient_email: recipient || null }),
+        },
+        risk: 'high',
+        idempotencyKey: message?.idempotencyKey ?? `crm_prop_decide_${actor.orgId}_${proposalId}`,
+      });
       if (!warrant) {
-        const ledgerRes = await cfg.ledger.propose({
-          action: 'crm.agent_proposal.execute',
-          target: `proposal:${proposalId}`,
-          subject: actor.actorId,
-          input: {
-            proposal_id: proposalId,
-            kind: String(proposal.kind),
-            intent: String(proposal.intent),
-            recipient_email: recipient || null,
-          },
-          risk: 'high',
-          idempotencyKey: `crm_prop_decide_${actor.orgId}_${proposalId}`,
-        });
+        const ledgerRes = await requestApproval();
         if (ledgerRes.status === 'denied') {
           throw new CrmDomainError(403, 'ACTION_DENIED', ledgerRes.reason);
         }
@@ -8921,6 +8926,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         const verified = await cfg.ledger.verifyWarrant(warrant, 'crm.agent_proposal.execute');
         if (!verified.valid) {
           throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
+        }
+        if (message) {
+          const review = await requestApproval();
+          if (review.status === 'denied' || review.actionId !== verified.actionId) {
+            throw new CrmDomainError(403, 'INVALID_WARRANT', 'Review this version of the reply before sending.');
+          }
         }
         ledgerActionId = verified.actionId;
         const done = await cfg.ledger.complete(verified.actionId, warrant, 'succeeded', proposalId);
@@ -10046,7 +10057,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(500, 'EVAL_FAILED', 'Shadow evaluator returned no scorecard');
     }
     // Enforce >= 1 opt-out test case so zero-opt-out datasets cannot falsely pass 100% opt-out compliance
-    const optOutComplianceBps = scorecard.optout_total >= 1 ? scorecard.optout_safety_bps : 0;
+    const optOutComplianceBps = scorecard.optout_safety_bps ?? 0;
     const run = await estateEvals.recordEvalRun(actor, {
       agent_slug: agentSlug,
       model_label: scorecard.model,
@@ -10719,7 +10730,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const currency =
       typeof body.currency === 'string' && /^[A-Z]{3}$/.test(body.currency.trim().toUpperCase())
         ? body.currency.trim().toUpperCase()
-        : 'USD';
+        : undefined;
 
     const [revRaw, boardRaw, forecastRaw, attrRaw, funnelRaw, renewalSource, originSource, threadingRows, existingDreamFile] = await Promise.all([
       phase2.getRevenueAnalytics(actor).catch(() => null),
@@ -10758,7 +10769,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
     const digest = buildExecutivePipelineDigest({
       quarter,
-      currency,
+      // Forecast conversion does not apply to the unconverted revenue measures.
       measures: ((revFiltered as Record<string, unknown> | null)?.measures as Record<string, unknown> | null) ?? null,
       board: (boardFiltered as Record<string, unknown> | null) ?? null,
       forecast: forecastFiltered,

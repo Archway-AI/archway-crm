@@ -1,6 +1,9 @@
+import {publicGovernanceData} from '@/lib/governance-bootstrap';
 import { NextRequest, NextResponse } from 'next/server';
 import {
+  gtmConfigBundleSchema,
   parseCsvRecords,
+  parseIncumbentCrmExport,
   parseNaturalLanguageFilter,
 } from '@archwayai/crm-contracts';
 import {
@@ -15,13 +18,16 @@ import {
   DEMO_DEALS,
   DEMO_METADATA,
   DEMO_PEOPLE,
+  getDemoRecordContext,
 } from '@/lib/demo-data';
 import {
   getPreviewCatalogBootstrap,
   getPreviewGovernanceBootstrap,
+  DEMO_INBOX_THREADS,
   getPreviewInboxBootstrap,
   getPreviewReportsBootstrap,
 } from '@/lib/preview-bootstraps';
+import { formatCurrencyCents, formatHumanLabel, recordDisplayTitle } from '@/lib/format';
 
 export const dynamic = 'force-dynamic';
 
@@ -150,6 +156,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       const isReadOnlyPost =
         req.method === 'POST' &&
         (joined.endsWith('/query') ||
+          joined === 'cadences/preview-batch' ||
           joined === 'nl-filter' ||
           joined === 'search/hybrid' ||
           joined === 'quotes/price-preview' ||
@@ -157,16 +164,21 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       if (upstream.ok && req.method !== 'GET' && req.method !== 'HEAD' && !isReadOnlyPost) {
         invalidateServerReadCaches();
       }
+      if (joined === 'governance/bootstrap' && upstream.ok) {
+        return NextResponse.json(publicGovernanceData(JSON.parse(text)), {headers:{'Cache-Control':'no-store'}});
+      }
       return new NextResponse(text, {
         status: upstream.status,
-        headers: { 'content-type': ct },
+        headers: { 'content-type': ct,
+          ...(upstream.status === 429 ? { 'Retry-After': upstream.headers.get('Retry-After') ?? '60' } : {}),
+          ...(joined==='webhooks/transcripts/config'?{'Cache-Control':'no-store'}:{}) },
       });
     } catch {
-      // Fall through to deterministic preview handlers below when API is offline
+      return NextResponse.json({ ok: false, error: { message: 'CRM is unavailable. Check the record before retrying.' } }, { status: 503 });
     }
   }
 
-  // Preview SSE handshake when API is offline/unconfigured
+  // Preview SSE handshake when no API is configured
   if (joined === 'events/stream' && req.method === 'GET') {
     const encoder = new TextEncoder();
     const body = new ReadableStream<Uint8Array>({
@@ -197,6 +209,18 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
 
   if (joined === 'metadata' && req.method === 'GET') {
     return NextResponse.json({ ok: true, previewMode: true, ...DEMO_METADATA });
+  }
+
+  if (joined === 'tasks' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, task: { ...parsedBody, id: crypto.randomUUID(), status: 'open' } }, { status: 201 });
+  }
+  if (/^tasks\/[^/]+$/.test(joined) && req.method === 'PATCH') {
+    return NextResponse.json({ ok: true, previewMode: true, task: { ...parsedBody, id: path[1] } });
+  }
+  if (joined === 'activities' && req.method === 'POST') {
+    return NextResponse.json({ ok: true, previewMode: true, activity: {
+      ...parsedBody, id: crypto.randomUUID(), actor_kind: 'person', actor_id: actorId, occurred_at: new Date().toISOString(),
+    } }, { status: 201 });
   }
 
   const createRecordMatch = joined.match(/^objects\/([a-z0-9_]+)\/records$/);
@@ -237,10 +261,36 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, rows, nextCursor: null });
   }
 
-  if (joined === 'bulk/csv' && req.method === 'POST') {
+  if (joined === 'import/migrate' && req.method === 'POST') {
+    const { companies, people, deals, warnings } = parseIncumbentCrmExport(
+      parsedBody.source as Parameters<typeof parseIncumbentCrmExport>[0], {
+        companiesCsv: String(parsedBody.companies_csv ?? ''),
+        peopleCsv: String(parsedBody.people_csv ?? ''),
+        dealsCsv: String(parsedBody.deals_csv ?? ''),
+      });
+    return NextResponse.json({ ok: true, previewMode: true, warnings,
+      imported: { companies: companies.length, people: people.length, deals: deals.length } });
+  }
+
+  if ((joined === 'bulk/csv' || joined === 'bulk/csv/chunked') && req.method === 'POST') {
     const slug = String(parsedBody.object_slug ?? 'company');
     const uniqueField = String(parsedBody.unique_field ?? 'domain_norm');
     const csv = parseCsvRecords(String(parsedBody.csv_text ?? ''), slug);
+    if (joined === 'bulk/csv/chunked') {
+      const errors = ['row_index,unique_value,error'];
+      csv.rows.forEach((row, index) => {
+        const key = String(row[uniqueField] ?? '').trim();
+        const reason = !key ? 'Missing key' :
+          slug === 'company' && !String(row.name ?? '').trim() ? 'Missing company name' :
+          slug === 'person' && !key.includes('@') ? 'Invalid email' : '';
+        if (reason) errors.push(`${index + 1},"${key.replaceAll('"', '""')}",${reason}`);
+      });
+      const failedRows = errors.length - 1;
+      return NextResponse.json({
+        ok: true, previewMode: true, totalRows: csv.rawRowCount,
+        processedRows: csv.rows.length - failedRows, failedRows, errorCsv: errors.join('\n'),
+      });
+    }
     const preview = csv.rows.map((r, i) => ({
       rowIndex: i,
       key: r[uniqueField] ? String(r[uniqueField]) : null,
@@ -396,8 +446,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           verdict: targetStage === 'negotiation' ? 'require_approval' : 'auto_approve',
           reason:
             targetStage === 'negotiation'
-              ? 'Stage requires Action Ledger approval warrant'
-              : 'No approval gate on target stage',
+              ? 'Stage requires approval'
+              : 'No approval needed',
           source: 'local_policy',
         },
         simulation_digest: 'sha256:preview_dry_run_digest',
@@ -426,7 +476,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           ok: false,
           error: {
             code: 'APPROVAL_REQUIRED',
-            message: "Transition into stage 'negotiation' requires a verified Action Ledger approval warrant",
+            message: "Transition into stage 'negotiation' requires a verified approval",
             details: { stage_slug: 'negotiation', requires_approval: true },
           },
         },
@@ -441,7 +491,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           : slug === 'person'
             ? DEMO_PEOPLE
             : DEMO_CUSTOM_CONTRACTS;
-    const existing = pool.find((r) => String(r.id) === recId) ?? pool[0] ?? { id: recId };
+    const existing = pool.find((r) => String(r.id) === recId);
+    if (!existing) return NextResponse.json({ ok: false, error: { message: 'Record unavailable.' } }, { status: 404 });
     return NextResponse.json({ ok: true, previewMode: true, record: { ...existing, ...parsedBody } });
   }
 
@@ -664,6 +715,13 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  const demoContextMatch = joined.match(/^objects\/([^/]+)\/records\/([^/]+)\/context$/);
+  if (req.method === 'GET' && demoContextMatch) {
+    const result = getDemoRecordContext(demoContextMatch[1]!, demoContextMatch[2]!);
+    if (result) return NextResponse.json({ok:true, previewMode:true, ...result});
+    return NextResponse.json({ok:false, error:{code:'NOT_FOUND',message:'Could not find this record.'}},{status:404});
+  }
+
   const dealQuotesMatch = joined.match(/^deals\/([^/]+)\/quotes$/);
   if (dealQuotesMatch && req.method === 'POST') {
     const rawItems = Array.isArray(parsedBody.line_items)
@@ -736,6 +794,10 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     );
   }
 
+  if (/^views\/[^/]+\/columns$/.test(joined) && req.method === 'PUT') {
+    return NextResponse.json({ ok: true, previewMode: true, slug: path[1], columns_config: parsedBody });
+  }
+
   const deleteViewMatch = joined.match(/^views\/([^/]+)$/);
   if (deleteViewMatch && req.method === 'DELETE') {
     return NextResponse.json({ ok: true, previewMode: true, slug: deleteViewMatch[1], deleted: true });
@@ -789,7 +851,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
               ...maya,
               id: '01944444-2000-7000-8000-000000000099',
               title: 'SVP Wholesale & Supply Chain',
-              primary_email_norm: 'm.chen@northstarroasters.com',
+              primary_email_norm: 'm.chen@example.com',
               owner_id: 'marcus',
             },
             differing_fields: ['title', 'primary_email_norm', 'owner_id'],
@@ -830,39 +892,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      threads: [
-        {
-          thread_key: 'deal:01944444-3000-7000-8000-000000000001',
-          object_slug: 'deal',
-          record_id: '01944444-3000-7000-8000-000000000001',
-          record_title: 'Northstar Q1 Regional Wholesale Rollout',
-          contact_email: 'maya@northstarroasters.com',
-          latest_direction: 'inbound',
-          latest_subject: 'Inbound reply from maya@northstarroasters.com: Re: Quote v2 Net-30 terms',
-          latest_occurred_at: '2026-12-23T16:40:00Z',
-          message_count: 2,
-          messages: [
-            {
-              id: 'im-1',
-              direction: 'outbound',
-              summary: 'Email to maya@northstarroasters.com: Quote v2 Net-30 terms',
-              body_text: 'Hi Maya, attached is Quote v2 with 5% volume tier savings on 20 pallets.',
-              actor_id: 'alice',
-              actor_kind: 'user',
-              occurred_at: '2026-12-23T14:20:00Z',
-            },
-            {
-              id: 'im-2',
-              direction: 'inbound',
-              summary: 'Inbound reply from maya@northstarroasters.com: Re: Quote v2 Net-30 terms',
-              body_text: 'Looks great on our end. Send the Buyer Quote Room link so I can e-sign with PO-2026-884.',
-              actor_id: 'cloudflare-reply-worker',
-              actor_kind: 'sync',
-              occurred_at: '2026-12-23T16:40:00Z',
-            },
-          ],
-        },
-      ],
+      threads: DEMO_INBOX_THREADS,
     });
   }
 
@@ -927,7 +957,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         cadence_slug: 'post_sample_followup',
         mailbox_id: '01944444-9000-7000-8000-000000000001',
         person_id: '01944444-2000-7000-8000-000000000003',
-        person_email: 'elena@northstarroasters.com',
+        person_email: 'elena@example.com',
         first_name: 'Elena',
         last_name: 'Vance',
         deal_id: '01944444-3000-7000-8000-000000000003',
@@ -978,7 +1008,11 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
-  if (joined === 'cadences/enroll-batch' && req.method === 'POST') {
+  if (joined === 'cadences/preview-batch' && req.method === 'POST') {
+    return NextResponse.json({ok:true, previewMode:true, assigned:parsedBody.person_ids, skipped:[]});
+  }
+
+  if ((joined === 'cadences/enroll-batch' || joined === 'cadences/enroll-reviewed') && req.method === 'POST') {
     const personIds = Array.isArray(parsedBody.person_ids) ? parsedBody.person_ids.map(String) : [];
     const slug = String(parsedBody.sequence_slug ?? 'post_sample_followup');
     return NextResponse.json(
@@ -1050,8 +1084,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         },
         {
           slug: 'rotting_high_value_deal',
-          name: 'High-Value Rotting Deal Alert',
-          description: 'Logs an institutional risk memory whenever a deal >= $25,000 breaches its stage rotting SLA.',
+          name: 'High-Value Stalled Deal Alert',
+          description: 'Logs an institutional risk memory whenever a deal >= $25,000 breaches its stage time limit.',
           event_names: ['crm_deal_rotting'],
         },
       ],
@@ -1146,6 +1180,24 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'pipelines' && req.method === 'GET') {
+    return NextResponse.json({
+      ok: true,
+      previewMode: true,
+      pipelines: DEMO_METADATA.pipelines.map(pipeline => {
+        const deals = DEMO_DEALS.filter(deal => deal.pipeline_slug === pipeline.slug);
+        return {
+          ...pipeline, id: pipeline.slug, currency: 'USD', deal_count: deals.length,
+          open_deal_count: deals.filter(deal => deal.status === 'open').length,
+          stages: pipeline.stages.map(stage => {
+            const inStage = deals.filter(deal => deal.stage_slug === stage.slug);
+            return {...stage, deal_count:inStage.length, open_deal_count:inStage.filter(deal => deal.status === 'open').length};
+          }),
+        };
+      }),
+    });
+  }
+
   if (joined === 'forecast' && req.method === 'GET') {
     const q = req.nextUrl.searchParams.get('quarter') || '2026-Q4';
     return NextResponse.json({
@@ -1212,6 +1264,13 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
+  if (joined === 'webhooks' && req.method === 'GET') {
+    return NextResponse.json({ ok: true, previewMode: true, subscriptions: getPreviewGovernanceBootstrap().subscriptions });
+  }
+  if (joined === 'portals/tokens' && req.method === 'GET') {
+    return NextResponse.json({ ok: true, previewMode: true, portals: [] });
+  }
+
   if (joined === 'portals/tokens' && req.method === 'POST') {
     const kind = String(parsedBody.kind ?? 'quote_room');
     const cfgObj = (parsedBody.config && typeof parsedBody.config === 'object' ? parsedBody.config : {}) as Record<string, unknown>;
@@ -1241,7 +1300,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           kind,
           target_object_slug: parsedBody.target_object_slug ?? null,
           target_record_id: parsedBody.target_record_id ?? null,
-          expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+          expires_at: new Date(Date.now() + Number(parsedBody.expires_in_hours ?? 168) * 3_600_000).toISOString(),
         },
       },
       { status: 201 },
@@ -1588,7 +1647,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      principals: [],
+      principals: getPreviewGovernanceBootstrap().principals,
     });
   }
 
@@ -1641,7 +1700,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'mailboxes/imap' && req.method === 'POST') {
-    const email = String(parsedBody.email_address ?? 'rep@company.com').toLowerCase();
+    const email = String(parsedBody.email_address ?? 'rep@example.com').toLowerCase();
     return NextResponse.json(
       {
         ok: true,
@@ -1778,7 +1837,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           step_order: 1,
           role_label: 'legal',
           signer_name: 'Priya Raman',
-          signer_email: 'priya@northstarroasters.com',
+          signer_email: 'priya@example.com',
           status: 'signed',
           signed_at: new Date(Date.now() - 36 * 3600_000).toISOString(),
         },
@@ -1787,7 +1846,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           step_order: 2,
           role_label: 'finance',
           signer_name: 'Daniel Ortiz',
-          signer_email: 'daniel@northstarroasters.com',
+          signer_email: 'daniel@example.com',
           status: 'pending',
           signed_at: null,
         },
@@ -1796,7 +1855,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           step_order: 3,
           role_label: 'business',
           signer_name: 'Maya Chen',
-          signer_email: 'maya@northstarroasters.com',
+          signer_email: 'maya@example.com',
           status: 'pending',
           signed_at: null,
         },
@@ -1831,7 +1890,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           proposal: {
             id: `prop-rescue-${Date.now()}`,
             headline: 'Stale deal rescue follow-up drafted from latest deal memory',
-            payload: { buyer_email: parsedBody.buyer_email ?? 'maya@northstarroasters.com' },
+            payload: { buyer_email: parsedBody.buyer_email ?? 'maya@example.com' },
           },
           queued: { id: `prop-rescue-${Date.now()}` },
         },
@@ -1949,38 +2008,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({
       ok: true,
       previewMode: true,
-      templates: [
-        {
-          id: '01890000-0000-7000-8000-000000000801',
-          slug: 'post_demo_followup',
-          name: 'Post-Demo Wholesale Follow-up',
-          description: 'Three-step rep follow-up with automatic reply and deal-close stop.',
-          status: 'active',
-          stop_on_reply: true,
-          stop_on_deal_close: true,
-          steps_json: [
-            {
-              step_number: 1,
-              delay_days: 0,
-              subject: 'Next steps for {{company_name}}',
-              body_template: 'Hi {{first_name}},\n\nThanks for walking through wholesale rollouts for {{company_name}}. Sending over the quote room link shortly.',
-            },
-            {
-              step_number: 2,
-              delay_days: 3,
-              subject: 'Quick check-in on {{company_name}} timing',
-              body_template: 'Hi {{first_name}},\n\nAny questions from procurement or finance on the Net-30 tier?',
-            },
-            {
-              step_number: 3,
-              delay_days: 7,
-              subject: 'Should I keep the Q1 slot open?',
-              body_template: 'Hi {{first_name}},\n\nLet me know if {{company_name}} wants to hold allocation for Q1.',
-            },
-          ],
-          metrics: { enrolled: 14, active: 5, replied: 6, completed: 2, opted_out: 1, reply_rate_bps: 4286 },
-        },
-      ],
+      templates: getPreviewInboxBootstrap().sequence_templates,
     });
   }
 
@@ -1998,7 +2026,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           stop_on_reply: parsedBody.stop_on_reply !== false,
           stop_on_deal_close: parsedBody.stop_on_deal_close !== false,
           steps_json: Array.isArray(parsedBody.steps) ? parsedBody.steps : [],
-          metrics: { enrolled: 0, active: 0, replied: 0, completed: 0, opted_out: 0, reply_rate_bps: 0 },
+          metrics: { enrolled: 0, active: 0, replied: 0, completed: 0, opted_out: 0, reply_rate_bps: null },
         },
       },
       { status: 201 },
@@ -2029,7 +2057,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       meddpicc: {
         metrics: [{ value: '20 wholesale pallets for Q1 rollout', quote: 'We want to move 20 pallets in Q1 across Portland and Boise.', speaker: 'Maya Chen' }],
         economic_buyer: [{ value: 'Daniel Ortiz (CFO)', quote: 'Our CFO Daniel Ortiz signs off on Net-30 terms above $40k.', speaker: 'Maya Chen' }],
-        decision_criteria: [{ value: 'Cold-chain SLA and SOC 2 compliance', quote: 'Cold-chain dock delivery and SOC 2 are required before PO issuance.', speaker: 'Maya Chen' }],
+        decision_criteria: [{ value: 'Cold-chain service standards and SOC 2 compliance', quote: 'Cold-chain dock delivery and SOC 2 are required before PO issuance.', speaker: 'Maya Chen' }],
         champion: [{ value: 'Maya Chen (VP of Wholesale Buying)', quote: 'I am championing this internally for Friday close.', speaker: 'Maya Chen' }],
         next_steps: [{ value: 'Send revised Quote v2 and MSA redline', quote: 'Send over Quote v2 and legal will return redlines Thursday.', speaker: 'Maya Chen' }],
         risk_flags: [],
@@ -2049,47 +2077,53 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
-  if (joined === 'agent/ask' && req.method === 'POST') {
+  if ((joined === 'agent/ask' || joined === 'agent/ask/v2') && req.method === 'POST') {
     const question = String(parsedBody.question ?? 'What should I focus on today?');
-    const topDeal = DEMO_DEALS[0]!;
-    const topCompany = DEMO_COMPANIES[0]!;
-    const topPerson = DEMO_PEOPLE[0]!;
+    const scopeSlug = typeof parsedBody.record_object_slug === 'string' ? parsedBody.record_object_slug : null;
+    const scopeId = typeof parsedBody.record_id === 'string' ? parsedBody.record_id : null;
+    const scoped = scopeSlug && scopeId ? getDemoRecordContext(scopeSlug, scopeId) : null;
+    if ((scopeId || scopeSlug) && !scoped) {
+      return NextResponse.json({ok:false,error:{code:'NOT_FOUND',message:'This sample record is unavailable.'}}, {status:404});
+    }
+    const deals = scoped ? (scopeSlug === 'deal' ? [scoped.record] : scoped.related.deals) : DEMO_DEALS;
+    const openDeals = deals.filter(deal => deal.status === 'open');
+    const scopedRecord = scoped && scopeSlug ? [{
+      id: String(scoped.record.id), object_slug: scopeSlug, title: recordDisplayTitle(scopeSlug, scoped.record),
+      href: `/records/${scopeSlug}/${String(scoped.record.id)}`,
+    }] : [];
+    const citations = [...scopedRecord, ...openDeals.filter(deal => deal.id !== scopeId).map(deal => ({
+      id: String(deal.id), object_slug: 'deal', title: String(deal.title), href: `/records/deal/${String(deal.id)}`,
+    }))];
+    const brief = openDeals.map(deal => {
+      const amount = typeof deal.amount_cents === 'number' && typeof deal.currency === 'string'
+        ? `, ${formatCurrencyCents(deal.amount_cents, deal.currency)}` : '';
+      const age = typeof deal.days_in_stage === 'number' ? `, ${deal.days_in_stage} ${deal.days_in_stage === 1 ? 'day' : 'days'} in this stage` : '';
+      return `- ${String(deal.title)} · ${formatHumanLabel(String(deal.stage_slug ?? ''))}${amount}${age}${deal.is_rotting ? ' (over the stage limit)' : ''}.`;
+    });
+    const next = openDeals.find(deal => deal.is_rotting) ?? openDeals[0];
     const sessionId = `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`;
     return NextResponse.json({
       ok: true,
       previewMode: true,
       session_id: sessionId,
       question,
-      answer_markdown: `### Grounded Pipeline Brief\n\n- **${String(topDeal.title)}** (${String(topCompany.name)}) is your highest-priority active wholesale opportunity at **$48,000** in **${String(topDeal.stage_slug)}**.\n- Primary buyer **${String(topPerson.first_name)} ${String(topPerson.last_name)}** requested Net-30 terms before Friday close.\n- Recommend creating a 24h follow-up task and queuing a Deal Desk Autopilot review.`,
-      citations: [
-        { id: String(topDeal.id), object_slug: 'deal', title: String(topDeal.title), href: `/records/deal/${String(topDeal.id)}` },
-        { id: String(topCompany.id), object_slug: 'company', title: String(topCompany.name), href: `/records/company/${String(topCompany.id)}` },
-        { id: String(topPerson.id), object_slug: 'person', title: `${String(topPerson.first_name)} ${String(topPerson.last_name)}`, href: `/records/person/${String(topPerson.id)}` },
-      ],
-      proposed_actions: [
+      answer_markdown: brief.length
+        ? `### Open deals in the sample data\n\n${brief.join('\n')}`
+        : 'No open deals are linked to this record in the sample data.',
+      citations,
+      proposed_actions: next ? [
         {
           id: 'act_preview_task_1',
           kind: 'create_task',
-          title: `Follow up with ${String(topPerson.first_name)} on ${String(topDeal.title)}`,
-          rationale: 'Keep the Q1 wholesale rollout moving ahead of the stage SLA.',
+          title: `Follow up on ${String(next.title)}`,
+          rationale: 'Confirm the next step with the deal owner.',
           risk: 'standard',
           requires_approval: true,
           object_slug: 'deal',
-          record_id: String(topDeal.id),
-          payload: { object_slug: 'deal', record_id: String(topDeal.id), title: `Follow up on ${String(topDeal.title)}`, priority: 'high' },
+          record_id: String(next.id),
+          payload: { object_slug: 'deal', record_id: String(next.id), title: `Follow up on ${String(next.title)}` },
         },
-        {
-          id: 'act_preview_autopilot_2',
-          kind: 'queue_autopilot_proposal',
-          title: `Queue Deal Desk rescue brief for ${String(topDeal.title)}`,
-          rationale: 'Draft a Net-30 counter-offer for operator approval in /today.',
-          risk: 'high',
-          requires_approval: true,
-          object_slug: 'deal',
-          record_id: String(topDeal.id),
-          payload: { recipe: 'stale_deal_rescue', deal_id: String(topDeal.id) },
-        },
-      ],
+      ] : [],
       ai_meta: { provider: 'deterministic', model: 'preview-grounded-v1', usedLlm: false, latencyMs: 14 },
       created_at: new Date().toISOString(),
     });
@@ -2287,7 +2321,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           scope: 'system',
           path: 'skills/system/stale-deal-rescue.md',
           title: 'Stale Deal Rescue Playbook',
-          tldr: 'Diagnose silent deals past stage SLA and propose a low-friction executive re-engagement.',
+          tldr: 'Diagnose silent deals past stage time limit and propose a low-friction executive re-engagement.',
           content_markdown: '# Stale Deal Rescue\n\n1. Check consent and Helpdesk P1 tickets.\n2. Reference the last concrete buyer metric.\n3. Propose a 10-minute alignment check.',
           updated_at: new Date().toISOString(),
         },
@@ -2461,6 +2495,31 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     return NextResponse.json({ ok: true, previewMode: true, queued, skipped: 0, eligible_count: queued });
   }
 
+  if (joined === 'reports/executive-digest' && req.method === 'POST') {
+    const quarter = typeof parsedBody.quarter === 'string' ? parsedBody.quarter : '2026-Q4';
+    const { measures, origin_buckets, revival_radar, threading_gaps } = getPreviewReportsBootstrap(quarter);
+    const headline = `${quarter} · ${revival_radar.counts.ready_now} deals ready for follow-up`;
+    return NextResponse.json({
+      ok: true, previewMode: true, webhooks_dispatched: false,
+      digest: {
+        quarter, currency: null, generated_at: new Date().toISOString(), headline,
+        kpis: { open_pipeline_cents: measures.open_pipeline_cents, weighted_pipeline_cents: measures.weighted_pipeline_cents },
+        at_risk_deals: [],
+        gtm_command_center: {
+          high_lane_share_pct: origin_buckets.motion_lanes.high_share_pct,
+          top_origin_bucket: origin_buckets.buckets[0]?.label ?? null,
+          revivable_pipeline_cents: revival_radar.total_revivable_pipeline_cents,
+          ready_revivals: revival_radar.counts.ready_now,
+          single_threaded_deals: threading_gaps.single_threaded_count,
+          threading_at_risk_cents: threading_gaps.at_risk_pipeline_cents,
+          dreaming_has_drift: true,
+        },
+        recommended_actions: ['Review lost deals that are ready for follow-up.'],
+        markdown: headline, slack_summary: headline,
+      },
+    });
+  }
+
   if (joined === 'reports/evidence-drop' && req.method === 'POST') {
     const q = typeof parsedBody.quarter === 'string' && parsedBody.quarter.trim() ? parsedBody.quarter.trim() : '2026-Q4';
     return NextResponse.json({
@@ -2500,7 +2559,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
     });
   }
 
-  if (joined === 'agent/proposals' && req.method === 'POST') {
+  if (joined === 'agent-proposals' && req.method === 'POST') {
     return NextResponse.json(
       {
         ok: true,
@@ -2520,8 +2579,8 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       {
         ok: true,
         previewMode: true,
-        room_url: 'https://portals.crm.archwayai.com/q/demo',
-        room_embed_url: 'https://portals.crm.archwayai.com/q/demo?embed=1',
+        portal_url: 'https://portals.crm.archwayai.com/q/demo',
+        embed_iframe_url: 'https://portals.crm.archwayai.com/q/demo?embed=1',
       },
       { status: 201 },
     );
@@ -2740,12 +2799,31 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
           {
             code: 'REVIEW_SEQUENCES',
             label: '1 active sequence · 1 auto-paused on reply',
-            detail: 'Inspect multi-inbox cadence health and reply handoffs in Inbox Sequences.',
+            detail: 'Inspect sequence health across inboxes and reply handoffs in Inbox Sequences.',
             href: '/inbox?tab=sequences',
           },
         ],
       },
     });
+  }
+
+  if (joined === 'gtm/config/diff' && req.method === 'POST') {
+    const parsed = gtmConfigBundleSchema.safeParse(parsedBody.bundle);
+    if (!parsed.success) {
+      return NextResponse.json({ ok: false, error: { message: 'Check the settings file before previewing.' } }, { status: 400 });
+    }
+    // Sample rooms start without custom settings. Never authorize applying this preview.
+    const changes = Object.entries(parsed.data).flatMap(([section, value]) => {
+      if (typeof value !== 'object') return [];
+      return (Array.isArray(value) ? value : [value]).map((item, index) => ({
+        section, key: String(index), action: 'add',
+        summary: 'name' in item ? item.name : 'title' in item ? item.title : 'New sample setting',
+      }));
+    });
+    return NextResponse.json({ ok: true, previewMode: true, diff: {
+      sample: true, has_changes: changes.length > 0, changes,
+      summary: { added: changes.length, updated: 0, unchanged: 0 },
+    } });
   }
 
   if (joined === 'gtm/simulate-journey' && req.method === 'POST') {
@@ -2944,10 +3022,10 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
       record_id: String(parsedBody.record_id ?? topDeal.id),
       title: `Meeting Prep · ${String(topDeal.title)}`,
       brief_markdown: `### CRM-First Meeting Brief\n\n- **Deal:** ${String(topDeal.title)} ($48,000, Proposal)\n- **Primary Stakeholder:** Maya Chen (VP of Wholesale Buying, Warmth 86/100)\n- **Open Commitment:** Confirm Net-30 finance approval before Friday close.`,
-      attendees_json: [{ name: 'Maya Chen', email: 'maya@northstarroasters.com', title: 'VP of Wholesale Buying', warmth_band: 'strong', warmth_score: 86 }],
+      attendees_json: [{ name: 'Maya Chen', email: 'maya@example.com', title: 'VP of Wholesale Buying', warmth_band: 'strong', warmth_score: 86 }],
       talking_points_json: [
         'Confirm CFO Daniel Ortiz review on Net-30 terms for 20-pallet Q1 rollout.',
-        'Walk through cold-chain dock delivery SLA in Buyer Deal Room.',
+        'Walk through cold-chain dock delivery terms in Buyer Deal Room.',
         'Lock target e-sign date before Friday afternoon.',
       ],
       risk_flags_json: ['Net-30 approval above $40k requires Finance sign-off per ICP & Pricing policy'],

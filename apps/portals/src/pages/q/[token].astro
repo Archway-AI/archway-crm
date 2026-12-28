@@ -1,5 +1,7 @@
 ---
+import { buyerError } from '../../lib/buyer-errors';
 import PortalLayout from '../../layouts/PortalLayout.astro';
+import PortalReadIssue from '../../components/PortalReadIssue.astro';
 import {
   fetchPublicQuote,
   formatMoney,
@@ -7,23 +9,34 @@ import {
   postToDealRoom,
   type PublicComment,
   type PublicMilestone,
+  type PublicQuoteData,
 } from '../../lib/portal-client';
 
 const token = Astro.params.token ?? '';
 const isEmbed = Astro.url.searchParams.get('embed') === '1';
 let acceptedReceipt: { signerName: string; signerEmail: string; poNumber?: string } | null = null;
-let paymentReceipt: { paymentStatus: string; paymentReference: string; payerEmail: string } | null = null;
+let paymentReceipt: {
+  paymentStatus: string;
+  paymentReference?: string;
+  payerEmail?: string;
+  quote?: PublicQuoteData['quote'];
+} | null = null;
+let paymentUnconfirmed = false;
+let paymentDraft: { payerEmail: string; method: string; poNumber: string } | null = null;
 let submitError: string | null = null;
+let signingBlocked = false;
 let submitErrorTitle = 'Unable to complete signature';
 /** Set when this signature was recorded but others on the approval chain still have to sign. */
 let partialSignature: { signerName: string } | null = null;
 // These forms return the buyer to their own section, so their errors render there and not at the top.
 let commentError: string | null = null;
+let failedStep: { id: string; status: 'pending' | 'completed' } | null = null;
 let milestoneError: string | null = null;
 let docError: string | null = null;
 let postedComment: PublicComment | null = null;
 let sharedBuyerDoc: { id: string; title: string; doc_kind: string; storage_ref: string; content_type: string } | null = null;
 let toggledMilestone: { id: string; status: PublicMilestone['status'] } | null = null;
+let signatureDraft = { name: '', email: '', title: '', po: '' };
 let commentDraft = { name: '', email: '', body: '' };
 let docDraft = { title: '', doc_kind: 'order_form', url: '', name: '', email: '' };
 
@@ -74,7 +87,10 @@ if (Astro.request.method === 'POST') {
           { status },
           'Could not update this milestone. Please try again.',
         );
-        if (!updated.ok) milestoneError = updated.error;
+        if (!updated.ok) {
+          milestoneError = updated.error;
+          failedStep = { id: milestoneId, status };
+        }
       }
       if (!milestoneError) toggledMilestone = { id: milestoneId, status };
     }
@@ -123,32 +139,44 @@ if (Astro.request.method === 'POST') {
     const payerEmail = String(form.get('payer_email') ?? '').trim();
     const paymentMethod = String(form.get('payment_method') ?? 'ach').trim();
     const poNumber = String(form.get('po_number') ?? '').trim();
+    paymentDraft = { payerEmail, method: paymentMethod, poNumber };
     if (apiUrl && token !== 'demo') {
-      const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/checkout`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          payer_email: payerEmail,
-          payment_method: paymentMethod,
-          po_number: poNumber || undefined,
-        }),
-      });
-      const json = (await res.json()) as {
-        ok?: boolean;
-        paymentStatus?: string;
-        paymentReference?: string;
-        error?: { message?: string };
-      };
-      if (!res.ok || !json.ok) {
-        submitError = json.error?.message ?? 'Could not record payment checkout.';
-      } else {
-        paymentReceipt = {
-          paymentStatus: json.paymentStatus ?? 'paid',
-          paymentReference: json.paymentReference ?? 'confirmed',
-          payerEmail,
+      try {
+        const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/checkout`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            payer_email: payerEmail,
+            payment_method: paymentMethod,
+            po_number: poNumber || undefined,
+          }),
+        });
+        const json = (await res.json()) as {
+          ok?: boolean;
+          paymentStatus?: string;
+          paymentReference?: string;
+          alreadyProcessed?: boolean;
+          quote?: PublicQuoteData['quote'];
+          error?: { code?: string; message?: string };
         };
+        if (res.status >= 500 || (res.ok && (!json.ok || !json.paymentStatus))) {
+          paymentUnconfirmed = true;
+        } else if (!res.ok || !json.ok || !json.paymentStatus) {
+          submitError = json.error?.code === 'INVALID_REQUEST'
+            ? 'Check your billing email and payment details.'
+            : buyerError(json.error?.message) ?? 'Could not start checkout.';
+        } else {
+          paymentReceipt = {
+            paymentStatus: json.paymentStatus,
+            paymentReference: json.paymentReference,
+            payerEmail: json.alreadyProcessed ? undefined : payerEmail,
+            quote: json.quote,
+          };
+        }
+      } catch {
+        paymentUnconfirmed = true;
       }
-    } else if (payerEmail) {
+    } else if (token === 'demo' && payerEmail) {
       paymentReceipt = {
         paymentStatus: paymentMethod === 'wire_po' ? 'pending' : 'paid',
         paymentReference: poNumber ? `PO:${poNumber}` : 'pay_demo_verified',
@@ -163,26 +191,34 @@ if (Astro.request.method === 'POST') {
     const signerTitle = String(form.get('signer_title') ?? '').trim();
     const poNumber = String(form.get('po_number') ?? '').trim();
 
-    if (apiUrl && token !== 'demo') {
-      const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/accept`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          signer_name: signerName,
-          signer_email: signerEmail,
-          signer_title: signerTitle || undefined,
-          po_number: poNumber || undefined,
-        }),
-      });
-      const json = (await res.json()) as { ok?: boolean; allSigned?: boolean; error?: { message?: string } };
-      if (!res.ok || !json.ok) {
-        submitError = json.error?.message ?? 'Could not record quote acceptance.';
-      } else if (json.allSigned === false) {
-        partialSignature = { signerName };
-      } else {
-        acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+    signatureDraft = { name: signerName, email: signerEmail, title: signerTitle, po: poNumber };
+    if (form.get('accept_quote') !== 'yes') {
+      submitError = 'Confirm that you accept this quote before signing.';
+    } else if (apiUrl && token !== 'demo') {
+      try {
+        const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/accept`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            signer_name: signerName,
+            signer_email: signerEmail,
+            signer_title: signerTitle || undefined,
+            po_number: poNumber || undefined,
+          }),
+        });
+        const json = (await res.json()) as { ok?: boolean; allSigned?: boolean; error?: { code?: string; message?: string } };
+        if (!res.ok || !json.ok) {
+          signingBlocked = json.error?.code === 'SIGNER_OUT_OF_ORDER';
+          if (!signingBlocked) submitError = buyerError(json.error?.message) ?? 'Could not record quote acceptance.';
+        } else if (json.allSigned === false) {
+          partialSignature = { signerName };
+        } else {
+          acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
+        }
+      } catch {
+        submitError = 'We could not confirm your signature. Check the quote before signing again.';
       }
-    } else if (signerName && signerEmail) {
+    } else if (token === 'demo' && signerName && signerEmail) {
       acceptedReceipt = { signerName, signerEmail, poNumber: poNumber || undefined };
     } else {
       submitError = 'Signer name and email are required.';
@@ -191,9 +227,22 @@ if (Astro.request.method === 'POST') {
 }
 
 const result = await fetchPublicQuote(token);
-const rawStatus = acceptedReceipt ? 'accepted' : result.ok ? result.data.quote.status : 'draft';
+const rawStatus = acceptedReceipt || (token === 'demo' && paymentReceipt)
+  ? 'accepted'
+  : result.ok ? result.data.quote.status : 'draft';
+const settlementView = rawStatus === 'accepted' && !Astro.url.searchParams.has('room') &&
+  (Astro.request.method === 'GET' || Boolean(acceptedReceipt || paymentReceipt));
+const roomUrl = new URL(Astro.url);
+roomUrl.searchParams.set('room', '1');
 const paymentStatus = paymentReceipt?.paymentStatus ?? (result.ok ? result.data.quote.payment_status ?? 'unpaid' : 'unpaid');
 const paymentReference = paymentReceipt?.paymentReference ?? (result.ok ? result.data.quote.payment_reference ?? null : null);
+const checkoutUrl = paymentReceipt?.quote?.payment_checkout_url ?? (result.ok ? result.data.quote.payment_checkout_url : null);
+const payLink = paymentStatus === 'pending' && checkoutUrl?.startsWith('https://') ? checkoutUrl : null;
+const paymentDetails = paymentStatus === 'paid' || (!payLink && paymentReference?.startsWith('PO:'));
+const paymentQuote = paymentReceipt?.quote ?? (result.ok ? result.data.quote : null);
+const paymentAmount = paymentQuote && Number.isFinite(paymentQuote.total_cents) && paymentQuote.currency
+  ? formatMoney(paymentQuote.total_cents, paymentQuote.currency) + ' ' + paymentQuote.currency
+  : null;
 const isPreview = result.ok && result.data.source === 'preview';
 const sharedDocs = [
   ...(isPreview && sharedBuyerDoc ? [sharedBuyerDoc] : []),
@@ -202,8 +251,10 @@ const sharedDocs = [
 const statusLabel =
   rawStatus === 'accepted'
     ? 'Accepted'
+    : rawStatus === 'draft'
+      ? 'Draft'
     : rawStatus === 'sent'
-      ? 'Issued'
+      ? 'Ready to sign'
       : rawStatus === 'pending_approval'
         ? 'Pending Approval'
         : 'Ready for Review';
@@ -225,22 +276,27 @@ const signers = (result.ok ? result.data.signers ?? [] : [])
   )
   .sort((a, b) => a.signing_order - b.signing_order);
 
+const retryStep = milestones.find(m => m.id === failedStep?.id && m.owner_side !== 'seller' &&
+  (m.status === 'completed' ? 'pending' : 'completed') === failedStep.status);
 const completedCount = milestones.filter((m) => m.status === 'completed').length;
-const progressPct = milestones.length > 0 ? Math.round((completedCount / milestones.length) * 100) : 0;
 const signedCount = signers.filter((s) => s.status === 'signed').length;
+const signedBy = settlementView && signers.length === 1 && signers[0]?.status === 'signed'
+  ? signers[0] : null;
 const chainDeclined = signers.some((s) => s.status === 'declined');
 const nextOrder = chainDeclined ? undefined : signers.find((s) => s.status === 'pending')?.signing_order;
 
-const OWNER_LABELS = { buyer: 'Your team', seller: 'Deal team', joint: 'Joint' };
+const OWNER_LABELS = { buyer: 'Your team', seller: 'Deal team', joint: 'Both' };
 const MILESTONE_LABELS = { pending: 'Not started', in_progress: 'In progress', completed: 'Done', blocked: 'Blocked' };
-const DOC_KIND_LABELS: Record<string, string> = { w9: 'W-9', msa: 'MSA', soc2: 'SOC 2', proposal_pdf: 'Proposal PDF', order_form: 'Order form', other: 'Other' };
-const ROLE_LABELS = { business: 'Business', legal: 'Legal', finance: 'Finance', executive: 'Executive' };
+const ROLE_LABELS = { business: 'Buyer', legal: 'Legal', finance: 'Finance', executive: 'Executive' };
+
+const readySigners = signers.filter(s => s.signing_order === nextOrder && s.status === 'pending');
+const firstRole = readySigners.length === 1 ? ROLE_LABELS[readySigners[0]!.signer_role] : null;
 
 function formatDay(value: string): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? value
-    : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+    : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
 }
 
 // A demo page rendered from a POST shows that request's change, which the sample snapshot would undo.
@@ -258,33 +314,31 @@ const safeBookingHref =
 ---
 <PortalLayout
   title={result.ok ? result.data.quote.title : 'Quote Room'}
+  kind="quote"
   eyebrow="Buyer Quote Room"
   embed={isEmbed}
   branding={result.ok ? result.data.branding ?? null : null}
 >
   {!result.ok ? (
-    <section class="banner-err">
-      <strong>Portal Link Unavailable</strong>
-      <p>{result.error}</p>
-    </section>
+    <PortalReadIssue resource="the quote" issue={result.issue} />
   ) : (
     <>
+      {isPreview && <p class="sample-note">Sample quote · Changes here do not affect an order or take payment.</p>}
       {acceptedReceipt && (
         <section class="banner-ok">
           <strong>Quote Accepted &amp; Recorded</strong>
           <p>
-            Signed by {acceptedReceipt.signerName} ({acceptedReceipt.signerEmail}){acceptedReceipt.poNumber ? `, PO #${acceptedReceipt.poNumber}` : ''}. A confirmation email and PDF receipt
-            have been queued for your records.
+            Signed by {acceptedReceipt.signerName} ({acceptedReceipt.signerEmail})
+            {acceptedReceipt.poNumber ? ` · PO #${acceptedReceipt.poNumber}` : ''}.
+            {isPreview && ' This is a sample signature.'}
           </p>
         </section>
       )}
-      {paymentReceipt && (
-        <section class="banner-ok">
-          <strong>Payment Settlement Recorded ({paymentReceipt.paymentStatus})</strong>
-          <p>
-            Reference <span class="mono">{paymentReceipt.paymentReference}</span> logged for {paymentReceipt.payerEmail}.
-            Your order is now queued for fulfillment.
-          </p>
+      {paymentUnconfirmed && paymentStatus !== 'paid' && paymentStatus !== 'pending' && (
+        <section class="banner-err" role="alert">
+          <strong>We could not confirm checkout</strong>
+          <p>Checkout may already have started. Check the quote again before submitting another payment request.</p>
+          <div><a href={Astro.url.pathname + Astro.url.search} class="btn btn-secondary btn-sm">Check quote</a></div>
         </section>
       )}
       {submitError && (
@@ -300,28 +354,31 @@ const safeBookingHref =
         </section>
       )}
       {(result.data.abm_headline || result.data.abm_welcome_note) && (
-        <section class="card" style="border-color: var(--accent); background: var(--card);">
+        <section class="card" style="border-color: var(--accent); background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, var(--card)) 0%, var(--card) 100%);">
           <div class="eyebrow">1:1 Executive Proposal Hub</div>
           {result.data.abm_headline && <h2 style="margin: 0.25rem 0 0; font-size: 1.125rem;">{result.data.abm_headline}</h2>}
           {result.data.abm_welcome_note && <p style="margin: 0.375rem 0 0;">{result.data.abm_welcome_note}</p>}
         </section>
       )}
 
-      <section class="card">
+      <section class="card" id="quote-review">
         <div class="quote-head">
           <div>
-            <div class="quote-meta-row">
-              <span class="pill num">Quote v{result.data.quote.version_num}</span>
-              <span class={`pill ${rawStatus === 'accepted' ? 'pill-ok' : rawStatus === 'draft' ? 'pill-warn' : ''}`}>
-                <span class="pill-dot" aria-hidden="true"></span>
-                {statusLabel}
-              </span>
+            <div class="quote-meta-row room-meta">
+              <span class:list={{ signed: signedBy?.signer_name && !chainDeclined && !signingBlocked }}>{chainDeclined ? 'Signing paused' : signingBlocked ? 'Waiting for ' + (firstRole?.toLowerCase() ?? 'earlier signers') : signedBy?.signer_name
+                ? 'Signed by ' + signedBy.signer_name + (signedBy.signed_at ? ', ' + formatDay(signedBy.signed_at).replace(/ \d{4}$/, '') : '')
+                : statusLabel}</span>
               {liveSync && (
                 <span
                   class="room-meta"
                   id="live-sync"
                   data-token={token}
                   data-quote-status={result.data.quote.status}
+                  data-version={result.data.quote.version_num}
+                  data-payment={paymentStatus}
+                  data-settlement={String(settlementView)}
+                  data-signers={signers.length}
+                  data-signed={signedCount}
                   data-declined={String(chainDeclined)}
                   hidden
                 >
@@ -330,49 +387,53 @@ const safeBookingHref =
               )}
             </div>
             <h1>{result.data.quote.title}</h1>
+            {['draft','pending_approval'].includes(rawStatus) && <p role="alert">This version is still under review. Check with the seller before signing.</p>}
             <p class="quote-subtitle">
-              Prepared for <strong>{result.data.company?.name ?? 'Valued Partner'}</strong>{result.data.quote.expires_at ? `, valid through ${result.data.quote.expires_at.slice(0, 10)}` : ''}
+              Quote {result.data.quote.version_num}, prepared for {result.data.company?.name ?? 'the buyer'}
+              {result.data.quote.expires_at ? `. Good until ${formatDay(result.data.quote.expires_at)}.` : ''}
             </p>
           </div>
 
           <div class="quote-total-box">
-            <div class="eyebrow">Total Commitment</div>
+            <div class="room-meta">Total</div>
             <div class="quote-total-figure">
               {formatMoney(result.data.quote.total_cents, result.data.quote.currency)}
             </div>
-            <div class="quote-total-actions">
+
+          </div>
+        </div>
+
+            {liveSync && (
+              <div id="quote-reload" class="buyer-warning" role="status" hidden>
+                <span><strong>This room has changed.</strong> Reload to see the current quote and signers.</span>
+                <a class="btn btn-secondary btn-sm" href={Astro.url.pathname + Astro.url.search}>Reload</a>
+              </div>
+            )}
+            {!settlementView && <div class="quote-total-actions">
               <a class="btn btn-secondary btn-sm" href={`/api/quote-pdf/${encodeURIComponent(token)}`}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
                 Download PDF
               </a>
               {safeBookingHref && (
                 <a
-                  class="btn btn-primary btn-sm"
+                  class="btn btn-secondary btn-sm"
                   href={safeBookingHref}
                   target={safeBookingHref.startsWith('https://') ? '_blank' : undefined}
                   rel={safeBookingHref.startsWith('https://') ? 'noopener noreferrer' : undefined}
                 >
-                  Book Q&amp;A / Kickoff
+                  Book a call
                 </a>
               )}
-            </div>
-          </div>
-        </div>
-
+            </div>}
+        {!settlementView && (<>
         <div class="table-wrap line-items-desktop">
           <table>
             <thead>
               <tr>
-                <th>Line item</th>
-                <th>SKU</th>
+                <th>Item</th>
+                <th>Code</th>
                 <th class="num-col">Qty</th>
-                <th class="num-col">Unit price</th>
-                <th class="num-col">Discount</th>
-                <th class="num-col">Line total</th>
+                <th class="num-col">Price</th>
+                <th class="num-col">Total</th>
               </tr>
             </thead>
             <tbody>
@@ -381,17 +442,18 @@ const safeBookingHref =
                   <td class="item-title">{item.name}</td>
                   <td class="sku-cell">{item.sku ?? '—'}</td>
                   <td class="num-col">{item.quantity}</td>
-                  <td class="num-col">{formatMoney(item.unit_price_cents, result.data.quote.currency)}</td>
-                  <td class="num-col">{item.discount_bps > 0 ? `${(item.discount_bps / 100).toFixed(1)}%` : '—'}</td>
-                  <td class="num-col"><strong>{formatMoney(item.line_total_cents, result.data.quote.currency)}</strong></td>
+                  <td class="num-col">{formatMoney(item.unit_price_cents, result.data.quote.currency)}
+                    {item.discount_bps > 0 && <small> · {(item.discount_bps / 100).toFixed(1)}% off</small>}
+                  </td>
+                  <td class="num-col">{formatMoney(item.line_total_cents, result.data.quote.currency)}</td>
                 </tr>
               ))}
             </tbody>
             <tfoot>
               {discountSavingsCents > 0 && (
                 <tr>
-                  <td colspan="5" style="text-align: right; color: var(--muted); border-top: 0; padding-bottom: 0.375rem;">
-                    Subtotal ({formatMoney(subtotalCents, result.data.quote.currency)}), volume discount applied
+                  <td colspan="4" style="text-align: right; color: var(--muted); border-top: 0; padding-bottom: 0.375rem;">
+                    Subtotal ({formatMoney(subtotalCents, result.data.quote.currency)}) · Volume discount applied
                   </td>
                   <td class="num-col" style="color: var(--ok); border-top: 0; padding-bottom: 0.375rem;">
                     −{formatMoney(discountSavingsCents, result.data.quote.currency)}
@@ -399,10 +461,10 @@ const safeBookingHref =
                 </tr>
               )}
               <tr>
-                <td colspan="5" style="text-align: right; font-weight: 600; color: var(--ink);">
-                  Total Commitment ({result.data.quote.currency})
+                <td colspan="4" style="text-align: right; font-weight: 600; color: var(--ink);">
+                  Total ({result.data.quote.currency})
                 </td>
-                <td class="num-col" style="font-weight: 700; font-size: 0.9375rem; color: var(--ink);">
+                <td class="num-col" style="font-weight: 400; font-size: 0.875rem; color: var(--ink);">
                   {formatMoney(result.data.quote.total_cents, result.data.quote.currency)}
                 </td>
               </tr>
@@ -415,11 +477,11 @@ const safeBookingHref =
             <div class="mobile-line-row">
               <div class="mobile-line-top">
                 <span class="item-title">{item.name}</span>
-                <strong class="num">{formatMoney(item.line_total_cents, result.data.quote.currency)}</strong>
+                <strong class="mono">{formatMoney(item.line_total_cents, result.data.quote.currency)}</strong>
               </div>
               <div class="mobile-line-meta">
                 {item.sku && <span class="mono">{item.sku}</span>}
-                <span class="num">
+                <span class="mono">
                   {item.quantity} × {formatMoney(item.unit_price_cents, result.data.quote.currency)}
                 </span>
                 {item.discount_bps > 0 && (
@@ -432,19 +494,118 @@ const safeBookingHref =
             {discountSavingsCents > 0 && (
               <div class="mobile-total-row" style="color: var(--muted); font-size: 0.8125rem;">
                 <span>Volume discount</span>
-                <span class="num" style="color: var(--ok);">
+                <span class="mono" style="color: var(--ok);">
                   −{formatMoney(discountSavingsCents, result.data.quote.currency)}
                 </span>
               </div>
             )}
             <div class="mobile-total-row" style="font-weight: 700; color: var(--ink);">
               <span>Total ({result.data.quote.currency})</span>
-              <span class="num">{formatMoney(result.data.quote.total_cents, result.data.quote.currency)}</span>
+              <span class="mono">{formatMoney(result.data.quote.total_cents, result.data.quote.currency)}</span>
             </div>
           </div>
         </div>
+        </>)}
       </section>
 
+      {rawStatus === 'accepted' && (paymentStatus === 'paid' || paymentStatus === 'pending') && (
+        <section class={paymentStatus === 'paid' ? 'paid-line' : 'buyer-warning'} role="status">
+          <strong>
+            {isPreview ? 'Sample payment' : paymentStatus === 'paid' ? 'Payment confirmed' : !payLink && paymentReference?.startsWith('PO:') ? 'Purchase order recorded.' : 'Payment pending.'}
+          </strong>
+          {isPreview ? <p>No payment was taken.</p> : paymentStatus === 'pending' ? <span>{payLink ? 'Your quote is signed. Continue to the payment page.' : 'Payment is pending. We will use the billing email for next steps.'}</span> : paymentAmount && <span> We received {paymentAmount} for this quote.</span>}
+          {payLink && <a class="btn btn-sm" href={payLink}>Pay now</a>}
+        </section>
+      )}
+      {rawStatus === 'accepted' && (paymentStatus === 'paid' || paymentStatus === 'pending') && (
+        <section class:list={['card payment-card', {method: !paymentDetails}]}>
+          <h2>{paymentDetails ? 'Payment details' : 'Payment method'}</h2>
+          <dl class="payment-details">
+            <dt>Quote</dt><dd>{result.data.quote.title}</dd>
+            <dt>{paymentDetails ? 'Amount' : 'Amount due'}</dt><dd>{paymentAmount ?? 'Not known'}</dd>
+            <dt>Billing email</dt><dd>{paymentReceipt?.payerEmail || 'Not known'}</dd>
+            {paymentReference?.startsWith('PO:') ? <><dt>Purchase order</dt><dd>{paymentReference.slice(3)}</dd></>
+              : !paymentReference ? <><dt>Purchase order</dt><dd>Not known</dd></> : <><dt>Reference</dt><dd>{paymentReference}</dd></>}
+          </dl>
+          {paymentStatus === 'paid' && (
+            <nav class="payment-help" aria-label="Quote help">
+              <a class="btn btn-secondary btn-sm" href={roomUrl.pathname + roomUrl.search}>Signed quote</a>
+              <a class="btn btn-secondary btn-sm" href={`/api/quote-pdf/${encodeURIComponent(token)}`}>PDF</a>
+              {safeBookingHref && <a class="btn btn-secondary btn-sm" href={safeBookingHref} target={safeBookingHref.startsWith('https://') ? '_blank' : undefined} rel="noopener noreferrer">Book a call</a>}
+            </nav>
+          )}
+          {paymentStatus === 'pending' && <p>Payment stays pending until we receive confirmation.</p>}
+        </section>
+      )}
+      {rawStatus === 'accepted' && paymentStatus !== 'paid' && paymentStatus !== 'pending' && !paymentUnconfirmed && (
+        <section class="card payment-card">
+          <div>
+            <h2>Payment method</h2>
+            <p style="margin-top: 0.25rem;">
+              Amount due {formatMoney(result.data.quote.total_cents, result.data.quote.currency)} ({result.data.quote.currency})
+              {paymentReference ? ` Current reference: ${paymentReference}.` : ''}
+            </p>
+          </div>
+          <form method="post" class="portal-form">
+            <input type="hidden" name="intent" value="checkout" />
+            <fieldset class="payment-options" aria-label="Payment method">
+              {[
+                ['ach', 'Bank transfer (ACH)'], ['card', 'Company card'],
+                ['wire_po', 'Net 30, against a purchase order'], ['commerce_checkout', 'Archway Commerce checkout']
+              ].map(([value, label]) => (
+                <label><input type="radio" name="payment_method" value={value} checked={(paymentDraft?.method ?? 'ach') === value} required /> {label}</label>
+              ))}
+            </fieldset>
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Billing email</span>
+                <input
+                  type="email"
+                  name="payer_email"
+                  required
+                  value={paymentDraft?.payerEmail ?? acceptedReceipt?.signerEmail ?? ''}
+                  placeholder="ap@example.com"
+                />
+              </label>
+              <label class="field">
+                <span class="field-label">Purchase order number (optional)</span>
+                <input
+                  type="text"
+                  name="po_number"
+                  value={paymentDraft?.poNumber ?? acceptedReceipt?.poNumber ?? ''}
+                  placeholder="PO-2026-884"
+                />
+              </label>
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn">{isPreview ? 'Test checkout' : 'Start checkout'}</button>
+            </div>
+            <p>The amount stays due until payment is confirmed.</p>
+          </form>
+        </section>
+      )}
+
+      {settlementView && paymentStatus !== 'paid' && (
+        <nav class="payment-help" aria-label="Quote help">
+          <a href={roomUrl.pathname + roomUrl.search}>Review signed quote, plan and files</a>
+          <a href={`/api/quote-pdf/${encodeURIComponent(token)}`}>Download PDF</a>
+          {safeBookingHref && <a href={safeBookingHref} target={safeBookingHref.startsWith('https://') ? '_blank' : undefined} rel="noopener noreferrer">Book a call</a>}
+        </nav>
+      )}
+      {!settlementView && <>
+      <template id="quote-menu">
+        <select class="quote-step-label" aria-label="Quote step">
+          <option value="#quote-review">Quote</option>
+          <option value={milestones.length ? '#action-plan' : '#deal-room-qa'}>Plan</option>
+          <option value="#documents">Files</option>
+          <option value="#signature">Sign</option>
+        </select>
+      </template>
+      <nav data-correction={submitError || signingBlocked ? 'signature' : docError || commentError || milestoneError ? 'plan' : undefined} class="buyer-steps" aria-label="Review quote">
+        <a href="#quote-review">Quote</a>
+        <a href={milestones.length ? '#action-plan' : '#documents'}>Plan and questions</a>
+        {rawStatus === 'sent' && !chainDeclined && (!signers.length || nextOrder !== undefined) && <a href="#signature">Sign</a>}
+      </nav>
       {milestones.length > 0 && (
         <section class="card" id="action-plan">
           <div class="room-head">
@@ -452,82 +613,84 @@ const safeBookingHref =
               <h2>
                 {milestones.some((m) => /15-minute|live install/i.test(m.title))
                   ? 'Live Install & Onboarding Checklist'
-                  : 'Mutual Action Plan'}
+                  : 'Plan'}
               </h2>
               <p class="room-note">
                 {milestones.some((m) => /15-minute|live install/i.test(m.title))
-                  ? 'Co-check each step live on the call to go from signed deal to working production in 15 minutes.'
-                  : 'The steps both teams agreed to. Mark yours done as you finish them.'}
+                  ? 'Review the steps together and mark completed work.'
+                  : 'Steps both teams agreed to. Tick yours when done.'}
               </p>
             </div>
-            <span class="pill num" id="milestone-count">{completedCount} of {milestones.length} done</span>
+            <span class="pill mono" id="milestone-count">{completedCount} of {milestones.length} done</span>
           </div>
-          <div
-            class="map-progress"
-            id="milestone-progress"
-            role="progressbar"
-            aria-label="Action plan completion"
-            aria-valuemin="0"
-            aria-valuemax="100"
-            aria-valuenow={progressPct}
-          >
-            <span style={`width: ${progressPct}%`}></span>
-          </div>
-          {milestoneError && (
-            <div class="banner-err" role="alert">
-              <strong>Unable to update the action plan</strong>
-              <p>{milestoneError}</p>
-            </div>
-          )}
           <ul class="room-list">
             {milestones.map((m) => (
               <li class="room-row" data-milestone-id={m.id} data-title={m.title}>
+                <span data-check aria-hidden="true">{m.status === 'completed' ? '✓' : ''}</span>
                 <div class="room-row-main">
                   <strong>{m.title}</strong>
                   <span class="room-meta">
-                    {[OWNER_LABELS[m.owner_side], m.owner_name, m.due_date && `Due ${formatDay(m.due_date)}`]
+                    {[OWNER_LABELS[m.owner_side], m.owner_name]
                       .filter(Boolean)
-                      .join(', ')}
+                      .join(' · ')}
                   </span>
                 </div>
                 <span
                   class={`pill ${m.status === 'completed' ? 'pill-ok' : m.status === 'blocked' ? 'pill-warn' : ''}`}
-                  data-status-pill
+                  data-status-pill hidden={m.status !== 'blocked'}
                 >
                   {MILESTONE_LABELS[m.status]}
                 </span>
+                {m.due_date && <time class="room-meta" datetime={m.due_date} title={formatDay(m.due_date)}>
+                  {m.status !== 'completed' && <span class="due">Due </span>}
+                  {new Date(m.due_date).toLocaleDateString('en-GB', {day:'numeric',month:'short',timeZone:'UTC'})}
+                </time>}
                 {m.owner_side !== 'seller' && (
-                  <form method="post" action="#action-plan">
+                  <form method="post" action="#action-plan" id={retryStep === m ? "failed-step" : undefined}>
                     <input type="hidden" name="intent" value="milestone_toggle" />
                     <input type="hidden" name="milestone_id" value={m.id} />
                     <input type="hidden" name="status" value={m.status === 'completed' ? 'pending' : 'completed'} />
                     <button
                       type="submit"
-                      class="btn btn-secondary btn-sm"
+                      class="plan-check"
+                      aria-pressed={m.status === 'completed'}
                       aria-label={`${m.status === 'completed' ? 'Reopen' : 'Mark done'}: ${m.title}`}
                     >
-                      {m.status === 'completed' ? 'Reopen' : 'Mark done'}
+                      {m.status === 'completed' ? '✓' : ''}
                     </button>
                   </form>
                 )}
               </li>
             ))}
           </ul>
+          {milestoneError && (
+            <div class="room-row buyer-warning" role="alert">
+              <div class="room-row-main">
+                {!retryStep && <strong>Could not update the plan.</strong>}
+                {retryStep && <span>{failedStep?.status === 'completed'
+                  ? `Could not mark “${retryStep.title}” done.`
+                  : `Could not reopen “${retryStep.title}”.`}</span>}
+                <span class="room-meta">{milestoneError}</span>
+              </div>
+              {retryStep && <button class="btn btn-secondary btn-sm" id="plan-retry" type="submit" form="failed-step">Try again</button>}
+            </div>
+          )}
         </section>
       )}
 
+      <div class="room-editors">
       <section class="card" id="documents">
-        <div>
-          <h2>Compliance, Deal Documents &amp; Client Assets</h2>
+        <div class="room-history"><div>
+          <h2>Files</h2>
           <p style="margin-top: 0.25rem;">
-            Review files shared by the deal team or hand off signed POs, W-9s, brand assets, or security questionnaires directly below.
+            Everyone with this link can see shared files.
           </p>
         </div>
         {sharedBuyerDoc && (
           <div class="banner-ok" role="status">
             <strong>Document Link Shared</strong>
             <p>
-              Added &ldquo;{sharedBuyerDoc.title}&rdquo; to this deal room and notified your deal team.
+              Added &ldquo;{sharedBuyerDoc.title}&rdquo; to this deal room.
             </p>
           </div>
         )}
@@ -543,13 +706,8 @@ const safeBookingHref =
               const isBlob = doc.storage_ref.startsWith('blob:');
               const isSafeUrl = /^https:\/\//i.test(doc.storage_ref);
               return (
-                <div style="display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.625rem 0.75rem; border: 1px solid var(--line); border-radius: 0.5rem;">
-                  <div>
-                    <strong style="font-size: 0.875rem;">{doc.title}</strong>
-                    <div style="font-size: 0.75rem; color: var(--muted);">
-                      {DOC_KIND_LABELS[doc.doc_kind] ?? doc.doc_kind.replaceAll('_', ' ')}, <span class="mono">{doc.content_type}</span>
-                    </div>
-                  </div>
+                <div class="shared-file">
+                  <span><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 2h9l5 5v15H5zM14 2v6h5M8 12h8M8 16h8"/></svg>{doc.title}</span>
                   {isBlob ? (
                     <a
                       class="btn btn-secondary btn-sm"
@@ -567,7 +725,7 @@ const safeBookingHref =
                       Open Link
                     </a>
                   ) : (
-                    <span class="pill">Vault Ref</span>
+                    <span class="pill mono">Download unavailable</span>
                   )}
                 </div>
               );
@@ -575,15 +733,15 @@ const safeBookingHref =
           </div>
         )}
 
-        <details style="margin-top: 0.5rem; border-top: 1px solid var(--line); padding-top: 0.75rem;" open={Boolean(docError)}>
-          <summary style="cursor: pointer; font-weight: 600; font-size: 0.875rem;">
-            + Share a PO, Brand Asset, or Compliance Link
-          </summary>
+        </div>
+        <div class="file-share">
+          <strong>Share a document</strong>
           <form method="post" action="#documents" class="portal-form" style="margin-top: 0.75rem;">
             <input type="hidden" name="intent" value="share_document" />
+          <div class="room-name"><strong>{result.data.quote.title}</strong><p>{result.data.branding?.brand_name && result.data.branding.brand_name + ' · '}Buyer room</p></div>
             <div class="grid-2">
               <label class="field">
-                <span class="field-label">Document or asset title</span>
+                <span class="field-label">Title</span>
                 <input
                   type="text"
                   name="doc_title"
@@ -593,9 +751,9 @@ const safeBookingHref =
                 />
               </label>
               <label class="field">
-                <span class="field-label">Category</span>
+                <span class="field-label">Kind</span>
                 <select name="doc_kind">
-                  <option value="order_form" selected={docDraft.doc_kind === 'order_form'}>Purchase Order / Order Form</option>
+                  <option value="order_form" selected={docDraft.doc_kind === 'order_form'}>Purchase order</option>
                   <option value="other" selected={docDraft.doc_kind === 'other'}>Brand Assets / Figma / Drive Link</option>
                   <option value="proposal_pdf" selected={docDraft.doc_kind === 'proposal_pdf'}>Project Brief / Scope Deck</option>
                   <option value="w9" selected={docDraft.doc_kind === 'w9'}>W-9 / Tax &amp; Billing</option>
@@ -604,17 +762,17 @@ const safeBookingHref =
                 </select>
               </label>
               <label class="field">
-                <span class="field-label">Secure Link (https://)</span>
+                <span class="field-label"><span class="short-action">Share a file or link with us</span><span class="long-action">Document address</span></span>
                 <input
                   type="url"
                   name="doc_url"
                   required
                   value={docDraft.url}
-                  placeholder="https://drive.google.com/file/..."
+                  placeholder="https://"
                 />
               </label>
               <label class="field">
-                <span class="field-label">Your Name</span>
+                <span class="field-label">Your name</span>
                 <input
                   type="text"
                   name="submitted_by_name"
@@ -623,155 +781,33 @@ const safeBookingHref =
                   placeholder="Maya Chen"
                 />
               </label>
+              <label class="field">
+                <span class="field-label">Email</span>
+                <input type="email" placeholder="Optional" name="submitted_by_email" autocomplete="email" maxlength="320" value={docDraft.email} />
+              </label>
             </div>
             <div class="form-actions">
-              <span class="trust-note">Links are logged to your deal room timeline and shared with your deal team.</span>
-              <button type="submit" class="btn btn-secondary btn-sm">Share Document Link</button>
+              <span class="trust-note">Your team and everyone with the room link can open this document.</span>
+              <button type="submit" class="btn"><span class="short-action">Share</span><span class="long-action">Share document</span></button>
             </div>
           </form>
-        </details>
+        </div>
       </section>
 
-      {signers.length > 0 && (
-        <section class="card">
-          <div class="room-head">
-            <div>
-              <h2>Approval &amp; Multi-Signer Chain</h2>
-              <p class="room-note">
-                {chainDeclined
-                  ? 'A signer declined, so signing is paused. Contact the deal team below.'
-                  : 'Signatures are collected in this order. Each signer unlocks the next.'}
-              </p>
-            </div>
-            <span class="pill num" id="signer-count">{signedCount} of {signers.length} signed</span>
-          </div>
-          <ol class="signer-chain">
-            {signers.map((s) => (
-              <li
-                class="signer-step"
-                data-signer-id={s.id}
-                aria-current={s.signing_order === nextOrder && s.status === 'pending' ? 'step' : undefined}
-              >
-                <span class="eyebrow">{ROLE_LABELS[s.signer_role]}</span>
-                <strong>{s.signer_name}</strong>
-                {s.status === 'signed' ? (
-                  <span class="pill pill-ok" data-status-pill>Signed{s.signed_at ? ` ${formatDay(s.signed_at)}` : ''}</span>
-                ) : s.status === 'declined' ? (
-                  <span class="pill pill-warn" data-status-pill>Declined</span>
-                ) : s.signing_order === nextOrder ? (
-                  <span class="pill pill-warn" data-status-pill>Ready to sign</span>
-                ) : (
-                  <span class="pill" data-status-pill>Waiting</span>
-                )}
-              </li>
-            ))}
-          </ol>
-        </section>
-      )}
-
-      {(rawStatus === 'accepted' || Boolean(acceptedReceipt)) && paymentStatus !== 'paid' && (
-        <section class="card">
-          <div>
-            <h2>Complete Payment or PO Settlement</h2>
-            <p style="margin-top: 0.25rem;">
-              Choose ACH, card, or Net-30 wire/PO settlement to move directly into onboarding and fulfillment.
-              {paymentReference ? ` Current reference: ${paymentReference}.` : ''}
-            </p>
-          </div>
-          <form method="post" class="portal-form">
-            <input type="hidden" name="intent" value="checkout" />
-            <div class="grid-2">
-              <label class="field">
-                <span class="field-label">Billing / AP Email</span>
-                <input
-                  type="email"
-                  name="payer_email"
-                  required
-                  value={acceptedReceipt?.signerEmail ?? ''}
-                  placeholder="ap@northstarroasters.com"
-                />
-              </label>
-              <label class="field">
-                <span class="field-label">Settlement Method</span>
-                <select name="payment_method">
-                  <option value="ach">ACH Bank Transfer (Instant Receipt)</option>
-                  <option value="card">Corporate Card Checkout</option>
-                  <option value="wire_po">Net-30 Wire / Purchase Order</option>
-                  <option value="commerce_checkout">Archway Commerce Checkout</option>
-                </select>
-              </label>
-              <label class="field">
-                <span class="field-label">Purchase Order # <span class="field-optional">(optional)</span></span>
-                <input
-                  type="text"
-                  name="po_number"
-                  value={acceptedReceipt?.poNumber ?? ''}
-                  placeholder="PO-2026-884"
-                />
-              </label>
-            </div>
-            <div class="form-actions">
-              <span class="trust-note">
-                Amount due: <strong>{formatMoney(result.data.quote.total_cents, result.data.quote.currency)}</strong> ({result.data.quote.currency})
-              </span>
-              <button type="submit" class="btn">Confirm Settlement</button>
-            </div>
-          </form>
-        </section>
-      )}
-
-      {!acceptedReceipt && result.data.quote.status !== 'accepted' && !chainDeclined && (
-        <section class="card">
-          <div>
-            <h2>Accept &amp; E-Sign Quote</h2>
-            <p style="margin-top: 0.25rem;">
-              Signing confirms your order commitment and delivers a timestamped PDF copy to your inbox.
-              {signers.length > 0 && ' Use the work email your deal team has on file for you.'}
-            </p>
-          </div>
-
-          <form method="post" class="portal-form">
-            <div class="grid-2">
-              <label class="field">
-                <span class="field-label">Full Name</span>
-                <input type="text" name="signer_name" required placeholder="Maya Chen" autocomplete="name" />
-              </label>
-              <label class="field">
-                <span class="field-label">Work Email</span>
-                <input type="email" name="signer_email" required placeholder="maya@northstarroasters.com" autocomplete="email" />
-              </label>
-              <label class="field">
-                <span class="field-label">Title <span class="field-optional">(optional)</span></span>
-                <input type="text" name="signer_title" placeholder="VP of Wholesale Buying" autocomplete="organization-title" />
-              </label>
-              <label class="field">
-                <span class="field-label">Purchase Order # <span class="field-optional">(optional)</span></span>
-                <input type="text" name="po_number" placeholder="PO-2026-884" />
-              </label>
-            </div>
-
-            <div class="form-actions">
-              <span class="trust-note">
-                Recorded with an immutable audit signature for {result.data.company?.name ?? 'your organization'}.
-              </span>
-              <button type="submit" class="btn">Accept &amp; Sign Quote</button>
-            </div>
-          </form>
-        </section>
-      )}
-
       <section class="card" id="deal-room-qa">
-        <div>
-          <h2>Deal Room Q&amp;A Thread</h2>
-          <p class="room-note">Ask about terms, delivery, or onboarding. Your message goes straight to the deal team.</p>
+        <div class="room-history"><div>
+          <h2>Questions</h2>
+          <p class="room-note">Everyone with this link can read questions. Your message goes straight to the deal team.</p>
         </div>
         <ol class="qa-thread" id="qa-thread" hidden={comments.length === 0}>
           {comments.map((comment) => (
             <li class={`qa-comment ${comment.author_side === 'seller' ? 'qa-seller' : ''}`} data-comment-id={comment.id}>
               <div class="qa-byline">
+                <span class="qa-initials" aria-hidden="true">{comment.author_name.trim().split(/\s+/).slice(0,2).map(part => part[0]).join('').toUpperCase()}</span>
                 <strong>{comment.author_name}</strong>
+                <span class="room-meta">{comment.author_side === 'seller' ? 'Deal team' : 'Buyer'}</span>
                 <span class="room-meta">
-                  {comment.author_side === 'seller' ? 'Deal team' : 'Buyer'}, {formatDay(comment.created_at)}
+                  {formatDay(comment.created_at).replace(/ \d{4}$/, '')}
                 </span>
               </div>
               <p>{comment.body_text}</p>
@@ -790,33 +826,172 @@ const safeBookingHref =
             <p>{commentError}</p>
           </div>
         )}
+        </div>
         <form method="post" action="#deal-room-qa" class="portal-form">
+          <strong class="long-action">Post a question</strong>
           <input type="hidden" name="intent" value="comment" />
-          <div class="grid-2">
+          <div class="room-name"><strong>{result.data.quote.title}</strong><p>{result.data.branding?.brand_name && result.data.branding.brand_name + ' · '}Buyer room</p></div>
+          <div class="grid-2" id="question-author">
             <label class="field">
-              <span class="field-label">Your Name</span>
+              <span class="field-label">Your name</span>
               <input type="text" name="author_name" required maxlength="160" value={commentDraft.name} autocomplete="name" />
             </label>
             <label class="field">
-              <span class="field-label">Work Email</span>
+              <span class="field-label">Email</span>
               <input type="email" name="author_email" required maxlength="320" value={commentDraft.email} autocomplete="email" />
             </label>
           </div>
-          <label class="field">
-            <span class="field-label">Question or Note</span>
-            <textarea name="body_text" required maxlength="5000" set:text={commentDraft.body} />
-          </label>
-          <div class="form-actions">
-            <span class="trust-note">Everyone with this link can read the thread.</span>
-            <button type="submit" class="btn">Post to Deal Team</button>
-          </div>
+          <label class="field question-line"><span class="field-label">Question</span>
+            <textarea rows="1" name="body_text" aria-label="Question or note" required maxlength="5000" placeholder="Ask about terms or delivery" set:text={commentDraft.body} />
+            </label>
+          <span class="trust-note">Everyone with this link can read questions.</span>
+          <button type="submit" class="btn"><span class="short-action">Send</span><span class="long-action">Post question</span></button>
         </form>
       </section>
+      </div>
+      {signers.length === 1 && chainDeclined && <p role="alert">The signer declined. Signing is paused. Contact the deal team.</p>}
+      {signers.length > 1 && (
+        <section class="card" id="signer-order">
+          <div class="room-head" hidden={!chainDeclined}>
+            <div>
+              <p class="room-note">
+                {chainDeclined
+                  ? 'A signer declined, so signing is paused. Contact the deal team below.'
+                  : 'Signatures are collected in this order. Each signer unlocks the next.'}
+              </p>
+            </div>
+            <span class="pill mono" id="signer-count">{signedCount} of {signers.length} signed</span>
+          </div>
+          <div class="signer-step signer-head"><span>Signing order</span><span>Name</span><span>Status</span></div>
+          <ol class="signer-chain">
+            {signers.map((s) => (
+              <li
+                class="signer-step"
+                data-signer-id={s.id}
+                aria-current={s.signing_order === nextOrder && s.status === 'pending' ? 'step' : undefined}
+              >
+                <span>{ROLE_LABELS[s.signer_role]}</span>
+                <span>{s.signer_name}</span>
+                {s.status === 'signed' ? (
+                  <span class="pill pill-ok" data-status-pill>Signed{s.signed_at ? ` ${formatDay(s.signed_at)}` : ''}</span>
+                ) : s.status === 'declined' ? (
+                  <span class="pill pill-warn" data-status-pill>Declined</span>
+                ) : s.signing_order === nextOrder ? (
+                  <span class="pill pill-warn" data-status-pill>Ready to sign</span>
+                ) : (
+                  <span class="pill" data-status-pill>Waiting</span>
+                )}
+              </li>
+            ))}
+          </ol>
+        </section>
+      )}
+
+      {!acceptedReceipt && ['sent','draft','pending_approval'].includes(result.data.quote.status) && !chainDeclined && (!signers.length || nextOrder !== undefined) && (
+        <section class="card" id="signature">
+          <div>
+            <h2>Accept and sign</h2>
+            <p class="sign-total">Total {formatMoney(result.data.quote.total_cents, result.data.quote.currency)}</p>
+            {signingBlocked ? (
+              <p role="alert">{firstRole ? firstRole + ' signs first.' : 'Earlier signers must sign first.'} Check the signing order above.</p>
+            ) : nextOrder !== undefined && <p>Ready to sign · {readySigners.map(s => s.signer_name).join(', ')}</p>}
+            <p style="margin-top: 0.25rem;">
+              Signing confirms your order commitment.
+              {signers.length > 0 && ' Use the work email your deal team has on file for you.'}
+            </p>
+          </div>
+
+          <form method="post" class="portal-form">
+            <div class="grid-2">
+              <label class="field">
+                <span class="field-label">Full name</span>
+                <input type="text" name="signer_name" value={signatureDraft.name} required placeholder="Maya Chen" autocomplete="name" />
+              </label>
+              <label class="field">
+                <span class="field-label">Work email</span>
+                <input type="email" name="signer_email" value={signatureDraft.email} required placeholder="maya@example.com" autocomplete="email" />
+              </label>
+              <label class="field">
+                <span class="field-label">Job title (optional)</span>
+                <input type="text" name="signer_title" value={signatureDraft.title} placeholder="VP of Wholesale Buying" autocomplete="organization-title" />
+              </label>
+              <label class="field">
+                <span class="field-label">Purchase order number (optional)</span>
+                <input type="text" name="po_number" value={signatureDraft.po} placeholder="PO-2026-884" />
+              </label>
+            </div>
+
+            <label class="quote-consent">
+              <input type="checkbox" name="accept_quote" value="yes" required />
+              I accept this quote{result.data.company?.name && ' for ' + result.data.company.name}
+            </label>
+            <div class="form-actions">
+              <span class="trust-note">
+                {isPreview ? 'Sample only. No order will be placed.' : 'Signing accepts this quote. Payment is separate.'}
+              </span>
+              <button type="submit" class="btn" disabled={signingBlocked}>Sign quote</button>
+              {signingBlocked && <a class="btn btn-secondary btn-sm" href={Astro.url.pathname + Astro.url.search + '#signer-order'}>Reload link</a>}
+            </div>
+          </form>
+        </section>
+      )}
+
+      </>}
     </>
   )}
 </PortalLayout>
 
 <script is:inline>
+  (() => {
+    const editors = document.querySelector('.room-editors');
+    if (editors && !editors.querySelector('[role="alert"]') &&
+        !Array.from(editors.querySelectorAll('input:not([type=hidden]), textarea')).some(field => field.value)) {
+      editors.classList.add('compact');
+      const reveal = () => editors.classList.remove('compact');
+      editors.addEventListener('focusin', event => {
+        if (event.target.matches('input, textarea, select')) reveal();
+      });
+      editors.addEventListener('invalid', reveal, true);
+    }
+    const navigation = document.querySelector('.buyer-steps');
+    if (!navigation || !document.getElementById('signature')) return;
+    const review = document.getElementById('quote-review');
+    const room = review.parentElement;
+    const plan = document.getElementById('action-plan') || document.getElementById('documents');
+    const next = document.createElement('a');
+    next.className = 'btn quote-next';
+    next.href = '#' + plan.id;
+    next.textContent = 'Review and sign';
+    review.append(next);
+    const header = document.querySelector('.portal-topbar-inner');
+    const label = document.getElementById('quote-menu').content.querySelector('select');
+    if (header && navigation.querySelector('a[href="#signature"]')) {
+      const help = header.querySelector('.portal-help');
+      if (help) label.add(new Option('Help', 'help'));
+      label.addEventListener('change', () => {
+        if (label.value === 'help') {
+          help.click();
+          update();
+          return;
+        }
+        location.hash = label.value === '#signature' && document.getElementById('signer-order') ? '#signer-order' : label.value;
+      });
+      header.append(label);
+      room.append(navigation);
+      room.classList.add('has-quote-menu');
+    }
+    const update = () => {
+      const hash = location.hash || (navigation.dataset.correction === 'signature' ? '#signature' :
+        navigation.dataset.correction === 'plan' ? '#action-plan' : '');
+      room.dataset.quoteStep = ['#signature', '#signer-order'].includes(hash) ? 'sign'
+        : ['#action-plan', '#documents', '#deal-room-qa'].includes(hash) ? 'plan' : 'quote';
+      label.selectedIndex = hash === '#documents' ? 2 : {quote:0, plan:1, sign:3}[room.dataset.quoteStep];
+      room.classList.toggle('show-files', hash === '#documents' || Boolean(editors?.querySelector('#documents [role=alert], #documents [role=status]')));
+    };
+    update();
+    window.addEventListener('hashchange', update);
+  })();
+
   // Progressive enhancement: without this script the page still works, it just needs a reload to update.
   (() => {
     const sync = document.getElementById('live-sync');
@@ -839,7 +1014,7 @@ const safeBookingHref =
       const date = new Date(value);
       return Number.isNaN(date.getTime())
         ? value
-        : date.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+        : date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
     };
     /** Maps rendered rows by id, or returns null when the server has different rows than the page. */
     const matchRows = (attribute, items) => {
@@ -847,35 +1022,39 @@ const safeBookingHref =
       return rows.size === items.length && items.every((item) => rows.has(item.id)) ? rows : null;
     };
 
-    function updateMilestones(milestones, progressPct) {
+    function updateMilestones(milestones) {
       const rows = matchRows('data-milestone-id', milestones);
       if (!rows) return false;
       if (milestones.length === 0) return true;
       for (const m of milestones) {
         const row = rows.get(m.id);
         const done = m.status === 'completed';
-        setPill(row, MILESTONE_LABELS[m.status] ?? m.status, done ? 'ok' : m.status === 'blocked' ? 'warn' : '');
+        setText(row.querySelector('[data-check]'), done ? '✓' : '');
+        setPill(row, MILESTONE_LABELS[m.status] ?? 'Check status', done ? 'ok' : m.status === 'blocked' ? 'warn' : '');
+        row.querySelector('[data-status-pill]').hidden = m.status !== 'blocked';
         const form = row.querySelector('form');
         if (form) {
+          if (form.id === 'failed-step' && form.elements.namedItem('status').value === m.status) {
+            document.getElementById('plan-retry')?.closest('[role="alert"]')?.remove();
+          }
           const action = done ? 'Reopen' : 'Mark done';
           const button = form.querySelector('button');
           form.querySelector('input[name="status"]').value = done ? 'pending' : 'completed';
-          setText(button, action);
+          setText(button, done ? '✓' : '');
+          button.setAttribute('aria-pressed', String(done));
           button.setAttribute('aria-label', `${action}: ${row.dataset.title}`);
         }
       }
       const completed = milestones.filter((m) => m.status === 'completed').length;
       setText(document.getElementById('milestone-count'), `${completed} of ${milestones.length} done`);
-      const bar = document.getElementById('milestone-progress');
-      bar.setAttribute('aria-valuenow', String(progressPct));
-      bar.firstElementChild.style.width = `${progressPct}%`;
       return true;
     }
 
     function updateSigners(signers) {
+      if (signers.length !== Number(sync.dataset.signers)) return false;
+      if (signers.length < 2) return true;
       const rows = matchRows('data-signer-id', signers);
       if (!rows) return false;
-      if (signers.length === 0) return true;
       const declined = signers.some((s) => s.status === 'declined');
       const nextOrder = declined ? undefined : signers.find((s) => s.status === 'pending')?.signing_order;
       for (const s of signers) {
@@ -907,10 +1086,17 @@ const safeBookingHref =
         author.textContent = comment.author_name;
         const meta = document.createElement('span');
         meta.className = 'room-meta';
-        meta.textContent = `${seller ? 'Deal team' : 'Buyer'}, ${formatDay(comment.created_at)}`;
+        meta.textContent = formatDay(comment.created_at).replace(/ \d{4}$/, '');
+        const initials = document.createElement('span');
+        initials.className = 'qa-initials';
+        initials.setAttribute('aria-hidden', 'true');
+        initials.textContent = comment.author_name.trim().split(/\s+/).slice(0,2).map(part => part[0]).join('').toUpperCase();
         const body = document.createElement('p');
         body.textContent = comment.body_text;
-        byline.append(author, ' ', meta);
+        const side = document.createElement('span');
+        side.className = 'room-meta';
+        side.textContent = seller ? 'Deal team' : 'Buyer';
+        byline.append(initials, author, side, meta);
         item.append(byline, body);
         thread.append(item);
       }
@@ -920,25 +1106,43 @@ const safeBookingHref =
     async function refresh() {
       if (inFlight || document.visibilityState !== 'visible') return;
       inFlight = true;
+      const controller = new AbortController();
+      const waiting = setTimeout(() => controller.abort(), 10_000);
       try {
-        const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+        const res = await fetch(url, { cache: 'no-store', signal: controller.signal });
         if (!res.ok) throw new Error(`Quote state returned ${res.status}`);
         const state = await res.json();
-        appendComments(state.comments);
-        const milestonesMatch = updateMilestones(state.milestones, state.progress_pct);
-        const signersMatch = updateSigners(state.signers);
+        const settlement = sync.dataset.settlement === 'true';
+        if (!settlement) appendComments(state.comments);
+        const milestonesMatch = settlement || updateMilestones(state.milestones);
+        const signersMatch = settlement || updateSigners(state.signers);
         // These change which sections and forms belong on the page. Reloading here could discard a half-typed form.
         const needsReload =
           !milestonesMatch ||
           !signersMatch ||
+          String(state.version) !== sync.dataset.version ||
+          state.payment !== sync.dataset.payment ||
+          state.signers.filter(s => s.status === 'signed').length !== Number(sync.dataset.signed) ||
           state.status !== sync.dataset.quoteStatus ||
           (state.signers.some((s) => s.status === 'declined') && sync.dataset.declined !== 'true');
-        const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-        sync.textContent = needsReload ? 'This quote changed. Reload to see the latest.' : `Live sync, updated ${time}`;
+        const reload = document.getElementById('quote-reload');
+        reload.hidden = !needsReload;
+        if (needsReload) {
+          const submit = document.querySelector('#signature button[type="submit"]');
+          if (submit) submit.disabled = true;
+        }
+        sync.textContent = '';
       } catch {
-        sync.textContent = 'Live sync, reconnecting';
+        sync.textContent = controller.signal.aborted ? 'Checking for changes took too long. ' : 'Live sync · Reconnecting ';
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'btn btn-sm btn-secondary';
+        retry.textContent = 'Try again';
+        retry.addEventListener('click', refresh);
+        sync.append(retry);
       } finally {
-        sync.hidden = false;
+        clearTimeout(waiting);
+        sync.hidden = !sync.textContent;
         inFlight = false;
       }
     }
@@ -950,6 +1154,61 @@ const safeBookingHref =
 </script>
 
 <style>
+  .sign-total { display: none; }
+  @media (max-width:640px) { .sign-total { display: block; } }
+  .room-editors { display: contents; }
+  .room-name p { font-size: 13px; }
+  .room-history { display:grid; gap:.75rem; }
+  .room-editors:not(.compact) section.card { padding:0; border:none; }
+  .room-editors:not(.compact) :is(.room-history, .file-share, #deal-room-qa > form) {
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    padding: 1rem;
+  }
+
+  .short-action, .compact .long-action, .compact .file-share > strong,
+  .compact .question-line .field-label, .compact #deal-room-qa .trust-note,
+  .room-row [hidden] { display: none; }
+  .compact .short-action { display: inline; }
+  .compact .portal-form { display: flex; flex-wrap: wrap; align-items: end; }
+  .compact .file-share :is(.grid-2, .form-actions) { display: contents; }
+  .compact .file-share label:nth-child(3) { flex: 0 1 26rem; }
+  .compact .file-share label:nth-child(4) { flex: 0 1 15rem; }
+  .compact .file-share .trust-note { order: 1; flex-basis: 100%; }
+  .compact .question-line { flex: 1 1 12rem; }
+  @media (max-width:640px) {
+    .compact #deal-room-qa .question-line:has(textarea:placeholder-shown) ~ button { display:none; }
+  }
+  .compact .question-line textarea { min-height: 36px; height: 36px; }
+  .compact .portal-form button { width: auto; background: var(--card); color: var(--ink); border: 1px solid var(--line-strong); min-height: 36px; padding: 0 12px; }
+  #signature .form-actions { justify-content: flex-start; flex-wrap: wrap; }
+  #signature .form-actions .trust-note { flex-basis: 100%; }
+  #signature .form-actions .btn { min-height: 32px; }
+  .room-head, .room-editors section > div:first-child { padding-bottom: .75rem; border-bottom: 1px solid var(--line); }
+  #action-plan .room-list { gap: 0; margin-inline:-1rem; }
+  #action-plan .room-row { padding-inline: 1rem; }
+  .room-note { font-size: 13px; }
+  @media (max-width:640px) {
+    #signature .form-actions button { width: 100%; }
+    #action-plan .room-row-main { flex: 1 1 8rem; }
+    #action-plan .due, #action-plan .room-note { display: none; }
+    #action-plan .room-row { gap: 8px; }
+
+  }
+  @media (min-width: 900px) {
+    .room-editors:not(.compact) {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+      align-items: start;
+    }
+    .room-editors:not(.compact) section.card { display:grid; grid-row:1 / 3; grid-template-rows:subgrid; align-items:start; }
+    .room-editors:not(.compact) .file-share .field:nth-child(-n+3) { grid-column: 1 / -1; }
+    .room-editors:not(.compact) #documents { grid-column:1; }
+    .room-editors:not(.compact) #deal-room-qa { grid-column:2; }
+  }
+  #action-plan .room-row-main strong { font-weight: 500; }
+  #action-plan { gap: 0; }
   .room-head {
     display: flex;
     flex-wrap: wrap;
@@ -963,28 +1222,15 @@ const safeBookingHref =
   }
 
   :global(.room-meta) {
-    font-size: 0.75rem;
+    font-size: 0.8125rem;
     color: var(--muted);
   }
 
   /* The sticky top bar would otherwise cover the heading after a form returns to its section. */
   #action-plan,
+  #documents,
   #deal-room-qa {
     scroll-margin-top: 5rem;
-  }
-
-  .map-progress {
-    height: 0.5rem;
-    border-radius: 999px;
-    background: var(--subtle);
-    border: 1px solid var(--line);
-    overflow: hidden;
-  }
-
-  .map-progress span {
-    display: block;
-    height: 100%;
-    background: var(--ok);
   }
 
   .room-list,
@@ -1007,8 +1253,7 @@ const safeBookingHref =
     align-items: center;
     gap: 0.5rem 0.75rem;
     padding: 0.625rem 0.75rem;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
+    border-bottom: 1px solid var(--line);
   }
 
   .room-row-main {
@@ -1019,26 +1264,64 @@ const safeBookingHref =
     overflow-wrap: anywhere;
   }
 
-  .signer-chain {
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  .quote-meta-row > span:first-child::before { content: '●'; color: var(--ink); margin-right: 6px; font-size: 8px; vertical-align: middle; }
+  .plan-check, .room-row [data-check] {
+    width: 1.15rem; height: 1.15rem; border: 1px solid var(--line-strong);
+    border-radius: .2rem; padding: 0; background: var(--card); color: var(--ink);
   }
+  .plan-check { cursor: pointer; }
+  .plan-check[aria-pressed=true] { background: var(--ink); color: var(--on-brand); }
+  .room-row form { order: -1; }
+  .room-row:has(form) [data-check], .room-row .pill-ok { display: none; }
+  .quote-meta-row > span.signed:first-child::before { color: var(--ok); }
+  .quote-total-box .room-meta { text-transform: none; letter-spacing: normal; }
+  :global(.portal-main:has(.payment-help)) { max-width: 45rem; width: 100%; margin-inline: auto; }
+  .payment-help { display: flex; flex-wrap: wrap; gap: .75rem; font-size: .8125rem; color: var(--muted); }
+  .paid-line strong { margin-right: .5rem; }
+  .paid-line, .paid-line strong { color: var(--muted); font-size: .8125rem; font-weight: 400; }
+  .payment-card .form-actions { justify-content: start; }
+  .payment-options label { display: flex; gap: .5rem; align-items: center; }
+  .paid-line::before, .signer-step [data-status-pill]::before { content: '● '; color: var(--ok); }
+  .signer-step [data-status-pill] { color: var(--muted); font-weight: 400; }
+  .file-share button { width: 100%; }
+  .question-line { display: grid; gap: .5rem; }
+  .room-editors:not(.compact) .question-line textarea { min-height: 92px; }
+  .room-editors .portal-form, .room-editors .grid-2 { gap: 12px; }
+  .quote-consent { display: flex; align-items: center; gap: .625rem; }
+  .quote-consent input { width: 1rem; height: 1rem; }
+  .question-line textarea { flex: 1; min-width: 0; min-height: 2.5rem; }
+  .signer-step.signer-head { font-size: .75rem; color: var(--dim); }
+  #signature p[role="alert"] { font-size: .8125rem; }
+  .room-head[hidden], .room-editors.compact .room-name,
+  .room-editors.compact #question-author,
+  .room-editors.compact .file-share .grid-2 > label:not(:nth-child(3), :nth-child(4)) { display: none; }
+  .file-share { padding-top: .75rem; border-top: 1px solid var(--line); }
+
+  .signer-chain {
+    gap: 0;
+  }
+
+  .signer-step .pill { min-width: 0; white-space: normal; }
 
   .signer-step {
     min-width: 0;
     display: grid;
-    gap: 0.375rem;
-    align-content: start;
-    justify-items: start;
-    padding: 0.875rem 1rem;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
+    grid-template-columns: minmax(4rem, 1fr) minmax(0, 2fr) minmax(5rem, 1fr);
+    align-items: center;
+    gap: .5rem;
+    padding: .875rem 1rem;
+    border-bottom: 1px solid var(--line);
     font-size: 0.875rem;
     overflow-wrap: anywhere;
   }
 
-  .signer-step[aria-current='step'] {
-    border-color: var(--ink);
-    background: var(--tint);
+  [data-check] {
+    width: 1rem;
+    height: 1rem;
+    border: 1px solid var(--line-strong);
+    border-radius: .2rem;
+    text-align: center;
+    line-height: 1;
   }
 
   /* The live refresh script adds comments without Astro's scope attribute, so these rules are global. */
@@ -1047,15 +1330,14 @@ const safeBookingHref =
     display: grid;
     gap: 0.25rem;
     padding: 0.75rem 0.875rem;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-sm);
+    border-bottom: 1px solid var(--line);
     font-size: 0.875rem;
     overflow-wrap: anywhere;
   }
 
-  :global(.qa-seller) {
-    background: var(--tint);
-  }
+  :global(.qa-initials) { display:inline-grid; place-items:center; background:var(--subtle); border-radius:50%; width:22px; height:22px; font-size:10px; }
+  :global(.qa-byline strong) { font-weight:500; }
+  :global(.qa-comment p) { padding-inline-start:30px; }
 
   :global(.qa-byline) {
     display: flex;

@@ -37,26 +37,9 @@ interface SyncReadinessPayload {
 
 const DISMISS_KEY = 'archway_crm_sync_wizard_dismissed_v1';
 
-const FALLBACK_READINESS: SyncReadinessPayload = {
-  score_pct: 20,
-  completed_count: 1,
-  total_count: 5,
-  next_action: 'connect_mailbox',
-  checks: {
-    mailbox_connected: false,
-    calendar_connected: false,
-    auto_enrich_enabled: true,
-    slack_connected: false,
-    web_capture_live: false,
-  },
-  counts: {
-    mailboxes: 0,
-    calendars: 0,
-    active_forms_or_trackers: 0,
-  },
-};
-
 export function FirstRunSyncCard() {
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [visible, setVisible] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [readiness, setReadiness] = useState<SyncReadinessPayload | null>(null);
@@ -78,17 +61,24 @@ export function FirstRunSyncCard() {
         if (json?.ok && json.readiness) {
           setReadiness(json.readiness);
         } else {
-          setReadiness(FALLBACK_READINESS);
+          setFailed(true);
         }
       })
       .catch(() => {
-        if (!cancelled) setReadiness(FALLBACK_READINESS);
+        if (!cancelled) setFailed(true);
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [attempt]);
 
+  if (visible && failed) return <div role="alert" className="crm-panel-buttons">
+    <span>Could not check connected tools.</span>
+    <button type="button" className="crm-btn" onClick={() => {
+      setFailed(false);
+      setAttempt(value => value + 1);
+    }}>Try again</button>
+  </div>;
   if (!visible || !readiness) return null;
   if (readiness.completed_count >= readiness.total_count) return null;
 
@@ -196,10 +186,10 @@ export function FirstRunSyncCard() {
   const nextItem = items.find((i) => !i.done) ?? items[0]!;
 
   return (
-    <section className="crm-onboarding-strip" aria-label="Live sync and GTM setup">
+    <section className="crm-onboarding-strip" aria-label="Connect your tools">
       <div className="crm-onboarding-strip-row">
         <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-          <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Live Sync &amp; GTM Setup</strong>
+          <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Connect your tools</strong>
           <span className="crm-pill crm-num">
             {readiness.completed_count} of {readiness.total_count} ready ({readiness.score_pct}%)
           </span>
@@ -222,7 +212,7 @@ export function FirstRunSyncCard() {
             onClick={() => setExpanded((prev) => !prev)}
           >
             {expanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-            {expanded ? 'Hide setup' : 'Setup checklist'}
+            {expanded ? 'Hide setup' : 'Show connections'}
           </button>
           <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" aria-label="Dismiss sync setup" onClick={dismiss}>
             <X size={13} />

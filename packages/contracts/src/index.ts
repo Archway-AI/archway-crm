@@ -288,6 +288,7 @@ export const csvBulkRequestSchema = z.object({
 }).strict();
 
 export const listEntryRequestSchema = z.object({
+  add_only: z.boolean().optional(),
   record_id: z.string().uuid(),
   entry_values: z.record(z.unknown()).default({}),
 }).strict();
@@ -747,6 +748,8 @@ export const decideAgentProposalRequestSchema = z.object({
   decision: z.enum(['approve', 'decline']),
   reason_code: z.string().max(64).optional(),
   note: z.string().max(2000).optional(),
+  expected_recipient: z.string().min(1).max(320).optional(),
+  edited_reply_subject: z.string().min(1).max(300).regex(/^[^\r\n]+$/).refine(value => !!value.trim()).optional(),
   edited_reply_text: z.string().max(16000).optional(),
   warrant_token: z.string().max(1024).optional(),
 }).strict();
@@ -822,3 +825,5 @@ export * from './v23-rules-formulas.js';
 export * from './v24.js';
 export * from './v25-pipelines.js';
 export * from './normalize.js';
+
+export * from './estimate-presets.js';

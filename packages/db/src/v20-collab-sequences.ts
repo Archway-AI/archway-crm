@@ -53,7 +53,7 @@ export interface SequenceMetrics {
   replied: number;
   completed: number;
   opted_out: number;
-  reply_rate_bps: number;
+  reply_rate_bps: number | null;
 }
 
 export interface SequenceTemplateRow {
@@ -171,7 +171,7 @@ export function normalizeSequenceSteps(rawSteps: unknown): SequenceStep[] {
 }
 
 function emptyMetrics(): SequenceMetrics {
-  return { enrolled: 0, active: 0, replied: 0, completed: 0, opted_out: 0, reply_rate_bps: 0 };
+  return { enrolled: 0, active: 0, replied: 0, completed: 0, opted_out: 0, reply_rate_bps: null };
 }
 
 const METRIC_BY_STATUS = new Map<string, 'active' | 'replied' | 'completed' | 'opted_out'>([
@@ -197,7 +197,7 @@ export function computeSequenceMetrics(
     if (bucket) metrics[bucket] += count;
   }
   for (const metrics of byName.values()) {
-    metrics.reply_rate_bps = Math.round((metrics.replied * 10_000) / metrics.enrolled);
+    metrics.reply_rate_bps = metrics.enrolled ? Math.round((metrics.replied * 10_000) / metrics.enrolled) : null;
   }
   return Object.fromEntries(byName);
 }

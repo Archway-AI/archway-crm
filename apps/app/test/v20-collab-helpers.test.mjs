@@ -12,6 +12,7 @@ const { NotificationBell, formatNotificationBadge } = require('../src/components
 const {
   STARTER_B2B_SEQUENCE_STEPS,
   SequenceTemplatesPanel,
+  previewSequenceText,
   slugifySequenceName,
   validateSequenceDraft,
 } = require('../src/components/SequenceTemplatesPanel.tsx');
@@ -87,6 +88,14 @@ describe('server render', () => {
   it('renders the sequence panel with the builder collapsed', () => {
     const html = renderToStaticMarkup(createElement(SequenceTemplatesPanel));
     assert.match(html, /Loading sequences/);
-    assert.match(html, /<div hidden="">.*Load 3-Step B2B Follow-Up Preset/s);
+    assert.match(html, /<div hidden="">.*role="combobox" aria-label="Start from"/s);
   });
+});
+
+it('previews the enrolled contact without substituting a sample company', () => {
+  const run = { first_name: 'Alex', last_name: 'Lee', person_email: 'alex@example.test' };
+  assert.equal(previewSequenceText('Hi {{ first_name }} · {{full_name}} · {{email}}', run), 'Hi Alex · Alex Lee · alex@example.test');
+  assert.equal(previewSequenceText('{{company_name}}', run), '[Company unavailable]');
+  assert.equal(previewSequenceText('{{company_name}}', { ...run, company_name: null }), 'your team');
+  assert.equal(previewSequenceText('{{company_name}}', { ...run, company_name: 'Sample' }), 'Sample');
 });

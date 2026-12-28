@@ -9,7 +9,7 @@ FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
 ENV CI=true
 RUN corepack enable && corepack prepare pnpm@10 --activate
-COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json archwayai-ui-0.14.0.tgz ./
 COPY packages/contracts/ ./packages/contracts/
 COPY apps/app/ ./apps/app/
 RUN pnpm install --frozen-lockfile --filter @archwayai/crm-app...

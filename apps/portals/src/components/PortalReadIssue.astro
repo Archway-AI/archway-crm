@@ -1,0 +1,26 @@
+---
+interface Props {
+  resource: string;
+  issue: 'expired' | 'unavailable';
+}
+const { resource, issue } = Astro.props;
+const retryUrl = Astro.url.pathname + Astro.url.search;
+---
+<section class="portal-read-issue" role="alert">
+  {issue === 'expired' ? (
+    <>
+      <span class="portal-read-issue-mark" aria-hidden="true">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="m10 13 4-4m-6 7-1 1a3 3 0 0 1-4-4l4-4a3 3 0 0 1 4 0m5-1 1-1a3 3 0 0 1 4 4l-4 4a3 3 0 0 1-4 0" />
+        </svg>
+      </span>
+      <h1>This link no longer works</h1>
+      <p>It has expired or was withdrawn. Ask the person who sent it for a new one.</p>
+    </>
+  ) : (
+    <>
+      <h1>We could not load {resource}</h1>
+      <div><a href={retryUrl} class="btn btn-secondary btn-sm">Try again</a></div>
+    </>
+  )}
+</section>

@@ -2,11 +2,11 @@
 
 import dynamic from 'next/dynamic';
 import NextLink from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { settingsNav } from './Settings';
+import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import {
   AppFrame,
   type FrameAccount,
-  type FrameActions,
   type FrameAssistant,
   type FrameConsole,
   type FrameNav,
@@ -21,7 +21,11 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { createPortal } from 'react-dom';
+import { DollarSign, Eye } from 'lucide-react';
+import { RememberRecord, TitleTools } from './TitleTools';
+import { Badge, Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@archwayai/ui/ui';
+import { draftLinkEvent, mayLeaveDraft, type DraftLinkRequest } from '@/lib/draft-navigation';
+import { crmSearch } from './crm-search';
 import {
   FAVORITES_CHANGED_EVENT,
   readFavorites,
@@ -43,7 +47,6 @@ import {
 } from '@/lib/revenue-agent-events';
 import { NotificationBell } from './NotificationBell';
 
-const CommandBar = dynamic(() => import('./CommandBar').then((m) => m.CommandBar), { ssr: false });
 const CreateRecordDialog = dynamic(() => import('./CreateRecordDialog').then((m) => m.CreateRecordDialog), {
   ssr: false,
 });
@@ -54,10 +57,6 @@ const KeyboardShortcutsDialog = dynamic(
 const RevenueAgentDrawer = dynamic(() => import('./RevenueAgentDrawer').then((m) => m.RevenueAgentDrawer), {
   ssr: false,
 });
-const ContextualAskBar = dynamic(() => import('./ContextualAskBar').then((m) => m.ContextualAskBar), {
-  ssr: false,
-});
-
 const GO_CHORD_TIMEOUT_MS = 1100;
 
 const CHORD_TOAST_HINTS: readonly { key: string; label: string }[] = [
@@ -70,7 +69,7 @@ const CHORD_TOAST_HINTS: readonly { key: string; label: string }[] = [
   { key: 'R', label: 'Reports' },
   { key: 'K', label: 'Knowledge' },
   { key: 'S', label: 'Settings' },
-  { key: 'G', label: 'Governance' },
+  { key: 'G', label: 'Agents' },
 ];
 
 const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function FrameLink(
@@ -79,6 +78,9 @@ const FrameLink = forwardRef<HTMLAnchorElement, ArchwayShellLinkProps>(function 
 ) {
   if (/^https?:\/\//i.test(href) || href.startsWith('/api/')) {
     return <a ref={ref} href={href} {...rest} />;
+  }
+  if (href === '/directory/deal' && rest.className?.includes('aui-frame__item')) {
+    return <NextLink ref={ref} href={href} {...rest}><DollarSign size={16} aria-hidden/>{rest.children}</NextLink>;
   }
   return <NextLink ref={ref} href={href} {...rest} />;
 });
@@ -89,7 +91,8 @@ interface CustomObjectLink {
 }
 
 function pageMeta(pathname: string): { title: string; currentId: string } {
-  if (pathname.startsWith('/ask')) return { title: 'Ask & Act', currentId: 'ask' };
+  if (pathname.startsWith('/ask')) return { title: 'Assistant', currentId: 'ask' };
+  if (pathname === '/pipeline/stages') return { title: 'Edit stages', currentId: 'pipeline' };
   if (pathname.startsWith('/pipeline')) return { title: 'Pipeline', currentId: 'pipeline' };
   if (pathname.startsWith('/inbox')) return { title: 'Inbox', currentId: 'inbox' };
   if (pathname.startsWith('/reports')) return { title: 'Reports', currentId: 'reports' };
@@ -110,19 +113,20 @@ function pageMeta(pathname: string): { title: string; currentId: string } {
     return { title: 'Directory', currentId: slug ? `custom:${slug}` : 'deals' };
   }
   if (pathname.startsWith('/directory')) return { title: 'Deals', currentId: 'deals' };
-  if (pathname.startsWith('/records/company/')) return { title: 'Record 360', currentId: 'companies' };
-  if (pathname.startsWith('/records/person/')) return { title: 'Record 360', currentId: 'people' };
-  if (pathname.startsWith('/records/deal/')) return { title: 'Record 360', currentId: 'deals' };
+  if (pathname.startsWith('/records/company/')) return { title: 'Record', currentId: 'companies' };
+  if (pathname.startsWith('/records/person/')) return { title: 'Record', currentId: 'people' };
+  if (pathname.startsWith('/records/deal/')) return { title: 'Record', currentId: 'deals' };
   if (pathname.startsWith('/records/')) {
     const slug = pathname.split('/')[2] ?? '';
-    return { title: 'Record 360', currentId: slug ? `custom:${slug}` : 'deals' };
+    return { title: 'Record', currentId: slug ? `custom:${slug}` : 'deals' };
   }
-  if (pathname.startsWith('/catalog')) return { title: 'Catalog & Settings', currentId: 'settings' };
-  if (pathname.startsWith('/governance')) return { title: 'Governance', currentId: 'governance' };
+  if (pathname.startsWith('/catalog')) return { title: 'CRM settings', currentId: 'settings' };
+  if (pathname.startsWith('/governance')) return { title: 'Agents', currentId: 'governance' };
   return { title: 'Today', currentId: 'today' };
 }
 
 export function CrmAppFrame({
+  organizationName,
   pendingDecisions,
   customObjects,
   initialNotifications,
@@ -132,32 +136,57 @@ export function CrmAppFrame({
   consoleState = 'none',
   signedIn = false,
   accountName,
+  accountEmail,
   children,
 }: {
-  pendingDecisions: number;
+  organizationName?: string;
+  pendingDecisions?: number;
   customObjects: CustomObjectLink[];
   initialNotifications?: NonNullable<Parameters<typeof NotificationBell>[0]>['initialNotifications'];
   initialUnreadNotifications?: number;
-  dataSource: 'live' | 'preview';
+  dataSource: 'live' | 'preview' | 'failed';
   consoleConfigured?: boolean;
   consoleState?: FrameConsole | 'unavailable' | 'none';
   signedIn?: boolean;
   accountName?: string;
+  accountEmail?: string;
   children: ReactNode;
 }) {
   const pathname = usePathname() || '/today';
   const router = useRouter();
   const signOutRef = useRef<HTMLFormElement>(null);
-  const frameHostRef = useRef<HTMLDivElement>(null);
-  const [bellPortalHost, setBellPortalHost] = useState<HTMLSpanElement | null>(null);
-  const [mode, setMode] = useState<'light' | 'dark'>('light');
-  const [cmdOpen, setCmdOpen] = useState(false);
+  const [mode, setMode] = useState<'light' | 'dark' | 'auto'>('auto');
   const [createOpen, setCreateOpen] = useState(false);
+  const [draftLink, setDraftLink] = useState<DraftLinkRequest | null>(null);
+  const draftLinkTrigger = useRef<HTMLElement | null>(null);
   const [createSlug, setCreateSlug] = useState<string>('person');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [goChordActive, setGoChordActive] = useState(false);
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [favorites, setFavorites] = useState<FavoriteRecordItem[]>([]);
+  const [retryQuery, setRetryQuery] = useState('');
+  const [recentRecords, setRecentRecords] = useState<FavoriteRecordItem[]>([]);
+  useEffect(() => {
+    const review = (event: Event) => {
+      const request = (event as CustomEvent<DraftLinkRequest>).detail;
+      if (!request) return;
+      event.preventDefault();
+      draftLinkTrigger.current = request.trigger;
+      setDraftLink(request);
+    };
+    window.addEventListener(draftLinkEvent, review);
+    return () => window.removeEventListener(draftLinkEvent, review);
+  }, []);
+  const remember = useCallback((objectSlug: string, id: string, title: string, subtitle?:string) => {
+    setRecentRecords(previous => [{objectSlug,id,title,subtitle}, ...previous.filter(record =>
+      record.id !== id || record.objectSlug !== objectSlug)].slice(0, 5));
+  }, []);
+  useEffect(() => {
+    if (!retryQuery) return;
+    document.querySelector<HTMLButtonElement>('button[aria-label="Search CRM"]')?.click();
+    const frame = requestAnimationFrame(() => setRetryQuery(''));
+    return () => cancelAnimationFrame(frame);
+  }, [retryQuery]);
   const [recentChats, setRecentChats] = useState<RecentChatItem[]>([]);
   const [pendingAskQuestion, setPendingAskQuestion] = useState<string | null>(null);
   const [askScopeOverride, setAskScopeOverride] = useState<{
@@ -171,6 +200,8 @@ export function CrmAppFrame({
   shortcutsOpenRef.current = shortcutsOpen;
 
   const defaultCreateSlug = useMemo(() => {
+    const record = pathname.match(/^\/records\/([a-z0-9_]+)\//);
+    if (record?.[1]) return record[1];
     if (pathname.startsWith('/pipeline') || pathname.startsWith('/directory/deal')) return 'deal';
     if (pathname.startsWith('/directory/company')) return 'company';
     if (pathname.startsWith('/directory/person')) return 'person';
@@ -180,6 +211,7 @@ export function CrmAppFrame({
   }, [pathname]);
 
   const openCreateDialog = useCallback((slugToCreate: string) => {
+    if (!mayLeaveDraft()) return;
     setCreateSlug(slugToCreate);
     setCreateOpen(true);
   }, []);
@@ -208,10 +240,7 @@ export function CrmAppFrame({
 
   useEffect(() => {
     const saved = sessionStorage.getItem('archway-crm-mode');
-    if (saved === 'light' || saved === 'dark') {
-      setMode(saved);
-      document.documentElement.dataset.dsMode = saved;
-    }
+    if (saved === 'light' || saved === 'dark') setMode(saved);
     setFavorites(readFavorites());
     setRecentChats(readRecentChats());
     const onFavs = () => setFavorites(readFavorites());
@@ -230,13 +259,6 @@ export function CrmAppFrame({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        clearGoChord();
-        setShortcutsOpen(false);
-        setCmdOpen((open) => !open);
-        return;
-      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         clearGoChord();
@@ -266,7 +288,7 @@ export function CrmAppFrame({
         if (target) {
           e.preventDefault();
           e.stopImmediatePropagation();
-          router.push(target.href);
+          if (mayLeaveDraft()) router.push(target.href);
           return;
         }
       }
@@ -284,7 +306,7 @@ export function CrmAppFrame({
         return;
       }
 
-      if (hasOpenModalDialog()) return;
+      if (hasOpenModalDialog() || document.querySelector('.crm-record-form')) return;
       if (e.shiftKey) return;
 
       const lower = e.key.toLowerCase();
@@ -341,33 +363,21 @@ export function CrmAppFrame({
   }, []);
 
   useEffect(() => {
-    const tools = frameHostRef.current?.querySelector('.aui-frame__tools');
-    if (!tools) return;
-    const host = document.createElement('span');
-    host.className = 'crm-frame-bell-slot';
-    const anchor = tools.lastElementChild;
-    if (anchor) {
-      tools.insertBefore(host, anchor);
-    } else {
-      tools.appendChild(host);
-    }
-    setBellPortalHost(host);
-    return () => {
-      setBellPortalHost(null);
-      host.remove();
+    const system = window.matchMedia('(prefers-color-scheme: dark)');
+    const apply = () => {
+      document.documentElement.dataset.dsMode = mode === 'auto' ? (system.matches ? 'dark' : 'light') : mode;
     };
-  }, []);
-
-  const toggleMode = useCallback(() => {
-    setMode((cur) => {
-      const next = cur === 'light' ? 'dark' : 'light';
-      document.documentElement.dataset.dsMode = next;
-      sessionStorage.setItem('archway-crm-mode', next);
-      return next;
-    });
-  }, []);
+    apply();
+    if (mode !== 'auto') return;
+    system.addEventListener('change', apply);
+    return () => system.removeEventListener('change', apply);
+  }, [mode]);
 
   const meta = pageMeta(pathname);
+  const params = useSearchParams();
+  const section=params.get('section') ?? params.get('tab') ?? (params.has('connected') || params.has('oauth_error') ? 'mailboxes':null);
+  const setting = pathname === '/catalog' ? params.get('tab') || 'pipelines'
+    : pathname === '/governance' && section !== 'agents' ? (section==='connectors'?'mailboxes':section) : null;
 
   const nav: FrameNav = useMemo(
     () => ({
@@ -375,20 +385,13 @@ export function CrmAppFrame({
       currentId: meta.currentId,
       groups: [
         {
-          label: 'Workspace',
           items: [
             {
               id: 'today',
               label: 'Today',
               href: '/today',
-              icon: 'inbox',
-              count: pendingDecisions > 0 ? pendingDecisions : undefined,
-            },
-            {
-              id: 'ask',
-              label: 'Ask & Act',
-              href: '/ask',
-              icon: 'grid',
+              icon: 'home',
+              count: pendingDecisions && pendingDecisions > 0 ? pendingDecisions : undefined,
             },
             {
               id: 'inbox',
@@ -423,13 +426,12 @@ export function CrmAppFrame({
               id: 'deals',
               label: 'Deals',
               href: '/directory/deal',
-              icon: 'bag',
             },
             {
               id: 'lists',
               label: 'Lists',
               href: '/directory/lists',
-              icon: 'star',
+              icon: 'grid',
             },
             ...customObjects.map((obj) => ({
               id: `custom:${obj.slug}`,
@@ -439,34 +441,8 @@ export function CrmAppFrame({
             })),
           ],
         },
-        ...(favorites.length > 0
-          ? [
-              {
-                label: 'Favorites',
-                items: favorites.map((fav) => ({
-                  id: `fav:${fav.objectSlug}:${fav.id}`,
-                  label: fav.title,
-                  href: `/records/${encodeURIComponent(fav.objectSlug)}/${encodeURIComponent(fav.id)}`,
-                  icon: 'star' as const,
-                })),
-              },
-            ]
-          : []),
-        ...(recentChats.length > 0
-          ? [
-              {
-                label: 'Recent chats',
-                items: recentChats.map((chat) => ({
-                  id: `chat:${chat.id}`,
-                  label: chat.title,
-                  href: `/ask?thread_id=${encodeURIComponent(chat.id)}`,
-                  icon: 'grid' as const,
-                })),
-              },
-            ]
-          : []),
         {
-          label: 'Operations',
+          label: 'Check',
           items: [
             {
               id: 'reports',
@@ -475,14 +451,8 @@ export function CrmAppFrame({
               icon: 'chart',
             },
             {
-              id: 'knowledge',
-              label: 'Knowledge & Skills',
-              href: '/catalog?tab=knowledge',
-              icon: 'flow',
-            },
-            {
               id: 'governance',
-              label: 'Governance',
+              label: 'Agents',
               href: '/governance',
               icon: 'check',
             },
@@ -491,62 +461,44 @@ export function CrmAppFrame({
       ],
       settings: {
         id: 'settings',
-        label: 'Catalog & Settings',
+        label: 'CRM settings',
         href: '/catalog',
         icon: 'gear',
       },
     }),
-    [customObjects, favorites, meta.currentId, pendingDecisions, recentChats],
+    [customObjects, meta.currentId, pendingDecisions],
   );
 
-  const hasContextualPageCreate =
-    pathname.startsWith('/pipeline') ||
-    pathname.startsWith('/directory') ||
-    pathname.startsWith('/records/') ||
-    pathname.startsWith('/catalog') ||
-    pathname.startsWith('/governance');
-
-  const actions: FrameActions = useMemo(
-    () =>
-      hasContextualPageCreate
-        ? {}
-        : {
-            primary: {
-              label: '+ New',
-              onSelect: () => openCreateDialog(defaultCreateSlug),
-            },
-          },
-    [defaultCreateSlug, hasContextualPageCreate, openCreateDialog],
-  );
+  const onSearchApp = useMemo(() => crmSearch(
+    customObjects, favorites, recentChats, path => { if (mayLeaveDraft()) router.push(path); }, openCreateDialog, () => setShortcutsOpen(true), setRetryQuery, recentRecords, defaultCreateSlug,
+  ), [customObjects, favorites, recentChats, recentRecords, router, openCreateDialog, defaultCreateSlug]);
 
   const account: FrameAccount = useMemo(
     () => ({
-      name: accountName ?? (dataSource === 'live' ? 'Operator, Live' : 'Operator, Preview'),
+      name: accountName ?? 'Operator',
+      email: accountEmail,
+      theme: {
+        value: mode,
+        onChange: value => {
+          setMode(value);
+          sessionStorage.setItem('archway-crm-mode', value);
+        },
+      },
       items: [
         {
-          label: mode === 'light' ? 'Dark appearance' : 'Light appearance',
-          onSelect: toggleMode,
-        },
-        {
-          label: 'Command bar (⌘K)',
-          onSelect: () => setCmdOpen(true),
-        },
-        {
-          label: 'Ask Archway (⌘J)',
-          onSelect: () => setAssistantOpen(true),
-        },
-        {
-          label: 'Keyboard shortcuts (?)',
+          label: 'Keyboard shortcuts',
+          icon: 'grid',
+          shortcut: '?',
           onSelect: () => setShortcutsOpen(true),
         },
         ...(consoleConfigured && signedIn
-          ? [{ label: 'Sign out', onSelect: () => signOutRef.current?.requestSubmit() }]
+          ? [{ label: 'Sign out', icon: 'arrow' as const, onSelect: () => { if (mayLeaveDraft()) signOutRef.current?.requestSubmit(); } }]
           : consoleConfigured
-            ? [{ label: 'Sign in with Console', href: `/api/auth/sign-in?returnTo=${encodeURIComponent(pathname)}` }]
+            ? [{ label: 'Sign in with Console', icon: 'arrow' as const, href: `/api/auth/sign-in?returnTo=${encodeURIComponent(pathname)}` }]
             : []),
       ],
     }),
-    [accountName, consoleConfigured, dataSource, mode, pathname, signedIn, toggleMode],
+    [accountEmail, accountName, consoleConfigured, mode, pathname, signedIn],
   );
 
   const routeRecordScope = useMemo(() => {
@@ -559,6 +511,9 @@ export function CrmAppFrame({
   }, [pathname]);
 
   const effectiveScope = askScopeOverride ?? routeRecordScope;
+  const scopedRecordTitle = askScopeOverride?.recordTitle ?? recentRecords.find(record =>
+    record.id === effectiveScope?.recordId && record.objectSlug === effectiveScope.recordObjectSlug,
+  )?.title ?? null;
 
   const handleConsumedPendingQuestion = useCallback(() => {
     setPendingAskQuestion(null);
@@ -570,24 +525,26 @@ export function CrmAppFrame({
 
   const assistant: FrameAssistant = useMemo(
     () => ({
-      name: 'Ask Archway',
-      context: `Viewing ${meta.title}${pendingDecisions > 0 ? `, ${pendingDecisions} pending` : ''} (⌘J)`,
+      name: 'Assistant',
       open: assistantOpen,
       onOpenChange: setAssistantOpen,
       content: assistantOpen ? (
-        <RevenueAgentDrawer
-          pathname={pathname}
-          recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
-          recordId={effectiveScope?.recordId ?? null}
-          recordTitle={askScopeOverride?.recordTitle ?? null}
-          pendingQuestion={pendingAskQuestion}
-          onConsumedPendingQuestion={handleConsumedPendingQuestion}
-          onExecutedAction={handleExecutedAgentAction}
-        />
+        <>
+          <div className="crm-agent-context"><Eye size={14} aria-hidden/> Looking at {scopedRecordTitle || meta.title}</div>
+          <RevenueAgentDrawer
+            pathname={pathname}
+            recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
+            recordId={effectiveScope?.recordId ?? null}
+            recordTitle={scopedRecordTitle}
+            pendingQuestion={pendingAskQuestion}
+            onConsumedPendingQuestion={handleConsumedPendingQuestion}
+            onExecutedAction={handleExecutedAgentAction}
+          />
+        </>
       ) : null,
     }),
     [
-      askScopeOverride?.recordTitle,
+      scopedRecordTitle,
       assistantOpen,
       effectiveScope?.recordId,
       effectiveScope?.recordObjectSlug,
@@ -596,55 +553,46 @@ export function CrmAppFrame({
       meta.title,
       pathname,
       pendingAskQuestion,
-      pendingDecisions,
     ],
   );
 
+  const create = <Button variant="secondary" onClick={() => openCreateDialog(defaultCreateSlug)}>New …</Button>;
+  const notices = dataSource === 'failed' ? null : (
+    <NotificationBell dataSource={dataSource} initialNotifications={initialNotifications}
+      initialUnreadCount={initialUnreadNotifications} />
+  );
+
   return (
-    <div ref={frameHostRef} style={{ display: 'contents' }}>
+    <div style={{ display: 'contents' }}
+      onPointerDownCapture={event => event.currentTarget.dataset.pointer = 'true'}
+      onKeyDownCapture={event => delete event.currentTarget.dataset.pointer}>
       <AppFrame
         appSlug="crm"
         appName="CRM"
         console={consoleState}
-        nav={nav}
+        nav={setting ? settingsNav(setting) : nav}
         title={meta.title}
-        actions={actions}
-        search={{
-          label: 'Jump or filter...',
-          shortcut: '⌘K',
-          onOpen: () => setCmdOpen(true),
-        }}
-        approvals={pendingDecisions > 0 ? { href: '/today', count: pendingDecisions } : undefined}
+        actions={{ content: setting ? null : create }}
+        appHome="/today"
+        organizationName={organizationName}
+        titleBadge={dataSource === 'preview' ? <Badge>Sample data</Badge> : undefined}
+        search={{label: 'Search CRM', shortcut: '⌘K', initialQuery: retryQuery, onSearchApp, onAsk: (q) => {
+          setPendingAskQuestion(q);
+          setAssistantOpen(true);
+        }}}
         assistant={assistant}
         account={account}
         LinkComponent={FrameLink}
       >
         <div className="crm-frame-body">
-          {children}
-          {!pathname.startsWith('/ask') &&
-            !pathname.startsWith('/inbox') &&
-            !pathname.startsWith('/catalog') &&
-            !pathname.startsWith('/governance') &&
-            !assistantOpen && (
-              <ContextualAskBar
-                pathname={pathname}
-                recordObjectSlug={effectiveScope?.recordObjectSlug ?? null}
-                recordId={effectiveScope?.recordId ?? null}
-                onExecutedAction={handleExecutedAgentAction}
-              />
-            )}
+          {dataSource === 'failed' && <div role="alert" className="crm-list-tools">
+            Notices are not available <Button variant="secondary" onClick={() => router.refresh()}>Try again</Button>
+          </div>}
+          <RememberRecord.Provider value={remember}>
+            <TitleTools.Provider value={{create, notices}}>{children}</TitleTools.Provider>
+          </RememberRecord.Provider>
         </div>
       </AppFrame>
-
-      {bellPortalHost &&
-        createPortal(
-          <NotificationBell
-            dataSource={dataSource}
-            initialNotifications={initialNotifications}
-            initialUnreadCount={initialUnreadNotifications}
-          />,
-          bellPortalHost,
-        )}
 
       {consoleConfigured && signedIn && (
         <form ref={signOutRef} method="post" action="/api/auth/sign-out" style={{ display: 'none' }} aria-hidden="true" />
@@ -672,16 +620,6 @@ export function CrmAppFrame({
         </div>
       ) : null}
 
-      {cmdOpen ? (
-        <CommandBar
-          open={cmdOpen}
-          onClose={() => setCmdOpen(false)}
-          customObjects={customObjects}
-          onCreate={(slug) => openCreateDialog(slug)}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
-        />
-      ) : null}
-
       {shortcutsOpen ? (
         <KeyboardShortcutsDialog open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
       ) : null}
@@ -694,6 +632,27 @@ export function CrmAppFrame({
           onClose={() => setCreateOpen(false)}
         />
       ) : null}
+      <Dialog open={draftLink !== null} onOpenChange={open => {if (!open) setDraftLink(null);}}>
+        <DialogContent onCloseAutoFocus={event => {
+          if (draftLinkTrigger.current?.isConnected) {
+            event.preventDefault();
+            draftLinkTrigger.current.focus();
+          }
+        }}>
+          <DialogTitle>Leave without saving?</DialogTitle>
+          <DialogDescription>Your unsaved changes will be lost if you leave this page.</DialogDescription>
+          <DialogFooter>
+            <Button variant="secondary" onClick={() => setDraftLink(null)}>Stay</Button>
+            <Button variant="ink" onClick={() => {
+              if (!draftLink) return;
+              draftLinkTrigger.current = null;
+              setDraftLink(null);
+              if (typeof draftLink.leave === 'string') router.push(draftLink.leave);
+              else draftLink.leave();
+            }}>Leave</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

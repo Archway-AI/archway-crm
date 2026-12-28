@@ -1,18 +1,9 @@
 'use client';
 
+import { Disclosure, Button, Card, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, SidePanel, Switch } from '@archwayai/ui/ui';
+import { confirmDraftExit, useDraftNavigation } from '@/lib/draft-navigation';
 import { useEffect, useId, useState } from 'react';
-import {
-  ArrowDown,
-  ArrowUp,
-  Eye,
-  EyeOff,
-  LayoutGrid,
-  Pin,
-  PinOff,
-  RotateCcw,
-  Save,
-  X,
-} from 'lucide-react';
+import { ArrowDown, ArrowUp, PinOff } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -51,25 +42,25 @@ const VALID_DEFAULT_TABS = new Set([
 ]);
 
 const DEAL_TAB_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'timeline', label: 'Timeline' },
+  { value: 'timeline', label: 'History' },
   { value: 'quotes', label: 'Quotes' },
   { value: 'deal_room', label: 'Deal Room' },
   { value: 'documents', label: 'Documents' },
   { value: 'tasks', label: 'Tasks' },
-  { value: 'history', label: 'History & Audit' },
+  { value: 'history', label: 'Changes' },
 ];
 
 const STANDARD_TAB_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'timeline', label: 'Timeline' },
+  { value: 'timeline', label: 'History' },
   { value: 'documents', label: 'Documents' },
   { value: 'tasks', label: 'Tasks' },
-  { value: 'history', label: 'History & Audit' },
+  { value: 'history', label: 'Changes' },
 ];
 
 const COLUMNS: Array<{ key: RecordLayoutColumn; label: string }> = [
-  { key: 'left', label: 'Left Column' },
-  { key: 'center', label: 'Center Column' },
-  { key: 'right', label: 'Right Rail' },
+  { key: 'left', label: 'Left column' },
+  { key: 'center', label: 'Middle' },
+  { key: 'right', label: 'Right' },
 ];
 
 export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
@@ -80,7 +71,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
     {
       id: 'relationship_health',
       label: 'Relationship Health & Warm Intro',
-      column: 'left',
+      column: 'right',
       visible: true,
       pinned: true,
       order: 0,
@@ -91,7 +82,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       column: 'left',
       visible: true,
       pinned: true,
-      order: 1,
+      order: 0,
     },
     {
       id: 'people',
@@ -99,7 +90,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       column: 'left',
       visible: true,
       pinned: false,
-      order: 2,
+      order: 1,
     },
     {
       id: 'deals',
@@ -107,7 +98,7 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
       column: 'left',
       visible: true,
       pinned: false,
-      order: 3,
+      order: 2,
     },
     {
       id: 'timeline',
@@ -120,10 +111,10 @@ export const DEFAULT_RECORD_LAYOUT_SECTIONS: Record<
     {
       id: 'estate_signals',
       label: 'Account Signals',
-      column: 'right',
+      column: 'center',
       visible: true,
       pinned: true,
-      order: 0,
+      order: 1,
     },
     {
       id: 'meeting_prep',
@@ -410,6 +401,7 @@ export function RecordLayoutEditorDrawer({
   const [defaultTab, setDefaultTab] = useState<string>(initialLayout?.default_tab ?? 'timeline');
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [reviewReset, setReviewReset] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -426,16 +418,10 @@ export function RecordLayoutEditorDrawer({
     setResetting(false);
   }, [open, objectSlug, initialLayout]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving && !resetting) {
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose, saving, resetting]);
+  const dirty = JSON.stringify(sanitizePayload(sections, compactHeader, defaultTab)) !==
+    JSON.stringify(sanitizePayload(normalizeLayoutSections(objectSlug, initialLayout?.sections),
+      !!initialLayout?.compact_header, initialLayout?.default_tab ?? 'timeline'));
+  useDraftNavigation(open && dirty);
 
   if (!open) return null;
 
@@ -453,7 +439,7 @@ export function RecordLayoutEditorDrawer({
     );
   };
 
-  const moveSection = (column: RecordLayoutColumn, sectionId: string, direction: -1 | 1) => {
+  const moveSection = (column: RecordLayoutColumn, sectionId: string, direction: number) => {
     setSections((prev) => {
       const colItems = prev
         .filter((s) => s.column === column)
@@ -486,10 +472,11 @@ export function RecordLayoutEditorDrawer({
       layout?: RecordLayoutConfig;
       error?: { message?: string };
     } | null;
-    if (!res.ok || json?.ok === false) {
+    if (!res.ok || !json?.ok) {
       throw new Error(json?.error?.message ?? `Failed to save layout (${res.status}).`);
     }
-    return json?.layout && Array.isArray(json.layout.sections) ? json.layout : payload;
+    if (!json.layout || !Array.isArray(json.layout.sections)) throw new Error('Save unconfirmed. Check the record layout before trying again.');
+    return json.layout;
   };
 
   const handleSave = async () => {
@@ -511,9 +498,6 @@ export function RecordLayoutEditorDrawer({
 
   const handleResetDefaults = async () => {
     const defaults = getDefaultRecordLayout(objectSlug);
-    setSections(defaults.sections);
-    setCompactHeader(defaults.compact_header);
-    setDefaultTab(defaults.default_tab ?? 'timeline');
     setResetting(true);
     setError(null);
     try {
@@ -524,6 +508,9 @@ export function RecordLayoutEditorDrawer({
       );
       const saved = await persistLayout(payload);
       if (saved) {
+        setSections(normalizeLayoutSections(objectSlug, saved.sections));
+        setCompactHeader(Boolean(saved.compact_header));
+        setDefaultTab(saved.default_tab ?? 'timeline');
         onSaved(saved);
       }
     } catch (err) {
@@ -536,163 +523,25 @@ export function RecordLayoutEditorDrawer({
   const visibleCount = sections.filter((s) => s.visible).length;
   const tabOptions = objectSlug === 'deal' ? DEAL_TAB_OPTIONS : STANDARD_TAB_OPTIONS;
 
-  return (
-    <div
-      style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 65,
-        backgroundColor: 'color-mix(in srgb, var(--ds-foreground) 34%, transparent)',
-        display: 'flex',
-        justifyContent: 'flex-end',
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget && !busy) onClose();
-      }}
-    >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        style={{
-          width: '100%',
-          maxWidth: '30rem',
-          height: '100%',
-          backgroundColor: 'var(--ds-card)',
-          borderLeft: '1px solid var(--crm-line-control)',
-          boxShadow: 'var(--ds-shadow-float)',
-          display: 'flex',
-          flexDirection: 'column',
-          minWidth: 0,
-        }}
-      >
-        {/* Header */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: '0.75rem',
-            padding: '1.125rem 1.25rem',
-            borderBottom: '1px solid var(--ds-line)',
-          }}
-        >
-          <div style={{ display: 'grid', gap: '0.1875rem', minWidth: 0 }}>
-            <h2
-              id={titleId}
-              style={{
-                margin: 0,
-                fontSize: '1rem',
-                fontWeight: 600,
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '0.5rem',
-              }}
-            >
-              <LayoutGrid size={16} style={{ color: 'var(--ds-brand)' }} />
-              Customize {formatHumanLabel(objectSlug)} Layout
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="crm-btn crm-btn-ghost crm-btn-sm"
-            disabled={busy}
-            aria-label="Close layout editor"
-            onClick={onClose}
-          >
-            <X size={16} />
-          </button>
-        </div>
-
-        {/* Body */}
-        <div
-          style={{
-            flex: 1,
-            overflowY: 'auto',
-            padding: '1rem 1.25rem',
-            display: 'grid',
-            gap: '1rem',
-            alignContent: 'start',
-          }}
-        >
+  const close = () => {
+    if (busy) return;
+    if (dirty) confirmDraftExit(onClose);
+    else onClose();
+  };
+  return <SidePanel title="Arrange this page" onClose={close} footer={
+    <div className="crm-panel-buttons" style={{width:"100%"}}>
+      <Button variant="ink" disabled={!dirty || busy} onClick={handleSave}>{saving ? 'Saving…' : 'Save'}</Button>
+      <Button variant="secondary" disabled={busy} onClick={close}>Cancel</Button>
+      <Button variant="ghost" style={{marginInlineStart:"auto"}} disabled={busy} onClick={() => setReviewReset(true)}>Use defaults</Button>
+    </div>
+  }>
+    <div className="crm-record-form crm-layout-editor">
+      <p className="crm-help">For everyone who opens a {formatHumanLabel(objectSlug).toLowerCase()}</p>
           {error && (
             <div className="crm-gate-callout" role="alert" style={{ fontSize: '0.8125rem' }}>
               {error}
             </div>
           )}
-
-          {/* Header & Tab preferences */}
-          <section
-            style={{
-              display: 'grid',
-              gap: '0.75rem',
-              padding: '0.875rem',
-              border: '1px solid var(--ds-line)',
-              borderRadius: 'var(--ds-radius-md)',
-              backgroundColor: 'var(--ds-subtle)',
-            }}
-          >
-            <label
-              style={{
-                display: 'flex',
-                alignItems: 'flex-start',
-                justifyContent: 'space-between',
-                gap: '0.75rem',
-                cursor: 'pointer',
-              }}
-            >
-              <div style={{ display: 'grid', gap: '0.125rem' }}>
-                <span style={{ fontSize: '0.8125rem', fontWeight: 600, color: 'var(--ds-foreground)' }}>
-                  Compact header
-                </span>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                  Condense Record 360 header padding and secondary badges.
-                </span>
-              </div>
-              <input
-                type="checkbox"
-                checked={compactHeader}
-                onChange={(e) => setCompactHeader(e.target.checked)}
-                style={{ marginTop: '0.1875rem', accentColor: 'var(--ds-brand)' }}
-              />
-            </label>
-
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: '0.75rem',
-                paddingTop: '0.625rem',
-                borderTop: '1px solid var(--ds-line)',
-              }}
-            >
-              <label
-                htmlFor={`${titleId}-default-tab`}
-                style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--ds-foreground)' }}
-              >
-                Default center tab
-              </label>
-              <CrmSelect
-                id={`${titleId}-default-tab`}
-                ariaLabel="Default center tab"
-                size="sm"
-                align="right"
-                value={defaultTab}
-                options={tabOptions}
-                onChange={setDefaultTab}
-                style={{ minWidth: '10.5rem' }}
-              />
-            </div>
-          </section>
-
-          {/* Column sections */}
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Record Sections</span>
-            <span className="crm-dim crm-num">
-              {visibleCount} of {sections.length} visible
-            </span>
-          </div>
 
           {COLUMNS.map((col) => {
             const colSections = sections
@@ -701,16 +550,8 @@ export function RecordLayoutEditorDrawer({
             if (colSections.length === 0) return null;
 
             return (
-              <div key={col.key} style={{ display: 'grid', gap: '0.4375rem' }}>
-                <div
-                  className="crm-dim"
-                  style={{
-                    fontSize: '0.6875rem',
-                    fontWeight: 600,
-                  }}
-                >
-                  {col.label}
-                </div>
+              <Card key={col.key}>
+                <CardHeader><CardTitle>{col.label}</CardTitle></CardHeader>
                 <ul
                   style={{
                     margin: 0,
@@ -720,52 +561,42 @@ export function RecordLayoutEditorDrawer({
                     gap: '0.375rem',
                   }}
                 >
-                  {colSections.map((section, idx) => (
+                  {colSections.map((section, idx) => {
+                    const names: Record<string,string> = {relationship_health:'How warm',properties:'About the ' + formatHumanLabel(objectSlug).toLowerCase(),
+                      timeline:'History and tabs',estate_signals:'Signals',meeting_prep:'Before a meeting',institutional_memory:'Remember',
+                      transcript_extract:'Draft updates from a call',deals:'Related deals'};
+                    const label = names[section.id] ?? section.label;
+                    return (
                     <li
-                      key={section.id}
+                      key={section.id} className="crm-layout-section" draggable={!busy}
+                      onDragStart={event => event.dataTransfer.setData('application/x-crm-section',section.id)}
+                      onDragOver={event => event.preventDefault()}
+                      onDrop={event => {
+                        event.preventDefault();
+                        const id = event.dataTransfer.getData('application/x-crm-section');
+                        const from = colSections.findIndex(item => item.id === id);
+                        if (!busy && from >= 0 && idx !== from) moveSection(col.key, id, idx - from);
+                      }}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
                         gap: '0.5rem',
-                        padding: '0.5rem 0.625rem',
-                        border: '1px solid var(--ds-line)',
-                        borderRadius: 'var(--ds-radius-sm)',
-                        backgroundColor: section.visible ? 'var(--ds-card)' : 'var(--ds-subtle)',
-                        opacity: section.visible ? 1 : 0.68,
+                        padding: '0.375rem 1rem',
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', minWidth: 0 }}>
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-ghost crm-btn-sm"
-                          style={{ padding: '0.25rem', minHeight: 'auto' }}
-                          aria-pressed={section.visible}
-                          aria-label={`${section.visible ? 'Hide' : 'Show'} ${section.label}`}
-                          title={section.visible ? 'Hide section' : 'Show section'}
-                          onClick={() => toggleVisible(section.id)}
-                        >
-                          {section.visible ? (
-                            <Eye size={14} style={{ color: 'var(--ds-brand)' }} />
-                          ) : (
-                            <EyeOff size={14} style={{ color: 'var(--ds-dim)' }} />
-                          )}
-                        </button>
+                        <span aria-hidden="true" style={{cursor:'grab',color:'var(--ds-dim)'}}>⠿</span>
                         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem', minWidth: 0 }}>
                           <span
                             style={{
-                              fontSize: '0.8125rem',
-                              fontWeight: 500,
-                              color: section.visible ? 'var(--ds-foreground)' : 'var(--ds-muted)',
+                              fontSize: '0.875rem',
+                              fontWeight: 400,
+                              color: 'var(--ds-foreground)',
                             }}
                           >
-                            {section.label}
+                            {label}
                           </span>
-                          {section.pinned && (
-                            <span className="crm-pill crm-pill-brand" style={{ fontSize: '0.6875rem' }}>
-                              Pinned
-                            </span>
-                          )}
                         </div>
                       </div>
 
@@ -774,23 +605,8 @@ export function RecordLayoutEditorDrawer({
                           type="button"
                           className="crm-btn crm-btn-ghost crm-btn-sm"
                           style={{ padding: '0.25rem', minHeight: 'auto' }}
-                          aria-pressed={section.pinned}
-                          aria-label={`${section.pinned ? 'Unpin' : 'Pin'} ${section.label}`}
-                          title={section.pinned ? 'Unpin section' : 'Pin section'}
-                          onClick={() => togglePinned(section.id)}
-                        >
-                          {section.pinned ? (
-                            <Pin size={13} style={{ color: 'var(--ds-brand)' }} />
-                          ) : (
-                            <PinOff size={13} style={{ color: 'var(--ds-dim)' }} />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          className="crm-btn crm-btn-ghost crm-btn-sm"
-                          style={{ padding: '0.25rem', minHeight: 'auto' }}
                           disabled={idx === 0}
-                          aria-label={`Move ${section.label} up`}
+                          aria-label={`Move ${label} up`}
                           title="Move up"
                           onClick={() => moveSection(col.key, section.id, -1)}
                         >
@@ -801,61 +617,73 @@ export function RecordLayoutEditorDrawer({
                           className="crm-btn crm-btn-ghost crm-btn-sm"
                           style={{ padding: '0.25rem', minHeight: 'auto' }}
                           disabled={idx === colSections.length - 1}
-                          aria-label={`Move ${section.label} down`}
+                          aria-label={`Move ${label} down`}
                           title="Move down"
                           onClick={() => moveSection(col.key, section.id, 1)}
                         >
                           <ArrowDown size={13} />
                         </button>
+                        <button
+                          type="button"
+                          className="crm-btn crm-btn-ghost crm-btn-sm"
+                          style={{ padding: '0.25rem', minHeight: 'auto' }}
+                          aria-pressed={section.pinned}
+                          aria-label={`${section.pinned ? 'Unpin' : 'Pin'} ${label}`}
+                          title={section.pinned ? 'Unpin section' : 'Pin section'}
+                          onClick={() => togglePinned(section.id)}
+                        >
+                          {section.pinned ? (
+                            <span className="crm-pinned">Pinned</span>
+                          ) : (
+                            <PinOff size={13} style={{ color: 'var(--ds-dim)' }} />
+                          )}
+                        </button>
+                        <Switch checked={section.visible} aria-label={label}
+                          disabled={busy} onCheckedChange={() => toggleVisible(section.id)} />
                       </div>
                     </li>
-                  ))}
+                  ); })}
                 </ul>
-              </div>
+              </Card>
             );
           })}
+            <div className="crm-form-field">
+              <label
+                htmlFor={`${titleId}-default-tab`}
+                style={{ fontSize: '0.8125rem', fontWeight: 500, color: 'var(--ds-foreground)' }}
+              >
+                First tab
+              </label>
+              <CrmSelect
+                id={`${titleId}-default-tab`}
+                ariaLabel="First tab"
+                align="right"
+                value={defaultTab}
+                options={tabOptions}
+                onChange={setDefaultTab}
+                style={{ width: '100%' }}
+              />
+            </div>
+          <Disclosure summary="More"><label className="crm-checkbox-label">
+            <input type="checkbox" checked={compactHeader} onChange={event => setCompactHeader(event.target.checked)} />
+            Compact header
+          </label></Disclosure>
         </div>
 
-        {/* Footer */}
-        <div
-          className="crm-cmd-footer"
-          style={{
-            padding: '0.875rem 1.25rem',
-            flexWrap: 'wrap',
-            gap: '0.5rem',
-          }}
-        >
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            disabled={busy}
-            onClick={() => void handleResetDefaults()}
-          >
-            <RotateCcw size={13} />
-            {resetting ? 'Resetting...' : 'Reset Defaults'}
-          </button>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <button
-              type="button"
-              className="crm-btn crm-btn-sm"
-              disabled={busy}
-              onClick={onClose}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="crm-btn crm-btn-primary crm-btn-sm"
-              disabled={busy}
-              onClick={() => void handleSave()}
-            >
-              <Save size={13} />
-              {saving ? 'Saving...' : 'Save Layout'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
+    <Dialog open={reviewReset} onOpenChange={setReviewReset}>
+      <DialogContent>
+        <DialogTitle>Use the default {formatHumanLabel(objectSlug).toLowerCase()} layout?</DialogTitle>
+        <DialogDescription>The saved layout and current edits will be replaced for everyone who opens this record type.</DialogDescription>
+        <dl className="crm-plain-facts"><dt>Record type</dt><dd>{formatHumanLabel(objectSlug)}</dd>
+          <dt>First tab after reset</dt><dd>History</dd></dl>
+        <DialogFooter>
+          <Button variant="secondary" onClick={() => setReviewReset(false)}>Cancel</Button>
+          <Button variant="ink" disabled={busy} onClick={() => {
+            setReviewReset(false);
+            void handleResetDefaults();
+          }}>Use defaults</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  </SidePanel>;
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { useId, useState, type FormEvent, type InputHTMLAttributes } from 'react';
-import { Lock, Mail } from 'lucide-react';
+import {SettingsPanel} from './Settings';
 import { CrmSelect, type CrmSelectOption } from '@/components/CrmSelect';
 import {
   IMAP_PROVIDER_PRESETS,
@@ -14,9 +14,9 @@ import {
 } from '@/lib/connector-presets';
 
 const PRIVACY_TIER_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'metadata_only', label: 'Metadata only', hint: 'Headers and timestamps only' },
-  { value: 'subject_and_metadata', label: 'Subject and metadata', hint: 'Includes email subjects' },
-  { value: 'full_content', label: 'Full content', hint: 'Full message body sync' },
+  { value: 'metadata_only', label: 'Headers and timestamps only', hint: 'Headers and timestamps only' },
+  { value: 'subject_and_metadata', label: 'Subject and names only', hint: 'Includes email subjects' },
+  { value: 'full_content', label: 'Whole message', hint: 'Full message body sync' },
 ];
 
 const serverFields = ({ imapHost, imapPort, smtpHost, smtpPort, caldavUrl }: ImapProviderPreset) => ({
@@ -55,7 +55,7 @@ function Field({
 
 const HOST_PORT_GRID = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 5.5rem', gap: '0.5rem', alignItems: 'start' } as const;
 
-export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => void }) {
+export function ImapCaldavConnectorCard({ onClose, onConnected }: { onClose:()=>void; onConnected?: () => void }) {
   const [preset, setPreset] = useState<ImapProviderPreset>(IMAP_PROVIDER_PRESETS[0]!);
   const [draft, setDraft] = useState<ImapConnectorDraft>({
     emailAddress: '',
@@ -70,7 +70,10 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
   const [failure, setFailure] = useState<string | null>(null);
   const [connected, setConnected] = useState<{ email: string; bccAddress: string | null } | null>(null);
 
+  const [dirty,setDirty]=useState(false);
   const update = (patch: Partial<ImapConnectorDraft>) => {
+    setDirty(true);
+    setConnected(null);
     setDraft((prev) => ({ ...prev, ...patch }));
     setErrors((prev) => {
       const next = { ...prev };
@@ -112,6 +115,7 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
         return;
       }
       update({ password: '' });
+      setDirty(false);
       setConnected({ email: request.email_address, bccAddress: json.bcc_address ?? null });
       onConnected?.();
     } catch {
@@ -122,39 +126,12 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
   };
 
   return (
-    <section className="crm-card" aria-label="IMAP, SMTP and CalDAV connector">
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-        <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}>
-          <Mail size={16} /> IMAP, SMTP &amp; CalDAV Mailbox
-        </h2>
-        <span className="crm-pill crm-pill-ok">
-          <Lock size={11} /> SSRF Guarded, AES-256-GCM Sealed
-        </span>
-      </div>
-
-      <div className="crm-tabs" role="group" aria-label="Mail provider" style={{ justifySelf: 'start' }}>
-        {IMAP_PROVIDER_PRESETS.map((option) => (
-          <button
-            key={option.id}
-            type="button"
-            className="crm-tab"
-            data-active={option.id === preset.id}
-            aria-pressed={option.id === preset.id}
-            disabled={busy}
-            onClick={() => {
-              setPreset(option);
-              update(serverFields(option));
-            }}
-          >
-            {option.label}
-          </button>
-        ))}
-      </div>
-
+    <SettingsPanel title="Another mail service" action="Connect" submit={handleSubmit} close={onClose} dirty={dirty} error={failure} busy={busy}>
+      <p className="crm-dim">Your password is stored encrypted.</p>
       {connected && (
-        <div className="crm-subtle-banner" role="status" style={{ borderColor: 'var(--ds-success)' }}>
+        <div className="crm-subtle-banner" role="status">
           <div style={{ display: 'grid', gap: '0.25rem', minWidth: 0 }}>
-            <strong style={{ overflowWrap: 'anywhere' }}>{connected.email} is connected.</strong>
+            <strong style={{ overflowWrap: 'anywhere' }}>{connected.email} saved. Sync to check access.</strong>
             {connected.bccAddress && (
               <span>
                 BCC capture address:{' '}
@@ -164,15 +141,8 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
           </div>
         </div>
       )}
-      {failure && (
-        <div className="crm-subtle-banner" role="alert" style={{ borderColor: 'var(--ds-danger)' }}>
-          <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{failure}</span>
-        </div>
-      )}
-
-      <form onSubmit={handleSubmit} noValidate className="crm-form-panel">
-        <div className="crm-form-grid" style={{ alignItems: 'start' }}>
-          <Field label="Email address" type="email" autoComplete="email" placeholder="rep@company.com" {...bind('emailAddress')} />
+        <div className="crm-pairs" style={{ alignItems: 'start' }}>
+          <Field label="Email address" type="email" autoComplete="email" placeholder="rep@example.com" {...bind('emailAddress')} />
           <Field
             label="Username"
             type="text"
@@ -180,25 +150,27 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
             {...bind('username')}
             placeholder={draft.emailAddress || 'Same as email address'}
           />
-          <Field label="App password" type="password" autoComplete="new-password" {...bind('password')} />
+        </div>
+        <div><Field label="App password" type="password" autoComplete="new-password" {...bind('password')} />
         </div>
         <p className="crm-dim" style={{ margin: 0, fontSize: '0.75rem' }}>{preset.passwordHint}</p>
 
-        <div className="crm-form-grid" style={{ alignItems: 'start' }}>
+        <div className="crm-setting-stack">
           <div style={HOST_PORT_GRID}>
-            <Field label="IMAP host" type="text" placeholder="imap.example.com" {...bind('imapHost')} />
+            <Field label="Incoming server" type="text" placeholder="imap.example.com" {...bind('imapHost')} />
             <Field label="Port" aria-label="IMAP port" type="text" inputMode="numeric" {...bind('imapPort')} />
           </div>
           <div style={HOST_PORT_GRID}>
-            <Field label="SMTP host" type="text" placeholder="smtp.example.com" {...bind('smtpHost')} />
+            <Field label="Outgoing server" type="text" placeholder="smtp.example.com" {...bind('smtpHost')} />
             <Field label="Port" aria-label="SMTP port" type="text" inputMode="numeric" {...bind('smtpPort')} />
           </div>
         </div>
 
-        <div className="crm-form-grid" style={{ alignItems: 'start' }}>
-          <Field label="CalDAV URL (optional)" type="url" placeholder="https://caldav.example.com" {...bind('caldavUrl')} />
+        <Field label="Calendar address" type="url" placeholder="https://caldav.example.com" {...bind('caldavUrl')} />
+        <small className="crm-dim">Optional</small>
+        <div className="crm-pairs">
           <div className="crm-form-field">
-            <label htmlFor="imap-privacy-tier" className="crm-form-label">Privacy tier</label>
+            <label htmlFor="imap-privacy-tier" className="crm-form-label">Save from each message</label>
             <CrmSelect
               id="imap-privacy-tier"
               ariaLabel="Privacy tier"
@@ -208,16 +180,18 @@ export function ImapCaldavConnectorCard({ onConnected }: { onConnected?: () => v
               onChange={(value) => update({ privacyTier: value as MailboxPrivacyTier })}
             />
           </div>
-          <Field label="Daily send cap" type="number" min={1} max={500} {...bind('dailySendCap')} />
+          <Field label="Most emails a day (1–500)" type="number" min={1} max={500} {...bind('dailySendCap')} />
         </div>
-
-        <div className="crm-form-footer">
-          <span className="crm-dim">Credentials are encrypted at rest using AES-256-GCM.</span>
-          <button type="submit" className="crm-btn crm-btn-primary" disabled={busy}>
-            {busy ? 'Connecting...' : 'Connect Mailbox'}
-          </button>
-        </div>
-      </form>
-    </section>
+      <details><summary>More</summary>
+      <label>Mail provider
+        <CrmSelect ariaLabel="Mail provider" value={preset.id} disabled={busy}
+          options={IMAP_PROVIDER_PRESETS.map(p=>({value:p.id,label:p.label}))}
+          onChange={id=>{
+            const option=IMAP_PROVIDER_PRESETS.find(p=>p.id===id);
+            if(option){setPreset(option);update(serverFields(option));}
+          }}/>
+      </label>
+      </details>
+    </SettingsPanel>
   );
 }

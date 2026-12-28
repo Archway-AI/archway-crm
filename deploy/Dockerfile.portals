@@ -10,9 +10,10 @@ WORKDIR /app
 ENV CI=true
 RUN corepack enable && corepack prepare pnpm@10 --activate
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
+COPY packages/contracts/ ./packages/contracts/
 COPY apps/portals/ ./apps/portals/
 RUN pnpm install --frozen-lockfile --filter @archwayai/crm-portals...
-RUN pnpm --filter @archwayai/crm-portals build
+RUN pnpm --filter @archwayai/crm-contracts build && pnpm --filter @archwayai/crm-portals build
 
 FROM ${NODE_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="archway-crm-portals" \
@@ -25,6 +26,7 @@ ENV NODE_ENV=production \
     PORT=4321
 COPY --from=builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/packages/contracts ./packages/contracts
 COPY --from=builder --chown=node:node /app/apps/portals ./apps/portals
 USER node
 WORKDIR /app/apps/portals

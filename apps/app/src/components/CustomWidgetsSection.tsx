@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, ChevronLeft, ChevronRight, GripVertical, Plus, RotateCcw, Send, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronLeft, ChevronRight, Plus, Trash2 } from 'lucide-react';
 import { slugify } from '@archwayai/crm-contracts';
 import { formatCurrencyCents, formatHumanLabel } from '@/lib/format';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
@@ -13,6 +13,8 @@ import {
   writeWidgetOrder,
 } from '@/lib/power-user';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
+import { SidePanel, Popover, PopoverTrigger, PopoverContent, Button, Chart, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle } from '@archwayai/ui/ui';
+import { RecordPanel } from './RecordPanel';
 import { InteractiveSvgChart, type InteractiveChartType } from './InteractiveSvgCharts';
 
 const DIGEST_SCHEDULE_OPTIONS: readonly CrmSelectOption[] = [
@@ -22,11 +24,11 @@ const DIGEST_SCHEDULE_OPTIONS: readonly CrmSelectOption[] = [
 ];
 
 const WIDGET_TYPE_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'bar', label: 'Bar Chart (SVG)' },
+  { value: 'bar', label: 'Bar chart' },
   { value: 'stacked_bar', label: 'Stacked Bar (Cohort)' },
   { value: 'line', label: 'Line Chart (Time Series)' },
   { value: 'area', label: 'Area Chart (Time Series)' },
-  { value: 'funnel', label: 'Conversion Funnel (SVG)' },
+  { value: 'funnel', label: 'Conversion Funnel' },
   { value: 'pivot', label: 'Cross-Object Pivot Table' },
   { value: 'kpi', label: 'KPI Metric Tile' },
   { value: 'table', label: 'Summary Table' },
@@ -34,10 +36,10 @@ const WIDGET_TYPE_OPTIONS: readonly CrmSelectOption[] = [
 
 const TIME_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
   { value: '', label: 'No time bucket' },
-  { value: 'day', label: 'By Day' },
-  { value: 'week', label: 'By Week' },
-  { value: 'month', label: 'By Month' },
-  { value: 'quarter', label: 'By Quarter' },
+  { value: 'day', label: 'By day' },
+  { value: 'week', label: 'By week' },
+  { value: 'month', label: 'By month' },
+  { value: 'quarter', label: 'By quarter' },
 ];
 
 interface ReportWidget {
@@ -63,6 +65,7 @@ interface ReportDashboard {
   digest_schedule?: 'off' | 'daily' | 'weekly';
   digest_channel?: 'slack' | 'email' | 'webhook';
   digest_target?: string | null;
+  display_order?: number;
   last_digest_at?: string | null;
 }
 
@@ -82,16 +85,72 @@ const GROUP_OPTIONS: Record<string, string[]> = {
 
 const JOIN_COMPANY_FIELDS = ['industry', 'lifecycle_stage', 'currency', 'owner_id'] as const;
 
+function dashboardPages(pages: ReportDashboard[] | undefined): ReportDashboard[] {
+  const known = Array.isArray(pages) ? pages : [];
+  return known.some(page => page.slug === 'overview') ? known : [{slug:'overview', name:'Overview'}, ...known];
+}
+
+function widgetScope(widget: ReportWidget) {
+  const filter = widget.filter_json;
+  if (!filter) return 'All time';
+  if (filter.op === 'and' && Array.isArray(filter.children) && filter.children.length === 2) {
+    const [from, through] = filter.children;
+    if (from?.op === 'gte' && through?.op === 'lte' && from.field === through.field &&
+        ['created_at', 'close_date'].includes(from.field) &&
+        [from.value, through.value].every(value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}/.test(value))) {
+      return (from.field === 'created_at' ? 'Created ' : 'Close date ') +
+        from.value.slice(0,10) + ' to ' + through.value.slice(0,10) + (from.field === 'created_at' ? ' UTC' : '');
+    }
+  }
+  return 'Filtered';
+}
+
+function figureNote(tile: ReportWidget, row: AnalyticsRow) {
+  const scope = widgetScope(tile);
+  const count = row.record_count;
+  const filter = tile.filter_json;
+  if (tile.metric === 'win_rate' && Number.isSafeInteger(count) && count > 0) {
+    const wins = row.value * count / 100;
+    if (wins >= 0 && wins <= count && Math.abs(wins - Math.round(wins)) < 1e-6) {
+      return `${Math.round(wins)} of ${count} closed · ${scope}`;
+    }
+  }
+  if (tile.object_slug === 'company' && tile.metric === 'count' && filter?.op === 'eq' &&
+      filter.field === 'lifecycle_stage' && filter.value === 'prospect') return 'Prospects now';
+
+  const currency = tile.metric.endsWith('_cents') && row.currencies?.join(', ');
+  if (tile.object_slug === 'deal' && filter?.op === 'and' && Array.isArray(filter.children)) {
+    const rules = filter.children;
+    const won = rules.find(rule => rule.op === 'eq' && rule.field === 'status' && rule.value === 'won');
+    const from = rules.find(rule => rule.op === 'gte' && rule.field === 'close_date');
+    const through = rules.find(rule => rule.op === 'lte' && rule.field === 'close_date');
+    if (rules.length === 3 && won && from && through) {
+      const today = new Date();
+      const start = new Date(today);
+      start.setUTCFullYear(today.getUTCFullYear() - 1);
+      start.setUTCDate(start.getUTCDate() + 1);
+      const period = from.value === start.toISOString().slice(0, 10) && through.value === today.toISOString().slice(0, 10)
+        ? 'last 12 months'
+        : widgetScope({...tile, filter_json:{op:'and', children:[from, through]}});
+      return [`Won, ${period}`, currency].filter(Boolean).join(' · ');
+    }
+  }
+  const records = Number.isFinite(count) ? count.toLocaleString() + (count === 1 ? ' record' : ' records') : 'Record count not known';
+  return [scope, records, currency].filter(Boolean).join(' · ');
+}
+
 export function CustomWidgetsSection({
   initialWidgets,
   initialResults,
   initialObjects,
   deferLoad = false,
+  visible = true,
 }: {
   initialWidgets?: ReportWidget[] | null;
   initialResults?: Record<string, AnalyticsRow[]> | null;
   initialObjects?: Array<{ slug: string; plural_name: string }> | null;
   deferLoad?: boolean;
+  visible?: boolean;
 } = {}) {
   const initialKey = Array.isArray(initialWidgets)
     ? stableInitialJsonKey('reports/widgets', {
@@ -115,9 +174,13 @@ export function CustomWidgetsSection({
   initialRef.current = { widgets: initialWidgets, results: initialResults, objects: initialObjects };
   const appliedInitialKey = useRef<string | null>(initialKey);
   const [dashboards, setDashboards] = useState<ReportDashboard[]>([
-    { slug: 'overview', name: 'Overview', digest_schedule: 'off', digest_channel: 'slack' },
+    { slug: 'overview', name: 'Overview' },
   ]);
   const [activeDashboard, setActiveDashboard] = useState('overview');
+  const [scheduleRecord, setScheduleRecord] = useState<ReportDashboard | null>(null);
+  const [schedule, setSchedule] = useState<NonNullable<ReportDashboard['digest_schedule']>>('off');
+  const [dashboardName, setDashboardName] = useState('');
+  const [manageOpen, setManageOpen] = useState(false);
   const [showDashForm, setShowDashForm] = useState(false);
   const [newDashName, setNewDashName] = useState('');
   const [newDashSchedule, setNewDashSchedule] = useState<'off' | 'daily' | 'weekly'>('weekly');
@@ -127,10 +190,31 @@ export function CustomWidgetsSection({
   const [objectSlug, setObjectSlug] = useState('deal');
   const [metric, setMetric] = useState<ReportWidget['metric']>('sum_amount_cents');
   const [groupBy, setGroupBy] = useState('stage_slug');
+  const [period, setPeriod] = useState('all');
+  const [from, setFrom] = useState('');
+  const [through, setThrough] = useState('');
+  const invalidPeriod = period === 'custom' && (!from || !through || from > through);
   const [timeBucket, setTimeBucket] = useState<'' | 'day' | 'week' | 'month' | 'quarter'>('');
   const [joinField, setJoinField] = useState<'' | 'industry' | 'lifecycle_stage' | 'currency' | 'owner_id'>('');
+  const changed = period !== 'all' || !!title || widgetType !== 'bar' || objectSlug !== 'deal' || metric !== 'sum_amount_cents' ||
+    groupBy !== 'stage_slug' || !!timeBucket || !!joinField;
+  function closeBuilder() {
+    setShowBuilder(false);
+    setPeriod('all');
+    setFrom('');
+    setThrough('');
+    setTitle('');
+    setWidgetType('bar');
+    setObjectSlug('deal');
+    setMetric('sum_amount_cents');
+    setGroupBy('stage_slug');
+    setTimeBucket('');
+    setJoinField('');
+  }
   const [saving, setSaving] = useState(false);
   const [sendingDigest, setSendingDigest] = useState(false);
+  const [readingDigest, setReadingDigest] = useState(false);
+  const [digestPreview, setDigestPreview] = useState<{slug: string; headline: string; body: string} | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [widgetOrder, setWidgetOrder] = useState<string[]>([]);
   const [draggingSlug, setDraggingSlug] = useState<string | null>(null);
@@ -150,13 +234,10 @@ export function CustomWidgetsSection({
         })),
       );
     }
-    if (Array.isArray(dRes?.dashboards) && dRes.dashboards.length > 0) {
-      const hasOverview = dRes.dashboards.some((d: ReportDashboard) => d.slug === 'overview');
-      setDashboards(
-        hasOverview
-          ? dRes.dashboards
-          : [{ slug: 'overview', name: 'Overview', digest_schedule: 'off', digest_channel: 'slack' }, ...dRes.dashboards],
-      );
+    setDashboards(dashboardPages(dRes?.dashboards));
+    if (!Array.isArray(wRes?.widgets)) {
+      setNotice('Could not load charts. Refresh to try again.');
+      return;
     }
     const list: ReportWidget[] = Array.isArray(wRes?.widgets) ? wRes.widgets : [];
     setWidgets(list);
@@ -204,6 +285,19 @@ export function CustomWidgetsSection({
     void loadWidgets();
   }, [loadWidgets, initialKey, deferLoad]);
 
+  // The report bootstrap includes the charts but not their delivery settings.
+  useEffect(() => {
+    if (!visible || initialKey === null || manageOpen) return;
+    const controller = new AbortController();
+    fetch('/api/crm/reports/dashboards', {signal:controller.signal, cache:'no-store'})
+      .then(response => response.ok ? response.json() : null)
+      .catch(() => null)
+      .then(data => {
+        if (!controller.signal.aborted && data?.ok) setDashboards(dashboardPages(data.dashboards));
+      });
+    return () => controller.abort();
+  }, [visible, initialKey, manageOpen]);
+
   const handleCreateDashboard = async (e: React.FormEvent) => {
     e.preventDefault();
     const slug = slugify(newDashName, { prefix: 'w', maxLength: 62 });
@@ -232,17 +326,87 @@ export function CustomWidgetsSection({
     }
   };
 
-  const handleSendDigest = async () => {
+  async function editDashboard() {
+    setNotice(null);
+    setScheduleRecord(null);
+    setManageOpen(true);
+    setSaving(true);
+    try {
+      const response = await fetch('/api/crm/reports/dashboards', {cache:'no-store'});
+      const data = await response.json();
+      const current: ReportDashboard | undefined = data.dashboards?.find((row: ReportDashboard) => row.slug === activeDashboard);
+      if (!response.ok || !data.ok || !current?.digest_schedule || !current.digest_channel ||
+        current.display_order == null || current.digest_target === undefined || current.description === undefined) throw Error();
+      setDashboards(previous => previous.map(row => row.slug === current.slug ? current : row));
+      setScheduleRecord(current);
+      setDashboardName(current.name);
+      setSchedule(current.digest_schedule);
+    } catch {
+      setNotice('The saved schedule and destination are unavailable. You can still arrange charts.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveSchedule() {
+    if (saving || !scheduleRecord || scheduleRecord.slug !== activeDashboard) return;
+    const {slug, description, digest_channel, digest_target, display_order} = scheduleRecord;
+    const name = dashboardName === scheduleRecord.name ? dashboardName : dashboardName.trim();
+    if (!name) return;
+    setSaving(true);
+    try {
+      const response = await fetch('/api/crm/reports/dashboards', {
+        method:'POST', headers:{'content-type':'application/json'},
+        body:JSON.stringify({slug,name,description,digest_schedule:schedule,digest_channel,digest_target,display_order}),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok || data.dashboard?.slug !== slug || data.dashboard.name !== name || data.dashboard.digest_schedule !== schedule) throw Error();
+      setDashboards(previous => previous.map(row => row.slug === slug ? data.dashboard : row));
+      setScheduleRecord(data.dashboard);
+      setNotice('Schedule saved.');
+    } catch {
+      setNotice('Schedule change unconfirmed. Reopen the dashboard before retrying.');
+      setScheduleRecord(null);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function previewDigest() {
+    setDigestPreview(null);
+    setReadingDigest(true);
+    setNotice(null);
+    try {
+      const preview = await readDigestPreview(activeDashboard);
+      setDigestPreview({slug:activeDashboard, ...preview});
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : 'Could not preview this summary. Try again before sending.');
+    } finally {
+      setReadingDigest(false);
+    }
+  }
+
+  const handleSendDigest = async ({slug, headline, body}: NonNullable<typeof digestPreview>) => {
     setSendingDigest(true);
     setNotice(null);
     try {
-      const res = await fetch(`/api/crm/reports/dashboards/${encodeURIComponent(activeDashboard)}/send-digest`, {
+      const res = await fetch(`/api/crm/reports/dashboards/${encodeURIComponent(slug)}/send-digest`, {
         method: 'POST',
+        headers: {'content-type':'application/json'},
+        body: JSON.stringify({expected_preview:{headline, body}}),
       });
       if (res.ok) {
         const json = await res.json();
-        setNotice(`Dispatched "${activeDashboard}" digest (${json.widget_count ?? 0} widgets, status: ${json.delivery?.status ?? 'sent'}).`);
-      }
+        const status = json.ok && json.delivery?.status;
+        const refused = status === 'failed' && typeof json.delivery.error_message === 'string' &&
+          /^(slack_api:|slack_http_)/.test(json.delivery.error_message);
+        setNotice(status === 'sent' ? 'Summary sent to Slack.' : status === 'simulated' ? 'Test completed. Slack received no message.' :
+          refused ? 'Slack could not accept this summary.' : 'Delivery unconfirmed.');
+      } else if (res.status === 403) setNotice('Your role does not allow report delivery.');
+      else if (res.status === 409) setNotice('This summary changed. Preview it again before sending.');
+      else setNotice('Delivery unconfirmed.');
+    } catch {
+      setNotice('Delivery unconfirmed.');
     } finally {
       setSendingDigest(false);
     }
@@ -250,6 +414,8 @@ export function CustomWidgetsSection({
 
   const handleCreateWidget = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (invalidPeriod) return;
+    const field = objectSlug === 'deal' ? 'close_date' : 'created_at';
     const slug = slugify(title, { prefix: 'w', maxLength: 62 });
     if (!slug) return;
     setSaving(true);
@@ -271,15 +437,19 @@ export function CustomWidgetsSection({
           time_field: timeBucket ? (objectSlug === 'deal' ? 'close_date' : 'created_at') : null,
           join_object: canJoinCompany && joinField ? 'company' : null,
           join_field: canJoinCompany && joinField ? joinField : null,
-          filter_json: null,
+          filter_json: period === 'custom' ? {op:'and', children:[
+            {op:'gte',field,value:field === 'created_at' ? from + 'T00:00:00.000Z' : from},
+            {op:'lte',field,value:field === 'created_at' ? through + 'T23:59:59.999Z' : through},
+          ]} : null,
         }),
       });
       if (res.ok) {
-        setTitle('');
-        setShowBuilder(false);
+        closeBuilder();
         setNotice(`Saved custom widget "${title.trim()}".`);
         await loadWidgets();
-      }
+      } else setNotice('Chart could not be saved.');
+    } catch {
+      setNotice('Chart save unconfirmed. Check the page before trying again.');
     } finally {
       setSaving(false);
     }
@@ -298,8 +468,8 @@ export function CustomWidgetsSection({
 
   const formatMetricVal = (m: ReportWidget['metric'], val: number, currencies: string[]) => {
     if (m === 'count') return val.toLocaleString();
-    if (m === 'win_rate') return `${val}%`;
-    return formatCurrencyCents(val, currencies[0] || 'USD');
+    if (m === 'win_rate') return `${Math.round(val)}%`;
+    return currencies?.length === 1 ? formatCurrencyCents(val, currencies[0]) : (val / 100).toLocaleString() + ' (currency mixed or unavailable)';
   };
 
   const groupChoices = GROUP_OPTIONS[objectSlug] ?? ['owner_id'];
@@ -362,71 +532,100 @@ export function CustomWidgetsSection({
     [activeDashboard, orderedWidgets, persistWidgetOrder],
   );
 
+  const dashboardChanged = !!scheduleRecord && (scheduleRecord.digest_schedule !== schedule || scheduleRecord.name !== dashboardName && scheduleRecord.name !== dashboardName.trim());
+  const closeDashboard = () => {
+    if (!saving && (!dashboardChanged || window.confirm('Discard dashboard and schedule changes?'))) setManageOpen(false);
+  };
   const handleResetOrder = useCallback(() => {
     persistWidgetOrder(activeDashboard, []);
   }, [activeDashboard, persistWidgetOrder]);
 
+  const current = dashboards.find(page => page.slug === activeDashboard);
+  const delivery = current?.digest_schedule === 'off' ? 'Off' : current?.digest_schedule && current.digest_channel
+    ? `Send to ${current.digest_channel === 'slack' ? 'Slack' : current.digest_channel} ${current.digest_schedule}` : 'Not known';
+
   return (
-    <div className="crm-card" style={{ gap: '0.875rem' }}>
-      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
-        <h2 style={{ margin: 0, fontSize: '0.9375rem', fontWeight: 600, display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-          <BarChart3 size={15} /> Interactive Dashboards &amp; Cross-Object Charts
-        </h2>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem' }}>
-          {(widgetOrder.length > 0 || serverOrdered) && (
-            <button
-              type="button"
-              className="crm-btn crm-btn-ghost crm-btn-sm"
-              onClick={handleResetOrder}
-            >
-              <RotateCcw size={12} /> Reset order
-            </button>
-          )}
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            disabled={sendingDigest}
-            onClick={() => void handleSendDigest()}
-          >
-            <Send size={12} /> {sendingDigest ? 'Sending...' : 'Send Digest'}
-          </button>
-          <button
-            type="button"
-            className="crm-btn crm-btn-sm"
-            onClick={() => setShowDashForm((v) => !v)}
-          >
-            <Plus size={12} /> New Tab
-          </button>
-          <button
-            type="button"
-            className="crm-btn crm-btn-primary crm-btn-sm"
-            onClick={() => setShowBuilder((v) => !v)}
-          >
-            <Plus size={13} /> {showBuilder ? 'Close Builder' : 'Add Chart Widget'}
-          </button>
+    <div className="crm-runs">
+      <div className="crm-panel-buttons crm-chart-pages">
+        {dashboards.map(page => <Button key={page.slug} variant="ghost" size="sm"
+          aria-pressed={page.slug === activeDashboard} disabled={manageOpen || showBuilder || readingDigest || sendingDigest}
+          onClick={() => setActiveDashboard(page.slug)}>{page.name}</Button>)}
+        <Button variant="ghost" size="sm" onClick={() => setShowDashForm(value => !value)}><Plus size={14} aria-hidden/>New page</Button>
+        <Button variant="secondary" size="sm" style={{marginInlineStart:'auto'}} aria-label="Edit dashboard"
+          disabled={saving || showBuilder} onClick={() => void editDashboard()}><span className="crm-select-prefix">Send</span>{delivery}<ChevronDown className="crm-dim" size={14} aria-hidden/></Button>
+        <Button variant={showBuilder || manageOpen ? 'secondary' : 'ink'} size="sm" disabled={saving} onClick={() => {
+          if (!showBuilder) setShowBuilder(true);
+          else if (!changed || window.confirm('Discard your unsaved changes?')) closeBuilder();
+        }}>{showBuilder ? 'Close editor' : 'Add a chart'}</Button>
+      </div>
+
+      {manageOpen && <SidePanel title="Sales dashboard" onClose={closeDashboard}
+        footer={<div className="crm-panel-buttons">
+          <Button variant="ink" disabled={saving || !dashboardChanged || !dashboardName.trim()} onClick={() => void saveSchedule()}>Save dashboard</Button>
+          <Button variant="secondary" disabled={saving} onClick={closeDashboard}>Cancel</Button>
+        </div>}>
+        <div className="crm-runs crm-dashboard-settings">
+          {scheduleRecord?.slug === activeDashboard && <>
+            <label className="crm-form-field">Name<input className="crm-input" disabled={saving} value={dashboardName} onChange={event => setDashboardName(event.target.value)}/></label>
+            <label className="crm-form-field">Send summary
+              <CrmSelect ariaLabel="Summary schedule" disabled={saving} value={schedule}
+                options={DIGEST_SCHEDULE_OPTIONS.map(option => ({...option, label:option.label.split(' ')[0] === 'No' ? 'Off' : option.label.split(' ')[0]!}))}
+                onChange={value => setSchedule(value as typeof schedule)}/>
+            </label>
+            <dl className="crm-plain-facts"><dt>{scheduleRecord.digest_channel === 'slack' ? 'Slack channel' : 'Delivery'}</dt>
+              <dd>{scheduleRecord.digest_channel === 'slack' ? /^#[a-z0-9_-]+$/i.test(scheduleRecord.digest_target ?? '') ? scheduleRecord.digest_target : 'Slack channel' : scheduleRecord.digest_channel}</dd>
+            </dl>
+          </>}
+          <div className="crm-table-wrap"><table className="crm-table crm-chart-order"><thead><tr><th>Chart</th><th>Position</th><th aria-label="Actions"/></tr></thead>
+            <tbody>{orderedWidgets.map((widget,index) => <tr key={widget.slug}>
+              <td>{widget.title}</td><td>{index+1}</td>
+              <td><Popover><PopoverTrigger asChild><Button size="sm" variant="secondary">Move</Button></PopoverTrigger>
+                <PopoverContent className="crm-view-options">
+                  <Button variant="ghost" disabled={!index} onClick={() => handleMoveWidget(widget.slug,-1)}>Up</Button>
+                  <Button variant="ghost" disabled={index === orderedWidgets.length-1} onClick={() => handleMoveWidget(widget.slug,1)}>Down</Button>
+                </PopoverContent></Popover></td>
+            </tr>)}</tbody>
+          </table></div>
+          <Button variant="secondary" disabled={!widgetOrder.length && !serverOrdered} onClick={handleResetOrder}>Reset order</Button>
+          <Popover>
+            <PopoverTrigger asChild><Button variant="secondary" disabled={saving || !orderedWidgets.length}>Remove chart</Button></PopoverTrigger>
+            <PopoverContent className="crm-view-options">
+              {orderedWidgets.map(widget => <Button key={widget.slug} variant="ghost" onClick={() => {
+                if (window.confirm('Remove ' + widget.title + '? Its records will remain.')) void handleDelete(widget.slug);
+              }}>{widget.title}</Button>)}
+            </PopoverContent>
+          </Popover>
+          {orderedWidgets.some(widget => results[widget.slug]?.length) && <a className="crm-btn" download="charts.json"
+            href={'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(orderedWidgets.map(widget => ({
+              chart:widget.title, metric:widget.metric, rows:results[widget.slug] ?? null,
+            }))))}>Download chart data</a>}
+          <Button variant="ghost" disabled={readingDigest || sendingDigest} onClick={() => void previewDigest()}>
+            {readingDigest ? 'Loading summary…' : 'Preview summary'}
+          </Button>
+          <p className="crm-help">A digest includes up to 8 charts and 5 groups per chart.</p>
+          {notice && <p role="status">{notice}</p>}
         </div>
-      </div>
+      </SidePanel>}
 
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.375rem', borderBottom: '1px solid var(--ds-line)', paddingBottom: '0.5rem' }} role="tablist" aria-label="Report dashboard tabs">
-        {dashboards.map((d) => (
-          <button
-            key={d.slug}
-            type="button"
-            role="tab"
-            aria-selected={activeDashboard === d.slug}
-            className={`crm-btn crm-btn-sm ${activeDashboard === d.slug ? 'crm-btn-primary' : 'crm-btn-ghost'}`}
-            onClick={() => setActiveDashboard(d.slug)}
-          >
-            {d.name}
-          </button>
-        ))}
-      </div>
-
-      {notice && (
-        <div className="crm-pill crm-pill-ok" style={{ width: 'fit-content' }}>
+      {notice && !manageOpen && (
+        <div role="status" style={{ width: 'fit-content' }}>
           {notice}
         </div>
       )}
+      <Dialog open={digestPreview !== null} onOpenChange={open => {if (!open && !sendingDigest) setDigestPreview(null);}}>
+        {digestPreview && <DialogContent>
+          <DialogTitle>{digestPreview.headline}</DialogTitle>
+          <DialogDescription>Review this summary before sending it to the dashboard’s configured Slack destination.</DialogDescription>
+          <pre className="crm-preserve-lines crm-summary-preview">{digestPreview.body}</pre>
+          <DialogFooter>
+            <Button variant="secondary" disabled={sendingDigest} onClick={() => setDigestPreview(null)}>Cancel</Button>
+            <Button variant="ink" disabled={sendingDigest} onClick={() => {
+              setDigestPreview(null);
+              void handleSendDigest(digestPreview);
+            }}>Send to Slack</Button>
+          </DialogFooter>
+        </DialogContent>}
+      </Dialog>
 
       {showDashForm && (
         <form onSubmit={handleCreateDashboard} className="crm-form-panel">
@@ -460,10 +659,12 @@ export function CustomWidgetsSection({
       )}
 
       {showBuilder && (
-        <form onSubmit={handleCreateWidget} className="crm-form-panel">
-          <div className="crm-form-grid">
+        <RecordPanel title="Add a chart" submit="Add chart" busy={saving} blocked={invalidPeriod}
+          onSubmit={handleCreateWidget} changed={changed} onClose={closeBuilder}>
+          <p className="crm-help">It goes on the page “{dashboards.find(d => d.slug === activeDashboard)?.name ?? activeDashboard}”.</p>
+          {notice && <p role="status">{notice}</p>}
             <div className="crm-form-field">
-              <label htmlFor="widget-title" className="crm-form-label">Widget title</label>
+              <label htmlFor="widget-title" className="crm-form-label">Title</label>
               <input
                 id="widget-title"
                 className="crm-input"
@@ -473,8 +674,9 @@ export function CustomWidgetsSection({
                 onChange={(e) => setTitle(e.target.value)}
               />
             </div>
+          <div className="crm-field-pair">
             <div className="crm-form-field">
-              <label htmlFor="widget-type" className="crm-form-label">Visualization</label>
+              <label htmlFor="widget-type" className="crm-form-label">Kind</label>
               <CrmSelect
                 id="widget-type"
                 ariaLabel="Widget type"
@@ -484,7 +686,7 @@ export function CustomWidgetsSection({
               />
             </div>
             <div className="crm-form-field">
-              <label htmlFor="widget-object" className="crm-form-label">Object</label>
+              <label htmlFor="widget-object" className="crm-form-label">About</label>
               <CrmSelect
                 id="widget-object"
                 ariaLabel="Object"
@@ -502,28 +704,51 @@ export function CustomWidgetsSection({
               />
             </div>
             <div className="crm-form-field">
-              <label htmlFor="widget-metric" className="crm-form-label">Metric</label>
+              <label htmlFor="widget-metric" className="crm-form-label">Shows</label>
               <CrmSelect
                 id="widget-metric"
                 ariaLabel="Metric"
                 value={metric}
                 options={[
-                  { value: 'count', label: 'Record Count' },
-                  { value: 'sum_amount_cents', label: 'Sum Deal Value' },
-                  { value: 'avg_amount_cents', label: 'Avg Deal Value' },
-                  { value: 'sum_arr_cents', label: 'Sum Company ARR' },
-                  ...(objectSlug === 'deal' ? [{ value: 'win_rate', label: 'Win Rate (%)' }] : []),
+                  { value: 'count', label: 'Record count' },
+                  { value: 'sum_amount_cents', label: 'Sum of amount' },
+                  { value: 'avg_amount_cents', label: 'Average deal amount' },
+                  { value: 'sum_arr_cents', label: 'Total annual recurring revenue' },
+                  ...(objectSlug === 'deal' ? [{ value: 'win_rate', label: 'Win rate (%)' }] : []),
                 ]}
                 onChange={(val) => setMetric(val as ReportWidget['metric'])}
               />
             </div>
+            {widgetType !== 'kpi' && (
+                <div className="crm-form-field">
+                  <label htmlFor="widget-group-by" className="crm-form-label">Split by</label>
+                  <CrmSelect
+                    id="widget-group-by"
+                    ariaLabel="Group by field"
+                    value={groupBy}
+                    options={groupChoices.map((g) => ({ value: g, label: formatHumanLabel(g.replace(/_(slug|id)$/, "")) }))}
+                    onChange={setGroupBy}
+                  />
+                </div>
+            )}
+          <label className="crm-form-field"><span className="crm-form-label">Period</span>
+            <CrmSelect ariaLabel="Period" options={[{value:'all',label:'All time'},{value:'custom',label:'Custom dates'}]}
+              value={period} onChange={setPeriod}/>
+          </label>
           </div>
-
-          <div className="crm-form-grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 11.5rem), 1fr))' }}>
+          {period === 'custom' && <>
+            <p>{objectSlug === 'deal' ? 'Expected close date' : 'Created date (UTC)'}</p>
+            <div className="crm-field-pair">
+              <label>From<input className="crm-input" type="date" required value={from} onChange={e => setFrom(e.target.value)}/></label>
+              <label>Through<input className="crm-input" type="date" required value={through} onChange={e => setThrough(e.target.value)}/></label>
+            </div>
+            {from && through && from > through && <p role="alert">The end date must be on or after the start date.</p>}
+          </>}
+          <div className="crm-runs">
             {widgetType !== 'kpi' && (
               <>
                 <div className="crm-form-field">
-                  <label htmlFor="widget-time-bucket" className="crm-form-label">Time bucket</label>
+                  <label htmlFor="widget-time-bucket" className="crm-form-label">Over time</label>
                   <CrmSelect
                     id="widget-time-bucket"
                     ariaLabel="Time bucket"
@@ -532,28 +757,18 @@ export function CustomWidgetsSection({
                     onChange={(val) => setTimeBucket(val as typeof timeBucket)}
                   />
                 </div>
-                <div className="crm-form-field">
-                  <label htmlFor="widget-group-by" className="crm-form-label">Group by</label>
-                  <CrmSelect
-                    id="widget-group-by"
-                    ariaLabel="Group by field"
-                    value={groupBy}
-                    options={groupChoices.map((g) => ({ value: g, label: formatHumanLabel(g) }))}
-                    onChange={setGroupBy}
-                  />
-                </div>
                 {(objectSlug === 'deal' || objectSlug === 'person') && (
                   <div className="crm-form-field">
-                    <label htmlFor="widget-join-company" className="crm-form-label">Cross-object join</label>
+                    <label htmlFor="widget-join-company" className="crm-form-label">Company details</label>
                     <CrmSelect
                       id="widget-join-company"
                       ariaLabel="Cross-object company join"
                       value={joinField}
                       options={[
-                        { value: '', label: 'No company join' },
+                        { value: '', label: 'None' },
                         ...JOIN_COMPANY_FIELDS.map((jf) => ({
                           value: jf,
-                          label: `Company ${formatHumanLabel(jf)}`,
+                          label: `Company · ${formatHumanLabel(jf)}`,
                         })),
                       ]}
                       onChange={(val) => setJoinField(val as typeof joinField)}
@@ -562,27 +777,45 @@ export function CustomWidgetsSection({
                 )}
               </>
             )}
-            <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button type="submit" className="crm-btn crm-btn-primary" disabled={saving}>
-                {saving ? 'Saving...' : 'Save Widget'}
-              </button>
-            </div>
           </div>
-        </form>
+        </RecordPanel>
       )}
 
       {orderedWidgets.length === 0 ? (
         <p className="crm-muted" style={{ margin: 0, fontSize: '0.8125rem' }}>
-          No custom widgets on this tab yet. Add a time-series chart, stacked cohort bar, funnel, or cross-object pivot.
+          No charts on this page yet.
         </p>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 20rem), 1fr))', gap: '0.75rem' }}>
-          {orderedWidgets.map((w, idx) => {
+        <div className="crm-widget-grid">
+          {orderedWidgets.reduce<ReportWidget[][]>((groups, widget) => {
+            const last = groups.at(-1);
+            if (widget.widget_type === 'kpi' && last?.[0]?.widget_type === 'kpi') last.push(widget);
+            else groups.push([widget]);
+            return groups;
+          }, []).map(group => {
+            const w = group[0]!;
+            if (w.widget_type === 'kpi') return <div className="crm-widget-figures" key={w.slug}>
+              {group.map(tile => {
+                const row = results[tile.slug]?.[0];
+                return <div key={tile.slug}>
+                  <div className="crm-muted">{tile.title}</div>
+                  <div className="crm-num">{row ? formatMetricVal(tile.metric, row.value, row.currencies) : '—'}</div>
+                  <div className="crm-muted">{row
+                    ? figureNote(tile, row)
+                    : 'No results returned. Data may be unavailable.'}</div>
+                </div>;
+              })}
+            </div>;
+            const idx = orderedWidgets.indexOf(w);
             const rows = results[w.slug] ?? [];
+            const currencies = [...new Set(rows.flatMap(row => row.currencies ?? []))];
+            const chartTitle = w.title.replace(/\bARR\b/g,'annual recurring revenue');
+            const money = w.metric.endsWith('_cents');
             return (
               <div
                 key={w.slug}
                 className="crm-widget-card"
+                data-kind={w.widget_type}
                 draggable
                 data-dragging={draggingSlug === w.slug ? 'true' : undefined}
                 data-drop-target={dropSlug === w.slug ? 'true' : undefined}
@@ -622,81 +855,49 @@ export function CustomWidgetsSection({
               >
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '0.5rem' }}>
                   <div style={{ display: 'flex', alignItems: 'flex-start', gap: '0.375rem', minWidth: 0 }}>
-                    <span
-                      className="crm-widget-drag-handle"
-                      title="Drag to reorder widget"
-                      aria-hidden="true"
-                    >
-                      <GripVertical size={13} />
-                    </span>
                     <div style={{ minWidth: 0 }}>
-                      <strong style={{ fontSize: '0.875rem' }}>{w.title}</strong>
-                      <div className="crm-dim" style={{ fontSize: '0.75rem' }}>
-                        {objects.find((o) => o.slug === w.object_slug)?.plural_name ?? formatHumanLabel(w.object_slug)},{' '}
-                        {w.metric === 'sum_amount_cents'
-                          ? 'Deal value'
-                          : w.metric === 'avg_amount_cents'
-                            ? 'Avg deal value'
-                            : w.metric === 'sum_arr_cents'
-                              ? 'Company ARR'
-                              : w.metric === 'win_rate'
-                                ? 'Win rate'
-                                : 'Count'}
-                        {w.time_bucket ? `, by ${w.time_bucket}` : ''}
-                        {w.join_field
-                          ? `, company ${formatHumanLabel(w.join_field)}`
-                          : w.group_by
-                            ? `, by ${formatHumanLabel(w.group_by.replace(/_slug$/, ''))}`
-                            : ''}
+                      <span className="crm-widget-title">{chartTitle}</span>
+                      <div className="crm-help">
+                        {w.metric === 'sum_amount_cents' ? 'Sum of deal amount'
+                          : w.metric === 'avg_amount_cents' ? 'Average deal amount'
+                          : w.metric === 'sum_arr_cents' ? 'Annual recurring revenue'
+                          : w.metric === 'win_rate' ? 'Win rate'
+                          : 'Number of ' + (objects.find(o => o.slug === w.object_slug)?.plural_name ??
+                            ({deal:'Deals', company:'Companies', person:'People'}[w.object_slug] ?? formatHumanLabel(w.object_slug))).toLowerCase()}
+                        {' · ' + widgetScope(w)}
+                        {money && ' · ' + (currencies.join(', ') || 'Currency unknown')}
                       </div>
                     </div>
                   </div>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: '0.125rem', flexShrink: 0 }}>
-                    {orderedWidgets.length > 1 && (
-                      <>
-                        <button
-                          type="button"
-                          aria-label={`Move widget ${w.title} left`}
-                          title="Move earlier"
-                          className="crm-btn crm-btn-ghost crm-btn-sm"
-                          style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
-                          disabled={idx === 0}
-                          onClick={() => handleMoveWidget(w.slug, -1)}
-                        >
-                          <ChevronLeft size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Move widget ${w.title} right`}
-                          title="Move later"
-                          className="crm-btn crm-btn-ghost crm-btn-sm"
-                          style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
-                          disabled={idx === orderedWidgets.length - 1}
-                          onClick={() => handleMoveWidget(w.slug, 1)}
-                        >
-                          <ChevronRight size={12} />
-                        </button>
-                      </>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={`Delete widget ${w.title}`}
-                      className="crm-btn crm-btn-ghost crm-btn-sm"
-                      style={{ padding: '0.25rem', minHeight: '1.625rem', width: '1.625rem' }}
-                      onClick={() => void handleDelete(w.slug)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
+                  <Popover>
+                    <PopoverTrigger asChild><Button variant="ghost" size="sm" aria-label={'Actions for ' + chartTitle}>…</Button></PopoverTrigger>
+                    <PopoverContent align="end" className="crm-view-options">
+                      <Button variant="secondary" disabled={!idx} onClick={() => handleMoveWidget(w.slug,-1)}>Move earlier</Button>
+                      <Button variant="secondary" disabled={idx === orderedWidgets.length - 1} onClick={() => handleMoveWidget(w.slug,1)}>Move later</Button>
+                      <Button variant="danger" onClick={() => {
+                        if (window.confirm('Remove ' + chartTitle + '? Its records will remain.')) void handleDelete(w.slug);
+                      }}>Remove chart</Button>
+                    </PopoverContent>
+                  </Popover>
                 </div>
 
+
                 {rows.length === 0 ? (
-                  <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>No matching records</span>
-                ) : w.widget_type === 'kpi' ? (
-                  <div className="crm-num" style={{ fontSize: '1.375rem', fontWeight: 700 }}>
-                    {formatMetricVal(w.metric, rows[0]!.value, rows[0]!.currencies)}
-                  </div>
-                ) : w.widget_type === 'table' ? (
+                  <span className="crm-dim" style={{ fontSize: '0.8125rem' }}>No results returned. Data may be unavailable.</span>
+                ) : w.widget_type === 'bar' && w.metric === 'count' && !w.time_bucket &&
+                    rows.every(row => !row.series_key && row.value >= 0) ? (
+                  <ul aria-label={chartTitle} className="crm-category-counts">
+                    {rows.map((row,index) => <li key={index}>
+                      <span>{row.group_key ? formatHumanLabel(row.group_key) : 'Unassigned'}</span>
+                      <span aria-hidden="true" style={{width:100 * row.value / Math.max(1,...rows.map(item => item.value)) + '%'}} />
+                      <span className="crm-num">{row.value.toLocaleString()}</span>
+                    </li>)}
+                  </ul>
+                ) : (w.widget_type === 'bar' || w.widget_type === 'line') && rows.every(row => !row.series_key && row.value >= 0) && (!money || currencies.length === 1) ? (
+                  <Chart label={chartTitle} className={w.time_bucket === 'month' && rows.length === 12 ? 'crm-year-chart' : undefined} kind={w.widget_type === 'bar' ? 'bars' : 'line'}
+                    data={rows.map(row => ({ label: row.group_key ? formatHumanLabel(row.group_key) : 'Unassigned', value: row.value }))}
+                    formatValue={value => formatMetricVal(w.metric, value, currencies)} />
+                ) : w.widget_type === 'table' || (money && currencies.length !== 1) ? (
                   <div className="crm-table-wrap">
                     <table className="crm-table">
                       <thead>
@@ -722,7 +923,7 @@ export function CustomWidgetsSection({
                     chartType={w.widget_type as InteractiveChartType}
                     rows={rows}
                     metric={w.metric}
-                    title={w.title}
+                    title={chartTitle}
                   />
                 )}
               </div>
@@ -732,4 +933,15 @@ export function CustomWidgetsSection({
       )}
     </div>
   );
+}
+
+export async function readDigestPreview(slug: string): Promise<{headline:string; body:string}> {
+  const response = await fetch(`/api/crm/reports/dashboards/${encodeURIComponent(slug)}/preview-digest`, {cache:'no-store'});
+  if (response.status === 403) throw new Error('Your role does not allow report delivery.');
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result?.ok || result.previewOnly !== true ||
+      typeof result.preview?.headline !== 'string' || typeof result.preview.body !== 'string') {
+    throw new Error('The server did not confirm a preview. Try again before sending.');
+  }
+  return {headline:result.preview.headline, body:result.preview.body};
 }

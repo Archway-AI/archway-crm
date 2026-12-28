@@ -1,22 +1,26 @@
 'use client';
 
+import { Initials } from './Initials';
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { Check, ChevronDown, ChevronUp, RefreshCw, UserPlus, X } from 'lucide-react';
+import { SidePanel, Button, Popover, PopoverContent, PopoverTrigger } from '@archwayai/ui/ui';
+import { Check, RefreshCw, UserPlus, X } from 'lucide-react';
 import { asObject, asText, crmRequest, errorMessage } from '@/components/RevenueAgentDrawer';
 import { stableInitialJsonKey } from '@/lib/hydration-key';
-import { formatHumanLabel } from '@/lib/format';
+import { formatHumanLabel, formatShortDate } from '@/lib/format';
 
 interface CaptureSuggestion {
   id: string;
   status: string;
   sourceKind: string;
   confidence: number;
+  owner: string;
   personName: string;
   companyName: string;
   email: string;
   domain: string;
   jobTitle: string;
   snippet: string;
+  found: string;
 }
 
 const HIGH_CONFIDENCE = 0.8;
@@ -32,6 +36,7 @@ const SOURCE_LABELS: Record<string, string> = {
 };
 
 export function formatCaptureConfidence(confidence: number): string {
+  if (!Number.isFinite(confidence)) return "Unavailable";
   const percent = Math.round(Number(confidence) * 100);
   return `${Math.min(100, Math.max(0, percent || 0))}%`;
 }
@@ -55,12 +60,14 @@ function parseSuggestion(value: unknown): CaptureSuggestion {
     status: asText(row.status) || 'pending',
     sourceKind: asText(row.source_kind),
     // Postgres numerics arrive as strings.
-    confidence: Number(row.confidence) || 0,
+    confidence: typeof row.confidence === 'number' || (typeof row.confidence === 'string' && row.confidence.trim()) ? Number(row.confidence) : NaN,
+    owner: asText(row.owner_name, row.owner_id),
     personName: asText(row.person_name, row.full_name, row.display_name) || [asText(row.first_name), asText(row.last_name)].filter(Boolean).join(' '),
     companyName: asText(row.company_name),
     email: asText(row.email, row.email_norm, row.person_email),
     domain: asText(row.domain, row.company_domain),
     jobTitle: asText(row.job_title, row.title),
+    found: asText(row.created_at),
     snippet: asText(row.source_snippet, row.snippet, row.evidence_snippet),
   };
 }
@@ -68,12 +75,17 @@ function parseSuggestion(value: unknown): CaptureSuggestion {
 const WRAP_ROW: CSSProperties = { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.5rem', minWidth: 0 };
 
 export function AutoCaptureQueueCard({
-  compact = false,
+  compact = false, reviewCards = false,
+  open, onOpenChange, directory,
   onAccepted,
   initialSuggestions,
   initialPendingCount,
 }: {
   compact?: boolean;
+  reviewCards?: boolean;
+  directory?: boolean;
+  open?: boolean;
+  onOpenChange?: (value: boolean) => void;
   onAccepted?: () => void;
   initialSuggestions?: Array<Record<string, unknown>>;
   initialPendingCount?: number;
@@ -157,6 +169,7 @@ export function AutoCaptureQueueCard({
 
   const acceptBatch = () =>
     run('batch', async () => {
+      if (!window.confirm('Accept all pending suggestions with at least 80% confidence, including matches outside this page? This may merge contact details.')) return 'No changes made.';
       const json = await crmRequest('capture/suggestions/accept-batch', 'POST', { min_confidence: HIGH_CONFIDENCE });
       onAccepted?.();
       await load();
@@ -174,120 +187,115 @@ export function AutoCaptureQueueCard({
       return `${decision === 'accept' ? 'Accepted' : 'Dismissed'} ${suggestionName(item)}.`;
     });
 
+  const [position, setPosition] = useState(0);
   const highConfidence = filterHighConfidenceIds(items ?? []).length;
   // The batch endpoint covers every pending row, including any past this page.
-  const hasMore = items !== null && pendingCount > items.length;
   const visible = showAll ? items : items?.slice(0, COMPACT_COUNT);
-  const previewNames = (items ?? []).slice(0, 2).map(suggestionName).join(', ');
-
+  if (reviewCards) return <>
+    {error && <p role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}
+    {items?.map(item=><article key={item.id} className="crm-work-item crm-work-detail">
+      <span className="crm-muted">New contact, from {captureSourceLabel(item.sourceKind)}</span>
+      <strong>{suggestionName(item)}{item.companyName && ', '+item.companyName}</strong>
+      <span>{item.email}</span>
+      <span className="crm-muted">Adding a suggestion may merge contact details.</span>
+      <div className="crm-panel-buttons">
+        <Button variant="secondary" disabled={!!busy} onClick={()=>void decide(item,'accept')}>Add contact</Button>
+        <Button variant="ghost" disabled={!!busy} onClick={()=>void decide(item,'dismiss')}>Dismiss suggestion</Button>
+      </div>
+    </article>)}
+  </>;
   if (compact) {
-    return (
-      <section
-        className="crm-capture-strip"
-        style={{ overflowWrap: 'anywhere' }}
-        aria-label="Zero-Entry Auto-Capture"
-        aria-busy={busy !== null}
-      >
-        <div className="crm-capture-strip-row">
-          <div style={{ ...WRAP_ROW, gap: '0.5rem', flex: '1 1 16rem' }}>
-            <UserPlus size={14} style={{ color: 'var(--ds-brand)', flexShrink: 0 }} aria-hidden="true" />
-            <strong style={{ fontSize: '0.8125rem', fontWeight: 600 }}>Zero-Entry Auto-Capture</strong>
-            {items ? (
-              <span className={`crm-pill crm-num ${pendingCount > 0 ? 'crm-pill-ok' : ''}`}>
-                {pendingCount} pending
-              </span>
-            ) : !error ? (
-              <span className="crm-dim">Loading suggestions...</span>
-            ) : null}
-            {items && items.length > 0 && !expanded && previewNames && (
-              <span className="crm-dim" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {previewNames}
-                {items.length > 2 ? ` +${items.length - 2} more` : ''}
-              </span>
-            )}
-            {items?.length === 0 && (
-              <span className="crm-dim">All contacts synced</span>
-            )}
+    const changeOpen = onOpenChange ?? setExpanded;
+    const index = Math.min(position, (items?.length ?? 0) - 1);
+    const current = items?.[index];
+    const strong = (items ?? []).filter(item => item.confidence >= HIGH_CONFIDENCE);
+    return <>
+      {!directory && <div className="crm-work-table">
+        {!directory && <div className="crm-work-row crm-work-head">
+          <span>What</span><span>Company</span><span>From</span><span>Found</span>
+        </div>}
+        {items?.map((item, i) => <div key={item.id} className="crm-work-row">
+          <div>Add {suggestionName(item)}<div className="crm-muted">{item.jobTitle || item.email}</div></div>
+          <span><Initials name={item.companyName}/>{item.companyName || '—'}</span>
+          <span>{captureSourceLabel(item.sourceKind)}</span>
+          <span>{item.found ? formatShortDate(item.found) : '—'}</span>
+          <Button variant="secondary" onClick={() => { setPosition(i); changeOpen(true); }}>Review contact</Button>
+        </div>)}
+        {!items?.length && <div className="crm-work-row">
+          <span>{items ? 'No suggestions waiting' : error ? 'Suggestions unavailable' : 'Loading suggestions…'}</span>
+          <Button variant="secondary" onClick={() => changeOpen(true)}>Suggested contacts</Button>
+        </div>}
+      </div>}
+      {error && <p role="alert">{error} <button onClick={() => void reload()}>Try again</button></p>}
+      {notice && <p role="status">{notice}</p>}
+      {(open ?? expanded) && <SidePanel title="Suggested contacts" onClose={() => changeOpen(false)} footer={
+        <div className="crm-panel-buttons">
+          {highConfidence > 0 && <Button variant="ink" disabled={busy !== null} onClick={() => void acceptBatch()}>
+            {busy === 'batch' ? 'Accepting…' : 'Review strong matches'}
+          </Button>}
+          <Button variant="secondary" disabled={busy !== null} onClick={() => changeOpen(false)}>Close</Button>
+        </div>}>
+        {error && <p role="alert">{error} <button onClick={() => void reload()}>Try again</button></p>}
+        {notice && <p role="status">{notice}</p>}
+        {items?.length === 0 && <p>No suggestions waiting. Scan for new contacts.</p>}
+        {!current && <Button variant="secondary" disabled={!!busy} onClick={() => void scan()}>Scan</Button>}
+        {current && <section className="crm-record-form">
+          <div>
+            <h3>{[suggestionName(current), current.companyName].filter(Boolean).join(' · ')}</h3>
+            <p className="crm-muted">{[current.email, `From ${current.sourceKind === 'email' ? 'mail' : captureSourceLabel(current.sourceKind)}${current.found ? ' on ' + formatShortDate(current.found) : ''}`].filter(Boolean).join(' · ')}</p>
           </div>
-          <div style={{ ...WRAP_ROW, gap: '0.375rem' }}>
-            {highConfidence > 0 && (
-              <button
-                type="button"
-                className="crm-btn crm-btn-primary crm-btn-sm"
-                title={`Accepts every pending suggestion with ${formatCaptureConfidence(HIGH_CONFIDENCE)} confidence or higher`}
-                disabled={busy !== null}
-                onClick={() => void acceptBatch()}
-              >
-                <Check size={12} aria-hidden="true" />
-                {busy === 'batch' ? 'Accepting...' : `Accept High-Confidence (${highConfidence}${hasMore ? '+' : ''})`}
-              </button>
-            )}
-            {items && items.length > 0 && (
-              <button
-                type="button"
-                className="crm-btn crm-btn-sm"
-                aria-expanded={expanded}
-                onClick={() => setExpanded((prev) => !prev)}
-              >
-                {expanded ? <ChevronUp size={12} aria-hidden="true" /> : <ChevronDown size={12} aria-hidden="true" />}
-                {expanded ? 'Hide' : 'Review'}
-              </button>
-            )}
-            <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" disabled={busy !== null} onClick={() => void scan()}>
-              <RefreshCw size={12} aria-hidden="true" /> {busy === 'scan' ? 'Scanning...' : 'Scan'}
-            </button>
-          </div>
-        </div>
-
-        {error && (
-          <div className="crm-subtle-banner" role="alert">
-            <span style={{ flex: 1, minWidth: 0 }}>{error}</span>
-            <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null} onClick={() => void reload()}>
-              Reload
-            </button>
-          </div>
-        )}
-        {notice && <div className="crm-dim" role="status">{notice}</div>}
-
-        {expanded && visible && visible.length > 0 && (
-          <ul style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: '0.5rem', margin: 0, padding: 0, listStyle: 'none' }}>
-            {visible.map((item) => (
-              <SuggestionRow key={item.id} item={item} busy={busy} onDecide={(decision) => void decide(item, decision)} />
-            ))}
-          </ul>
-        )}
-        {expanded && items && items.length > COMPACT_COUNT && (
-          <button type="button" className="crm-btn crm-btn-ghost crm-btn-sm" aria-expanded={showAll} onClick={() => setShowAll(!showAll)}>
-            {showAll ? 'Show fewer' : `Show ${items.length - COMPACT_COUNT} more`}
-          </button>
-        )}
-      </section>
-    );
+          <dl className="crm-plain-facts crm-capture-facts">
+            <dt>Confidence</dt><dd>{Number.isFinite(current.confidence) ? formatCaptureConfidence(current.confidence) : 'Not known'}</dd>
+            <dt>Company</dt><dd>{current.companyName || 'Not known'}</dd>
+            <dt>Owner</dt><dd>{current.owner || 'Not known'}</dd>
+          </dl>
+          <Popover>
+            <PopoverTrigger asChild><Button variant="secondary" aria-label="More suggestion actions">More</Button></PopoverTrigger>
+            <PopoverContent className="crm-view-options">
+              {current?.snippet && <blockquote>{current.snippet}</blockquote>}
+              {current && <span>{[current.jobTitle, current.domain].filter(Boolean).join(' · ')}</span>}
+              <Button variant="secondary" disabled={!!busy} onClick={() => void scan()}>Scan</Button>
+              {items && items.length > 1 && <>
+                <Button variant="secondary" disabled={!!busy || index < 1} onClick={() => setPosition(index - 1)}>Previous</Button>
+                <span>{index + 1} of {items.length} loaded</span>
+                <Button variant="secondary" disabled={!!busy || index + 1 >= items.length} onClick={() => setPosition(index + 1)}>Next</Button>
+              </>}
+            </PopoverContent>
+          </Popover>
+          <Button variant="secondary" disabled={!!busy} onClick={() => void decide(current, 'accept')}>Add {suggestionName(current)}</Button>
+          <Button variant="secondary" disabled={!!busy} onClick={() => void decide(current, 'dismiss')}>Dismiss suggestion</Button>
+          {strong.length > 0 && <div role="note"><strong className="text-sm font-medium">Strong matches use 80% or more.</strong><p className="crm-help">
+            {strong.map(suggestionName).join(', ')}. Accepting may merge contact details.</p></div>}
+          {strong.length > 0 ? <p className="crm-muted">This includes suggestions beyond the ones on screen.</p>
+            : <p>Adding a suggestion may merge contact details.</p>}
+        </section>}
+      </SidePanel>}
+    </>;
   }
 
   return (
     <section
       className="crm-card"
       style={{ gridTemplateColumns: 'minmax(0, 1fr)', overflowWrap: 'anywhere' }}
-      aria-label="Zero-Entry Auto-Capture"
+      aria-label="Suggested contacts"
       aria-busy={busy !== null}
     >
       <div style={{ ...WRAP_ROW, justifyContent: 'space-between' }}>
         <h2 style={{ ...WRAP_ROW, margin: 0, fontSize: '1rem', fontWeight: 600 }}>
-          <UserPlus size={16} aria-hidden="true" /> Zero-Entry Auto-Capture
+          <UserPlus size={16} aria-hidden="true" /> Suggested contacts
           {items && <span className="crm-pill crm-num">{pendingCount} pending</span>}
         </h2>
         <div style={WRAP_ROW}>
           {highConfidence > 0 && (
             <button
               type="button"
-              className="crm-btn crm-btn-primary crm-btn-sm"
+              className="crm-btn crm-btn-sm"
               title={`Accepts every pending suggestion with ${formatCaptureConfidence(HIGH_CONFIDENCE)} confidence or higher`}
               disabled={busy !== null}
               onClick={() => void acceptBatch()}
             >
               <Check size={13} aria-hidden="true" />
-              {busy === 'batch' ? 'Accepting...' : `Accept High-Confidence (${highConfidence}${hasMore ? '+' : ''})`}
+              {busy === 'batch' ? 'Accepting...' : 'Review strong matches'}
             </button>
           )}
           <button type="button" className="crm-btn crm-btn-sm" disabled={busy !== null} onClick={() => void scan()}>
