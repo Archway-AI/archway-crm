@@ -44,19 +44,31 @@ export async function withInstallation(adminUrl, run, adopted = false, makePool 
   url.pathname = '/' + db;
   const pool = makePool(url.href, { pipeline: false });
   database.defer(() => pool.end());
+  const roleQuery = "SELECT oid::text AS oid FROM pg_roles WHERE rolname = 'crm_app'";
+  const client = await pool.connect();
+  let created;
+  try {
+    await client.query('BEGIN');
+    await client.query('CREATE ROLE crm_app NOLOGIN');
+    ({ rows: [created] } = await client.query(roleQuery));
+    assert.ok(created?.oid, 'Missing crm_app OID');
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  cleanup.defer(async () => {
+    const { rows: [current] } = await server.query(roleQuery);
+    if (current?.oid === created.oid) await server.query('DROP ROLE crm_app');
+  });
   if (adopted) {
     const files = readdirSync(sql).filter(f => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) <= 23).sort();
     assert.equal(files.length, 23);
     for (const name of files) await pool.query(readFileSync(new URL(name, sql), 'utf8'));
   }
   await applyCrmMigrations(pool, options);
-  const roleQuery = "SELECT oid FROM pg_roles WHERE rolname = 'crm_app'";
-  const { rows: [created] } = await server.query(roleQuery);
-  assert.ok(created?.oid, 'Installation did not create crm_app');
-  cleanup.defer(async () => {
-    const { rows: [current] } = await server.query(roleQuery);
-    if (current?.oid === created.oid) await server.query('DROP ROLE crm_app');
-  });
   const fixtureUrl = url.href;
   url.username = app;
   url.password = options.appPassword;

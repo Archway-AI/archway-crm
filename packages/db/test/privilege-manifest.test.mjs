@@ -82,6 +82,38 @@ it('cleans up even when pool construction and database drop fail', { timeout: 15
   assert.deepEqual(calls, ['CREATE DATABASE', 'DROP DATABASE', 'end']);
 });
 
+for (const collision of [true, false]) {
+  const cause = collision ? 'a concurrent crm_app creation' : 'a failed crm_app OID lookup';
+  it(`rolls back without dropping a role after ${cause}`, async () => {
+    const failed = collision ? Object.assign(Error('duplicate role'), { code: '42710' }) : Error('lookup failed');
+    const calls = [];
+    const client = {
+      async query(sql) {
+        calls.push(sql);
+        if (collision && sql === 'CREATE ROLE crm_app NOLOGIN') throw failed;
+        if (sql.includes('pg_roles')) throw failed;
+        assert.doesNotMatch(sql, /pg_advisory_lock/, 'Migrations started before role reservation');
+      },
+      release() { calls.push('release'); },
+    };
+    const pool = {
+      async connect() { return client; },
+      async query(sql) {
+        if (sql.includes('server_version_num')) {
+          return { rows: [{ owner: 'admin', login: 'admin', major: 18, existing: false }] };
+        }
+        if (!sql.includes(' DATABASE ')) calls.push(sql);
+      },
+      async end() {},
+    };
+    await assert.rejects(withInstallation('postgres://admin@localhost/postgres', assert.fail, false, () => pool),
+      error => error === failed);
+    const expected = ['BEGIN', 'CREATE ROLE crm_app NOLOGIN'];
+    if (!collision) expected.push("SELECT oid::text AS oid FROM pg_roles WHERE rolname = 'crm_app'");
+    assert.deepEqual(calls, [...expected, 'ROLLBACK', 'release']);
+  });
+}
+
 it('attempts all cleanup after fixture failure and preserves a replacement login',
   { skip, timeout: 30_000 }, async () => {
     assert.ok(adminUrl, 'CRM_TEST_DATABASE_URL is required');
