@@ -5,6 +5,7 @@ import {
   applyCrmMigrations,
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
+  withOrgTx,
   CrmRepository,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
@@ -143,6 +144,38 @@ test('Phase 4 Live Postgres 18 FORCE RLS E2E: SFDC/Folk Importers, Transcript/Br
     assert.equal(ndjsonRes.status, 200);
     const ndLines = new TextDecoder().decode(ndjsonRes.buf).trim().split('\n');
     assert.equal(ndLines.length, 5);
+
+    // Recapturing one date must replace the currency and pipeline along with the amount.
+    const orgId = 'org_p4_snapshot';
+    await withOrgTx(appPool, orgId, client => client.query(
+      `INSERT INTO crm_deals (org_id, title, pipeline_slug, currency, amount_cents)
+       VALUES ($1, 'First', 'sales', 'USD', 10000), ($1, 'Second', 'sales', 'GBP', 5000)`, [orgId],
+    ));
+    const capture = async day => {
+      const res = await api('POST', '/v1/analytics/snapshots', { snapshot_date: day }, { orgId });
+      assert.equal(res.status, 201);
+      assert.equal(res.json.capturedDeals, 2);
+    };
+    await capture('2026-12-01');
+    await capture('2026-12-02');
+    await withOrgTx(appPool, orgId, client => client.query(
+      "UPDATE crm_deals SET currency = 'GBP', pipeline_slug = 'retail', amount_cents = 11000 WHERE title = 'First'",
+    ));
+    await capture('2026-12-02');
+    const range = { start_date: '2026-12-01', end_date: '2026-12-02' };
+    const all = await api('POST', '/v1/analytics/pipeline-waterfall', range, { orgId });
+    assert.equal(all.status, 200);
+    assert.equal(all.json.waterfall.unavailableReason, 'mixed_currencies');
+    assert.equal(all.json.waterfall.beginningOpenCents, null);
+    assert.equal(all.json.waterfall.reconciled, false);
+    const retail = await api('POST', '/v1/analytics/pipeline-waterfall', { ...range, pipeline_slug: 'retail' }, { orgId });
+    assert.equal(retail.status, 200);
+    assert.equal(retail.json.waterfall.newPipelineCents, 11000);
+    const exported = await api('GET', '/v1/analytics/snapshots/export.ndjson', undefined, { orgId });
+    assert.equal(exported.status, 200);
+    const snapshots = new TextDecoder().decode(exported.buf).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(snapshots.length, 4);
+    assert.deepEqual(snapshots.filter(row => row.title === 'First').map(row => row.currency), ['GBP', 'USD']);
 
     // 4. Transcript-to-CRM Agent, Pre-Meeting Brief & ai_magic Field Evaluation
     const tr = await api('POST', '/v1/agents/transcript', {
