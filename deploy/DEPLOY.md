@@ -4,7 +4,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0026` (91 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0027` (91 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
 
 ```sh
 ./deploy/single-host/up.sh --seed
@@ -48,7 +48,7 @@ Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_A
 
 ### 1. Database on Neon Postgres 18
 
-Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0026_cadence_dispatch_claims.sql` (91 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
+Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0027_snapshot_recapture.sql` (91 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
@@ -115,11 +115,26 @@ Restore into a fresh, isolated PostgreSQL 18 cluster with the matching CRM schem
    psql -X -qAt -v ON_ERROR_STOP=1 -f deploy/single-host/verify-restore.sql
    ```
 
-3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0026. It cannot verify passwords, row contents or tenant policy semantics.
+3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0027. It cannot verify passwords, row contents or tenant policy semantics.
 4. Check worker discovery before resuming senders. With a fresh app login, row security on and no active organization, compare the results of `crm_discover_active_orgs` and `crm_connections_due_orgs` against known eligible organizations. Forced row security can silently hide every organization when a restored function has the wrong owner. Each function needs a trusted owner independent of both service roles, with superuser or `BYPASSRLS` status, schema usage and read access to its source tables. Preserve the hardened search path from migration 0020. Never grant bypass to the app. Keep traffic stopped if discovery or permissions are unexpected.
 5. A scheduler column failure requires checking the type and name of `crm_cadence_runs.scheduler_polled_at` and following the upgrade instructions below for earlier approval-only candidates. Verify actual app and backup logins, compare records to a trusted snapshot and test tenant isolation. Reconcile uncertain dispatch claims against external acknowledgements before resuming senders.
 
 For an offline regression test with PostgreSQL 18 tools on PATH, run `bash scripts/test-restore-check.sh` as an unprivileged user. It creates its own disposable socket-only cluster and uses no configured database.
+
+## Pipeline snapshot upgrades and recovery
+
+Pause snapshot saves, reports and exports during the upgrade. Apply migration
+[`0027_snapshot_recapture.sql`](../sql/0027_snapshot_recapture.sql) before starting
+the updated API. Run the restore check above on a restored database. Update every
+API instance together. Older readers include superseded deals and older writers
+cannot restore them to a snapshot. Keep reporting paused on rollback until all
+instances understand the same schema.
+
+A save replaces the set of active deals for that organization and date, even
+when the set is empty. Previous dates stay intact. The migration leaves existing
+snapshots unchanged. If a historical save was inaccurate, reconcile it with
+contemporaneous records. Saving today’s figures under an earlier date would
+rewrite that date with current values.
 
 ## Cadence dispatch upgrades and recovery
 

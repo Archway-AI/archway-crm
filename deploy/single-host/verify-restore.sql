@@ -145,6 +145,12 @@ BEGIN
     failures := failures || ARRAY['scheduler column'];
   END IF;
 
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_pipeline_snapshots')
+    AND attname = 'superseded_at' AND atttypid = 'timestamptz'::regtype
+    AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef AND attgenerated = '') THEN
+    failures := failures || ARRAY['snapshot recapture column'];
+  END IF;
+
   IF cardinality(failures) > 0 THEN
     RAISE EXCEPTION 'CRM_RESTORE_NOT_READY: %', array_to_string(failures, ', ');
   END IF;

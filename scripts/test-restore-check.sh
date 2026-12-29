@@ -58,6 +58,7 @@ discovery() {
 [[ "$(admin -f "$check")" == CRM_RESTORE_READY ]]
 [[ "$(discovery)" == 'crm_app|on||0|2|2' ]]
 echo 'App role sees no direct rows and discovers both organizations'
+expect_failure 'snapshot recapture column' 'ALTER TABLE public.crm_pipeline_snapshots RENAME COLUMN superseded_at TO old_superseded_at'
 admin <<'SQL'
 CREATE ROLE test_owner NOLOGIN NOBYPASSRLS;
 GRANT USAGE ON SCHEMA public TO test_owner;
