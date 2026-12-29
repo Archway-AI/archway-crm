@@ -7,7 +7,9 @@ test('pending checkout after reload warns against a second payment without promi
     assert.deepEqual(pendingPayment(reference), {
       heading: reference === 'PO:123' ? 'Purchase order recorded.' : 'Payment pending.',
       offline: reference === 'PO:123' || reference === 'intent_wire_po_123',
-      guidance: 'Wait for confirmation. Do not submit another payment.',
+      guidance: reference === 'PO:123'
+        ? 'Payment is not confirmed. Follow the payment terms agreed with the seller.'
+        : 'Payment is not confirmed. Check with the seller before submitting another payment request.',
     });
   }
 });

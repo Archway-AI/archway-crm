@@ -4,7 +4,9 @@ export function pendingPayment(reference: string | null) {
   return {
     offline: purchaseOrder || reference?.startsWith('intent_wire_po_') === true,
     heading: purchaseOrder ? 'Purchase order recorded.' : 'Payment pending.',
-    guidance: 'Wait for confirmation. Do not submit another payment.',
+    guidance: purchaseOrder
+      ? 'Payment is not confirmed. Follow the payment terms agreed with the seller.'
+      : 'Payment is not confirmed. Check with the seller before submitting another payment request.',
   };
 }
 
