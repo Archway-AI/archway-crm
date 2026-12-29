@@ -1,7 +1,7 @@
 import { Disclosure } from '@archwayai/ui/ui';
 import { DataTable } from '@archwayai/ui/ui';
 import { ArrowRightLeft, Mail, Notebook, Phone, FileText } from 'lucide-react';
-import { formatCurrencyCents, formatHumanLabel, formatRelativeTime, formatShortDate, recordOwnerLabel, stageRule } from '@/lib/format';
+import { formatCurrencyCents, formatHumanLabel, formatRelativeTime, formatShortDate, stageRule } from '@/lib/format';
 
 function eventTime(value: unknown) {
   return formatRelativeTime(typeof value === 'string' ? value : null);
@@ -10,11 +10,14 @@ function eventTime(value: unknown) {
 type Entry = Record<string, unknown>;
 
 export function actorLabel(entry: Entry) {
-  const id = String(entry.actor_id ?? '');
   const kind = String(entry.actor_kind ?? '');
-  if (kind === 'assistant' || (kind === 'agent' && (!id || id === 'assistant'))) return 'Assistant';
-  const name = id || entry.actor_name ? recordOwnerLabel(id.replace(/^crm-/, ''), entry.actor_name) : 'Name unavailable';
-  return (kind === 'person' || kind === 'user' ? 'Person' : formatHumanLabel(kind, 'Unknown')) + ' · ' + name;
+  const id = String(entry.actor_id ?? '').trim();
+  const display = typeof entry.actor_name === 'string' ? entry.actor_name.trim() : '';
+  const name = display && display.toLowerCase() !== id.toLowerCase() ? display : '';
+  if (kind === 'assistant' || (kind === 'agent' && !name)) return 'Assistant';
+  if (kind === 'flow' && !name) return 'Automation';
+  const role = kind === 'person' || kind === 'user' ? 'Person' : formatHumanLabel(kind, 'Unknown');
+  return role + ' · ' + (name || 'Name unavailable');
 }
 
 function valueLabel(key: string, value: unknown, currency: string): string {

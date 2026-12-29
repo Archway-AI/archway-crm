@@ -317,10 +317,10 @@ interface ExecutiveDigestPayload {
   gtm_command_center?: {
     high_lane_share_pct: number | null;
     top_origin_bucket: string | null;
-    revivable_pipeline_currency?: string;
+    revivable_pipeline_currency?: string | null;
     missing_fx_pairs?: string[];
-    revivable_pipeline_cents: number;
-    ready_revivals: number;
+    revivable_pipeline_cents: number | null;
+    ready_revivals: number | null;
     single_threaded_deals: number;
     threading_at_risk_cents: number;
     dreaming_has_drift: boolean;

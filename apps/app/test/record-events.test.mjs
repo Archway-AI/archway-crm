@@ -16,7 +16,9 @@ test('changes show who and both values and preserve the source with the receipt'
     ['person','internal_user_487','Casey','Casey'],
     ['person','internal_user_487',null,'Name unavailable'],
     ['user','internal_user_487','internal_user_487','Name unavailable'],
-    ['agent','reply_agent',null,'Agent · Reply Agent'],
+    ['agent','internal_user_487','Reply Agent','Agent · Reply Agent'],
+    ['agent','internal_user_487',null,'Assistant'],
+    ['flow','internal_user_487',null,'Automation'],
   ]) {
     const history = [{id:'change',actor_kind,actor_id,actor_name,source_kind:'api',ledger_receipt_id:'receipt-id',
       occurred_at:'2024-12-01',field_changes_json:{stage_slug:{before:'proposal',after:'negotiation'}}}];
