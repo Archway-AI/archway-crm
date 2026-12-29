@@ -2,17 +2,20 @@
 
 import { LonePage } from '@archwayai/ui/ui';
 import { Suspense } from 'react';
-import { useSearchParams } from 'next/navigation';
+import { usePathname, useSearchParams } from 'next/navigation';
+import { consoleSignInPrompt } from '@/lib/sign-in';
 
-function SignInFailure() {
-  const status = useSearchParams().get('auth');
-  if (status === 'expired') {
-    return <p role="alert">We could not finish signing in. This sign-in attempt expired. Try again.</p>;
-  }
-  if (status === 'invalid' || status === 'token_failed' || status === 'refused') {
-    return <p role="alert">We could not finish signing in. Try again.</p>;
-  }
-  return null;
+function SignInLink() {
+  const pathname = usePathname();
+  const params = useSearchParams();
+  const { href, message } = consoleSignInPrompt(pathname, params.toString());
+  return (
+    <>
+      {message && <p role="alert">{message}</p>}
+      <a className="crm-btn" href={href}>Sign in with Archway Console</a>
+      <p className="crm-muted">After sign-in, you’ll return to this page.</p>
+    </>
+  );
 }
 
 export function CrmSignIn() {
@@ -20,9 +23,7 @@ export function CrmSignIn() {
     <LonePage>
       <section className="crm-sign-in">
         <h1>Sign in to CRM</h1>
-        <Suspense><SignInFailure /></Suspense>
-        <a className="crm-btn" href="/api/auth/sign-in?returnTo=/today">Continue with Archway</a>
-        <p className="crm-muted">Archway brings you back to Today.</p>
+        <Suspense><SignInLink /></Suspense>
       </section>
     </LonePage>
   );

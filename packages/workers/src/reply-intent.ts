@@ -1,6 +1,37 @@
+import { applyPrivacyTier, mailboxReplyContent, type MailboxPrivacyTier, type SyncedEmailMessage } from '@archwayai/crm-mail';
 import { CrmWave6Repository, type ActorContext } from '@archwayai/crm-db';
 import type { CrmAiClient, CrmAiExecutionMeta } from './ai-gateway.js';
 import type { CrmWorkerDeps } from './index.js';
+
+const OPT_OUT = /\b(unsubscribe|opt[\s-]?out|remove\s+me|take\s+me\s+off|stop\s+(?:emailing|contacting)|do\s+not\s+(?:contact|email))\b/i;
+
+function explicitOptOut(subject: string, body: string): string | undefined {
+  // Reply and forward subjects may describe the previous message. Check the sender’s own lines.
+  const lines = body.split(/\r?\n/);
+  if (!/^\s*(?:re|fw|fwd):/i.test(subject)) lines.unshift(subject);
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (/^(?:On .+ wrote:|-+\s*(?:Original Message|Forwarded message)\s*-+|--$)/i.test(line)) break;
+    if (!line || line.startsWith('>')) continue;
+    for (const clause of line.split(/[.!?;,]/)) {
+      const match = OPT_OUT.exec(clause);
+      if (!match) continue;
+      const before = clause.slice(0, match.index).trim();
+      const after = clause.slice(match.index + match[0].length).trim();
+      if (/\b(?:not|never|no\s+longer|don['’]t|didn['’]t|cannot|can['’]t)\b/i.test(before)) continue;
+      if (/\b(?:to|or|click|reply|type|select|link|the)$/i.test(before) && !/\b(?:(?:want|like|need|wish)(?: you)?|writing|asking|requesting|trying) to$/i.test(before)) continue;
+      if (/^(?:link|button|page|option|here|click|by|at|https?:|instructions)/i.test(after)) continue;
+      return match[0];
+    }
+  }
+}
+
+export function prepareMailboxMessage(message: SyncedEmailMessage, tier: MailboxPrivacyTier) {
+  const redacted = applyPrivacyTier(message, tier);
+  return message.direction === 'inbound' && explicitOptOut(message.subject, message.bodyText ?? '')
+    ? { ...redacted, explicitOptOut: true }
+    : redacted;
+}
 
 export type BuyerReplyIntent =
   | 'unsubscribe_optout'
@@ -49,6 +80,7 @@ export function classifyBuyerReplyIntent(input: {
   bodyText: string;
   dealTitle?: string | null;
   companyName?: string | null;
+  withdrawalRecorded?: boolean;
 }): ReplyIntentClassification {
   const combined = `${input.subject}\n${input.bodyText}`;
   const lower = combined.toLowerCase();
@@ -73,10 +105,8 @@ export function classifyBuyerReplyIntent(input: {
   );
 
   // 1. COMPLIANCE FIRST: Unsubscribe / Opt-out
-  const optOutMatch = combined.match(
-    /\b(unsubscribe|opt[\s-]?out|remove\s+me|take\s+me\s+off|stop\s+(?:emailing|contacting)|do\s+not\s+contact)\b/i,
-  );
-  if (optOutMatch) {
+  const optOutPhrase = explicitOptOut(input.subject, input.bodyText);
+  if (optOutPhrase || input.withdrawalRecorded) {
     return {
       intent: 'unsubscribe_optout',
       confidenceBps: 9800,
@@ -84,11 +114,13 @@ export function classifyBuyerReplyIntent(input: {
       risk: 'low',
       proposalKind: 'opt_out_compliance',
       headline: `Auto-enforced opt-out for ${input.fromEmail}`,
-      rationale: `Detected explicit opt-out phrase ("${optOutMatch[0]}"). Contact consent flipped to 'withdrawn' and active cadences halted automatically.`,
+      rationale: optOutPhrase
+        ? `Detected explicit opt-out phrase ("${optOutPhrase}"). Contact consent withdrawn and active cadences halted.`
+        : 'Mailbox ingestion recorded a withdrawal and halted active cadences.',
       extractedSignals: {
         procurementEmails: [],
         mentionsSecurityReview: false,
-        optOutPhrase: optOutMatch[0],
+        optOutPhrase,
       },
       draftReplySubject: baseSubject,
       draftReplyText: '',
@@ -305,6 +337,10 @@ export async function classifyBuyerReplyWithAi(
     });
 
     const rawIntent = String(res.json.intent ?? '').trim() as BuyerReplyIntent;
+    // Only an explicit sender instruction can trigger automatic withdrawal.
+    if (rawIntent === 'unsubscribe_optout') {
+      return { classification: deterministic, aiMeta: { provider: 'deterministic', model: 'compliance-guard-v1', usedLlm: false } };
+    }
     if (!VALID_REPLY_INTENTS.has(rawIntent)) {
       throw new Error(`Invalid LLM intent '${rawIntent}'`);
     }
@@ -334,9 +370,7 @@ export async function classifyBuyerReplyWithAi(
           ? res.json.draftReplySubject.trim().slice(0, 200)
           : deterministic.draftReplySubject,
       draftReplyText:
-        rawIntent === 'unsubscribe_optout'
-          ? ''
-          : typeof res.json.draftReplyText === 'string' && res.json.draftReplyText.trim().length > 0
+        typeof res.json.draftReplyText === 'string' && res.json.draftReplyText.trim().length > 0
             ? res.json.draftReplyText.trim().slice(0, 2000)
             : deterministic.draftReplyText,
     };
@@ -383,6 +417,8 @@ export async function processInboundReplyIntent(
     externalMessageId?: string;
   },
   opts: {
+    deterministicOnly?: boolean;
+    mailboxEvent?: { tier: MailboxPrivacyTier; personId: string | null; withdrawal?: { personUpdated: boolean; stoppedCadenceIds: string[] } };
     classifier?: (arg: {
       fromEmail: string;
       subject: string;
@@ -400,6 +436,9 @@ export async function processInboundReplyIntent(
   complianceEnforcement?: { personUpdated: boolean; stoppedCadenceIds: string[] };
   createdTaskId: string | null;
 }> {
+  if (opts.mailboxEvent) {
+    input = { ...input, ...mailboxReplyContent(input, opts.mailboxEvent.tier) };
+  }
   const wave6 = new CrmWave6Repository(deps.pool);
   const agentCtx: ActorContext = {
     ...ctx,
@@ -433,13 +472,19 @@ export async function processInboundReplyIntent(
   }
 
   const resolvedPersonId = person ? String(person.id) : null;
+  if (opts?.mailboxEvent && opts.mailboxEvent.personId !== resolvedPersonId) {
+    throw new Error('Mailbox contact changed before reply classification');
+  }
   const resolvedDealId = deal ? String(deal.id) : null;
   const dealTitle = deal?.title ? String(deal.title) : null;
 
   let classification: ReplyIntentClassification;
   let aiMeta: CrmAiExecutionMeta;
 
-  if (opts.classifier) {
+  if (opts.mailboxEvent?.withdrawal || opts.mailboxEvent?.tier === 'metadata_only' || opts.deterministicOnly) {
+    classification = classifyBuyerReplyIntent({ ...input, dealTitle, withdrawalRecorded: !!opts.mailboxEvent?.withdrawal });
+    aiMeta = { provider: 'deterministic', model: 'rule-engine-v1', usedLlm: false };
+  } else if (opts.classifier) {
     classification = await opts.classifier({
       fromEmail: input.fromEmail,
       subject: input.subject,
@@ -463,8 +508,8 @@ export async function processInboundReplyIntent(
 
   // Immediate zero-lag compliance enforcement on opt-out
   if (classification.intent === 'unsubscribe_optout') {
-    let complianceEnforcement: { personUpdated: boolean; stoppedCadenceIds: string[] } | undefined;
-    if (resolvedPersonId) {
+    let complianceEnforcement = opts?.mailboxEvent?.withdrawal;
+    if (resolvedPersonId && !complianceEnforcement) {
       complianceEnforcement = await wave6.enforceOptOutCompliance(agentCtx, resolvedPersonId, {
         reason: `Inbound opt-out reply ("${classification.extractedSignals.optOutPhrase ?? 'unsubscribe'}")`,
         dealId: resolvedDealId,

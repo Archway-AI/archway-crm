@@ -1,6 +1,6 @@
 'use client';
 
-import { mixedCurrencies, windowAmount } from '@/lib/report-totals';
+import { mixedCurrencies, windowAmount, windowTotal } from '@/lib/report-totals';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { Notice } from './Notice';
 import { Initials } from './Initials';
@@ -55,6 +55,7 @@ interface ForecastData {
   };
   reps: Array<{
     owner_id: string;
+    owner_name?: string | null;
     quota_cents: number;
     closed_won_cents: number;
     commit_cents: number;
@@ -141,6 +142,7 @@ interface RenewalRadarData {
     deal_id: string | null;
     deal_title: string | null;
     owner_id: string | null;
+    owner_name?: string | null;
     arr_cents: number;
     renewal_date: string;
     days_until_renewal: number;
@@ -152,6 +154,8 @@ interface RenewalRadarData {
 }
 
 interface OriginBucketsData {
+  currency?: string;
+  missing_fx_pairs?: string[];
   generated_at: string;
   motion_lanes: {
     high_count: number;
@@ -209,6 +213,8 @@ interface OriginBucketsData {
 }
 
 interface RevivalRadarData {
+  currency?: string;
+  missing_fx_pairs?: string[];
   generated_at: string;
   total_revivable_deals: number;
   total_revivable_pipeline_cents: number;
@@ -257,6 +263,7 @@ interface ThreadingGapsData {
     company_name: string;
     stage_slug: string;
     owner_id: string | null;
+    owner_name?: string | null;
     primary_person_id: string | null;
     amount_cents: number;
     close_date: string | null;
@@ -310,6 +317,8 @@ interface ExecutiveDigestPayload {
   gtm_command_center?: {
     high_lane_share_pct: number | null;
     top_origin_bucket: string | null;
+    revivable_pipeline_currency?: string;
+    missing_fx_pairs?: string[];
     revivable_pipeline_cents: number;
     ready_revivals: number;
     single_threaded_deals: number;
@@ -417,6 +426,64 @@ export function DeliveryRefusal({pipelineReadable, loading, refresh, missingFore
     <Button variant="secondary" disabled={loading} onClick={refresh}>Refresh</Button>}>
     <div>{pipelineReadable ? 'Your role can read the pipeline.' : 'Your role cannot send this report.'} Report delivery needs more access. {missingForecast && 'Forecast unavailable.'}</div>
   </Notice>;
+}
+
+/**
+ * Resolves the currency used for revivable pipeline amounts without inheriting the
+ * quarterly forecast currency, because attribution and revival totals convert to USD.
+ */
+export function resolveRevivalCurrency(
+  source?: { revivable_pipeline_currency?: string | null; currency?: string | null } | null,
+): string {
+  const raw = source?.revivable_pipeline_currency ?? source?.currency ?? '';
+  const normalized = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  return normalized || 'USD';
+}
+
+/**
+ * Formats a concise, deduplicated missing-FX disclosure for Reports views.
+ */
+export function formatMissingFxNotice(
+  missingPairs?: readonly string[] | null,
+  scope: 'origin' | 'revival' | 'digest' = 'revival',
+): string | null {
+  if (!Array.isArray(missingPairs) || missingPairs.length === 0) return null;
+  const cleaned = Array.from(
+    new Set(
+      missingPairs
+        .map((pair) => (typeof pair === 'string' ? pair.trim() : ''))
+        .filter((pair) => pair.length > 0),
+    ),
+  ).sort();
+  if (cleaned.length === 0) return null;
+  const list = cleaned.join(', ');
+  if (scope === 'digest') return `Missing FX: ${list}`;
+  if (scope === 'origin') {
+    return `Won revenue totals exclude deals with missing exchange rates for ${list}. Add FX rates in Catalog & Settings for complete totals.`;
+  }
+  return `Revivable pipeline totals exclude closed-lost deals with missing exchange rates for ${list}. Add FX rates in Catalog & Settings to include them.`;
+}
+
+export function ExecutiveDigestCommandPills({
+  digest,
+}: {
+  digest: Pick<ExecutiveDigestPayload, 'currency' | 'gtm_command_center'>;
+}) {
+  const gtm = digest.gtm_command_center;
+  if (!gtm) return null;
+  const missingFx = formatMissingFxNotice(gtm.missing_fx_pairs, 'digest');
+  return (
+    <>
+      {missingFx && <p className="crm-subtle-banner" role="status">{missingFx}</p>}
+      <dl className="crm-plain-facts">
+        <dt>Top source</dt><dd>{!missingFx && gtm.top_origin_bucket ? formatHumanLabel(gtm.top_origin_bucket) : 'Not known'}</dd>
+        <dt>Personal follow-up</dt><dd>{gtm.high_lane_share_pct == null ? 'Not known' : gtm.high_lane_share_pct + '%'}</dd>
+        <dt>Ready for follow-up</dt><dd>{gtm.ready_revivals ?? 'Not known'} · {amount(gtm.revivable_pipeline_cents, resolveRevivalCurrency(gtm))}</dd>
+        <dt>One contact</dt><dd>{gtm.single_threaded_deals ?? 'Not known'} · {amount(gtm.threading_at_risk_cents, digest.currency)}</dd>
+        <dt>Dreaming</dt><dd>{gtm.dreaming_has_drift == null ? 'Not known' : gtm.dreaming_has_drift ? 'Update ready' : 'Synced'}</dd>
+      </dl>
+    </>
+  );
 }
 
 export function ReportsDashboardView({ initialData = null }: { initialData?: Record<string, unknown> | null }) {
@@ -768,9 +835,15 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
   const upcomingCount = renewals && Number.isSafeInteger(renewals.counts.total_upcoming) && Number.isSafeInteger(renewals.counts.overdue)
     ? renewals.counts.total_upcoming - renewals.counts.overdue : NaN;
   const [renewalCompany, setRenewalCompany] = useState<{id:string; name:string} | null>(null);
+  const revivalCurrency = resolveRevivalCurrency(revivalRadar);
+  const revivalMissingFx = formatMissingFxNotice(revivalRadar?.missing_fx_pairs);
+  const originMissingFx = formatMissingFxNotice(originBuckets?.missing_fx_pairs, 'origin');
   const revivalAmount = (count: number, ...windows: RevivalRadarData['items'][number]['window'][]) => {
     const rows = (revivalRadar?.items ?? []).filter(item => windows.includes(item.window));
-    return windowAmount(rows.map(item => item.amount_cents), count, mixedCurrencies(rows));
+    const values = rows.map(item => item.amount_cents);
+    const mixed = mixedCurrencies(rows);
+    const total = windowTotal(values, count);
+    return mixed || total === null ? windowAmount(values, count, mixed) : amount(total, revivalCurrency);
   };
   const upcoming = renewals?.upcoming_renewals ?? [];
   const mixedRenewals = renewals?.retention_unavailable_reason === 'Multiple currencies' || mixedCurrencies(upcoming);
@@ -856,19 +929,13 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           {!forecast.reps.length && <p>No rep deals or quotas for this quarter.</p>}
           {forecast.reps.length > 0 && !forecast.reps.some(rep => rep.quota_cents > 0) && <p>No quota set for this quarter.</p>}
           {forecast.reps.map(rep => <div key={rep.owner_id} className="crm-section-head">
-            <span>{recordOwnerLabel(rep.owner_id, undefined)}</span>
+            <span>{recordOwnerLabel(rep.owner_id, rep.owner_name)}</span>
             <span>{formatCurrencyCents(rep.closed_won_cents + rep.commit_cents, forecast.currency)} / {rep.quota_cents > 0 ? formatCurrencyCents(rep.quota_cents, forecast.currency) : 'No quota'}{rep.quota_cents > 0 && ' · ' + targetShare(rep)}</span>
           </div>)}
         </section> : unavailable('Forecast')}
         {digest?.gtm_command_center && !denied && <section>
           <h3>Sales summary · {quarterLabel(digest.quarter)}</h3>
-          <dl className="crm-plain-facts">
-            <dt>Top source</dt><dd>{digest.gtm_command_center.top_origin_bucket ? formatHumanLabel(digest.gtm_command_center.top_origin_bucket) : 'Not known'}</dd>
-            <dt>Personal follow-up</dt><dd>{digest.gtm_command_center.high_lane_share_pct == null ? 'Not known' : digest.gtm_command_center.high_lane_share_pct + '%'}</dd>
-            <dt>Ready for follow-up</dt><dd>{digest.gtm_command_center.ready_revivals ?? 'Not known'} · {amount(digest.gtm_command_center.revivable_pipeline_cents, digest.currency)}</dd>
-            <dt>One contact</dt><dd>{digest.gtm_command_center.single_threaded_deals ?? 'Not known'} · {amount(digest.gtm_command_center.threading_at_risk_cents, digest.currency)}</dd>
-            <dt>Dreaming</dt><dd>{digest.gtm_command_center.dreaming_has_drift == null ? 'Not known' : digest.gtm_command_center.dreaming_has_drift ? 'Update ready' : 'Synced'}</dd>
-          </dl>
+          <ExecutiveDigestCommandPills digest={digest} />
         </section>}
         </>}
         {view === 'Renewals' && renewals && <>
@@ -971,6 +1038,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
               <dt>Open value</dt><dd>{mixedOpen ? 'Multiple currencies' : amount(digest.kpis.open_pipeline_cents, digest.currency)}</dd>
               <dt>Expected</dt><dd>{mixedOpen ? 'Multiple currencies' : amount(digest.kpis.weighted_pipeline_cents, digest.currency)}</dd>
             </dl> : <p>{digest.headline}</p>}
+            <ExecutiveDigestCommandPills digest={digest} />
             <div className="crm-framed"><table className="crm-table"><thead><tr><th>Priority</th><th>Deal</th></tr></thead>
               <tbody>{digest.recommended_actions.map((action, index) => {
                 const matches = digest.at_risk_deals.filter(deal => deal.title && action.endsWith(' ' + deal.title));
@@ -1133,6 +1201,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       {view === 'Where leads come from' && <>
       {originBuckets ? (
       <>
+        {originMissingFx && !originBuckets.calibration_alerts.some(alert => alert.code === 'MISSING_FX') && (
+          <div className="crm-subtle-banner" role="status">{originMissingFx}</div>
+        )}
         {originBuckets && originBuckets.calibration_alerts.some(alert => alert.severity === "warn") && (
           <div style={{ display: 'grid', gap: '0.375rem' }}>
             {originBuckets.calibration_alerts.filter(alert => alert.severity === "warn").map((alert) => (
@@ -1179,10 +1250,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                       {row.win_rate_bps != null && row.won_deals_count + row.lost_deals_count > 0 ? `${Math.round(row.win_rate_bps / 100)}%` : '—'}
                     </td>
                     <td data-label="Won amount" className="crm-num" style={{ textAlign: 'right' }}>
-                      {salesAmount(row.won_revenue_cents)}
+                      {amount(row.won_revenue_cents, originBuckets.currency ?? 'USD')}
                     </td>
                     <td data-label="Per lead" className="crm-num" style={{ textAlign: 'right' }}>
-                      {row.leads_count > 0 ? salesAmount(row.revenue_per_lead_cents) : '—'}
+                      {row.leads_count > 0 ? amount(row.revenue_per_lead_cents, originBuckets.currency ?? 'USD') : '—'}
                     </td>
                     <td data-label="Days to close" className="crm-num" style={{ textAlign: 'right' }}>
                       {row.avg_won_days_in_motion !== null
@@ -1287,7 +1358,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                     {item.competitor && <span className="crm-pill crm-pill-warn">vs. {item.competitor}</span>}
                   </div>
                   <span className="crm-dim crm-num" style={{ fontSize: '0.75rem' }}>
-                    {amount(item.amount_cents)} · {item.time_in_motion_days}d in motion
+                    {amount(item.amount_cents, originBuckets.currency ?? 'USD')} · {item.time_in_motion_days}d in motion
                   </span>
                 </div>
                 <p style={{ margin: 0, fontSize: '0.8125rem', color: 'var(--ds-ink-2)' }}>
@@ -1414,12 +1485,12 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
           message="No customer renewals fall inside the next 90 days."
           columns={[
             {id:'company', label:'Company', width:'39%', phone:'primary', cell:item => <><Initials name={item.company_name}/>{item.company_name}
-              <span className="crm-renewal-owner crm-help">Owner · {recordOwnerLabel(item.owner_id, undefined)}</span>
+              <span className="crm-renewal-owner crm-help">Owner · {recordOwnerLabel(item.owner_id, item.owner_name)}</span>
               {item.risk_reasons.length > 0 && <span className="crm-help block">{item.risk_reasons.join(' · ')}</span>}</>},
             {id:'date', label:'Renews', phone:'state', cell:item => formatShortDate(item.renewal_date)},
             {id:'window', label:'In', phone:'secondary', cell:item => item.days_until_renewal == null ? 'Unavailable' : item.days_until_renewal < 0
               ? <span className="crm-job-failed">{Math.abs(item.days_until_renewal)} days overdue</span> : `${item.days_until_renewal} days`},
-            {id:'owner', label:'Owner', cell:item => <><Initials name={recordOwnerLabel(item.owner_id, undefined)}/>{recordOwnerLabel(item.owner_id, undefined)}</>},
+            {id:'owner', label:'Owner', cell:item => <><Initials name={recordOwnerLabel(item.owner_id, item.owner_name)}/>{recordOwnerLabel(item.owner_id, item.owner_name)}</>},
             {id:'amount', label:'Per year', phone:'value', align:'right', cell:item => salesAmount(item.arr_cents)},
           ]}
           rowActions={item => item.company_id && <Button size="sm" variant="secondary"
@@ -1453,7 +1524,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
                 <tr key={String(item.company_id) + item.renewal_date}><td><span className="crm-report-lead">{item.company_name}</span>
                   {item.days_until_renewal < 0 && <p className="crm-job-failed">{Math.abs(item.days_until_renewal)} days overdue</p>}
                   {item.deal_title && <p className="crm-help">{item.deal_title}</p>}
-                  <p className="crm-help">{item.risk_reasons.join(' · ')}</p></td><td>{recordOwnerLabel(item.owner_id, undefined)}</td></tr>)}</tbody>
+                  <p className="crm-help">{item.risk_reasons.join(' · ')}</p></td><td>{recordOwnerLabel(item.owner_id, item.owner_name)}</td></tr>)}</tbody>
             </table></div>}
             <label className="crm-form-field"><span className="crm-form-label">Next step</span>
               <CrmSelect ariaLabel="Next step" className="crm-renewal-action" disabled={loading || queueingRenewals || renewalRefused} value="draft" onChange={() => {}}
@@ -1513,16 +1584,21 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       {view === 'Lost deals' && <>
       {revivalRadar ? (
       <div className="crm-runs" style={{ gap: '0.875rem' }}>
+        {revivalMissingFx && (
+          <div className="crm-subtle-banner" role="status">
+            <strong>Incomplete FX coverage.</strong> {revivalMissingFx}
+          </div>
+        )}
         <MetricStrip label="Follow-up windows" items={[
           {label:'Time to ask again', value:revivalRadar.counts.ready_now, caption:revivalAmount(revivalRadar.counts.ready_now, 'ready_now')},
           {label:'In the next 30 days', value:revivalRadar.counts.next_30d, caption:revivalAmount(revivalRadar.counts.next_30d, 'next_30d')},
           {label:'In 2 to 3 months', value:revivalRadar.counts.next_60d + revivalRadar.counts.next_90d, caption:revivalAmount(revivalRadar.counts.next_60d + revivalRadar.counts.next_90d, 'next_60d', 'next_90d')},
-          {label:'Could come back', value:mixedCurrencies(revivalRadar.items) ? 'Multiple currencies' : salesAmount(revivalRadar.total_revivable_pipeline_cents), caption:revivalRadar.total_revivable_deals + ' lost deals'},
+          {label:`Could come back (${revivalCurrency})`, value:mixedCurrencies(revivalRadar.items) ? 'Multiple currencies' : amount(revivalRadar.total_revivable_pipeline_cents, revivalCurrency), caption:revivalRadar.total_revivable_deals + ' lost deals'},
         ]}/>
 
         {reviewRevivals.length > 0 && <SidePanel title="Lost deals" onClose={() => setReviewRevivals([])}>
           {revivalRadar.items.filter(item => reviewRevivals.includes(item.deal_id)).map(item =>
-            <section key={item.deal_id}><h3 className="crm-report-lead">{item.company_name}</h3><p className="crm-help">{salesAmount(item.amount_cents)}{item.days_until_revival <= 0 && ' · Ready to revisit'}</p>
+            <section key={item.deal_id}><h3 className="crm-report-lead">{item.company_name}</h3><p className="crm-help">{amount(item.amount_cents, item.currency || revivalCurrency)}{item.days_until_revival <= 0 && ' · Ready to revisit'}</p>
               <dl className="crm-plain-facts"><dt>Next check</dt><dd>{item.days_until_revival <= 0 ? 'Now' : formatShortDate(item.revival_date)}</dd>
               <dt>Reason</dt><dd>{item.reason_for_loss || 'Not known'}</dd></dl>
               </section>)}
@@ -1538,7 +1614,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             {id:'company', label:'Company', width:'23%', phone:'primary', cell:item => <><Initials name={item.company_name || item.deal_title}/>{item.company_name || item.deal_title}</>},
             {id:'reason', label:'In their words', width:'39%', phone:'extra', cell:item => item.reason_for_loss ? <q>{item.reason_for_loss}</q> : 'No reason recorded'},
             {id:'date', label:'Ask again', phone:'state', cell:item => item.days_until_revival <= 0 ? <span className="crm-result-warning">Now</span> : formatShortDate(item.revival_date)},
-            {id:'amount', label:'Amount', width:'13%', phone:'value', align:'right', cell:item => salesAmount(item.amount_cents)},
+            {id:'amount', label:'Amount', width:'13%', phone:'value', align:'right', cell:item => amount(item.amount_cents, item.currency || revivalCurrency)},
           ]}
           rowActions={item => <Button variant="secondary" size="sm" disabled={queueingRevivals}
             onClick={() => setReviewRevivals([item.deal_id])}>Draft email</Button>}/>

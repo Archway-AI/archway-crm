@@ -36,6 +36,7 @@ CRM_COMMERCE_WEBHOOK_SECRET=$(openssl rand -hex 24)
 ARCHWAY_CRM_ORG_ID=org_demo
 ARCHWAY_CRM_WORKER_ORGS=org_demo
 CRM_MAIL_PROVIDER=sandbox
+CRM_DISABLE_AUTOMATED_OUTBOUND=1
 CRM_AI_PROVIDER=auto
 EOF
   echo "Generated strong local secrets at ${ENV_FILE} (mode 600)."
@@ -52,7 +53,7 @@ echo "Starting Postgres 18 and waiting for healthy status..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --wait postgres
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" build crm-api
 
-echo "Applying migrations 0001..0021 and bootstrapping least-privilege crm_app role..."
+echo "Applying schema migrations and bootstrapping least-privilege crm_app role..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" run --rm --no-deps \
   -e ADMIN_DATABASE_URL="postgres://crm_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/archway_crm" \
   -e CRM_APP_PASSWORD="${CRM_APP_PASSWORD}" \

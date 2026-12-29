@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import { ToastProvider, useToast } from '@archwayai/ui/ui';
 import { CustomValueInput } from './CustomValueInput';
 
@@ -28,7 +29,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import { BookUser, LockKeyhole, TriangleAlert, Archive, ArrowUpRight, Bookmark, Check, ChevronDown, ChevronLeft, ChevronRight, Columns3, Copy, ExternalLink, Filter, GitMerge, ListPlus, PanelRightOpen, Pencil, Plus, Search, Send, Share2, Gauge, UserCheck, X } from 'lucide-react';
+import { BookUser, LockKeyhole, TriangleAlert, Archive, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, ExternalLink, Filter, GitMerge, ListPlus, PanelRightOpen, Pencil, Search, Send, Share2, Gauge, UserCheck, X } from 'lucide-react';
 import { slugify, type FilterChip, type FilterNode } from '@archwayai/crm-contracts';
 import {
   buildFilterAstFromRules,
@@ -182,8 +183,7 @@ function EntityAvatar({
 
 function Teammate({ row }: { row: Record<string, unknown> }) {
   const name = recordOwnerLabel(row.owner_id, row.owner_name);
-  if (name === 'Unassigned') return <span className="crm-dim">{name}</span>;
-  if (name === 'Name unavailable') return <span className="crm-dim">—</span>;
+  if (name === 'Unassigned' || name === 'Assigned owner') return <span className="crm-dim">{name}</span>;
   return <span className="crm-owner"><EntityAvatar label={name} round/>{name}</span>;
 }
 
@@ -321,15 +321,6 @@ const BULK_DEAL_STATUS_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'lost', label: 'Lost' },
 ];
 
-const QUICK_EDIT_LIFECYCLE_OPTIONS: readonly CrmSelectOption[] = [
-  { value: 'prospect', label: 'Prospect' },
-  { value: 'lead', label: 'Lead' },
-  { value: 'opportunity', label: 'Opportunity' },
-  { value: 'customer', label: 'Customer' },
-  { value: 'partner', label: 'Partner' },
-  { value: 'churned', label: 'Churned' },
-];
-
 const QUICK_EDIT_BOOLEAN_OPTIONS: readonly CrmSelectOption[] = [
   { value: '', label: 'Unset' },
   { value: 'true', label: 'Yes' },
@@ -382,11 +373,12 @@ function toDateInputValue(raw: unknown): string {
 function withCurrentSelectOption(
   options: readonly CrmSelectOption[],
   currentVal: string,
+  currentLabel?: string,
 ): CrmSelectOption[] {
   if (!currentVal || options.some((o) => o.value === currentVal)) {
     return [...options];
   }
-  return [{ value: currentVal, label: formatHumanLabel(currentVal) }, ...options];
+  return [{ value: currentVal, label: currentLabel ?? formatHumanLabel(currentVal) }, ...options];
 }
 
 function resolveCustomSelectOptions(
@@ -1276,14 +1268,27 @@ function Directory({
     customer: 'Customers', prospect: 'Prospects', churned: 'Former',
     granted: 'Allows email', unknown: 'Not asked', withdrawn: 'Opted out',
   };
-  const owners = [...new Set(rows.map(row => String(row.owner_id ?? '')).filter(Boolean))];
-  const ownerOptions = owners.map(value => ({value, label:recordOwnerLabel(value,
-    rows.find(row => row.owner_id === value && row.owner_name)?.owner_name)}));
-  const ownerChoices = ownerOptions.map(({value, label}) => ({
-    value,
-    text: label === 'Name unavailable' || ownerOptions.some(other => other.value !== value && (other.label === label || other.value === label))
-      ? value : label,
-  }));
+  const { ownerNames, ownerOptions } = useMemo(() => {
+    const ownerNames = new Map<string, string>();
+    for (const row of rows) {
+      const { label } = ownerDisplay(row);
+      if (label !== 'Assigned owner' && label !== 'Unassigned') ownerNames.set(String(row.owner_id), label);
+    }
+    // A name must identify one owner before it can be selected for assignment.
+    const counts = new Map<string, number>();
+    for (const name of ownerNames.values()) counts.set(name, (counts.get(name) ?? 0) + 1);
+    const ownerOptions = [...ownerNames].filter(([, name]) => counts.get(name) === 1 && !ownerNames.has(name))
+      .map(([value, label]) => ({ value, label }));
+    return { ownerNames, ownerOptions };
+  }, [rows]);
+  const ownerIdFromEntry = (text: string) => ownerOptions.find(option => option.label === text)?.value ?? text;
+  const mergeRecordFields = (row: Record<string, unknown>, changes: Record<string, unknown>) => {
+    const next = { ...row, ...changes };
+    if (next.owner_id !== row.owner_id && !('owner_name' in changes)) {
+      next.owner_name = ownerNames.get(String(next.owner_id)) ?? null;
+    }
+    return next;
+  };
   const sortedRows = useMemo(() => {
     const scoped = rows.filter(row => (!category || row[categoryField] === category) && (!owner || row.owner_id === owner));
     const laneScoped =
@@ -1446,7 +1451,9 @@ function Directory({
     let patch: Record<string, unknown> = {};
 
     if (activeSlug === 'company') {
-      patch = { owner_id: previewDraft.owner_id.trim() || null };
+      if (previewDraft.owner_id.trim() !== editStart.owner_id.trim()) {
+        patch.owner_id = previewDraft.owner_id.trim() || null;
+      }
     } else if (activeSlug === 'person') {
       if (
         !previewDraft.first_name.trim() &&
@@ -1512,7 +1519,7 @@ function Directory({
       }
       patch = {
         display_name: previewDraft.display_name.trim(),
-        owner_id: previewDraft.owner_id.trim() || null,
+        ...(previewDraft.owner_id.trim() !== editStart.owner_id.trim() && { owner_id: previewDraft.owner_id.trim() || null }),
         values_json: nextVals,
       };
     }
@@ -1555,7 +1562,7 @@ function Directory({
         setPreviewEditError('The saved record could not be verified. Check the record before trying again.');
         return;
       }
-      const updatedRecord = { ...previewRow, ...json.record };
+      const updatedRecord = mergeRecordFields(previewRow, json.record);
       setRows((prev) => prev.map((r) => (String(r.id) === pId ? updatedRecord : r)));
       exitPreviewEdit();
       setBulkNotice(`Updated ${recordDisplayTitle(activeSlug, updatedRecord)}.`);
@@ -1644,13 +1651,13 @@ function Directory({
       .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
       .map(([value, groupRows]) => ({
         value,
-        label: !value
-          ? activeGroupField.key === 'owner_id'
-            ? 'Unassigned'
-            : `No ${activeGroupField.label.toLowerCase()}`
-          : activeGroupField.humanize
-            ? formatHumanLabel(value)
-            : value,
+        label: activeGroupField.key === 'owner_id'
+          ? ownerDisplay(groupRows[0] ?? {}).label
+          : !value
+            ? `No ${activeGroupField.label.toLowerCase()}`
+            : activeGroupField.humanize
+              ? formatHumanLabel(value)
+              : value,
         rows: groupRows,
       }));
   }, [activeGroupField, sortedRows]);
@@ -2228,7 +2235,7 @@ function Directory({
     const input = (overrideVal ?? cell.value).trim();
     if (input === cell.initial.trim()) return;
     const rawVal = field === 'owner_id' && !cell.isCustom
-      ? ownerChoices.find(choice => choice.text === input)?.value ?? input
+      ? ownerIdFromEntry(input)
       : input;
     const row = rows.find((r) => String(r.id) === recordId);
     // Saving an unchanged deal would still run its stage gate and add an audit event.
@@ -2261,7 +2268,7 @@ function Directory({
     const withCell = (target: Record<string, unknown>, value: unknown): Record<string, unknown> =>
       cell.isCustom
         ? { ...target, values_json: { ...((target.values_json as Record<string, unknown> | undefined) ?? {}), [field]: value } }
-        : { ...target, [field]: value };
+        : mergeRecordFields(target, { [field]: value });
     const read = (source: Record<string, unknown>): unknown =>
       cell.isCustom ? (source.values_json as Record<string, unknown> | undefined)?.[field] : source[field];
     const nextValue = read(patch);
@@ -2494,7 +2501,7 @@ function Directory({
         setRows((prev) =>
           prev.map((r) => {
             const patch = updates.get(String(r.id));
-            return patch ? { ...r, ...patch } : r;
+            return patch ? mergeRecordFields(r, patch) : r;
           }),
         );
       }
@@ -2850,7 +2857,7 @@ function Directory({
               padding: '0.1875rem 0.4375rem',
             }}
             value={field === 'owner_id' && editingCell.value === editingCell.initial
-              ? ownerChoices.find(choice => choice.value === editingCell.initial)?.text ?? editingCell.value
+              ? editingCell.initial ? ownerDisplay(row).label : ''
               : editingCell.value}
             autoFocus
             onChange={(e) => setEditingCell({ ...editingCell, value: e.target.value })}
@@ -3079,7 +3086,7 @@ function Directory({
           case 'owner_id':
             return (
               <td data-field={col.locked ? undefined : col.label} key={col.key}>
-                {renderInlineText('owner_id', ownerId || '-', {
+                {renderInlineText('owner_id', ownerDisplay(row).label, {
                   initial: ownerId,
                   displayNode: <Teammate row={row} />,
                 })}
@@ -3211,7 +3218,7 @@ function Directory({
           case 'owner_id':
             return (
               <td data-field={col.locked ? undefined : col.label} key={col.key}>
-                {renderInlineText('owner_id', ownerId || '-', {
+                {renderInlineText('owner_id', ownerDisplay(row).label, {
                   initial: ownerId,
                   displayNode: <Teammate row={row} />,
                 })}
@@ -3297,7 +3304,7 @@ function Directory({
           case 'owner_id':
             return (
               <td data-field={col.locked ? undefined : col.label} key={col.key}>
-                {renderInlineText('owner_id', ownerId || '-', {
+                {renderInlineText('owner_id', ownerDisplay(row).label, {
                   initial: ownerId,
                   displayNode: <Teammate row={row} />,
                 })}
@@ -3342,7 +3349,7 @@ function Directory({
       if (col.key === 'owner_id') {
         return (
           <td key={col.key}>
-            {renderInlineText('owner_id', ownerId || '-', {
+            {renderInlineText('owner_id', ownerDisplay(row).label, {
               initial: ownerId,
               displayNode: <Teammate row={row} />,
             })}
@@ -3552,8 +3559,8 @@ function Directory({
     />
   </div></DirectoryAccess.Provider>;
   const compactTools = companyPanel && gridWidth >= 540;
-  const ownerFilter = owners.length > 0 && <CrmSelect size="sm" ariaLabel="Owner on this page" prefix="Owner" value={owner}
-                options={[{value:'',label:'Everyone'}, ...owners.map(value => ({value,label:formatHumanLabel(value)}))]}
+  const ownerFilter = ownerOptions.length > 0 && <CrmSelect size="sm" ariaLabel="Owner on this page" prefix="Owner" value={owner}
+                options={[{value:'',label:'Everyone'}, ...ownerOptions]}
                 onChange={value => {setOwner(value); setSelectedIds([]);}} />;
   const directoryActions = <>
     {activeSlug === 'company' && <div className="crm-company-phone-controls">
@@ -4097,7 +4104,7 @@ function Directory({
                           setCustomOwner(false);
                           setCompanyChange('owner');
                         }}>{label}</Button>)}
-                      {!owners.length && <Button variant="ghost" onClick={() => {
+                      {!ownerOptions.length && <Button variant="ghost" onClick={() => {
                         setOwnerMenu(false);
                         setCustomOwner(true);
                         setCompanyChange('owner');
@@ -4107,8 +4114,8 @@ function Directory({
                 <Popover>
                   <PopoverTrigger asChild><Button variant="secondary" size="sm" disabled={bulkBusy}>Owner</Button></PopoverTrigger>
                   <PopoverContent align="end" className="crm-view-options">
-                    {owners.length > 0 && <CrmSelect ariaLabel="Owner for selected records" size="sm"
-                      value={bulkOwner} options={owners.map(value => ({value, label:formatHumanLabel(value)}))}
+                    {ownerOptions.length > 0 && <CrmSelect ariaLabel="Owner for selected records" size="sm"
+                      value={bulkOwner} options={ownerOptions}
                       onChange={setBulkOwner} placeholder="Choose an owner"/>}
                 <form
                   style={{ display: 'inline-flex', alignItems: 'center', gap: '0.25rem' }}
@@ -4484,8 +4491,8 @@ function Directory({
             />
           ) : (
             <div ref={grid} className="crm-table-bleed" data-fitted={fitted} data-stacked={stacked}>
-              <datalist id="crm-owner-options">{ownerChoices.map(({value,text}) =>
-                <option key={value} value={text}/>)}</datalist>
+              <datalist id="crm-owner-options">{ownerOptions.map(({value,label}) =>
+                <option key={value} value={label}/>)}</datalist>
               <table
                 className="crm-table"
                 aria-busy={loading || undefined}
@@ -4588,7 +4595,7 @@ function Directory({
           {companyEdit && activeObject && <EditRecordDialog open slug="company" objectMeta={activeObject}
             record={companyEdit} ownerOptions={ownerOptions}
             onClose={() => setCompanyEdit(null)}
-            onSaved={record => setRows(previous => previous.map(row => row.id === record.id ? {...row,...record} : row))}/>}
+            onSaved={record => setRows(previous => previous.map(row => row.id === record.id ? mergeRecordFields(row, record) : row))}/>}
           {previewRow && previewGrade && (() => {
             const pId = String(previewRow.id);
             const pTitle = recordDisplayTitle(activeSlug, previewRow);
@@ -4604,6 +4611,11 @@ function Directory({
                     : formatHumanLabel(activeSlug);
             const hasPrev = previewIndex > 0;
             const hasNext = previewIndex >= 0 && previewIndex + 1 < sortedRows.length;
+            const previewOwner = previewDraft?.owner_id;
+            const previewOwnerLabel = previewOwner && previewOwner === editStart?.owner_id
+              ? ownerDisplay(previewRow).label : 'Assigned owner';
+            const previewOwnerEntry = previewOwner && previewOwner === editStart?.owner_id
+              ? previewOwnerLabel : ownerNames.get(previewOwner ?? '') ?? previewOwner ?? '';
             const customVals = (previewRow.values_json as Record<string, unknown> | undefined) ?? {};
             const previewDealStageSlugs =
               pipelineStages[String(previewRow.pipeline_slug ?? '')] ??
@@ -4746,7 +4758,7 @@ function Directory({
                                   Owner
                                 </label>
                                 <CrmSelect id={`${quickEditId}-co-owner`} ariaLabel="Owner"
-                                  options={withCurrentSelectOption([{value:'', label:'No owner'}, ...ownerOptions], previewDraft.owner_id)}
+                                  options={withCurrentSelectOption([{value:'', label:'No owner'}, ...ownerOptions], previewDraft.owner_id, previewOwnerLabel)}
                                   value={previewDraft.owner_id}
                                   onChange={value => setPreviewDraft(d => d ? {...d, owner_id:value} : d)}/>
                                 <Disclosure summary="For developers">
@@ -4851,10 +4863,12 @@ function Directory({
                                     id={`${quickEditId}-p-owner`}
                                     className="crm-input"
                                     placeholder="Unassigned"
-                                    value={previewDraft.owner_id}
-                                    onChange={(e) =>
-                                      setPreviewDraft((d) => (d ? { ...d, owner_id: e.target.value } : d))
-                                    }
+                                    list="crm-owner-options"
+                                    value={previewOwnerEntry}
+                                    onChange={event => {
+                                      const owner_id = ownerIdFromEntry(event.target.value);
+                                      setPreviewDraft(d => d ? { ...d, owner_id } : d);
+                                    }}
                                   />
                                 </div>
                               </div>
@@ -4953,10 +4967,12 @@ function Directory({
                                   id={`${quickEditId}-d-owner`}
                                   className="crm-input"
                                   placeholder="Unassigned"
-                                  value={previewDraft.owner_id}
-                                  onChange={(e) =>
-                                    setPreviewDraft((d) => (d ? { ...d, owner_id: e.target.value } : d))
-                                  }
+                                  list="crm-owner-options"
+                                  value={previewOwnerEntry}
+                                  onChange={event => {
+                                    const owner_id = ownerIdFromEntry(event.target.value);
+                                    setPreviewDraft(d => d ? { ...d, owner_id } : d);
+                                  }}
                                 />
                               </div>
                             </>
@@ -5062,7 +5078,7 @@ function Directory({
                                   Owner
                                 </label>
                                 <CrmSelect id={`${quickEditId}-x-owner`} ariaLabel="Owner"
-                                  options={[...withCurrentSelectOption([{value:'', label:'Unassigned'}, ...ownerOptions], previewDraft.owner_id),
+                                  options={[...withCurrentSelectOption([{value:'', label:'Unassigned'}, ...ownerOptions], previewDraft.owner_id, previewOwnerLabel),
                                     {value:'__manual__',label:'Enter owner ID'}]}
                                   value={manualCustomOwner ? '__manual__' : previewDraft.owner_id}
                                   onChange={value => {

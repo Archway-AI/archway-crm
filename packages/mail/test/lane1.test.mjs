@@ -7,6 +7,7 @@ import {
   enforceRepSendPolicy,
   GmailWorkspaceAdapter,
   ImapSmtpAdapter,
+  mailboxReplyContent,
   MailPolicyError,
   Microsoft365GraphAdapter,
   verifySignedBccAddress,
@@ -24,6 +25,13 @@ test('applyPrivacyTier enforces metadata_only default and redacts secrets on ful
   };
 
   const metaOnly = applyPrivacyTier(msg, 'metadata_only');
+  assert.deepEqual(mailboxReplyContent(msg, 'metadata_only'), { subject: '', bodyText: '' });
+  assert.deepEqual(mailboxReplyContent(msg, 'subject_and_metadata'), {
+    subject: 'Confidential pricing [REDACTED]', bodyText: '',
+  });
+  assert.deepEqual(mailboxReplyContent(msg, 'full_content'), {
+    subject: 'Confidential pricing [REDACTED]', bodyText: 'Here is our API key [REDACTED] and terms.',
+  });
   assert.equal(metaOnly.fromEmail, 'maya@northstar.io');
   assert.ok(metaOnly.summary.includes('metadata_only'));
   assert.ok(!metaOnly.summary.includes('Confidential'));

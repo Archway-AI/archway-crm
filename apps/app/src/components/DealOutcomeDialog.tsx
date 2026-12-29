@@ -1,7 +1,7 @@
 'use client';
 
+import { Button } from '@archwayai/ui/ui';
 import { RecordPanel } from './RecordPanel';
-
 import { useEffect, useState } from 'react';
 import { Lock } from 'lucide-react';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
@@ -14,6 +14,8 @@ const ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'linkedin_connection', label: 'LinkedIn New Connection' },
   { value: 'linkedin_company_page', label: 'LinkedIn Company Page' },
   { value: 'pricing_estimator', label: 'Interactive Pricing Estimator' },
+  { value: 'newsletter_sub', label: 'Newsletter signup' },
+  { value: 'demo_or_early_access', label: 'Demo or early access request' },
   { value: 'website_form', label: 'Website Lead Form' },
   { value: 'website_intent', label: 'Website Intent (archway.js)' },
   { value: 'mcp_install', label: 'MCP / CLI Install' },
@@ -22,6 +24,41 @@ const ORIGIN_BUCKET_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'cold_outbound', label: 'Outbound Sequence' },
   { value: 'other', label: 'Other / Direct' },
 ];
+
+export type ClosedDealOutcome = 'won' | 'lost';
+
+/**
+ * Resolves whether a deal is in a closed stage that can accept outcome feedback.
+ * Mirrors server forecastOutcome so open deals never submit a 409 DEAL_OUTCOME_MISMATCH.
+ */
+export function resolveClosedDealOutcome(deal: {
+  status?: unknown;
+  forecast_category?: unknown;
+}): ClosedDealOutcome | null {
+  const status = typeof deal.status === 'string' ? deal.status.trim().toLowerCase() : '';
+  const forecastCategory =
+    typeof deal.forecast_category === 'string' ? deal.forecast_category.trim().toLowerCase() : '';
+  if (status === 'lost') return 'lost';
+  if (status === 'won' || forecastCategory === 'closed') return 'won';
+  return null;
+}
+
+export function DealOutcomeButton({ deal, onOpen }: {
+  deal: { status?: unknown; forecast_category?: unknown };
+  onOpen: (outcome: ClosedDealOutcome) => void;
+}) {
+  const outcome = resolveClosedDealOutcome(deal);
+  return (
+    <Button variant="secondary"
+      disabled={outcome === null}
+      title={outcome === null
+        ? 'Move this deal to a Closed Won or Closed Lost stage before logging outcome feedback.'
+        : `Log Closed ${outcome === 'won' ? 'Won' : 'Lost'} outcome feedback`}
+      onClick={() => { if (outcome) onOpen(outcome); }}>
+      Won or lost
+    </Button>
+  );
+}
 
 export interface DealOutcomeReturnStrokeResult {
   deal_outcome: 'won' | 'lost';
@@ -40,6 +77,7 @@ export function DealOutcomeDialog({
   dealTitle,
   amount,
   defaultOutcome,
+  closedOutcome,
   existingCustomFields,
   onClose,
   onRecorded,
@@ -48,7 +86,8 @@ export function DealOutcomeDialog({
   dealId: string;
   dealTitle: string;
   amount?: string;
-  defaultOutcome: 'won' | 'lost';
+  defaultOutcome: ClosedDealOutcome;
+  closedOutcome?: ClosedDealOutcome | null;
   existingCustomFields?: Record<string, unknown> | null;
   onClose: () => void;
   onRecorded?: (result: DealOutcomeReturnStrokeResult) => void;
@@ -57,7 +96,7 @@ export function DealOutcomeDialog({
   const lockedOrigin =
     typeof cf.origin_bucket === 'string' && cf.origin_bucket.trim() ? cf.origin_bucket.trim() : '';
 
-  const [outcome, setOutcome] = useState<'won' | 'lost'>(defaultOutcome);
+  const outcome = closedOutcome === undefined ? defaultOutcome : closedOutcome;
   const [reasonForLoss, setReasonForLoss] = useState<string>(
     typeof cf.reason_for_loss === 'string' ? cf.reason_for_loss : '',
   );
@@ -73,19 +112,18 @@ export function DealOutcomeDialog({
 
   useEffect(() => {
     if (!open) return;
-    setOutcome(defaultOutcome);
     setReasonForLoss(typeof cf.reason_for_loss === 'string' ? cf.reason_for_loss : '');
     setWinReason(typeof cf.win_reason === 'string' ? cf.win_reason : '');
     setOriginBucket(lockedOrigin);
     setCompetitor(typeof cf.competitor === 'string' ? cf.competitor : '');
     setErrorMsg(null);
-  }, [open, dealId, defaultOutcome, lockedOrigin, cf.reason_for_loss, cf.win_reason, cf.competitor]);
-
+  }, [open, dealId, outcome, lockedOrigin, cf.reason_for_loss, cf.win_reason, cf.competitor]);
 
   if (!open) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!outcome || saving) return;
     if (outcome === 'lost' && reasonForLoss.trim().length < 4) {
       setErrorMsg('Capture the buyer reason for loss in their own words (at least 4 characters).');
       return;
@@ -124,7 +162,14 @@ export function DealOutcomeDialog({
 
   return (
     <RecordPanel title={dealTitle}
-      submit={`Save as ${outcome}`} busy={saving} onClose={onClose} onSubmit={handleSubmit}>
+      submit={outcome ? `Save as ${outcome}` : 'Save outcome'} blocked={!outcome} busy={saving} onClose={onClose} onSubmit={handleSubmit}>
+      {!outcome ? (
+        <div className="crm-subtle-banner" role="status">
+          <strong>Open deal</strong>
+          <span>Move this deal to a Closed Won or Closed Lost stage before recording outcome feedback.</span>
+        </div>
+      ) : (
+        <>
           <p className="crm-help">{amount && amount + '. '}This records the outcome. The stage stays the same.</p>
           {errorMsg && (
             <div
@@ -136,25 +181,9 @@ export function DealOutcomeDialog({
             </div>
           )}
 
-          <div className="crm-outcome-choices" role="group" aria-label="Deal outcome">
-              <button
-                type="button"
-                className="crm-chip-toggle"
-                aria-pressed={outcome === 'won'}
-                data-active={outcome === 'won' ? 'true' : undefined}
-                onClick={() => setOutcome('won')}
-              >
-                Won
-              </button>
-              <button
-                type="button"
-                className="crm-chip-toggle"
-                aria-pressed={outcome === 'lost'}
-                data-active={outcome === 'lost' ? 'true' : undefined}
-                onClick={() => setOutcome('lost')}
-              >
-                Lost
-              </button>
+          <div className="crm-outcome-origin">
+            <Lock size={14} aria-hidden="true"/>
+            {outcome === 'won' ? 'Closed Won' : 'Closed Lost'}
           </div>
 
           {outcome === 'lost' ? (
@@ -206,7 +235,8 @@ export function DealOutcomeDialog({
                 </>
               )}
             </div>
-
+        </>
+      )}
     </RecordPanel>
   );
 }

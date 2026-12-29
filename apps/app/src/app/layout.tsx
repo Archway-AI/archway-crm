@@ -4,6 +4,7 @@ import type { FrameConsole } from '@archwayai/ui/frame';
 import type { ReactNode } from 'react';
 import { CrmAppFrame } from '@/components/CrmAppFrame';
 import { CrmSignIn } from '@/components/CrmSignIn';
+import { crmAccountName } from '@/lib/sign-in';
 import { fetchConsoleFrame } from '@/lib/console-session';
 import { fetchShellSummary, getRequestConsoleAuth } from '@/lib/crm-api';
 import './globals.css';
@@ -34,7 +35,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
   const auth = await getRequestConsoleAuth();
   const consoleConfigured = auth.consoleConfigured;
   const signedIn = Boolean(auth.session);
-  const accountName = auth.session?.actor.subject;
+  const accountName = auth.session ? crmAccountName(auth.session.actor) : undefined;
   const requiresSignIn = consoleConfigured && !signedIn && !auth.allowStandaloneFallback;
   const [consoleState, shell] = await Promise.all([
     consoleConfigured

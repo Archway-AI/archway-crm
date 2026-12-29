@@ -75,7 +75,7 @@ export function journeyOutcome(result: SimulatedJourneyResult) {
   const lane = formatHumanLabel(result.motion_lane);
   const routing = result.promoted ? 'Promoted to ' + lane : 'Routing · ' + lane;
   const draft = result.proposal_queued ? 'Draft queued in Today.' : 'No draft was queued.';
-  if (result.previewMode) return 'Preview only. No records or drafts were created. ' + result.company_name + ' · ' + routing + ' (' + result.score + '/100).';
+  if (result.previewMode) return 'Preview only. No records or drafts were created. No alerts were sent. ' + result.company_name + ' · ' + routing + ' (' + result.score + '/100).';
   return result.company_name + ' · ' + routing + ' (' + result.score + '/100). ' + draft;
 }
 
@@ -139,7 +139,11 @@ export function GtmGitOpsPanel({
         return;
       }
       setSimResult(json);
-      setNotice(journeyOutcome(json));
+      if (!json.previewMode && json.steps.some(step => step.status === 'failed')) {
+        setErrorMsg('Journey saved with a failed step. Review the result below before running another simulation.');
+      } else {
+        setNotice(journeyOutcome(json));
+      }
     } catch {
       setErrorMsg('Network error running live buyer journey test.');
     } finally {

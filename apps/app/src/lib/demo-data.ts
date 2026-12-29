@@ -1,6 +1,11 @@
 // Realistic fallback dataset used only when CRM_API_URL is unset (standalone UI preview).
 // Every screen automatically serves live Postgres 18 data when CRM_API_URL responds.
 
+export const DEMO_OWNERS = {
+  alice: { owner_id: 'alice', owner_name: 'Alice Park' },
+  marcus: { owner_id: 'marcus', owner_name: 'Marcus Lee' },
+} as const;
+
 const additionalAccounts = [
   { company: 'Reed', first: 'Ari', last: 'Shaw', title: 'First order', stage: 'qualification', chance: 1500, amount: 540_000, subject: 'Sample delivery' },
   { company: 'Juniper Table', first: 'Noor', last: 'Rahman', title: 'Plates for three restaurants', stage: 'sample_review', chance: 3500, amount: 1_160_000, subject: 'How did the samples arrive?' },
@@ -25,7 +30,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     industry: 'Specialty Beverage',
     arr_cents: 420_000_00,
     currency: 'USD',
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     lifecycle_stage: 'prospect',
     custom_fields: { origin_bucket: 'linkedin_post_engager', gtm_motion_lane: 'HIGH', gtm_promoted: true },
     created_at: '2026-11-01T14:00:00Z',
@@ -37,7 +42,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     industry: 'Regional Retail',
     arr_cents: 1_150_000_00,
     currency: 'USD',
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     lifecycle_stage: 'customer',
     custom_fields: { origin_bucket: 'pricing_estimator', gtm_motion_lane: 'HIGH' },
     created_at: '2026-10-12T09:30:00Z',
@@ -49,7 +54,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     industry: 'Hospitality',
     arr_cents: 680_000_00,
     currency: 'USD',
-    owner_id: 'marcus',
+    ...DEMO_OWNERS.marcus,
     lifecycle_stage: 'prospect',
     custom_fields: { origin_bucket: 'website_form', gtm_motion_lane: 'MID' },
     created_at: '2026-11-28T16:15:00Z',
@@ -60,7 +65,7 @@ export const DEMO_COMPANIES: Array<Record<string, unknown>> = [
     domain_norm: `sample-${index + 4}.example.test`,
     industry: 'Hospitality',
     currency: 'USD',
-    owner_id: index % 2 ? 'alice' : 'marcus',
+    ...DEMO_OWNERS[index % 2 ? 'alice' : 'marcus'],
     lifecycle_stage: index % 2 ? 'customer' : 'prospect',
     created_at: '2026-12-02T10:00:00Z',
   })),
@@ -75,7 +80,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     title: 'VP of Wholesale Buying',
     company_id: '01944444-1000-7000-8000-000000000001',
     company_name: DEMO_COMPANIES[0]?.name,
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     relationship_score: 86,
     owner_since: '2026-11-02',
     last_contact_kind: 'email',
@@ -92,7 +97,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     title: 'Director of Merchandising',
     company_id: '01944444-1000-7000-8000-000000000002',
     company_name: DEMO_COMPANIES[1]?.name,
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     relationship_score: 74,
     consent_state: 'granted',
     custom_fields: { origin_bucket: 'website_form', gtm_motion_lane: 'MID' },
@@ -107,7 +112,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     title: 'Head of Procurement',
     company_id: '01944444-1000-7000-8000-000000000003',
     company_name: DEMO_COMPANIES[2]?.name,
-    owner_id: 'marcus',
+    ...DEMO_OWNERS.marcus,
     relationship_score: 48,
     consent_state: 'granted',
     custom_fields: { origin_bucket: 'cold_outbound', gtm_motion_lane: 'LOW' },
@@ -122,7 +127,7 @@ export const DEMO_PEOPLE: Array<Record<string, unknown>> = [
     title: 'Buyer',
     company_id: additionalId('company', index),
     company_name: account.company,
-    owner_id: index % 2 ? 'alice' : 'marcus',
+    ...DEMO_OWNERS[index % 2 ? 'alice' : 'marcus'],
     consent_state: index % 2 ? 'granted' : 'unknown',
     last_contacted_at: '2026-12-18T10:00:00Z',
     created_at: '2026-12-02T10:00:00Z',
@@ -144,7 +149,7 @@ export const DEMO_DEALS: Array<Record<string, unknown>> = [
     company_id: '01944444-1000-7000-8000-000000000001',
     company_name: 'Northstar Roasters',
     primary_person_id: '01944444-2000-7000-8000-000000000001',
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     days_in_stage: 5,
     rotting_days: 14,
     is_rotting: false,
@@ -167,7 +172,7 @@ export const DEMO_DEALS: Array<Record<string, unknown>> = [
     company_id: '01944444-1000-7000-8000-000000000002',
     company_name: 'Pacific Craft Grocers',
     primary_person_id: '01944444-2000-7000-8000-000000000002',
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     days_in_stage: 19,
     is_rotting: true,
     linked_count: 3,
@@ -188,7 +193,7 @@ export const DEMO_DEALS: Array<Record<string, unknown>> = [
     company_id: '01944444-1000-7000-8000-000000000003',
     company_name: 'Harborline Hospitality',
     primary_person_id: '01944444-2000-7000-8000-000000000003',
-    owner_id: 'marcus',
+    ...DEMO_OWNERS.marcus,
     days_in_stage: 11,
     is_rotting: false,
     linked_count: 1,
@@ -210,7 +215,7 @@ export const DEMO_DEALS: Array<Record<string, unknown>> = [
     company_name: account.company,
     primary_person_id: additionalId('person', index),
     primary_person_name: `${account.first} ${account.last}`,
-    owner_id: index % 2 ? 'alice' : 'marcus',
+    ...DEMO_OWNERS[index % 2 ? 'alice' : 'marcus'],
     custom_fields: {next_step: index === 4 ? 'Confirm the delivery schedule and the purchase quantities for each property' : 'Contact the buyer'},
     days_in_stage: index + 1,
     is_rotting: false,
@@ -253,7 +258,7 @@ export const DEMO_CUSTOM_CONTRACTS: Array<Record<string, unknown>> = [
   {
     id: '01944444-4000-7000-8000-000000000001',
     display_name: 'WC-2026-014 · Pacific Craft Master Supply',
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     values_json: {
       contract_code: 'WC-2026-014',
       tier: 'enterprise',
@@ -266,7 +271,7 @@ export const DEMO_CUSTOM_CONTRACTS: Array<Record<string, unknown>> = [
   {
     id: '01944444-4000-7000-8000-000000000002',
     display_name: 'WC-2026-015 · Reed',
-    owner_id: 'marcus',
+    ...DEMO_OWNERS.marcus,
     values_json: {
       contract_code: 'WC-2026-015', tier: 'enterprise', payment_terms: 'net_30',
       annual_commitment: 4800000, renewal_date: '2027-02-12',
@@ -276,7 +281,7 @@ export const DEMO_CUSTOM_CONTRACTS: Array<Record<string, unknown>> = [
   {
     id: '01944444-4000-7000-8000-000000000003',
     display_name: 'WC-2026-016 · Northstar Regional Distribution',
-    owner_id: 'alice',
+    ...DEMO_OWNERS.alice,
     values_json: {
       contract_code: 'WC-2026-016', tier: 'enterprise', payment_terms: 'net_45',
       annual_commitment: 8350000, renewal_date: '2027-03-24',

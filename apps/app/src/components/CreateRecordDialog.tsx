@@ -5,10 +5,11 @@ import { CustomValueInput } from './CustomValueInput';
 import { Button, Checkbox, Popover, PopoverContent, PopoverTrigger, Tabs, TabsList, TabsTrigger } from '@archwayai/ui/ui';
 import { WorkDateInput } from './WorkDateInput';
 import { RecordPanel } from './RecordPanel';
+import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Building2, ChevronDown, Handshake, Layers, Plus, UserPlus, X } from 'lucide-react';
+import { ChevronDown } from 'lucide-react';
 import { formatHumanLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -62,14 +63,6 @@ const BOOLEAN_SELECT_OPTIONS: readonly CrmSelectOption[] = [
   { value: 'true', label: 'Yes' },
   { value: 'false', label: 'No' },
 ];
-
-function parseCurrencyToCents(raw: string): number | null {
-  const cleaned = raw.replace(/[$,\s]/g, '').trim();
-  if (!cleaned) return null;
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return Math.round(num * 100);
-}
 
 export function CreateRecordDialog({
   open,
@@ -388,13 +381,18 @@ export function CreateRecordDialog({
         setError('Enter a company name.');
         return;
       }
+      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr) : null;
+      if (revenue && !revenue.ok) {
+        setError(revenue.error);
+        return;
+      }
       payload = {
         name: companyName.trim(),
         ...(ownerId && { owner_id: ownerId }),
         domain_norm: companyDomain.trim() || null,
         industry: companyIndustry.trim() || null,
         lifecycle_stage: companyLifecycle,
-        arr_cents: parseCurrencyToCents(companyArr),
+        arr_cents: revenue?.cents ?? null,
         currency: companyCurrency,
       };
     } else if (slug === 'deal') {
@@ -403,13 +401,18 @@ export function CreateRecordDialog({
         return;
       }
       const chosenStage = activeStageOptions.find((s) => s.slug === dealStage) ?? activeStageOptions[0];
+      const amount = parseMoneyToCents(dealAmount.trim() || '0');
+      if (!amount.ok) {
+        setError(amount.error);
+        return;
+      }
       payload = {
         title: dealTitle.trim(),
         ...(ownerId && { owner_id: ownerId }),
         pipeline_slug: dealPipeline || pipelines[0]?.slug || 'sales',
         stage_slug: chosenStage?.slug ?? 'qualification',
         probability_bps: chosenStage?.probabilityBps ?? 2500,
-        amount_cents: parseCurrencyToCents(dealAmount) ?? 0,
+        amount_cents: amount.cents,
         currency: dealCurrency,
         close_date: dealCloseDate || null,
         company_id: dealCompanyId || null,
@@ -425,8 +428,12 @@ export function CreateRecordDialog({
         const rawVal = (customValues[field.slug] ?? '').trim();
         if (!rawVal) continue;
         if (field.field_type === 'money') {
-          const cents = parseCurrencyToCents(rawVal);
-          if (cents !== null) valuesJson[field.slug] = cents;
+          const money = parseMoneyToCents(rawVal);
+          if (!money.ok) {
+            setError(money.error);
+            return;
+          }
+          valuesJson[field.slug] = money.cents;
         } else if (field.field_type === 'number') {
           const num = Number(rawVal);
           if (Number.isFinite(num)) valuesJson[field.slug] = num;
@@ -633,7 +640,7 @@ export function CreateRecordDialog({
                       placeholder="Not known"
                       type="number"
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num"
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
@@ -733,7 +740,7 @@ export function CreateRecordDialog({
                       id={`${fieldId}-deal-amount`}
                       type="number"
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num"
                       value={dealAmount}
                       onChange={(e) => setDealAmount(e.target.value)}

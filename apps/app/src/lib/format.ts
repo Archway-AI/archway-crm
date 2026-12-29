@@ -1,3 +1,5 @@
+import { ownerDisplay } from './owner-display.ts';
+
 export function formatCurrencyCents(cents: number, currency = 'USD', showCents = false): string {
   if (!Number.isFinite(cents)) return 'No amount';
   const safe = cents;
@@ -95,10 +97,7 @@ export function recordDisplayTitle(slug: string, row: Record<string, unknown>): 
 }
 
 export function recordOwnerLabel(id: unknown, name: unknown): string {
-  if (typeof name === 'string' && name.trim()) return name;
-  if (typeof id !== 'string' || !id.trim()) return 'Unassigned';
-  if (/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id)) return 'Name unavailable';
-  return formatHumanLabel(id);
+  return ownerDisplay({ owner_id: id, owner_name: name }).label;
 }
 
 export function formatWorkDate(value: unknown): string {

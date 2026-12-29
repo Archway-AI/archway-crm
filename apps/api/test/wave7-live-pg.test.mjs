@@ -9,6 +9,7 @@ import {
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/index.js';
+import { FixtureEvents } from './fixture-events.mjs';
 
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
@@ -24,6 +25,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
   let adminPool;
   let appPool;
   let app;
+  const events = new FixtureEvents();
   const receivedWebhooks = [];
   let failNextWebhook = false;
 
@@ -52,6 +54,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     const repo = new CrmRepository(appPool);
     const created = createCrmApp({
       repo,
+      events,
       mail: new SandboxMailTransport(),
       mailFrom: 'quotes@archwayai.com',
       replyToDomain: 'replies.archwayai.com',
@@ -142,8 +145,11 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
   });
 
   after(async () => {
-    if (appPool) await appPool.end();
-    if (adminPool) await adminPool.end();
+    try {
+      await events.settleHooks();
+    } finally {
+      await Promise.all([appPool?.end(), adminPool?.end()]);
+    }
   });
 
   it('exercises all Wave 7 capabilities under strict Postgres 18 FORCE RLS tenant isolation', async () => {
@@ -597,8 +603,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
     assert.equal(evalRes.report.overall_passed, true);
     assert.equal(evalRes.report.deterministic.optout_safety_bps, 10000);
 
-    // Wait briefly for async webhook & playbook hooks to settle
-    await new Promise((r) => setTimeout(r, 300));
+    await events.settleHooks();
     const pbRes = await app
       .fetch(new Request('http://local/v1/playbooks', { headers: authHeaders(ORG_A) }))
       .then((r) => r.json());
@@ -615,7 +620,7 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
         body: JSON.stringify({ title: 'Trigger retry webhook delivery' }),
       }),
     );
-    await new Promise((r) => setTimeout(r, 150));
+    await events.settleHooks();
     const dlvRes = await app
       .fetch(new Request('http://local/v1/webhooks/deliveries?status=retrying', { headers: authHeaders(ORG_A) }))
       .then((r) => r.json());
@@ -786,6 +791,8 @@ describe('Wave 7 Live Postgres 18 FORCE RLS E2E: State-of-the-Art Enterprise & A
       .then((r) => r.json());
     assert.equal(bookCreate.ok, true);
     assert.equal(bookCreate.calendar_event.meetingLink, 'https://meet.google.com/w7a-bcde-fgh');
+    await events.settleHooks();
+    assert.ok(receivedWebhooks.some(({ body }) => body.event_name === 'crm_booking_created'));
 
     // MCP reports all 45 tools including crm_list_integrations, crm_sync_mailbox, views, duplicates, inbox, templates, and revenue reports
     const mcpList = await app

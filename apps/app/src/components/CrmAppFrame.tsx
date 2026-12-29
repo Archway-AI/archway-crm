@@ -1,6 +1,8 @@
 'use client';
 
 import dynamic from 'next/dynamic';
+import { CrmSignIn } from './CrmSignIn';
+import { consoleSignInPrompt } from '@/lib/sign-in';
 import NextLink from 'next/link';
 import { useConfirmationKey } from './SettingsReview';
 import { settingsNav } from './Settings';
@@ -126,20 +128,7 @@ function pageMeta(pathname: string): { title: string; currentId: string } {
   return { title: 'Today', currentId: 'today' };
 }
 
-export function CrmAppFrame({
-  organizationName,
-  pendingDecisions,
-  customObjects,
-  initialNotifications,
-  initialUnreadNotifications,
-  dataSource,
-  consoleConfigured = false,
-  consoleState = 'none',
-  signedIn = false,
-  accountName,
-  accountEmail,
-  children,
-}: {
+interface CrmAppFrameProps {
   organizationName?: string;
   pendingDecisions?: number;
   customObjects: CustomObjectLink[];
@@ -152,7 +141,32 @@ export function CrmAppFrame({
   accountName?: string;
   accountEmail?: string;
   children: ReactNode;
-}) {
+}
+
+export function CrmAppFrame(props: CrmAppFrameProps) {
+  const pathname = usePathname() || '/today';
+  const params = useSearchParams();
+  const signIn = consoleSignInPrompt(pathname, params.toString());
+  // A failed switch can leave an older session intact. Keep its workspace shortcuts unmounted.
+  if (props.consoleConfigured && signIn.message) return <CrmSignIn />;
+  return <WorkspaceFrame {...props} signInHref={signIn.href} />;
+}
+
+function WorkspaceFrame({
+  organizationName,
+  pendingDecisions,
+  customObjects,
+  initialNotifications,
+  initialUnreadNotifications,
+  dataSource,
+  consoleConfigured = false,
+  consoleState = 'none',
+  signedIn = false,
+  accountName,
+  accountEmail,
+  children,
+  signInHref,
+}: CrmAppFrameProps & { signInHref: string }) {
   const pathname = usePathname() || '/today';
   const router = useRouter();
   const signOutRef = useRef<HTMLFormElement>(null);
@@ -261,6 +275,12 @@ export function CrmAppFrame({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+        e.preventDefault();
+        clearGoChord();
+        if (!e.repeat) setAssistantOpen(true);
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         clearGoChord();
@@ -477,7 +497,7 @@ export function CrmAppFrame({
 
   const account: FrameAccount = useMemo(
     () => ({
-      name: accountName ?? 'Operator',
+      name: accountName ?? 'Your account',
       email: accountEmail,
       theme: {
         value: mode,
@@ -496,11 +516,11 @@ export function CrmAppFrame({
         ...(consoleConfigured && signedIn
           ? [{ label: 'Sign out', icon: 'arrow' as const, onSelect: () => { if (mayLeaveDraft()) signOutRef.current?.requestSubmit(); } }]
           : consoleConfigured
-            ? [{ label: 'Sign in with Console', icon: 'arrow' as const, href: `/api/auth/sign-in?returnTo=${encodeURIComponent(pathname)}` }]
+            ? [{ label: 'Sign in with Archway Console', icon: 'arrow' as const, href: signInHref }]
             : []),
       ],
     }),
-    [accountEmail, accountName, consoleConfigured, mode, pathname, signedIn],
+    [accountEmail, accountName, consoleConfigured, mode, signInHref, signedIn],
   );
 
   const routeRecordScope = useMemo(() => {

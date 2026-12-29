@@ -12,7 +12,7 @@ export async function directoryControls(page, origin) {
   await movable.first().dragTo(movable.nth(1));
   assert.equal(await movable.nth(1).innerText(),name);
   await page.keyboard.press('Escape');
-  await page.locator('tbody tr').first().getByRole('button',{name:'Alice'}).click();
+  await page.locator('tbody tr').first().getByRole('button',{name:'Alice Park'}).click();
   await page.getByRole('combobox',{name:'Edit owner_id'}).waitFor();
   await page.keyboard.press('Escape');
   assert.equal(await page.getByText(/Editing the owner of/).count(),0);
@@ -82,7 +82,7 @@ export async function directoryReviews(page, origin) {
   await owner.waitFor();
   assert.equal(await panel.getByLabel('Domain', {exact:true}).count(), 0);
   await owner.click();
-  await page.getByRole('option', {name:'Marcus', exact:true}).first().click();
+  await page.getByRole('option', {name:'Marcus Lee', exact:true}).first().click();
   let change;
   const originalSize = page.viewportSize();
   await page.route('**/api/crm/objects/company/records/*', route => {
@@ -92,7 +92,7 @@ export async function directoryReviews(page, origin) {
   });
   await panel.getByRole('button',{name:'Save', exact:true}).click();
   await panel.getByText('Owner change refused').waitFor();
-  assert.deepEqual(Object.keys(change), ['owner_id']);
+  assert.deepEqual(change, {owner_id: 'marcus'});
   page.once('dialog', dialog => dialog.accept());
   await button('Discard').click();
   await page.keyboard.press('Escape');
@@ -844,7 +844,7 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
   await check('Not asked consent conflict keeps Owner height', async () => {
     await open('person?category=unknown', () => {state.person[0].consent_state = 'unknown'});
     await page.keyboard.press('e');
-    const owner = editor.locator('input[id$="-p-owner"]');
+    const owner = editor.getByRole('combobox', {name: 'Owner', exact: true});
     const height = await owner.evaluate(el => el.offsetHeight);
     await choose('Granted');
     await changeConsent('withdrawn');

@@ -1,10 +1,39 @@
+import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
 import { normalizeDomain, normalizeEmail } from '@archwayai/crm-contracts';
 import { initKernel } from '@archwayai/crm-kernel-wasm';
 import { withOrgReadQuery, withOrgTx, withOrgWriteQuery } from './pool.js';
 import { CrmDomainError, type ActorContext, type CrmRepository } from './repository.js';
 
+interface AttributionRecord {
+  id: string;
+  custom_fields: Record<string, unknown>;
+}
+
+export interface OriginBucketSourceData {
+  fx: Array<{ from_currency: string; to_currency: string; rate_micros: number }>;
+  people: Array<AttributionRecord & { company_id: string | null; created_at: string }>;
+  companies: Array<AttributionRecord & { name: string }>;
+  deals: Array<AttributionRecord & {
+    title: string;
+    status: 'open' | 'won' | 'lost';
+    forecast_category: string | null;
+    amount_cents: number;
+    currency: string;
+    company_id: string | null;
+    primary_person_id: string | null;
+    created_at: string;
+    updated_at: string;
+  }>;
+}
+
+export interface IngestedInbound {
+  personId: string | null;
+  withdrawal?: Awaited<ReturnType<typeof withdrawConsent>>;
+}
+
 export interface RedactedSyncMessageInput {
+  explicitOptOut?: boolean;
   externalMessageId: string;
   direction: 'inbound' | 'outbound';
   fromEmail: string;
@@ -108,11 +137,13 @@ export class CrmPhase2Repository {
     mailboxId: string,
     messages: RedactedSyncMessageInput[],
     nextCursor?: Record<string, unknown>,
-  ): Promise<{ syncedCount: number; deduplicatedCount: number; updatedPeopleIds: string[] }> {
+  ): Promise<{ syncedCount: number; deduplicatedCount: number; updatedPeopleIds: string[]; inbound: Map<string, IngestedInbound> }> {
     const kernel = await initKernel();
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      const inbound = new Map<string, IngestedInbound>();
+      // Serialize cursor advancement and deduplication within this mailbox only.
       const mbRes = await client.query<Record<string, unknown>>(
-        `SELECT id, email_address, privacy_tier, cursor_json FROM public.crm_mailboxes WHERE id = $1`,
+        `SELECT id, email_address, privacy_tier, cursor_json FROM public.crm_mailboxes WHERE id = $1 FOR NO KEY UPDATE`,
         [mailboxId],
       );
       const mailbox = mbRes.rows[0];
@@ -145,7 +176,7 @@ export class CrmPhase2Repository {
             [mailboxId, JSON.stringify(nextCursor)],
           );
         }
-        return { syncedCount: 0, deduplicatedCount, updatedPeopleIds: [] };
+        return { syncedCount: 0, deduplicatedCount, updatedPeopleIds: [], inbound };
       }
 
       // 1 single query: check already-synced external_message_ids AND match people/companies in bulk
@@ -250,7 +281,9 @@ export class CrmPhase2Repository {
               actItems.map((x) => x.item.activityTargetId!),
               actItems.map((x) => x.item.msg.summary),
               actItems.map((x) => x.item.msg.bodyText),
-              actItems.map((x) => x.item.msg.visibilityLevel),
+              // Activities and mailbox sync events use different names for the subject-only tier.
+              actItems.map(({ item }) => item.msg.visibilityLevel === 'subject_and_metadata'
+                ? 'subject_only' : item.msg.visibilityLevel),
               actItems.map((x) => x.item.msg.occurredAt),
               mailboxEmail,
             ],
@@ -281,6 +314,38 @@ export class CrmPhase2Repository {
             toInsert.map((x) => x.msg.occurredAt),
           ],
         );
+
+        // Consent and its audit must commit with the message, before any optional AI work.
+        const optedOut = new Map<string, Awaited<ReturnType<typeof withdrawConsent>>>();
+        const personIds = toInsert.flatMap(({ personId, msg }) =>
+          personId && msg.direction === 'inbound' && msg.explicitOptOut ? [personId] : []);
+        for (const personId of [...new Set(personIds)].sort()) {
+          optedOut.set(personId, await withdrawConsent(client, ctx, personId, { reason: 'Inbound opt-out reply' }));
+        }
+        for (const { personId, msg } of toInsert) {
+          if (msg.direction !== 'inbound') continue;
+          const withdrawal = personId ? optedOut.get(personId) : undefined;
+          if (withdrawal && !msg.explicitOptOut) continue;
+          inbound.set(msg.externalMessageId, { personId, withdrawal });
+        }
+        const replies = toInsert.filter(x => x.personId && x.msg.direction === 'inbound');
+        if (replies.length) {
+          await client.query(
+            `WITH latest_reply AS (
+               SELECT person_id, max(occurred_at) AS replied_at
+               FROM unnest($2::uuid[], $3::timestamptz[]) AS r(person_id, occurred_at)
+               GROUP BY person_id
+             )
+             UPDATE public.crm_agent_proposals p
+             SET status = 'expired', updated_at = now()
+             FROM latest_reply r
+             WHERE p.org_id = $1 AND p.person_id = r.person_id
+               AND p.kind = 'reply_response' AND p.status = 'pending'
+               AND p.intent IN ('inbound_lead_qualification', 'gtm_router_high_lane')
+               AND p.created_at <= r.replied_at`,
+            [ctx.orgId, replies.map(x => x.personId), replies.map(x => x.msg.occurredAt)],
+          );
+        }
       }
 
       // Refresh Warmest Intro relationship scores in bulk (2 queries total instead of 2N)
@@ -332,7 +397,7 @@ export class CrmPhase2Repository {
         );
       }
 
-      return { syncedCount: toInsert.length, deduplicatedCount, updatedPeopleIds: touchedIds };
+      return { syncedCount: toInsert.length, deduplicatedCount, updatedPeopleIds: touchedIds, inbound };
     });
   }
 
@@ -1426,130 +1491,58 @@ export class CrmPhase2Repository {
     return res.rows[0]?.payload ?? { companies: [], deals: [] };
   }
 
-  /** Reads people, companies, and deals in 1-RTT under FORCE RLS for GTM Origin-Bucket ROI and Motion Lane Calibration. */
-  async getGtmOriginBucketSourceData(ctx: ActorContext): Promise<{
-    people: Array<{
-      id: string;
-      primary_email_norm: string | null;
-      first_name: string | null;
-      last_name: string | null;
-      company_id: string | null;
-      custom_fields: Record<string, unknown>;
-      created_at: string;
-    }>;
-    companies: Array<{
-      id: string;
-      name: string;
-      domain_norm: string | null;
-      custom_fields: Record<string, unknown>;
-      created_at: string;
-    }>;
-    deals: Array<{
-      id: string;
-      title: string;
-      stage_slug: string;
-      status: 'open' | 'won' | 'lost';
-      amount_cents: number;
-      company_id: string | null;
-      primary_person_id: string | null;
-      custom_fields: Record<string, unknown>;
-      created_at: string;
-      updated_at: string;
-    }>;
-  }> {
-    const res = await withOrgReadQuery<{
-      payload: {
-        people: Array<{
-          id: string;
-          primary_email_norm: string | null;
-          first_name: string | null;
-          last_name: string | null;
-          company_id: string | null;
-          custom_fields: Record<string, unknown>;
-          created_at: string;
-        }>;
-        companies: Array<{
-          id: string;
-          name: string;
-          domain_norm: string | null;
-          custom_fields: Record<string, unknown>;
-          created_at: string;
-        }>;
-        deals: Array<{
-          id: string;
-          title: string;
-          stage_slug: string;
-          status: 'open' | 'won' | 'lost';
-          amount_cents: number;
-          company_id: string | null;
-          primary_person_id: string | null;
-          custom_fields: Record<string, unknown>;
-          created_at: string;
-          updated_at: string;
-        }>;
-      };
-    }>(
+  /** Read one consistent population. Project only attribution and revival fields, excluding full capture histories. */
+  async getGtmOriginBucketSourceData(ctx: ActorContext): Promise<OriginBucketSourceData> {
+    const res = await withOrgReadQuery<{ payload: OriginBucketSourceData }>(
       this.pool,
       ctx.orgId,
       `SELECT jsonb_build_object(
+         'fx', COALESCE((
+           SELECT jsonb_agg(jsonb_build_object(
+             'from_currency', from_currency, 'to_currency', to_currency, 'rate_micros', rate_micros
+           )) FROM public.crm_fx_rates
+           WHERE from_currency = 'USD' OR to_currency = 'USD'
+         ), '[]'::jsonb),
          'people', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
-             'id', p.id,
-             'primary_email_norm', p.primary_email_norm,
-             'first_name', p.first_name,
-             'last_name', p.last_name,
-             'company_id', p.company_id,
-             'custom_fields', COALESCE(p.custom_fields, '{}'::jsonb),
-             'created_at', p.created_at
-           ) ORDER BY p.created_at DESC)
-           FROM (
-             SELECT id, primary_email_norm, first_name, last_name, company_id, custom_fields, created_at
-             FROM public.crm_people
-             WHERE archived_at IS NULL
-             ORDER BY created_at DESC
-             LIMIT 500
-           ) p
+             'id', p.id, 'company_id', p.company_id, 'created_at', p.created_at,
+             'custom_fields', jsonb_build_object(
+               'origin_bucket', p.custom_fields->'origin_bucket', 'source_kind', p.custom_fields->'source_kind',
+               'web_form_slug', p.custom_fields->'web_form_slug', 'estimator_slug', p.custom_fields->'estimator_slug',
+               'tracker_slug', p.custom_fields->'tracker_slug', 'gtm_motion_lane', p.custom_fields->'gtm_motion_lane',
+               'gtm_tier', p.custom_fields->'gtm_tier', 'gtm_promoted', p.custom_fields->'gtm_promoted',
+               'first_seen_at', p.custom_fields->'first_seen_at'
+             )
+           )) FROM public.crm_people p WHERE p.archived_at IS NULL
          ), '[]'::jsonb),
          'companies', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
-             'id', c.id,
-             'name', c.name,
-             'domain_norm', c.domain_norm,
-             'custom_fields', COALESCE(c.custom_fields, '{}'::jsonb),
-             'created_at', c.created_at
-           ) ORDER BY c.created_at DESC)
-           FROM (
-             SELECT id, name, domain_norm, custom_fields, created_at
-             FROM public.crm_companies
-             WHERE archived_at IS NULL
-             ORDER BY created_at DESC
-             LIMIT 300
-           ) c
+             'id', c.id, 'name', c.name,
+             'custom_fields', jsonb_build_object(
+               'origin_bucket', c.custom_fields->'origin_bucket', 'source_kind', c.custom_fields->'source_kind',
+               'web_form_slug', c.custom_fields->'web_form_slug', 'estimator_slug', c.custom_fields->'estimator_slug',
+               'tracker_slug', c.custom_fields->'tracker_slug', 'gtm_motion_lane', c.custom_fields->'gtm_motion_lane',
+               'gtm_tier', c.custom_fields->'gtm_tier', 'first_seen_at', c.custom_fields->'first_seen_at'
+             )
+           )) FROM public.crm_companies c WHERE c.archived_at IS NULL
          ), '[]'::jsonb),
          'deals', COALESCE((
            SELECT jsonb_agg(jsonb_build_object(
-             'id', d.id,
-             'title', d.title,
-             'stage_slug', d.stage_slug,
-             'status', d.status,
-             'amount_cents', COALESCE(d.amount_cents, 0)::bigint,
-             'company_id', d.company_id,
-             'primary_person_id', d.primary_person_id,
-             'custom_fields', COALESCE(d.custom_fields, '{}'::jsonb),
-             'created_at', d.created_at,
-             'updated_at', d.updated_at
-           ) ORDER BY d.updated_at DESC)
-           FROM (
-             SELECT id, title, stage_slug, status, amount_cents, company_id, primary_person_id, custom_fields, created_at, updated_at
-             FROM public.crm_deals
-             WHERE archived_at IS NULL
-             ORDER BY updated_at DESC
-             LIMIT 400
-           ) d
+             'id', d.id, 'title', d.title, 'status', d.status, 'forecast_category', d.forecast_category,
+             'amount_cents', d.amount_cents, 'currency', d.currency, 'company_id', d.company_id,
+             'primary_person_id', d.primary_person_id, 'created_at', d.created_at, 'updated_at', d.updated_at,
+             'custom_fields', jsonb_build_object(
+               'origin_bucket', d.custom_fields->'origin_bucket', 'source_kind', d.custom_fields->'source_kind',
+               'web_form_slug', d.custom_fields->'web_form_slug', 'estimator_slug', d.custom_fields->'estimator_slug',
+               'tracker_slug', d.custom_fields->'tracker_slug', 'time_in_motion_days', d.custom_fields->'time_in_motion_days',
+               'outcome_recorded_at', d.custom_fields->'outcome_recorded_at', 'reason_for_loss', d.custom_fields->'reason_for_loss',
+               'competitor', d.custom_fields->'competitor'
+             )
+           )) FROM public.crm_deals d WHERE d.archived_at IS NULL
          ), '[]'::jsonb)
        ) AS payload`,
     );
-    return res.rows[0]?.payload ?? { people: [], companies: [], deals: [] };
+    return res.rows[0]!.payload;
   }
 
   /** Reads open deals and their linked person committee roles in 1-RTT under FORCE RLS for multi-threading risk alerts. */

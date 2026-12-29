@@ -25,10 +25,12 @@ import {
   CrmWave6Repository,
   ORG_LEVEL_AUDIT_ID,
   type ActorContext,
+  type DealPipelineTransfer,
   type PipelineRecord,
   type WorkspacePolicy,
 } from '@archwayai/crm-db';
 import type { ActionLedgerPort } from '@archwayai/crm-mcp';
+import { mutateWithRecordEvent, type RecordEventEmitter } from './record-events.js';
 
 type ApiVariables = {
   actor: ActorContext;
@@ -37,9 +39,7 @@ type ApiVariables = {
 
 type ApiContext = Context<{ Variables: ApiVariables }>;
 
-export interface PipelineEventEmitter {
-  emit(orgId: string, eventName: string, properties: Record<string, unknown>): Promise<unknown>;
-}
+export type PipelineEventEmitter = RecordEventEmitter;
 
 export interface V25PipelineRoutesDeps {
   repo: CrmRepository;
@@ -897,23 +897,25 @@ export function registerV25PipelineRoutes(
       verifiedWarrant = { actionId: verified.actionId, warrantToken };
     }
 
-    const out = await runWithWarrantOutcome(verifiedWarrant, dealId, () =>
-      pipelines.transferDealPipeline(actor, dealId, input.pipeline_slug, input.stage_slug, {
-        hasApprovalWarrant,
-        notes: input.notes,
+    const out = await mutateWithRecordEvent<DealPipelineTransfer>(events, actor.orgId, 'crm_record_updated',
+      beforeCommit => runWithWarrantOutcome(verifiedWarrant, dealId, () =>
+        pipelines.transferDealPipeline(actor, dealId, input.pipeline_slug, input.stage_slug, {
+          hasApprovalWarrant,
+          notes: input.notes,
+          beforeCommit: verifiedWarrant ? undefined : beforeCommit,
+        }),
+      ),
+      transfer => ({
+        object_slug: 'deal',
+        record_id: dealId,
+        action: 'transfer_pipeline',
+        from_pipeline_slug: transfer.from_pipeline_slug,
+        from_stage_slug: transfer.from_stage_slug,
+        to_pipeline_slug: transfer.to_pipeline_slug,
+        to_stage_slug: transfer.to_stage_slug,
+        occurred_at: new Date().toISOString(),
       }),
     );
-
-    await events.emit(actor.orgId, 'crm_record_updated', {
-      object_slug: 'deal',
-      record_id: dealId,
-      action: 'transfer_pipeline',
-      from_pipeline_slug: out.from_pipeline_slug,
-      from_stage_slug: out.from_stage_slug,
-      to_pipeline_slug: out.to_pipeline_slug,
-      to_stage_slug: out.to_stage_slug,
-      occurred_at: new Date().toISOString(),
-    });
 
     return c.json({
       ok: true,

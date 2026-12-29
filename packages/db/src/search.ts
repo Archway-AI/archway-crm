@@ -1,3 +1,4 @@
+import { withdrawConsent } from './withdraw-consent.js';
 import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
@@ -661,6 +662,7 @@ export class CrmWave6Repository {
     proposalId: string,
     opts: {
       status: 'approved' | 'declined' | 'executed';
+      recipient?: { email: string; personId: string };
       declineReason?: string | null;
       ledgerActionId?: string | null;
       ledgerReceiptId?: string | null;
@@ -668,6 +670,33 @@ export class CrmWave6Repository {
     },
   ): Promise<Record<string, unknown>> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
+      if (opts.recipient) {
+        // Match withdrawal's lock order. Keep the recipient eligible until the decision commits.
+        const { rows: [person] } = await client.query<{ id: string; consent_state: string }>(
+          `SELECT id, consent_state FROM public.crm_people
+           WHERE primary_email_norm = $1 AND archived_at IS NULL FOR SHARE`,
+          [opts.recipient.email.trim().toLowerCase()],
+        );
+        if (!person || person.id !== opts.recipient.personId) {
+          throw new CrmDomainError(409, 'RECIPIENT_CHANGED', 'The recipient changed. Review the contact before sending.');
+        }
+        if (person.consent_state === 'withdrawn') {
+          throw new CrmDomainError(403, 'CONSENT_WITHDRAWN', 'The recipient withdrew consent.');
+        }
+
+        if (person.consent_state !== 'granted') {
+          throw new CrmDomainError(403, 'CONSENT_REQUIRED', 'Confirm the contact has granted consent before sending.');
+        }
+
+        // Mailbox expiry can already hold the draft and need this contact for scoring.
+        const draft = await client.query(
+          'SELECT id FROM public.crm_agent_proposals WHERE id = $1 FOR UPDATE SKIP LOCKED',
+          [proposalId],
+        );
+        if (!draft.rowCount) {
+          throw new CrmDomainError(409, 'PROPOSAL_UNAVAILABLE', 'This proposal is being updated. Refresh to review it.');
+        }
+      }
       const res = await client.query<Record<string, unknown>>(
         `UPDATE public.crm_agent_proposals SET
            status = $2,
@@ -677,7 +706,11 @@ export class CrmWave6Repository {
            decided_by = $6,
            decided_at = now(),
            updated_at = now()
-         WHERE id = $1
+         WHERE id = $1 AND (
+           ($2 IN ('approved', 'declined') AND status = 'pending')
+           OR ($2 = 'executed' AND status = 'approved' AND decided_by = $6
+             AND ledger_action_id IS NOT DISTINCT FROM $4)
+         )
          RETURNING *`,
         [
           proposalId,
@@ -690,7 +723,17 @@ export class CrmWave6Repository {
       );
       const row = res.rows[0];
       if (!row) {
-        throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+        const current = await client.query(
+          `SELECT status FROM public.crm_agent_proposals WHERE id = $1`,
+          [proposalId],
+        );
+        if (!current.rowCount) {
+          throw new CrmDomainError(404, 'PROPOSAL_NOT_FOUND', `Agent proposal '${proposalId}' not found`);
+        }
+        if (current.rows[0].status === 'expired') {
+          throw new CrmDomainError(409, 'PROPOSAL_EXPIRED', 'This suggestion expired. Refresh to review the latest reply.');
+        }
+        throw new CrmDomainError(409, 'PROPOSAL_ALREADY_DECIDED', 'This proposal already has a decision. Refresh to review it.');
       }
 
       if (opts.activitySummary) {
@@ -746,58 +789,7 @@ export class CrmWave6Repository {
     personId: string,
     opts: { reason: string; dealId?: string | null },
   ): Promise<{ personUpdated: boolean; stoppedCadenceIds: string[] }> {
-    return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      const pRes = await client.query<{ id: string }>(
-        `UPDATE public.crm_people
-         SET consent_state = 'withdrawn', updated_at = now()
-         WHERE id = $1
-         RETURNING id`,
-        [personId],
-      );
-      const stoppedRes = await client.query<{ id: string }>(
-        `UPDATE public.crm_cadence_runs
-         SET status = 'stopped_consent',
-             stopped_reason = $2,
-             updated_at = now()
-         WHERE person_id = $1 AND status = 'active'
-         RETURNING id`,
-        [personId, opts.reason],
-      );
-      await client.query(
-        `INSERT INTO public.crm_activities
-           (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
-         VALUES ($1, 'person', $2, 'note', $3, $4, $5)`,
-        [
-          ctx.orgId,
-          personId,
-          `Auto-enforced opt-out compliance: consent set to 'withdrawn' (${stoppedRes.rows.length} active cadence(s) stopped)`,
-          ctx.actorKind,
-          ctx.actorId,
-        ],
-      );
-      await client.query(
-        `INSERT INTO public.crm_audit_events
-           (org_id, actor_kind, actor_id, source_kind, object_slug, record_id, action, field_changes_json)
-         VALUES ($1, $2, $3, $4, 'person', $5, 'person.consent_withdrawn', $6::jsonb)`,
-        [
-          ctx.orgId,
-          ctx.actorKind,
-          ctx.actorId,
-          ctx.sourceKind,
-          personId,
-          JSON.stringify({
-            consent_state: { after: 'withdrawn' },
-            stopped_cadence_ids: stoppedRes.rows.map((r) => r.id),
-            reason: opts.reason,
-            deal_id: opts.dealId ?? null,
-          }),
-        ],
-      );
-      return {
-        personUpdated: pRes.rows.length > 0,
-        stoppedCadenceIds: stoppedRes.rows.map((r) => r.id),
-      };
-    });
+    return withOrgTx(this.pool, ctx.orgId, client => withdrawConsent(client, ctx, personId, opts));
   }
 
   /**

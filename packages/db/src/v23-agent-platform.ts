@@ -2,7 +2,7 @@ import { sha256Hex } from '@archwayai/crm-contracts/server';
 import type { Pool, PoolClient } from 'pg';
 import { isPrivateOrBlockedHost } from './enterprise.js';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
-import { CrmDomainError, type ActorContext } from './repository.js';
+import { CrmDomainError, type ActorContext, type BeforeRecordCommit } from './repository.js';
 
 const V23_CACHE_TTL_MS = 30_000;
 const V23_CACHE_MAX_ORGS = 2_000;
@@ -1497,7 +1497,12 @@ export class CrmV23Repository {
     return res.rows;
   }
 
-  async restoreDeletedRecord(ctx: ActorContext, objectSlug: string, recordId: string): Promise<{ id: string; object_slug: string }> {
+  async restoreDeletedRecord(
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    beforeCommit?: BeforeRecordCommit<{ id: string; object_slug: string }>,
+  ): Promise<{ id: string; object_slug: string }> {
     assertCanWrite(ctx, 'restore records');
     const notFound = () => new CrmDomainError(404, 'RECORD_NOT_FOUND', `${objectSlug} '${recordId}' not found`);
     if (!UUID_RE.test(recordId)) throw notFound();
@@ -1531,7 +1536,9 @@ export class CrmV23Repository {
         throw new CrmDomainError(409, 'RESTORE_CONFLICT', `Another ${objectSlug} now uses the same email or domain`);
       });
       await appendAudit(client, ctx, objectSlug, recordId, 'record.restored', { archived_at: { before: deletedAt, after: null } });
-      return { id: recordId, object_slug: objectSlug };
+      const restored = { id: recordId, object_slug: objectSlug };
+      await beforeCommit?.(client, restored);
+      return restored;
     });
   }
 

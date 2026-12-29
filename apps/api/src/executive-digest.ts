@@ -56,6 +56,8 @@ export interface ExecutiveDigestOutput {
   gtm_command_center: {
     high_lane_share_pct: number | null;
     top_origin_bucket: string | null;
+    revivable_pipeline_currency: string;
+    missing_fx_pairs: string[];
     revivable_pipeline_cents: number;
     ready_revivals: number;
     single_threaded_deals: number;
@@ -188,10 +190,12 @@ export function buildExecutivePipelineDigest(input: {
   }));
 
   const highLaneSharePct = input.originBuckets?.motion_lanes.high_share_pct ?? null;
-  const topOriginRow =
+  const missingPairs = input.originBuckets?.missing_fx_pairs ?? [];
+  const topOriginRow = missingPairs.length ? null :
     input.originBuckets?.buckets.find((b) => b.won_deals_count > 0) ??
     input.originBuckets?.buckets.find((b) => b.leads_count > 0) ??
     null;
+  const revivalCurrency = input.revivalRadar?.currency ?? 'USD';
   const revivablePipelineCents = input.revivalRadar?.total_revivable_pipeline_cents ?? 0;
   const readyRevivals = input.revivalRadar?.counts.ready_now ?? 0;
   const singleThreadedDeals = input.threadingGaps?.single_threaded_count ?? 0;
@@ -212,7 +216,7 @@ export function buildExecutivePipelineDigest(input: {
   }
   if (readyRevivals > 0) {
     recommendedActions.push(
-      `Re-engage ${readyRevivals} closed-lost ${readyRevivals === 1 ? 'account' : 'accounts'} whose revival window opened (${formatAmount(revivablePipelineCents, currency)} revivable pipeline).`,
+      `Re-engage ${readyRevivals} closed-lost ${readyRevivals === 1 ? 'account' : 'accounts'} whose revival window opened (${formatAmount(revivablePipelineCents, revivalCurrency)} revivable pipeline).`,
     );
   }
   if (dreamingHasDrift) {
@@ -260,8 +264,8 @@ export function buildExecutivePipelineDigest(input: {
       : []),
     '',
     '## GTM Command Center (Origin Buckets, Revivals & Multi-Threading)',
-    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${formatAmount(topOriginRow.revenue_per_lead_cents, currency)}/lead · ${percent(roundedPercent(topOriginRow.win_rate_bps))} win rate)` : 'Awaiting routed leads'} · HIGH lane share ${percent(highLaneSharePct)}`,
-    `- **Closed-Lost Revival Radar:** ${readyRevivals} ready now · ${formatAmount(revivablePipelineCents, currency)} total revivable pipeline`,
+    `- **Top Origin Bucket:** ${topOriginRow ? `${topOriginRow.label} (${formatAmount(topOriginRow.revenue_per_lead_cents, input.originBuckets?.currency ?? null)}/lead · ${percent(roundedPercent(topOriginRow.win_rate_bps))} win rate)` : missingPairs.length ? `Missing exchange rates for ${missingPairs.join(', ')}` : 'Awaiting routed leads'} · HIGH lane share ${percent(highLaneSharePct)}`,
+    `- **Closed-Lost Revival Radar:** ${readyRevivals} ready now · ${formatAmount(revivablePipelineCents, revivalCurrency)} total revivable pipeline`,
     `- **Buying Committee Multi-Threading:** ${singleThreadedDeals} single-threaded high-value deals (${formatAmount(threadingAtRiskCents, currency)} at risk)`,
     `- **Knowledge Dreaming Status:** ${dreamingHasDrift ? `Unsynced learnings ready (+${input.dreamingProposal?.lines_added ?? 0} lines for gtm-learnings.md)` : 'Knowledge file aligned with live telemetry'}`,
     '',
@@ -310,6 +314,8 @@ export function buildExecutivePipelineDigest(input: {
       high_lane_share_pct: highLaneSharePct,
       top_origin_bucket: topOriginRow?.label ?? null,
       revivable_pipeline_cents: revivablePipelineCents,
+      revivable_pipeline_currency: revivalCurrency,
+      missing_fx_pairs: missingPairs,
       ready_revivals: readyRevivals,
       single_threaded_deals: singleThreadedDeals,
       threading_at_risk_cents: threadingAtRiskCents,

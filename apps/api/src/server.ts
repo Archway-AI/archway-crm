@@ -42,6 +42,13 @@ async function main() {
     process.env.ARCHWAY_CONSOLE_RESOURCE_URI ??
     'https://api.crm.archwayai.com';
 
+  const events = new ConnectionsEventEmitter({
+    pool,
+    url: process.env.ARCHWAY_CONNECTIONS_URL,
+    webhookSecret: process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET,
+    shadow,
+  });
+
   const { app } = createCrmApp({
     repo: new CrmRepository(pool),
     mail,
@@ -67,11 +74,7 @@ async function main() {
     turnstileSecretKey: process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
     ledger,
     ai,
-    events: new ConnectionsEventEmitter({
-      url: process.env.ARCHWAY_CONNECTIONS_URL,
-      webhookSecret: process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET,
-      shadow,
-    }),
+    events,
     auth: {
       standaloneToken: process.env.ARCHWAY_CRM_TOKEN,
       defaultOrgId: process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo',
@@ -100,6 +103,22 @@ async function main() {
       `archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider}, shadow=${shadow.enabled ? 'on' : 'off'}, ai=${ai ? `${ai.provider}:${ai.model}` : 'deterministic'})`,
     );
   });
+  if (process.env.ARCHWAY_CONNECTIONS_URL && !shadow.enabled) {
+    let running = false;
+    const timer = setInterval(async () => {
+      if (running) return;
+      running = true;
+      try {
+        await events.retryDue();
+      } catch {
+        console.error('CRM Connections outbox scan failed');
+      } finally {
+        running = false;
+      }
+    }, 5_000);
+    timer.unref();
+    server.once('close', () => clearInterval(timer));
+  }
   // Keep upstream HTTP keep-alive sockets warm past Node's 5s default so Cloudflare
   // and Vercel reverse proxies reuse connections instead of re-handshaking TLS.
   if ('keepAliveTimeout' in server) {

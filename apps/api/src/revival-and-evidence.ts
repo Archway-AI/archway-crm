@@ -1,12 +1,11 @@
 import { percent, rateBps, roundedPercent } from './report-rates.js';
 /**
  * Closed-Lost Revival Radar & Zero-PII Evidence Drop Generator (Wave R).
- *
- * Pure zero-dependency TypeScript operating on existing FORCE RLS deal/person/company
- * records with zero SQL migrations.
  */
 
+import { forecastOutcome } from '@archwayai/crm-db';
 import {
+  originMoney,
   getOriginBucketMeta,
   normalizeOriginBucket,
   type GtmOriginBucket,
@@ -45,6 +44,8 @@ export interface RevivalRadarItem {
 }
 
 export interface RevivalRadarSummary {
+  currency: 'USD';
+  missing_fx_pairs: string[];
   generated_at: string;
   total_revivable_deals: number;
   total_revivable_pipeline_cents: number;
@@ -236,31 +237,18 @@ export function computeClosedLostRevivalRadar(
   // Track companies that ALREADY have a live open deal so we do not re-pitch active opportunities.
   const companiesWithOpenDeal = new Set<string>();
   for (const deal of source.deals) {
-    const cfOutcome = typeof deal.custom_fields?.deal_outcome === 'string'
-      ? deal.custom_fields.deal_outcome.toLowerCase()
-      : null;
-    const isClosed =
-      cfOutcome === 'won' ||
-      cfOutcome === 'lost' ||
-      deal.status === 'won' ||
-      deal.status === 'lost' ||
-      deal.stage_slug === 'closed_won' ||
-      deal.stage_slug === 'closed_lost';
-    if (!isClosed && deal.company_id) {
+    if (forecastOutcome(deal) === 'open' && deal.company_id) {
       companiesWithOpenDeal.add(deal.company_id);
     }
   }
 
+  const money = originMoney(source);
   const items: RevivalRadarItem[] = [];
   const counts = { ready_now: 0, next_30d: 0, next_60d: 0, next_90d: 0, later: 0 };
 
   for (const deal of source.deals) {
     const cf = deal.custom_fields ?? {};
-    const outcomeField = typeof cf.deal_outcome === 'string' ? cf.deal_outcome.toLowerCase() : null;
-    const isLost =
-      outcomeField === 'lost' ||
-      (outcomeField !== 'won' && (deal.status === 'lost' || deal.stage_slug === 'closed_lost'));
-    if (!isLost) continue;
+    if (forecastOutcome(deal) !== 'lost') continue;
     if (deal.company_id && companiesWithOpenDeal.has(deal.company_id)) continue;
 
     const reasonRaw = typeof cf.reason_for_loss === 'string' ? cf.reason_for_loss.trim() : '';
@@ -292,7 +280,7 @@ export function computeClosedLostRevivalRadar(
       (typeof comp?.custom_fields?.origin_bucket === 'string' && comp.custom_fields.origin_bucket) ||
       'other';
     const originBucket = normalizeOriginBucket(rawBucket);
-    const amountCents = Math.max(0, Number(deal.amount_cents ?? 0) || 0);
+    const amountCents = money.amount(deal);
     const competitor =
       typeof cf.competitor === 'string' && cf.competitor.trim() ? cf.competitor.trim() : null;
 
@@ -330,6 +318,8 @@ export function computeClosedLostRevivalRadar(
 
   return {
     generated_at: now.toISOString(),
+    currency: 'USD',
+    missing_fx_pairs: [...money.missingPairs].sort(),
     total_revivable_deals: items.length,
     total_revivable_pipeline_cents: totalPipeline,
     counts,

@@ -183,15 +183,19 @@ export function DuplicateMergeDialog({
         setErrorMsg(json.error?.message ?? `Merge failed (${res.status}).`);
         return;
       }
-      onMerged(winnerId, loserId, winningFields);
+      // Keep the local owner label paired with the selected assignment after confirmation.
+      const displayFields = 'owner_id' in winningFields
+        ? { ...winningFields, owner_name: loserRec.owner_name ?? null }
+        : winningFields;
+      onMerged(winnerId, loserId, displayFields);
       setReviewMerge(false);
       setMergedCount((c) => c + 1);
       setChanged(false);
       setCandidates(prev => prev.filter(pair => String(pair.winner.id) !== loserId && String(pair.loser.id) !== loserId)
         .map(pair => ({
           ...pair,
-          winner: pair.winner.id === winnerId ? {...pair.winner, ...winningFields} : pair.winner,
-          loser: pair.loser.id === winnerId ? {...pair.loser, ...winningFields} : pair.loser,
+          winner: pair.winner.id === winnerId ? {...pair.winner, ...displayFields} : pair.winner,
+          loser: pair.loser.id === winnerId ? {...pair.loser, ...displayFields} : pair.loser,
         })));
       setSelectedIdx(0);
       setSwapped(false);

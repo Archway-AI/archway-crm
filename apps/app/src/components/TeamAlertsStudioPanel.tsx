@@ -44,10 +44,10 @@ interface AlertPreset {
 const TEAM_ALERT_PRESETS: readonly AlertPreset[] = [
   {
     id: 'hot_leads',
-    label: 'New leads and bookings',
-    tagline: 'Instant alert whenever a website lead or demo form routes into your pipeline.',
+    label: 'Inbound leads and scores',
+    tagline: 'Get assignments, bookings and high-intent scores, including labeled simulations.',
     defaultName: 'Sales team',
-    events: ['crm_lead_routed', 'crm_booking_created'],
+    events: ['crm_lead_routed', 'crm_lead_scored_v1', 'crm_booking_created'],
   },
   {
     id: 'intent_spikes',
@@ -84,7 +84,8 @@ function destination(url: string) {
 
 const eventNames: Record<string, string> = {
   '*': 'All events',
-  crm_lead_routed: 'Top new leads',
+  crm_lead_routed: 'New lead assignments',
+  crm_lead_scored_v1: 'High-intent lead scores, including simulations',
   crm_booking_created: 'New bookings',
   crm_intent_signal_detected: 'Visitors who look ready to buy',
   crm_deal_room_document_shared: 'Files buyers share',

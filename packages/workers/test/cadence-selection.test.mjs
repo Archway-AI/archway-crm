@@ -1,37 +1,28 @@
 import assert from 'node:assert/strict';
-import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
-import { DUE_CADENCE_RUNS_SQL } from '../src/cadence-selection.ts';
+import { selectCadenceBatch } from '../src/cadence-selection.ts';
+
+const held = Array.from({ length: 20 }, (_, i) => ({ id: String(i + 1), current_step: 0, approval_check: true }));
+const automatic = { id: '21', current_step: 1, approval_check: false };
 
 test('20 earlier approval holds cannot crowd a later automatic step out of a worker tick', () => {
-  const db = new DatabaseSync(':memory:');
-  try {
-    db.function('now', () => 100);
-    db.exec(`
-      ATTACH DATABASE ':memory:' AS public;
-      CREATE TABLE public.crm_cadence_runs (
-        id INTEGER PRIMARY KEY, status TEXT, next_run_at INTEGER, current_step INTEGER, steps_json TEXT
-      );
-    `);
-    const add = db.prepare('INSERT INTO public.crm_cadence_runs VALUES (?, ?, ?, ?, ?)');
-    const held = { requires_approval: true };
-    const automatic = { requires_approval: false };
-    const pick = () => db.prepare(DUE_CADENCE_RUNS_SQL).all().map(row => row.id);
-    for (let i = 1; i <= 20; i++) {
-      add.run(i, 'active', i, 1, JSON.stringify([automatic, held]));
-    }
-    add.run(21, 'active', 21, 1, JSON.stringify([held, automatic]));
-    add.run(22, 'paused', 1, 0, JSON.stringify([automatic]));
-    add.run(23, 'active', 101, 0, JSON.stringify([automatic]));
-    assert.deepEqual(pick(), [21]);
+  const { batch, hasBacklog } = selectCadenceBatch([...held, automatic], 20);
+  assert.deepEqual(batch, [automatic, ...held]);
+  assert.deepEqual(batch.filter(row => !row.approval_check), [automatic]);
+  assert.equal(hasBacklog(automatic), false);
+  assert.equal(hasBacklog(held[0]), false);
+});
 
-    // Legacy steps may omit the flag. Exhausted runs must be marked complete by the worker.
-    add.run(24, 'active', 24, 0, '[{}]');
-    add.run(25, 'active', 25, 1, JSON.stringify([held]));
-    assert.deepEqual(pick(), [21, 24, 25]);
-    for (let i = 26; i <= 50; i++) add.run(i, 'active', i, 0, '[{}]');
-    assert.deepEqual(pick(), [21, ...Array.from({ length: 19 }, (_, i) => i + 24)]);
-  } finally {
-    db.close();
+test('only stalls in a saturated queue rotate, preserving the order within each queue', () => {
+  const more = { ...automatic, id: '22' };
+  for (const [rows, backlogAutomatic] of [
+    [[held[0], automatic, more], true],
+    [[held[0], automatic, held[1]], false],
+  ]) {
+    const { batch, hasBacklog } = selectCadenceBatch(rows, 1);
+    assert.deepEqual(batch, [automatic, held[0]]);
+    assert.equal(hasBacklog(automatic), backlogAutomatic);
+    assert.equal(hasBacklog(held[0]), !backlogAutomatic);
   }
+  assert.deepEqual(selectCadenceBatch([], 20).batch, []);
 });

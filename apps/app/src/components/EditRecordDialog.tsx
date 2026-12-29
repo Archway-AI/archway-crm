@@ -4,10 +4,11 @@ import { Disclosure } from '@archwayai/ui/ui';
 import { Notice } from './Notice';
 import { WorkDateInput } from './WorkDateInput';
 import { RecordPanel } from './RecordPanel';
+import { parseMoneyToCents } from '@/lib/directory-inline-csv';
 
 import { useRouter } from 'next/navigation';
 import { useEffect, useId, useMemo, useState } from 'react';
-import { Save, X } from 'lucide-react';
+import { ownerChoices, ownerPatch, type OwnerEdit } from '@/lib/owner-display';
 import { formatCurrencyCents, formatWorkDate, formatHumanLabel, recordOwnerLabel } from '@/lib/format';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
 
@@ -55,14 +56,6 @@ function centsToInput(raw: unknown): string {
   return String(Math.round(num) / 100);
 }
 
-function parseCurrencyToCents(raw: string): number | null {
-  const cleaned = raw.replace(/[$,\s]/g, '').trim();
-  if (!cleaned) return null;
-  const num = Number(cleaned);
-  if (!Number.isFinite(num) || num < 0) return null;
-  return Math.round(num * 100);
-}
-
 function toDateInput(raw: unknown): string {
   if (!raw) return '';
   const s = String(raw);
@@ -96,8 +89,8 @@ export function EditRecordDialog({
   // Shared
   const [conflict, setConflict] = useState(false);
   const [currentDeal, setCurrentDeal] = useState<Record<string, unknown> | null>(null);
+  const [ownerEdit, setOwnerEdit] = useState<OwnerEdit>({ mode: 'keep' });
   const [manualOwner, setManualOwner] = useState(false);
-  const [ownerId, setOwnerId] = useState('');
 
   // Person
   const [firstName, setFirstName] = useState('');
@@ -152,7 +145,7 @@ export function EditRecordDialog({
     setConflict(false);
     setCurrentDeal(null);
     setManualOwner(false);
-    setOwnerId(record.owner_id ? String(record.owner_id) : '');
+    setOwnerEdit({ mode: 'keep' });
 
     setFirstName(record.first_name ? String(record.first_name) : '');
     setLastName(record.last_name ? String(record.last_name) : '');
@@ -315,11 +308,15 @@ export function EditRecordDialog({
         title: jobTitle.trim() || null,
         consent_state: consentState,
         company_id: personCompanyId || null,
-        owner_id: ownerId.trim() || null,
       };
     } else if (slug === 'company') {
       if (!companyName.trim()) {
         setError('Company name is required.');
+        return;
+      }
+      const revenue = companyArr.trim() ? parseMoneyToCents(companyArr) : null;
+      if (revenue && !revenue.ok) {
+        setError(revenue.error);
         return;
       }
       patch = {
@@ -327,28 +324,27 @@ export function EditRecordDialog({
         domain_norm: companyDomain.trim() || null,
         industry: companyIndustry.trim() || null,
         lifecycle_stage: companyLifecycle,
-        arr_cents: parseCurrencyToCents(companyArr),
+        arr_cents: revenue?.cents ?? null,
         currency: companyCurrency,
-        owner_id: ownerId.trim() || null,
       };
     } else if (slug === 'deal') {
       if (!dealTitle.trim()) {
         setError('Deal name is required.');
         return;
       }
-      if (dealAmount && (Number(dealAmount) < 0 || !Number.isInteger(Number(dealAmount)))) {
-        setError('Enter a whole amount of zero or more.');
+      const amount = parseMoneyToCents(dealAmount.trim() || '0');
+      if (!amount.ok) {
+        setError(amount.error);
         return;
       }
       patch = {
         title: dealTitle.trim(),
-        amount_cents: parseCurrencyToCents(dealAmount) ?? 0,
+        amount_cents: amount.cents,
         currency: dealCurrency,
         close_date: dealCloseDate || null,
         status: dealStatus,
         company_id: dealCompanyId || null,
         primary_person_id: dealPersonId || null,
-        owner_id: ownerId.trim() || null,
       };
     } else {
       if (!customDisplayName.trim()) {
@@ -361,7 +357,12 @@ export function EditRecordDialog({
         if (!rawVal) {
           nextVals[f.slug] = null;
         } else if (f.field_type === 'money') {
-          nextVals[f.slug] = parseCurrencyToCents(rawVal);
+          const money = parseMoneyToCents(rawVal);
+          if (!money.ok) {
+            setError(money.error);
+            return;
+          }
+          nextVals[f.slug] = money.cents;
         } else if (f.field_type === 'number') {
           const num = Number(rawVal);
           nextVals[f.slug] = Number.isFinite(num) ? num : null;
@@ -373,13 +374,13 @@ export function EditRecordDialog({
       }
       patch = {
         display_name: customDisplayName.trim(),
-        owner_id: ownerId.trim() || null,
         values_json: nextVals,
       };
     }
 
-    setSubmitting(true);
     try {
+      Object.assign(patch, ownerPatch(ownerEdit));
+      setSubmitting(true);
       const res = await fetch(
         recordUrl,
         {
@@ -415,19 +416,31 @@ export function EditRecordDialog({
 
   const displayName = slug === 'person' ? [record.first_name, record.last_name].filter(Boolean).join(' ')
     : record.name || record.title || record.display_name;
+  const selectedOwner = ownerEdit.mode !== 'replace' ? ownerEdit.mode
+    : manualOwner ? 'replace' : 'owner:' + ownerEdit.id;
   const ownerField = <>
-                    <span className="crm-form-label">Owner</span>
-                    <CrmSelect ariaLabel="Owner" value={manualOwner ? '__manual__' : ownerId}
-                      options={[{value:'',label:'Unassigned'}, ...ownerOptions,
-                        ...(record.owner_id && !ownerOptions.some(option => option.value === record.owner_id)
-                          ? [{value:String(record.owner_id),label:recordOwnerLabel(record.owner_id,record.owner_name)}] : []),
-                        {value:'__manual__',label:'Enter owner ID'}]}
-                      onChange={value => {
-                        setManualOwner(value === '__manual__');
-                        if (value !== '__manual__') setOwnerId(value);
-                      }}/>
-                    {manualOwner && <input aria-label="Owner ID" id={fieldId + '-owner'}
-                      className="crm-input" value={ownerId} onChange={e => setOwnerId(e.target.value)}/>}
+    <label htmlFor={fieldId + '-owner'} className="crm-form-label">Owner</label>
+    <CrmSelect
+      id={fieldId + '-owner'}
+      ariaLabel="Owner"
+      value={selectedOwner}
+      options={[
+        ...ownerChoices(record),
+        ...ownerOptions.filter(option => option.value && option.value !== record.owner_id)
+          .map(option => ({ ...option, value: 'owner:' + option.value })),
+      ]}
+      onChange={value => {
+        setManualOwner(value === 'replace');
+        if (value === 'keep' || value === 'clear') setOwnerEdit({ mode: value });
+        else if (value === 'replace') setOwnerEdit({ mode: 'replace', id: '' });
+        else if (value.startsWith('owner:')) setOwnerEdit({ mode: 'replace', id: value.slice(6) });
+      }}
+    />
+    {manualOwner && ownerEdit.mode === 'replace' && <>
+      <label htmlFor={fieldId + '-new-owner'} className="crm-form-label">New owner ID</label>
+      <input id={fieldId + '-new-owner'} className="crm-input" value={ownerEdit.id} required autoComplete="off"
+        onChange={e => setOwnerEdit({ mode: 'replace', id: e.target.value })}/>
+    </>}
   </>;
 
   return (
@@ -596,7 +609,7 @@ export function EditRecordDialog({
                       id={`${fieldId}-company-arr`}
                       type="number"
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num"
                       value={companyArr}
                       onChange={(e) => setCompanyArr(e.target.value)}
@@ -638,7 +651,7 @@ export function EditRecordDialog({
                       id={`${fieldId}-deal-amount`}
                       type={editingAmount ? 'number' : 'text'}
                       min="0"
-                      step="1"
+                      step="0.01"
                       className="crm-input crm-num crm-deal-amount"
                       onFocus={() => setEditingAmount(true)} onBlur={() => setEditingAmount(false)}
                       value={editingAmount || !dealAmount ? dealAmount : formatCurrencyCents(Math.round(Number(dealAmount)*100), dealCurrency)}
@@ -786,6 +799,8 @@ export function EditRecordDialog({
                           <input
                             id={inputId}
                             type={field.field_type === 'date' ? 'date' : field.field_type === 'number' || field.field_type === 'money' ? 'number' : 'text'}
+                            min={field.field_type === 'money' ? '0' : undefined}
+                            step={field.field_type === 'money' ? '0.01' : undefined}
                             className={`crm-input ${field.field_type === 'money' || field.field_type === 'number' || field.field_type === 'date' ? 'crm-num' : ''}`}
                             value={val}
                             onChange={(e) => setVal(e.target.value)}

@@ -3,7 +3,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { DEMO_METADATA } from '../src/lib/demo-data.ts';
+import { DEMO_METADATA, getDemoPipelineBoard } from '../src/lib/demo-data.ts';
 import { evaluateRecordAgainstAst } from '../src/lib/directory-filter-ast.ts';
 import { directoryRefreshCases } from './directory-controls.browser.mjs';
 
@@ -29,6 +29,40 @@ function records() {
   };
 }
 
+// A fresh, synthetic board keeps the open deals used by the demo unchanged.
+export function closedDealBoard() {
+  const board = getDemoPipelineBoard();
+  const sample = board.columns.flatMap(column => column.deals)[0];
+  const deal = {
+    ...sample, id: '01944444-3000-7000-8000-000000000088', title: 'Lost example',
+    stage_slug: 'closed_lost', status: 'lost', forecast_category: 'omitted', weighted_cents: 0,
+  };
+  board.columns.push({
+    stage: { ...board.columns[0].stage, slug: 'closed_lost', name: 'Closed Lost', stage_category: 'lost',
+      position: board.columns.length, probability_bps: 0 },
+    deals: [deal], dealCount: 1, rawCents: deal.amount_cents, weightedCents: 0,
+  });
+  board.totals.dealCount++;
+  board.totals.rawCents += deal.amount_cents;
+  return board;
+}
+
+async function checkClosedDeal(page, origin, width) {
+  await page.goto(origin + '/pipeline');
+  await page.getByRole('tab', { name: 'List', exact: true }).click();
+  await page.getByRole('button', { name: 'Preview Lost example', exact: true }).click();
+  await page.getByRole('button', { name: 'Won or lost', exact: true }).click();
+  const reason = page.getByRole('textbox', { name: /Why did we lose/ });
+  await reason.waitFor();
+  assert.equal(await reason.getAttribute('minlength'), '4');
+  assert.equal(await reason.evaluate(el => el.required), true);
+  const row = page.locator('table[aria-label="Pipeline deals"] tbody tr').first();
+  assert.equal(await row.evaluate(el => getComputedStyle(el).display), width === 390 ? 'grid' : 'table-row');
+  const deals = page.locator('table[aria-label="Pipeline deals"]');
+  assert.equal(await deals.locator('thead th').filter({ hasText: /^Stage$/ }).count(), 1);
+  assert.match(await row.innerText(), /Qualification/);
+}
+
 // Next reads the list and permissions on the server, then proxies edits from the browser.
 async function directoryApi(state, req, res) {
   const path = new URL(req.url, 'http://' + host).pathname;
@@ -41,6 +75,10 @@ async function directoryApi(state, req, res) {
   const fail = status => send({ error: { message: 'Fixture returned ' + status } }, status);
   if (request === 'GET /v1/shell') {
     return send({ pendingDecisionsCount: 0, customObjects: [], notifications: [], unreadNotificationsCount: 0 });
+  }
+  if (request === 'GET /v1/pipelines/board') return send(closedDealBoard());
+  if (request === 'GET /v1/objects/deal/records/01944444-3000-7000-8000-000000000088/context') {
+    return send({ related: { people: [] } });
   }
   if (request === 'GET /v1/metadata') return send(DEMO_METADATA);
   if (request === 'GET /v1/rbac/effective') {
@@ -104,6 +142,7 @@ export async function checkDirectoryRefresh(browser) {
         try {
           page.setDefaultTimeout(8000);
           await page.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort());
+          await checkClosedDeal(page, origin, viewport.width);
           await directoryRefreshCases(page, origin, state, reset, async (label, run) => {
             console.log('Directory refresh', viewport.width, label);
             await run();

@@ -36,15 +36,15 @@ USING (org_id = (SELECT public.archway_org_id()))
 WITH CHECK (org_id = (SELECT public.archway_org_id()))
 ```
 
-- **InitPlan optimization (`0018` -> `0024_rls_org_helper.sql`):** Wrapping `public.archway_org_id()` (`STABLE`, `SECURITY INVOKER`, `PARALLEL RESTRICTED`, `SET search_path = pg_catalog`) in an uncorrelated scalar `SELECT` subquery allows PostgreSQL 18's planner to hoist the tenant lookup into an `InitPlan` evaluated once per statement execution rather than per scanned row, while failing closed (`NULL`) whenever `app.org_id` is unset, empty, or whitespace-only. `PUBLIC` holds no `EXECUTE` privilege on `public.archway_org_id()`; `EXECUTE` is granted strictly to the least-privilege runtime role (`crm_app`).
+- **InitPlan optimization (`0018` -> `0024_rls_org_helper.sql`):** Wrapping `public.archway_org_id()` (`STABLE`, `SECURITY INVOKER`, `PARALLEL RESTRICTED`, `SET search_path = pg_catalog`) in an uncorrelated scalar `SELECT` subquery allows PostgreSQL 18's planner to hoist the tenant lookup into an `InitPlan` evaluated once per statement execution rather than per scanned row, while failing closed (`NULL`) whenever `app.org_id` is unset, empty, or whitespace-only. `PUBLIC` holds no `EXECUTE` privilege on `public.archway_org_id()`; `crm_app` receives the canonical runtime grant. Upgrade `0024` also grants execution to existing non-superuser logins that meet its CRM table privilege criteria.
 - **Strict scope-await, safe nesting & clean pool release (`packages/db/src/pool.ts`):** `createCrmPool()` enables `pg` wire-protocol pipelining. `withOrgTx` (aliased as `withOrgScope`) and `withOrgRead` validate `orgId` against `ORG_ID_RE`, **strictly `await` `BEGIN [READ ONLY]; SELECT set_config('app.org_id', '<orgId>', true)` before invoking the application callback**, reuse active transactions via `SAVEPOINT` only for same-org nesting (refusing accidental cross-org or read-only-to-read-write nesting), and destroy the pooled client (`client.release(true)`) if scope establishment fails, `ROLLBACK` fails, or transaction state remains uncertain. Single-statement `withOrgReadQuery` / `withOrgWriteQuery` preserve 1-RTT pipelining and identical nesting/destroy guarantees. Unscoped sessions fail closed (zero rows on read, SQLSTATE `42501` on write).
-- **Hardened helper functions & `TEMP` revocation (`0020_harden_definer_search_path_and_temp.sql`):** Every CRM function (including the `SECURITY DEFINER` org-discovery helper `crm_discover_active_orgs(integer)`) pins `SET search_path = pg_catalog, pg_temp`, revokes `EXECUTE` from `PUBLIC`, and revokes `TEMPORARY` on the database from both `PUBLIC` and `crm_app` to defeat `pg_temp` object shadowing.
+- **Hardened helper functions & `TEMP` revocation (`0020_harden_definer_search_path_and_temp.sql`):** The org-discovery definer, cosine similarity helper, and immutable-change trigger pin `search_path` to `pg_catalog, pg_temp`. The `archway_org_id()` invoker pins it to `pg_catalog` alone. All four deny `PUBLIC` execution. Setup revokes database `TEMPORARY` from both `PUBLIC` and `crm_app` to defeat `pg_temp` object shadowing.
 - **Append-only audit & config history:** `crm_audit_events` and `crm_config_revisions` are protected by both `BEFORE UPDATE OR DELETE` / `BEFORE TRUNCATE` immutability triggers (`crm_reject_immutable_change()`) and revoked `UPDATE`/`DELETE` grants for `crm_app`.
 
 ### 4. Least-Privilege Role Separation & Extension Prerequisites
 Two separately repeatable provisioning scripts separate migrations, runtime traffic, and cross-tenant backups:
 
-- **`sql/setup-app-role.sql` (`crm_app`):** Creates/hardens a `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` login role that must not inherit other roles or own CRM tables. Grants `SELECT, INSERT, UPDATE, DELETE` on operational tenant `crm_*` tables, `SELECT, INSERT` only on append-only `crm_audit_events` and `crm_config_revisions`, explicitly revokes all privileges on `public.crm_schema_migrations`, revokes `TEMP` on the database, and grants minimal function (`archway_org_id()`, `crm_discover_active_orgs(integer)`, `crm_cosine_similarity(real[], real[])`) and sequence privileges. Runtime startup verifies non-privileged role status via `assertNonPrivilegedRuntimeRole()`.
+- **`sql/setup-app-role.sql` (`crm_app`):** Creates/hardens a `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION` login role that must not inherit other roles or own CRM tables. Grants `SELECT, INSERT, UPDATE, DELETE` on operational tenant `crm_*` tables, `SELECT, INSERT` only on append-only `crm_audit_events` and `crm_config_revisions`, explicitly revokes all privileges on `public.crm_schema_migrations`, revokes `TEMP` on the database, and grants minimal function (`archway_org_id()`, `crm_discover_active_orgs(integer)`, `crm_connections_due_orgs(text)`, `crm_cosine_similarity(real[], real[])`) and sequence privileges. On `crm_cadence_dispatch_claims` the runtime can read the row, insert the four claim fields and update only the receipt and acknowledgement time. Runtime startup verifies non-privileged role status via `assertNonPrivilegedRuntimeRole()`.
 - **`sql/setup-backup-role.sql` (`crm_backup`):** Provisions a dedicated `NOSUPERUSER BYPASSRLS` read-only (`SELECT` only) backup role so `pg_dump` can take consistent cross-tenant snapshots across `FORCE RLS` tables and the migration ledger without exposing superuser credentials.
 - **`pg_trgm` extension prerequisites (`sql/0001_init.sql`):** Fuzzy company, deal, contact, activity, quote, and account-memory search indexes (`gin_trgm_ops`) require `CREATE EXTENSION IF NOT EXISTS pg_trgm`. Because `pg_trgm` is a PostgreSQL trusted extension, database owners can install it on stock PostgreSQL 18 and most managed providers (Neon, AWS RDS/Aurora, Google Cloud SQL, Supabase) without superuser access; on locked-down managed PostgreSQL instances where extension installation is restricted to an admin/provider role, pre-enable `pg_trgm` in `public` before running `applyCrmMigrations()`. Always run migrations, session advisory locks, role provisioning, and backups over a **direct** PostgreSQL connection rather than a transaction-pooled endpoint (PgBouncer / Neon `-pooler`).
 
@@ -52,10 +52,10 @@ Two separately repeatable provisioning scripts separate migrations, runtime traf
 Migrations live under `sql/NNNN_<name>.sql` with strictly ascending, unique 4-digit prefixes enforced by `resolveOrderedMigrationFiles()` (`packages/db/src/pool.ts`), `scripts/check-invariants.mjs`, and `packages/db/test/definer-search-path.test.mjs`:
 
 - **Durable advisory-locked SHA-256 ledger (`public.crm_schema_migrations`):** `applyCrmMigrations()` acquires a PostgreSQL session advisory lock (`pg_advisory_lock`) on a dedicated migrator connection and records each applied migration's `filename`, 64-character lowercase `sha256` digest, and `applied_at` timestamp atomically with its DDL.
-  - **Immutable history:** Already-applied SQL files (`0001..0024`) are frozen. `applyCrmMigrations()` refuses to proceed if any recorded migration's SHA-256 checksum drifts on disk, if any previously recorded historical file is missing, or if a new unrecorded file is inserted out of order ahead of an already-applied migration.
+  - **Immutable history:** Already-applied SQL files (`0001..0026`) are frozen. `applyCrmMigrations()` refuses to proceed if any recorded migration's SHA-256 checksum drifts on disk, if any previously recorded historical file is missing, or if a new unrecorded file is inserted out of order ahead of an already-applied migration.
   - **Clean pre-ledger adoption:** On existing databases upgraded from pre-ledger releases (where `crm_object_definitions` already exists without `crm_schema_migrations`), `applyCrmMigrations()` probes `pg_catalog` to adopt the contiguous prefix of already-applied migrations (`0001..0023`), applies only missing/new migrations, and records their SHA-256 checksums so subsequent deploys never replay `0001_init.sql` or overwrite `public.archway_org_id()` policies.
   - **Separately repeatable role provisioning:** `sql/setup-app-role.sql` and `sql/setup-backup-role.sql` stay outside the numbered ledger and can be re-run safely whenever credentials rotate or roles are re-converged.
-- Every `public` table — all 89 tenant `crm_*` tables plus `public.crm_schema_migrations` — carries a catalog `COMMENT ON TABLE` description (`sql/0023_table_comments.sql`, `sql/0024_rls_org_helper.sql`).
+- Every `public` table — all 91 tenant `crm_*` tables plus `public.crm_schema_migrations` — carries a catalog `COMMENT ON TABLE` description (migrations 0023 through 0026).
 - **`sql/schema.sql`** is the canonical, deterministic PostgreSQL 18 schema snapshot produced by `pg_dump --schema-only --no-owner --no-privileges` (stripped of volatile version headers, `\restrict`/`\unrestrict` tokens, and cross-minor `pg_attver` lines).
 
 Regenerate or check `sql/schema.sql` locally (after building `@archwayai/crm-db`):
@@ -69,10 +69,71 @@ pnpm db:schema:check
 ```
 
 ### 6. Live PostgreSQL 18 Contract Verification Gate
-CI (`workspace` job with `CRM_REQUIRE_PG=1`) enforces two live PostgreSQL 18 verification gates on every push and pull request:
+The `workspace` job sets `CRM_REQUIRE_PG=1`. It checks privileges before other test files create cluster-wide logins.
+
+#### Check database privileges
+
+Build the DB workspace first. Set `CRM_TEST_DATABASE_URL` to the **existing target database** as its installer. If unset, the command uses `DATABASE_URL`. The installer must own the database and application objects and bypass forced RLS. The runtime login must be `crm_app`.
+
+```sh
+pnpm db:privileges:check
+```
+
+The check reads the supplied database on one connection in a PostgreSQL 18 read-only repeatable-read transaction. It compares catalog policy and exact bytes with `sql/privileges.json` and reports up to five differences.
+
+For CI or local fixture tests, set `CRM_TEST_DATABASE_URL` to a trusted superuser URL on a clean disposable PostgreSQL 18 cluster without `crm_app`. Provisioning creates a database, runs migrations and login setup, probes future grants inside a rolled-back transaction and runs the check on that database. It then drops the database and login. The writer uses the same disposable setup. Run the package tests last. The first phase owns the canonical login exclusively. Later tests can leave it in place.
+
+```sh
+pnpm db:privileges:provision
+CRM_REQUIRE_PG=1 pnpm --filter @archwayai/crm-db test
+```
+
+The manifest records the installer as `@creator`, the runtime login, memberships, object owners, grants, effective rights, RLS policies, triggers, routine settings and creator defaults. Each grant lists grantor, grantee, privilege and grant option in that order. The live tests compare fresh, replayed and adopted databases and exercise tenant isolation as `crm_app`.
+
+After an intentional access change, review the policy in `scripts/db-privileges.mjs`, run `pnpm db:privileges:write`, inspect the JSON diff and rerun both checks. Only the write command updates the file.
+
+#### Database bootstrap timing
+
+On 2026-12-28, five fresh database installs on an already running PostgreSQL 18.7 server took **0.848012035 seconds** at the median. The runs took 1.078601954, 0.776829820, 0.848012035, 0.844358419 and 0.893134252 seconds in order. All five passed the catalog comparison.
+
+The host ran Debian 13 on x86-64 with eight available CPUs and Node 26.14.0. The source was `3d59bfdd` plus this gate. The local cluster on port 55437 had an existing disposable login. Dependencies were built and caches were warm. Each run used a new database with no seed or network pulls. To repeat the procedure with the current installer, export the admin URL on a clean cluster without `crm_app`. Run this from the repository root. The timer starts before connecting and stops after database creation, all 24 migrations and role setup. Catalog checks and cleanup follow each measurement.
+
+```sh
+node --input-type=module <<'JS'
+import { withInstallation, snapshot, compare, baseline } from './scripts/db-privileges.mjs';
+for (let i = 0; i < 5; i++) {
+  const start = process.hrtime.bigint();
+  await withInstallation(process.env.CRM_TEST_DATABASE_URL, async fixture => {
+    const elapsed = process.hrtime.bigint() - start;
+    compare(baseline(), await snapshot(fixture));
+    console.log(Number(elapsed) / 1e9);
+  });
+}
+JS
+```
+
+Full-stack Docker Compose cold and warm timings remain open on a Docker host. Time `./deploy/single-host/up.sh` without seed through API and worker readiness and the tenant smoke test.
+
+On an isolated deployment, run these checks from the repository root after startup. Each command reads the service's own `DATABASE_URL` and verifies both login identities, committed writes, cross-tenant isolation, denied inserts and discovery. `runtime-smoke.mjs` checks active RLS for the current login with `row_security_active`. The privilege manifest checks that `FORCE ROW LEVEL SECURITY` applies to table owners. Each run commits two companies and two config revisions under fresh tenant IDs. Discovery returns at most 1,000 tenants. Use a stack below that limit.
+
+```sh
+set -e
+compose() {
+  docker compose --env-file "${CRM_ENV_FILE:-deploy/.env}" -f deploy/docker-compose.prod.yml "$@"
+}
+compose up -d --wait --wait-timeout 90 crm-api crm-worker
+compose exec -T crm-api node packages/db/runtime-smoke.mjs crm_app
+compose exec -T crm-worker node packages/db/runtime-smoke.mjs crm_app
+```
+
+Allow 45 seconds per proof. Confirm a successful worker tick in `compose logs crm-worker` and API health before recording a run.
+
+Start cold with uncached images, build layers and empty project volumes. For the warm run, restart the stopped stack with the same images and initialized volumes. Use new tenant IDs each time.
+
+#### Other live checks
 
 - **`packages/db/test/schema-snapshot.test.mjs`:** Verifies **zero `sql/schema.sql` drift** and **100% `COMMENT ON TABLE` coverage**.
 - **`packages/db/test/pg-contract-gate.test.mjs`:** Executes against a real PostgreSQL 18 instance using the actual `NOSUPERUSER NOBYPASSRLS` runtime role to verify:
   - **Catalog invariants:** 100% of tenant tables have `relrowsecurity = true` and `relforcerowsecurity = true`; 100% of active tenant policies call `(SELECT public.archway_org_id())` with zero raw `current_setting` regressions and zero duplicate policies; `public.archway_org_id()` is `STABLE SECURITY INVOKER PARALLEL RESTRICTED SET search_path = pg_catalog` with `PUBLIC` revoked; runtime role has zero privileges on `crm_schema_migrations`; zero naive `timestamp without time zone` columns; zero float money columns; 100% valid/ready indexes (`indisvalid AND indisready`); 100% `COMMENT ON TABLE` coverage; and PG18 `EXPLAIN` `InitPlan` hoisting.
   - **Behavioral isolation & pooling:** Multi-org isolation (`org-a` vs `org-b`), fail-closed missing/whitespace scope (`0` rows on `SELECT`, `42501` on `INSERT`), single-backend (`max: 1`) connection pool reuse (`org-a` -> `org-b` -> unscoped -> rollback cleanup), safe same-org savepoint nesting, cross-org and read-only-to-read-write nesting refusals, strict scope-await before callback execution, client destruction on rollback failure, and non-destructive re-runs of `applyCrmMigrations()` + `sql/setup-app-role.sql`.
-  - **Ledger integrity:** Pre-ledger adoption (`0001..0023` -> `0024`), checksum mismatch refusal, missing historical file refusal, out-of-order migration refusal, and concurrent advisory-locked migration runs.
+  - **Ledger integrity:** Pre-ledger adoption (`0001..0023` through `0026`), checksum mismatch refusal, missing historical file refusal, out-of-order migration refusal, and concurrent advisory-locked migration runs.

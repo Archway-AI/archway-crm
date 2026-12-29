@@ -231,7 +231,9 @@ export function synthesizeGtmDreamingProposal(input: {
   const topWinner = topBuckets.find((b) => b.won_deals_count > 0) ?? topBuckets[0] ?? null;
 
   const highlights: string[] = [];
-  if (topWinner) {
+  if (ob.missing_fx_pairs?.length) {
+    highlights.push(`Revenue comparisons withheld pending exchange rates for ${ob.missing_fx_pairs.join(', ')}.`);
+  } else if (topWinner) {
     highlights.push(
       `Top origin bucket: ${topWinner.label} (${topWinner.leads_count} leads, ${topWinner.won_deals_count} won, ${fmtUsd(topWinner.revenue_per_lead_cents)}/lead).`,
     );
@@ -251,7 +253,9 @@ export function synthesizeGtmDreamingProposal(input: {
   }
 
   const bucketBullets =
-    topBuckets.length > 0
+    ob.missing_fx_pairs?.length
+      ? ['- Resolve missing exchange rates before ranking origin buckets.']
+      : topBuckets.length > 0
       ? topBuckets.map(
           (b) =>
             `- **${b.label}** (\`${b.bucket}\`): ${b.leads_count} leads, ${b.won_deals_count}W/${b.lost_deals_count}L (${percent(roundedPercent(b.win_rate_bps))} win rate), ${fmtUsd(b.revenue_per_lead_cents)}/lead${b.avg_won_days_in_motion !== null ? `, ${b.avg_won_days_in_motion}d avg win cycle` : ''}.`,

@@ -10,6 +10,7 @@ import { PageActions } from '@archwayai/ui/frame';
 import { Notices } from './TitleTools';
 import { RecordPanel } from './RecordPanel';
 import { deliveryError, unconfirmedEmail } from '@/lib/delivery';
+import { canEnrollProposal, proposalApprovalBody, proposalRecipient } from '@/lib/proposal-recipient';
 import { Button, Card, CardHeader, CardTitle, Dialog, DialogContent, DialogDescription, DialogFooter, DialogTitle, Popover, PopoverContent, PopoverTrigger, SidePanel } from '@archwayai/ui/ui';
 
 import { savedTask } from '@/lib/save-reply';
@@ -157,19 +158,19 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       });
       const json = (await res.json().catch(() => null)) as { ok?: boolean; sweep?: GtmSweepView; error?: { message?: string } } | null;
       if (!res.ok || !json?.ok || !json.sweep) {
-        setErrorBanner(json?.error?.message ?? 'Could not run Morning review.');
+        setErrorBanner(json?.error?.message ?? 'Could not review today’s pipeline.');
         return;
       }
       setSweepResult(json.sweep);
       if (json.sweep.queued.total_queued > 0) {
         setStatusBanner({
           tone: 'success',
-          text: `Morning review queued ${json.sweep.queued.total_queued} human-approval draft${json.sweep.queued.total_queued === 1 ? '' : 's'} onto /today.`,
+          text: `Added ${json.sweep.queued.total_queued} draft${json.sweep.queued.total_queued === 1 ? '' : 's'} for your review.`,
         });
         router.refresh();
       }
     } catch {
-      setErrorBanner('Network error running Morning review.');
+      setErrorBanner('Could not reach CRM. Try running the review again.');
     } finally {
       setRunningSweep(false);
     }
@@ -413,11 +414,16 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     }
   };
 
+  const eligibleForSequence = (proposal: Record<string, unknown>) =>
+    canEnrollProposal(proposal, uncertain.has(String(proposal.id)));
+
   const openEnrollPanel = async (pid: string) => {
     if (enrollingProposalId === pid) {
       setEnrollingProposalId(null);
       return;
     }
+    const current = proposals.find(proposal => String(proposal.id) === pid);
+    if (!current || !eligibleForSequence(current) || busyProposalId || submittingEnroll) return;
     setEnrollingProposalId(pid);
     setErrorBanner(null);
     if (sequenceCatalog && mailboxCatalog) return;
@@ -448,6 +454,8 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   };
 
   const submitProposalSequenceEnroll = async (proposal: Record<string, unknown>) => {
+    if (submittingEnroll || busyProposalId || enrollingProposalId !== String(proposal.id) ||
+        !proposals.includes(proposal) || !eligibleForSequence(proposal)) return;
     const personId = proposal.person_id ? String(proposal.person_id) : '';
     if (!personId || !selectedSeqSlug || !selectedMailboxId) {
       setErrorBanner('Choose both a sequence template and a connected mailbox to enroll.');
@@ -488,6 +496,16 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   const approveProposal = async (proposal: Record<string, unknown>) => {
     const pid = String(proposal.id);
     if (busyProposalId) return;
+    const approval = proposalRecipient(proposal);
+    const request = proposalApprovalBody(approval, edits[pid]);
+    if (!request) {
+      setErrorBanner(approval.kind === 'blocked' ? approval.message : 'Review the recipient, subject and email before sending.');
+      return;
+    }
+    const failed = (status = 0, message?: string) => {
+      if (approval.kind === 'reply') deliveryFailed(pid, status, message);
+      else setErrorBanner(message || 'The decision was not confirmed. Refresh to see the latest status.');
+    };
     setBusyProposalId(pid);
     setStatusBanner(null);
     setErrorBanner(null);
@@ -495,12 +513,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       const res = await fetch(`/api/crm/agent-proposals/${encodeURIComponent(pid)}/decide`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          decision: 'approve',
-          expected_recipient: (proposal.payload_json as Record<string,unknown> | undefined)?.from_email || undefined,
-          edited_reply_subject: edits[pid]?.subject,
-          edited_reply_text: edits[pid]?.body,
-        }),
+        body: JSON.stringify(request),
       });
       const json = (await res.json()) as {
         ok?: boolean;
@@ -512,10 +525,11 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         error?: { message?: string };
       };
       if (!res.ok || !json.ok) {
-        deliveryFailed(pid, res.status, json.error?.message);
+        failed(res.status, json.error?.message);
         return;
       }
-      if (json.status === 'pending_approval' || json.status === 'executed') {
+      const reviewed = approval.kind === 'review' && json.status === 'approved';
+      if (json.status === 'pending_approval' || json.status === 'executed' || reviewed) {
         setUncertain(previous => {
           const next = new Set(previous);
           next.delete(pid);
@@ -532,23 +546,23 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         );
         setStatusBanner({
           tone: 'warn',
-          text: `Action Ledger approval required for this reply (${json.actionId ?? 'pending'}).`,
+          text: `Action Ledger approval required for this ${approval.kind === 'reply' ? 'reply' : 'action'} (${json.actionId ?? 'pending'}).`,
           actionUrl: json.approvalUrl,
           actionLabel: 'Approve in Action Ledger',
         });
         return;
       }
-      if (json.status !== 'executed') {
-        deliveryFailed(pid);
+      if (json.status !== 'executed' && !reviewed) {
+        failed();
         return;
       }
       setProposals((prev) => prev.filter((p) => String(p.id) !== pid));
       setStatusBanner({
         tone: 'success',
-        text: approvalResult(initialData.source === 'preview', json.provider),
+        text: reviewed ? 'Draft reviewed. No email sent.' : approvalResult(initialData.source === 'preview', json.provider),
       });
     } catch {
-      deliveryFailed(pid);
+      failed();
     } finally {
       setBusyProposalId(null);
     }
@@ -652,9 +666,11 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     ...quotes.map(quote => [quote.deal_owner_id, quote.deal_owner_name]),
     ...bookings.map(booking => [booking.host_owner_id, booking.host_owner_name]),
   ]) {
-    if (typeof id === 'string' && id) ownerNames.set(id, recordOwnerLabel(id, name));
+    if (typeof id !== 'string' || !id) continue;
+    const label = recordOwnerLabel(id, name);
+    if (label !== 'Assigned owner' && label !== 'Unassigned') ownerNames.set(id, label);
   }
-  const ownerOptions = [...ownerNames].filter(([,name]) => name !== 'Name unavailable')
+  const ownerOptions = [...ownerNames]
     .map(([value, label]) => ({value, label})).sort((a,b) => a.label.localeCompare(b.label));
   const visibleTasks = tasks.filter(task => !owner || task.assignee_id === owner);
   const visibleDeals = rottingDeals.filter(deal => !owner || deal.owner_id === owner);
@@ -670,16 +686,15 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     <span>What</span><span>Company</span><span>{owner}</span><span>{time}</span>
   </div>;
 
-  function decisionActions(item: Record<string, unknown>, quote: boolean, recipient: string, label: string, href: string) {
+  function decisionActions(item: Record<string, unknown>, quote: boolean, recipient: string, label: string, href: string, approval?: { blocked: boolean; subject: string }) {
     const id = String(item.id);
     const busy = !!(quote ? busyQuoteId : busyProposalId);
     const kind = quote ? 'quote' : 'proposal';
     const approve = () => quote ? approveQuote(item) : approveProposal(item);
-    const edited = edits[id];
-    const invalid = edited && (!edited.body.trim() || !edited.subject.trim());
+    const invalid = approval?.blocked;
     const compact = !quote && !review?.itemId && !!recipient && !!item.draft_reply_text && item.kind !== 'opt_out_compliance' && !uncertain.has(id);
     if (!quote && uncertain.has(id)) return <EmailRetry review recipient={recipient} historyHref={href}
-      subject={edited?.subject ?? String(item.draft_reply_subject || 'Re: '+item.headline)}
+      subject={approval?.subject}
       busy={busy || !!invalid} onConfirm={approve} />;
     return <>
       <div className="crm-panel-buttons">
@@ -779,22 +794,23 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
     });
   let proposalFooter: React.ReactNode = null;
   const proposalDecisions = visibleProposals.map(prop => {
-                const pid = String(prop.id);
-                const intentLabel = formatHumanLabel(String(prop.intent ?? 'reply'));
-                const confidencePct = prop.confidence_bps == null ? null : percentFromBps(Number(prop.confidence_bps));
-                const isHighRisk = String(prop.risk ?? '') === 'high';
-                const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
-                const propPayload = (prop.payload_json as Record<string, unknown> | undefined) ?? {};
-                const detailsHref = prop.deal_id
-                  ? `/records/deal/${String(prop.deal_id)}`
-                  : `/records/${String(prop.object_slug ?? 'person')}/${String(prop.record_id)}`;
+      const pid = String(prop.id);
+      const intentLabel = formatHumanLabel(String(prop.intent ?? 'reply'));
+      const confidencePct = prop.confidence_bps == null ? null : percentFromBps(Number(prop.confidence_bps));
+      const isHighRisk = String(prop.risk ?? '') === 'high';
+      const draftText = prop.draft_reply_text ? String(prop.draft_reply_text) : '';
+      const detailsHref = prop.deal_id
+        ? `/records/deal/${String(prop.deal_id)}`
+        : `/records/${String(prop.object_slug ?? 'person')}/${String(prop.record_id)}`;
 
-      const recipient = String(propPayload.from_email ?? '');
-      const sends = recipient && draftText && prop.kind !== 'opt_out_compliance';
-      const name = String(propPayload.from_name || (prop.person_email === recipient && prop.person_name) || recipient);
-      const subject = edits[pid]?.subject ?? String(prop.draft_reply_subject || 'Re: '+prop.headline);
-      const body = edits[pid]?.body ?? draftText;
-      const retry = uncertain.has(pid);
+      const approval = proposalRecipient(prop);
+      const sends = approval.kind === 'reply';
+      const recipient = sends ? approval.recipient : '';
+      const name = sends ? approval.name : '';
+      const subject = edits[pid]?.subject ?? (sends ? approval.subject : '');
+      const body = edits[pid]?.body ?? (sends ? approval.body : draftText);
+      const retry = sends && uncertain.has(pid);
+      const approvalBlocked = proposalApprovalBody(approval, edits[pid]) === null;
       const historyHref = prop.person_id ? '/records/person/'+encodeURIComponent(String(prop.person_id)) : detailsHref;
       if (slackReview === pid && review?.itemId === pid) return <SlackConnectorPanel key={pid} deferLoad={false} proposal={{
             title: [prop.company_name, prop.headline ?? 'Proposal approval required'].filter(Boolean).join(' · '),
@@ -803,7 +819,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
             close: () => setSlackReview(null),
             submit: async () => { await sendProposalToSlack(prop); setSlackReview(null); },
           }}/>;
-      const actions = decisionActions(prop, false, recipient, sends ? 'Approve and send to ' + name : 'Approve proposal', historyHref);
+      const actions = decisionActions(prop, false, recipient, sends ? 'Approve and send to ' + name : 'Approve proposal', historyHref, { blocked: approvalBlocked, subject });
       if (review?.itemId === pid) proposalFooter = actions;
       if (review && !review.itemId && sends && !retry) return <article className="crm-work-item crm-work-detail" key={pid}>
         <span className="crm-muted">Reply draft, {String(prop.company_name || 'Not known')}</span>
@@ -817,7 +833,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
       return <article className="crm-work-item" key={pid}>
         {!review ? <div className="crm-work-row">
           <div>
-            <span>{String(prop.headline)}</span><div className="crm-muted">{recipient}</div>
+            <span>{String(prop.headline)}</span><div className="crm-muted">{approval.kind === 'blocked' ? approval.message : recipient}</div>
             {uncertain.has(pid) && <div className="crm-muted">Delivery unconfirmed</div>}
           </div><span><Initials name={String(prop.company_name ?? "")}/>{String(prop.company_name ?? '—')}</span>
           <span className="crm-work-assistant"><span className="crm-assistant-mark" aria-hidden>A</span> Assistant</span><span>{formatWorkDate(prop.due_at)}</span>
@@ -825,6 +841,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
         </div> : <div className={review.itemId ? "crm-work-detail crm-review-detail" : "crm-work-detail"}>
           <div><strong>{sends ? 'Reply to ' + name : String(prop.headline)}</strong>
             {recipient && <p className="crm-muted">{recipient}</p>}</div>
+          {approval.kind === 'blocked' && <p role="alert">{approval.message}</p>}
           {retry && <>
             <Notice error title="Delivery is unconfirmed." />
             <p className="crm-muted">Check History before sending again. A second email could reach {name}.</p>
@@ -842,9 +859,9 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
             <textarea aria-label="Email" className="crm-textarea" rows={6} required maxLength={16000} disabled={!!busyProposalId} value={body}
               onChange={event=>setEdits({...edits,[pid]:{subject,body:event.target.value}})} />
           </label> : draftText && <div className="crm-bulk-draft">{draftText}</div>}
-          {edits[pid] && (!body.trim() || !subject.trim()) && <p role="alert">Enter a subject and an email.</p>}
+          {sends && approvalBlocked && <p role="alert">Review the recipient, subject and email before sending.</p>}
           {!retry && <>
-          <span className="crm-muted">{sample ? 'Sample data. No email will be sent.' : sends ? 'Approving sends this reply to '+name+'.' : 'Approval records this decision. Check the record separately for changes. No email will be sent.'}</span>
+          {approval.kind !== 'blocked' && <span className="crm-muted">{sample ? 'Sample data. No email will be sent.' : sends ? 'Approving sends this reply to '+name+'.' : 'Approval records this decision. Check the record separately for changes. No email will be sent.'}</span>}
           <label className="crm-form-field">Decision note
             <input className="crm-input" placeholder="Optional, recorded on decline" value={notes[pid] ?? ''}
               disabled={!!busyProposalId} onChange={event => {
@@ -856,7 +873,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
           </>}
           {!review.itemId && actions}
 
-                    {enrollingProposalId === pid && (
+                    {enrollingProposalId === pid && eligibleForSequence(prop) && (
                       <div
                         style={{
                           padding: '0.75rem',
@@ -919,7 +936,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                             <button
                               type="button"
                               className="crm-btn crm-btn-primary crm-btn-sm"
-                              disabled={submittingEnroll}
+                              disabled={submittingEnroll || !!busyProposalId || !eligibleForSequence(prop)}
                               onClick={() => void submitProposalSequenceEnroll(prop)}
                             >
                               {submittingEnroll ? 'Enrolling...' : 'Start Sequence'}
@@ -945,7 +962,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
   };
   const taskCount = visibleTasks.length + visibleDeals.length + visibleBookings.length;
   const drafts = visibleProposals.filter(prop => prop.kind !== 'opt_out_compliance' && prop.draft_reply_text);
-  const sequences = drafts.filter(prop => prop.person_id && !uncertain.has(String(prop.id)));
+  const sequences = drafts.filter(eligibleForSequence);
   const automations = (initialData.recentActivities ?? []).filter(activity => activity.actor_kind === 'flow' &&
     (!owner || activity.owner_id === owner) && activity.record_id && activity.object_slug);
   const hasSchedule = visibleBookings.length > 0 || automations.length > 0;
@@ -1186,7 +1203,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
             </div>})}
 
             <div className="crm-next-links">
-              <button type="button" onClick={() => setToolsOpen(true)}>Morning review</button> · <Link href="/reports">Reports</Link>, <Link href="/catalog?tab=knowledge">Knowledge</Link> and <Link href="/inbox?tab=sequences">Sequences</Link>
+              <button type="button" onClick={() => setToolsOpen(true)}>Daily pipeline review</button> · <Link href="/reports">Reports</Link>, <Link href="/catalog?tab=knowledge">Knowledge</Link> and <Link href="/inbox?tab=sequences">Sequences</Link>
             </div>
           </div>}
           {eventTask && <SidePanel title="Task" onClose={()=>setEventTask(null)}>
@@ -1220,36 +1237,39 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
                 }}>Review quote</Button>
               </div>
             </Card>)}
-            {visibleProposals.map(prop => <Card key={String(prop.id)}>
-              <CardHeader>
-                <CardTitle>{String(prop.headline ?? 'Proposal approval required')}</CardTitle>
-                <p className="crm-muted">{String(prop.company_name || 'Company not known')}</p>
-                <p className="crm-muted">Contact · {String(prop.person_email || prop.person_name || 'Not known')}</p>
-                {Boolean(prop.draft_reply_text) && prop.kind !== 'opt_out_compliance' &&
-                  <p className="crm-muted">Reply to · {String((prop.payload_json as Record<string, unknown> | undefined)?.from_email || 'Not known')}</p>}
-              </CardHeader>
-              <div className="crm-panel-buttons justify-center px-4 py-3">
-                <Button variant="secondary" disabled={sendingSlackProposalId === prop.id} onClick={()=>{setToolsOpen(false);setReview({itemId:String(prop.id)});setSlackReview(String(prop.id));}}>Send to Slack</Button>
-                {Boolean(prop.person_id) && <Button variant="secondary" onClick={()=>{
-                  setToolsOpen(false);setReview({itemId:String(prop.id)});void openEnrollPanel(String(prop.id));
-                }}>Enroll in sequence</Button>}
-              </div>
-            </Card>)}
+            {visibleProposals.map(prop => {
+              const approval = proposalRecipient(prop);
+              return <Card key={String(prop.id)}>
+                <CardHeader>
+                  <CardTitle>{String(prop.headline ?? 'Proposal approval required')}</CardTitle>
+                  <p className="crm-muted">{String(prop.company_name || 'Company not known')}</p>
+                  <p className="crm-muted">Contact · {String(prop.person_email || prop.person_name || 'Not known')}</p>
+                  {approval.kind === 'reply' && <p className="crm-muted">Reply to · {approval.recipient}</p>}
+                  {approval.kind === 'blocked' && <p className="crm-muted">{approval.message}</p>}
+                </CardHeader>
+                <div className="crm-panel-buttons justify-center px-4 py-3">
+                  <Button variant="secondary" disabled={sendingSlackProposalId === prop.id} onClick={()=>{setToolsOpen(false);setReview({itemId:String(prop.id)});setSlackReview(String(prop.id));}}>Send to Slack</Button>
+                  {eligibleForSequence(prop) && <Button variant="secondary" disabled={!!busyProposalId || submittingEnroll} onClick={()=>{
+                    setToolsOpen(false);setReview({itemId:String(prop.id)});void openEnrollPanel(String(prop.id));
+                  }}>Enroll in sequence</Button>}
+                </div>
+              </Card>;
+            })}
             {hasSchedule && !drafts.length && <Button variant="secondary" onClick={() => {
               setToolsOpen(false);
               setShowSchedule(!showSchedule);
               if (!showSchedule) requestAnimationFrame(() => document.querySelector('.crm-next')?.scrollIntoView({block:'nearest'}));
             }}>{showSchedule ? 'Hide' : 'Show'} bookings and automations</Button>}
-      <section className="crm-card" aria-label="Morning review" style={{ gap: '0.625rem' }}>
+      <section className="crm-card" aria-label="Daily pipeline review" style={{ gap: '0.625rem' }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem' }}>
           <div style={{ display: 'grid', gap: '0.125rem', minWidth: 0, flex: '1 1 18rem' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
               <Play size={14} style={{ color: 'var(--ds-brand)' }} />
-              <strong style={{ fontSize: '0.875rem' }}>Morning review</strong>
-              <span className="crm-pill crm-pill-agent">Review before sending</span>
+              <strong style={{ fontSize: '0.875rem' }}>Daily pipeline review</strong>
+              <span className="crm-pill crm-pill-agent">You approve drafts</span>
             </div>
             <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
-              Check deals due for follow-up, missing contacts, changes to team knowledge, and sequence activity.
+              Find deals to revisit, missing contacts, outdated notes and outreach that needs attention.
             </span>
           </div>
           <div style={{ display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: '0.375rem' }}>
@@ -1259,7 +1279,7 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
               disabled={runningSweep}
               onClick={() => void handleRunCommandSweep()}
             >
-              <Play size={12} /> {runningSweep ? 'Reviewing...' : 'Run review'}
+              <Play size={12} /> {runningSweep ? 'Reviewing…' : 'Run review'}
             </button>
             <Link href="/reports" className="crm-btn crm-btn-sm">Reports</Link>
             <Link href="/catalog?tab=knowledge" className="crm-btn crm-btn-sm">Knowledge</Link>
@@ -1271,19 +1291,19 @@ export function TodayWorkspace({ initialData, organizationName, organizationConn
           <div style={{ display: 'grid', gap: '0.5rem' }}>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 9rem), 1fr))', gap: '0.5rem' }}>
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Revivals Ready</span>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Ready to revisit</span>
                 <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.revivals_ready_now > 0 ? 'var(--ds-brand)' : undefined }}>
                   {sweepResult.counts.revivals_ready_now}
                 </strong>
               </div>
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Single-Threaded</span>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>One contact</span>
                 <strong className="crm-num" style={{ fontSize: '1rem', color: sweepResult.counts.single_threaded_deals > 0 ? 'var(--ds-warning)' : 'var(--ds-success)' }}>
                   {sweepResult.counts.single_threaded_deals}
                 </strong>
               </div>
               <div style={{ padding: '0.5625rem 0.6875rem', borderRadius: '8px', border: '1px solid var(--ds-line)', backgroundColor: 'var(--ds-subtle)', display: 'grid', gap: '0.125rem' }}>
-                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Knowledge Drift</span>
+                <span className="crm-dim" style={{ fontSize: '0.75rem' }}>Notes to update</span>
                 <strong className="crm-num" style={{ fontSize: '1rem' }}>
                   {sweepResult.counts.dreaming_has_drift ? `+${sweepResult.counts.dreaming_lines_added} lines` : 'Synced'}
                 </strong>

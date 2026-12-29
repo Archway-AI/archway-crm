@@ -755,6 +755,33 @@ describe('ArchwayCrmExtensionClient lookup, ask, and notes', () => {
     assert.equal(capturedRequest.url, `${DEFAULT_BASE_URL}/v1/gtm/capture`);
     assert.equal(capturedRequest.body.origin_bucket, 'linkedin_dm');
   });
+
+  it('exposes newsletter_sub and demo_or_early_access choices in popup and sidepanel HTML', () => {
+    const popupHtml = readFileSync(path.join(EXTENSION_ROOT, 'popup.html'), 'utf8');
+    const sidepanelHtml = readFileSync(path.join(EXTENSION_ROOT, 'sidepanel.html'), 'utf8');
+
+    for (const [label, html] of [
+      ['popup.html', popupHtml],
+      ['sidepanel.html', sidepanelHtml],
+    ]) {
+      const selector = label === 'popup.html' ? 'origin-bucket-group' : 'sp-bucket-group';
+      assert.equal(html.split('id="' + selector + '"').length, 2, label + ' must have a single source picker');
+      const values = label === 'popup.html' ? /<option value="([^"]+)"/g : /data-bucket="([^"]+)"/g;
+      const buckets = [...html.matchAll(values)].map((m) => m[1]);
+      assert.ok(buckets.includes('newsletter_sub'), `${label} must include newsletter_sub choice`);
+      assert.ok(buckets.includes('demo_or_early_access'), `${label} must include demo_or_early_access choice`);
+      for (const bucket of buckets) {
+        const built = buildClipperPayload({
+          source_url: 'https://example.com/demo',
+          source_kind: 'webpage',
+          origin_bucket: bucket,
+          person: { full_name: 'Alex Rivera', email: 'alex@example.com' },
+        });
+        assertMatchesClipperSchema(built);
+        assert.equal(built.origin_bucket, bucket, `${label} capture bucket ${bucket} must pass clipper validation`);
+      }
+    }
+  });
 });
 
 describe('dist/manifest.json bundle integrity', () => {

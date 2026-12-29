@@ -95,17 +95,15 @@ export async function checkDailyWorkspaces(browser, origin) {
       }
       await button(/^Preview Pacific Craft/).click();
       await page.getByRole('link', { name: 'Open deal', exact: true }).last().waitFor();
-      await button('Won or lost').click();
+      const outcome = button('Won or lost');
+      await outcome.waitFor();
+      assert.ok(await outcome.isDisabled(), 'an open deal cannot record a closed outcome');
+      assert.match(await outcome.getAttribute('title'), /Closed Won or Closed Lost/);
       const row = page.locator('table[aria-label="Pipeline deals"] tbody tr').first();
       assert.equal(await row.evaluate(element => getComputedStyle(element).display), width === 390 ? 'grid' : 'table-row');
-      // The outcome panel makes the underlying table inert.
       const deals = page.locator('table[aria-label="Pipeline deals"]');
-      assert.equal(await deals.locator('thead th').filter({ hasText: /^Stage$/ }).count(), 1);
+      assert.equal(await deals.locator('thead th').filter({ hasText: /^Stage$/ }).count(), 0);
       assert.match(await row.innerText(), /Qualification/);
-      await button('Lost').click();
-      assert.equal(await row.evaluate(element => getComputedStyle(element).display), width === 390 ? 'grid' : 'table-row');
-      assert.equal(await page.getByRole('textbox', { name: /Why did we lose/ }).getAttribute('minlength'), '4');
-
       await open('/pipeline');
       await page.getByRole('tab', { name: 'List', exact: true }).click();
       await button('More pipeline actions').click();
@@ -620,7 +618,7 @@ export async function checkDailyChanges(browser, origin) {
     });
     await page.setViewportSize({width:390,height:844});
     await check('/directory/company', async () => {
-      await page.locator('tbody tr').first().getByRole('button', { name: 'Alice' }).click();
+      await page.locator('tbody tr').first().getByRole('button', { name: 'Alice Park' }).click();
       await page.locator('tbody tr').first().getByRole('combobox', {name:'Edit owner_id'}).waitFor();
     });
     assert.deepEqual(missing, []);
@@ -714,9 +712,9 @@ export async function checkReview(browser, origin, name) {
       await button('Clear search').waitFor();
       assert.equal(await page.getByText('Suggested filters').count(), 0);
       await button('Clear search').click();
-      await page.locator('tbody tr').first().getByRole('button',{name:'Alice'}).click();
+      await page.locator('tbody tr').first().getByRole('button',{name:'Alice Park'}).click();
       const editor = page.getByRole('combobox', {name:'Edit owner_id'});
-      assert.equal(await editor.inputValue(), 'Alice');
+      assert.equal(await editor.inputValue(), 'Alice Park');
       await editor.press('Escape');
       await page.getByRole('button',{name:/^Quick preview/}).first().click();
       await page.getByText('1 of 8',{exact:true}).waitFor();
@@ -860,9 +858,9 @@ export async function checkReview(browser, origin, name) {
       const reps = page.getByRole('table', {name:'Forecast by owner'});
       await reps.getByRole('columnheader', {name:'Deals closing'}).waitFor();
       await page.getByRole('combobox', {name:'Owner', exact:true}).click();
-      await page.getByRole('option', {name:'Alice', exact:true}).click();
-      await reps.getByText('Alice', {exact:true}).waitFor();
-      assert.equal(await reps.getByText('Marcus', {exact:true}).count(), 0);
+      await page.getByRole('option', {name:'Alice Park', exact:true}).click();
+      await reps.getByText('Alice Park', {exact:true}).waitFor();
+      assert.equal(await reps.getByText('Marcus Lee', {exact:true}).count(), 0);
       assert.equal(await reps.locator('tfoot').count(), 0);
       await page.getByRole('combobox', {name:'Select pipeline'}).waitFor();
     }

@@ -5,6 +5,7 @@ import { enrollmentStyles } from './sequence-enrollments';
 import { Popover, PopoverTrigger, PopoverContent, DataTable, Disclosure, Button, Checkbox, Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, SidePanel } from '@archwayai/ui/ui';
 import { SettingsLoading } from './SettingsRows';
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { Pause } from 'lucide-react';
 import { CrmSelect } from './CrmSelect';
 import { slugify } from '@archwayai/crm-contracts';
 import { EmailRetry } from './EmailRetry';
@@ -54,7 +55,29 @@ interface SequenceTemplate {
   metrics?: { enrolled: number; active: number; replied: number; opted_out: number; reply_rate_bps: number | null };
 }
 
-type LoadState = { status: 'loading' } | { status: 'error' } | { status: 'ready'; templates: SequenceTemplate[] };
+interface SequenceOutboundStatus {
+  automated_outbound_interlocked?: boolean;
+  outbound_simulated?: boolean;
+  previewMode?: boolean;
+}
+
+type LoadState = { status: 'loading' } | { status: 'error' } |
+  ({ status: 'ready'; templates: SequenceTemplate[] } & SequenceOutboundStatus);
+
+export function SequenceOutboundNotice(props: SequenceOutboundStatus) {
+  const preview = props.previewMode || props.outbound_simulated;
+  if (!preview && !props.automated_outbound_interlocked) return null;
+  return (
+    <div className="crm-subtle-banner" role="status">
+      <Pause size={14} aria-hidden="true" />
+      <span>
+        {preview
+          ? 'Preview mode. The enrollments and outbound messages shown here are simulated.'
+          : 'Automated outreach is paused. You can still edit sequence templates and draft messages. New enrollments and automatic sends are on hold.'}
+      </span>
+    </div>
+  );
+}
 
 const MAX_STEPS = 10;
 const VARIABLES = ['{{first_name}}', '{{company_name}}', '{{last_name}}', '{{full_name}}', '{{email}}'];
@@ -535,6 +558,16 @@ function nextStepTime(iso: string) {
   return <time dateTime={iso} title={day+" · "+time+" UTC"}>{formatShortDate(iso)}</time>;
 }
 
+export function sequenceActionNotice(
+  action: 'pause' | 'resume' | 'advance' | 'cancel',
+  result: SequenceOutboundStatus & { outcome?: string },
+) {
+  if (result.previewMode || result.outbound_simulated) return 'Simulated action. No live sequence changed.';
+  if (result.outcome === 'paused_outbound_interlock') return 'Automated outreach is paused. No email was sent.';
+  if (action === 'advance') return result.outcome ? formatHumanLabel(result.outcome) : 'Evaluated sequence step.';
+  return { pause: 'Paused sequence run.', resume: 'Resumed sequence run.', cancel: 'Cancelled sequence run.' }[action];
+}
+
 function ActiveCadenceRotationPanel({
   options,
   onRead,
@@ -616,7 +649,7 @@ function ActiveCadenceRotationPanel({
         throw new Error(deliveryError(res.status, result.error?.message));
       }
       if (action === 'advance') setUncertain(prev => ({ ...prev, [runId]: false }));
-      setRunNotice(action === 'advance' ? formatHumanLabel(result.outcome) : 'Request accepted. Check the updated status below.');
+      setRunNotice(sequenceActionNotice(action, result));
       await loadRunsAndMailboxes();
       onChanged?.();
     } catch (error) {
@@ -862,16 +895,22 @@ export function SequenceTemplatesPanel({
 
   const load = useCallback(async () => {
     try {
-      const { templates } = await requestJson<{ templates?: SequenceTemplate[] }>('/api/crm/sequence-templates');
-      setState({ status: 'ready', templates: templates ?? [] });
+      const result = await requestJson<SequenceOutboundStatus & { templates?: SequenceTemplate[] }>('/api/crm/sequence-templates');
+      setState({
+        status: 'ready',
+        templates: result.templates ?? [],
+        automated_outbound_interlocked: result.automated_outbound_interlocked,
+        outbound_simulated: result.outbound_simulated,
+        previewMode: result.previewMode,
+      });
     } catch {
       setState({ status: 'error' });
     }
-  }, [onRunsLoaded]);
+  }, []);
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, refreshSignal]);
 
   const handleDelete = async (template: SequenceTemplate) => {
     setDeleteReview(null);
@@ -882,7 +921,7 @@ export function SequenceTemplatesPanel({
       await requestJson(`/api/crm/sequence-templates/${encodeURIComponent(template.slug)}`, { method: 'DELETE' });
       setState((prev) =>
         prev.status === 'ready'
-          ? { status: 'ready', templates: prev.templates.filter((t) => t.slug !== template.slug) }
+          ? { ...prev, templates: prev.templates.filter((t) => t.slug !== template.slug) }
           : prev,
       );
       setNotice(`Deleted "${template.name}".`);
@@ -917,6 +956,7 @@ export function SequenceTemplatesPanel({
         </div>
       </div>
 
+      {state.status === 'ready' && <SequenceOutboundNotice {...state} />}
       {notice && (
         <div className="crm-subtle-banner" role="status" style={{ borderColor: 'var(--ds-success)' }}>
           <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{notice}</span>

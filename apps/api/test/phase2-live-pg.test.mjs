@@ -7,6 +7,7 @@ import {
   assertNonPrivilegedRuntimeRole,
   createCrmPool,
   CrmRepository,
+  withOrgTx,
 } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
 import { createCrmApp } from '../dist/app.js';
@@ -419,6 +420,14 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(saasLeadSubmit.status, 201, `Expected 201 for SaaS demo lead submit: ${JSON.stringify(saasLeadSubmit.json)}`);
     assert.equal(saasLeadSubmit.json.qualification_queued, true);
     assert.equal('qualification_grade' in saasLeadSubmit.json, false);
+    const formEvents = events.emitted.map(e => e.event)
+      .filter(e => e.properties.person_id === saasLeadSubmit.json.person_id);
+    const assignment = formEvents.find(e => e.event_name === 'crm_lead_routed');
+    assert.equal(assignment.properties.assigned_owner_id, saasLeadSubmit.json.assigned_owner_id);
+    assert.equal('utm_campaign' in assignment.properties, false);
+    const context = formEvents.find(e => e.event_name === 'crm_lead_form_context_v1');
+    assert.equal(context.properties.utm_campaign, 'q1_revops');
+    assert.equal(context.properties.occurred_at, assignment.properties.occurred_at);
     assert.ok(String(saasLeadSubmit.json.booking_handoff_url).includes('email=elena%40velocitycloud.io'));
 
     const proposals = await api('GET', '/v1/agent-proposals');
@@ -956,9 +965,19 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(secondCap.json.router.motion_lane, 'HIGH');
     assert.equal(secondCap.json.router.promoted, true);
     assert.equal(secondCap.json.proposal_queued, true);
+    const scored = events.emitted.find(({ event }) =>
+      event.event_name === 'crm_lead_scored_v1' && event.properties.person_id === secondCap.json.person.id);
+    assert.equal(scored.event.properties.simulated, false);
+    assert.equal(scored.event.properties.score, secondCap.json.router.total_score);
 
-    // 4-Field Closed-Deal Return Stroke on an existing deal
-    const outcomeRes = await api('POST', `/v1/deals/${dealId}/outcome`, {
+    // Outcome feedback must agree with the closed pipeline state.
+    const lossDeal = await api('POST', '/v1/objects/deal/records', {
+      title: 'Closed lost opportunity', stage_slug: 'closed_lost', status: 'lost',
+    });
+    assert.equal(lossDeal.status, 201);
+    const lossId = lossDeal.json.record.id;
+    assert.equal((await api('POST', `/v1/deals/${lossId}/outcome`, { deal_outcome: 'won' })).status, 409);
+    const outcomeRes = await api('POST', `/v1/deals/${lossId}/outcome`, {
       deal_outcome: 'lost',
       reason_for_loss: 'Buyer locked into a 2-year Salesforce renewal until Q4 2027.',
       origin_bucket: 'linkedin_dm',
@@ -980,6 +999,27 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       ),
     );
 
+    // Active rows beyond all three former sample limits must contribute to the same report.
+    const largeOrg = `gtm_${Date.now()}`;
+    await withOrgTx(appPool, largeOrg, async client => {
+      await client.query(`INSERT INTO crm_companies (org_id, name, custom_fields)
+        SELECT $1, 'Firm ' || i, '{"origin_bucket":"referral"}'::jsonb FROM generate_series(1,301) i`, [largeOrg]);
+      await client.query(`INSERT INTO crm_people (org_id, company_id)
+        SELECT $1, id FROM crm_companies ORDER BY name`, [largeOrg]);
+      await client.query(`INSERT INTO crm_people (org_id) SELECT $1 FROM generate_series(1,200)`, [largeOrg]);
+      await client.query(`INSERT INTO crm_deals (org_id, title, status, currency, amount_cents)
+        SELECT $1, 'Sale ' || i, 'won', 'EUR', 1000 FROM generate_series(1,401) i`, [largeOrg]);
+      await client.query(`INSERT INTO crm_fx_rates (org_id, from_currency, to_currency, rate_micros)
+        VALUES ($1,'EUR','USD',1200000)`, [largeOrg]);
+    });
+    const full = await api('GET', '/v1/analytics/origin-buckets', undefined, { orgId: largeOrg });
+    assert.equal(full.status, 200, JSON.stringify(full.json));
+    const { totals, buckets } = full.json.origin_buckets;
+    assert.equal(totals.total_leads, 501);
+    assert.equal(buckets.find(b => b.bucket === 'referral').leads_count, 301);
+    assert.equal(totals.total_won_deals, 401);
+    assert.equal(totals.total_won_revenue_cents, 401 * 1200);
+
     // 5g. Wave R: Closed-Lost Revival Radar, Revival Proposal Queue & Zero-PII Evidence Drop under FORCE RLS
     const revivalComp = await api('POST', '/v1/objects/company/records', {
       name: 'Revival Window Co',
@@ -988,6 +1028,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(revivalComp.status, 201);
     const revivalDeal = await api('POST', '/v1/objects/deal/records', {
       title: 'Revival Window Enterprise Pilot',
+      stage_slug: 'closed_lost', status: 'lost',
       company_id: revivalComp.json.record.id,
       amount_cents: 4_500_000,
     });
@@ -1088,6 +1129,10 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(simRes.json.promoted, true);
     assert.equal(simRes.json.proposal_queued, true);
     assert.equal(simRes.json.steps.length, 3);
+    assert.equal(simRes.json.notification_status, 'dispatched');
+    assert.ok(events.emitted.some(({ event }) =>
+      event.event_name === 'crm_lead_scored_v1' && event.properties.person_id === simRes.json.person_id &&
+      event.properties.simulated === true));
 
     // 5j. Wave U: Multi-Inbox Sequence Rotation, Morning GTM Command Sweep & Unified Executive Digest under FORCE RLS
     const mbRotA = await api('POST', '/v1/mailboxes', {

@@ -1,5 +1,6 @@
 'use client';
 
+import { ownerDisplay } from '@/lib/owner-display';
 import Link from 'next/link';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -56,15 +57,6 @@ function readFiniteNumber(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null;
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
-}
-
-function formatOwnerLabel(ownerId: string): string {
-  const clean = ownerId.trim();
-  if (!clean) return 'Unassigned';
-  if (/^[a-z0-9._-]+$/i.test(clean) && !clean.includes('_')) {
-    return clean.charAt(0).toUpperCase() + clean.slice(1);
-  }
-  return formatHumanLabel(clean);
 }
 
 function safeDomainHref(domain: string): string | undefined {
@@ -133,8 +125,8 @@ export function deriveAccountGrade(
   objectSlug?: string,
 ): DerivedAccountGrade {
   const kind = detectObjectKind(row, objectSlug);
-  const owner = readText(row.owner_id);
-  const ownerLabel = formatOwnerLabel(owner);
+  const { label: ownerLabel, sentence: ownerSentence } = ownerDisplay(row);
+  const hasOwner = ownerLabel !== 'Unassigned';
   const currency = readText(row.currency) || 'USD';
 
   if (kind === 'person') {
@@ -153,7 +145,7 @@ export function deriveAccountGrade(
             42 +
               (title ? 14 : 0) +
               (email ? 12 : 0) +
-              (owner ? 8 : 0) +
+              (hasOwner ? 8 : 0) +
               (consent === 'granted' ? 12 : consent === 'withdrawn' || consent === 'revoked' ? -24 : 0),
           );
 
@@ -188,7 +180,7 @@ export function deriveAccountGrade(
         : 'No recent engagement timestamp logged yet.';
     const summary = optedOut
       ? `${roleClause} ${derivedNumeric}/100 warmth, currently suppressed because outreach consent is ${formatHumanLabel(consent).toLowerCase()}. ${recencyClause}`
-      : `${roleClause} ${derivedNumeric}/100 relationship warmth and ${formatHumanLabel(consent).toLowerCase()} status, covered by ${ownerLabel}. ${recencyClause}`;
+      : `${roleClause} ${derivedNumeric}/100 relationship warmth and ${formatHumanLabel(consent).toLowerCase()} status.${ownerSentence} ${recencyClause}`;
 
     const factors: ReasoningFactor[] = [
       {
@@ -208,8 +200,8 @@ export function deriveAccountGrade(
       },
       {
         label: 'Team connection',
-        value: owner ? ownerLabel : 'Unassigned',
-        tone: owner ? 'blue' : 'slate',
+        value: ownerLabel,
+        tone: hasOwner ? 'blue' : 'slate',
       },
     ];
 
@@ -299,7 +291,7 @@ export function deriveAccountGrade(
             : probBps >= 3000 || stageSlug === 'sample_review'
               ? 8
               : 4;
-      const coverageBoost = (linkedCount >= 2 ? 8 : linkedCount === 1 ? 4 : 0) + (owner ? 4 : 0);
+      const coverageBoost = (linkedCount >= 2 ? 8 : linkedCount === 1 ? 4 : 0) + (hasOwner ? 4 : 0);
       const velocityAdjust = isRotting ? -12 : daysInStage > 14 ? -6 : daysInStage > 0 && daysInStage <= 7 ? 6 : 0;
 
       score = clampScore(40 + amountBoost + stageBoost + coverageBoost + velocityAdjust);
@@ -327,12 +319,12 @@ export function deriveAccountGrade(
     const formattedAmount = formatCurrencyCents(amountCents, currency);
     const stageLabel = formatHumanLabel(stageSlug);
     const summary = isRotting
-      ? `${formattedAmount} deal in ${stageLabel} has aged ${daysInStage}d without stage progression, elevating slip risk. Covered by ${ownerLabel}${closeDate ? ` with a ${formatShortDate(closeDate)} target close` : ''}.`
+      ? `${formattedAmount} deal in ${stageLabel} has aged ${daysInStage}d without stage progression, elevating slip risk.${ownerSentence}${closeDate ? ` Target close is ${formatShortDate(closeDate)}.` : ''}`
       : status === 'won'
-        ? `${formattedAmount} closed-won opportunity anchored by ${ownerLabel}${companyName ? ` for ${companyName}` : ''}.`
+        ? `${formattedAmount} closed-won opportunity${companyName ? ` for ${companyName}` : ''}.${ownerSentence}`
         : status === 'lost'
           ? `${formattedAmount} closed-lost opportunity previously in ${stageLabel}.`
-          : `${formattedAmount} deal in ${stageLabel}${daysInStage > 0 ? ` (${daysInStage}d in stage)` : ''}${linkedCount > 0 ? ` with ${linkedCount} linked stakeholder${linkedCount === 1 ? '' : 's'}` : ''}. Owned by ${ownerLabel}${closeDate ? ` targeting ${formatShortDate(closeDate)}` : ''}.`;
+          : `${formattedAmount} deal in ${stageLabel}${daysInStage > 0 ? ` (${daysInStage}d in stage)` : ''}${linkedCount > 0 ? ` with ${linkedCount} linked stakeholder${linkedCount === 1 ? '' : 's'}` : ''}.${ownerSentence}${closeDate ? ` Target close is ${formatShortDate(closeDate)}.` : ''}`;
 
     const factors: ReasoningFactor[] = [
       {
@@ -352,7 +344,7 @@ export function deriveAccountGrade(
       {
         label: 'Committee & owner',
         value: `${ownerLabel}${linkedCount > 0 ? `, ${linkedCount} linked` : ''}`,
-        tone: linkedCount >= 2 ? 'purple' : owner ? 'blue' : 'slate',
+        tone: linkedCount >= 2 ? 'purple' : hasOwner ? 'blue' : 'slate',
       },
     ];
 
@@ -422,7 +414,7 @@ export function deriveAccountGrade(
             : lifecycle === 'churned'
               ? -24
               : 6;
-    const profileBoost = (domain ? 4 : 0) + (industry ? 4 : 0) + (owner ? 4 : 0);
+    const profileBoost = (domain ? 4 : 0) + (industry ? 4 : 0) + (hasOwner ? 4 : 0);
 
     const score = clampScore(38 + arrBoost + lifecycleBoost + profileBoost);
     const grade: AccountGradeLetter =
@@ -452,8 +444,8 @@ export function deriveAccountGrade(
     const lifecycleLabel = formatHumanLabel(lifecycle);
     const summary =
       lifecycle === 'churned'
-        ? `Grade C churned account${industry ? ` in ${industry}` : ''} (${arrLabel}). Owned by ${ownerLabel}; verify win-back signals before outreach.`
-        : `Grade ${grade} ${lifecycleLabel.toLowerCase()}${industry ? ` in ${industry}` : ''} at ${arrLabel}, covered by ${ownerLabel}.${domain ? ` Grounded on verified domain ${domain}.` : ''}`;
+        ? `Grade C churned account${industry ? ` in ${industry}` : ''} (${arrLabel}).${ownerSentence} Verify win-back signals before outreach.`
+        : `Grade ${grade} ${lifecycleLabel.toLowerCase()}${industry ? ` in ${industry}` : ''} at ${arrLabel}.${ownerSentence}${domain ? ` Grounded on verified domain ${domain}.` : ''}`;
 
     const factors: ReasoningFactor[] = [
       {
@@ -468,8 +460,8 @@ export function deriveAccountGrade(
       },
       {
         label: 'Team connection',
-        value: owner ? ownerLabel : 'Unassigned',
-        tone: owner ? 'blue' : 'slate',
+        value: ownerLabel,
+        tone: hasOwner ? 'blue' : 'slate',
       },
     ];
 
@@ -526,7 +518,7 @@ export function deriveAccountGrade(
       (entries.length >= 4 ? 18 : entries.length * 4) +
       (tier.toLowerCase() === 'enterprise' ? 14 : tier ? 6 : 0) +
       (commitment && commitment >= 5_000_000 ? 12 : commitment ? 6 : 0) +
-      (owner ? 6 : 0),
+      (hasOwner ? 6 : 0),
   );
   const grade: AccountGradeLetter = score >= 78 ? 'A' : score >= 58 ? 'B' : 'C';
   const warmth: WarmthLabel =
@@ -534,7 +526,7 @@ export function deriveAccountGrade(
   const tone: PastelTone =
     warmth === 'Strong' ? 'emerald' : warmth === 'Warm' ? 'blue' : warmth === 'Active' ? 'amber' : 'slate';
 
-  const summary = `Grade ${grade} ${formatHumanLabel(objectSlug || 'record').toLowerCase()} with ${entries.length} populated attribute${entries.length === 1 ? '' : 's'}${tier ? ` (${formatHumanLabel(tier)})` : ''}, managed by ${ownerLabel}.`;
+  const summary = `Grade ${grade} ${formatHumanLabel(objectSlug || 'record').toLowerCase()} with ${entries.length} populated attribute${entries.length === 1 ? '' : 's'}${tier ? ` (${formatHumanLabel(tier)})` : ''}.${ownerSentence}`;
 
   const factors: ReasoningFactor[] = [
     {
@@ -551,7 +543,7 @@ export function deriveAccountGrade(
     {
       label: 'Owner',
       value: ownerLabel,
-      tone: owner ? 'blue' : 'slate',
+      tone: hasOwner ? 'blue' : 'slate',
     },
   ];
 

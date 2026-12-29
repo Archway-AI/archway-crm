@@ -40,7 +40,7 @@ import { hasOpenModalDialog, isTypingTarget } from '@/lib/power-user';
 import { useCrmStream } from '@/lib/use-crm-stream';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { CrmSelect, type CrmSelectOption } from './CrmSelect';
-import { DealOutcomeDialog } from './DealOutcomeDialog';
+import { DealOutcomeButton, DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
 import { StaleDealRescueButton } from './DealDeskAutopilotControls';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
@@ -203,6 +203,7 @@ interface ForecastPayload {
   };
   reps: Array<{
     owner_id: string;
+    owner_name?: string | null;
     quota_cents: number;
     closed_won_cents: number;
     commit_cents: number;
@@ -234,7 +235,7 @@ function DealContacts({id}: {id: string}) {
 }
 
 function forecastOwner(name: string) {
-  if (name === 'Name unavailable' || name === 'Unassigned') return name;
+  if (name === 'Assigned owner' || name === 'Unassigned') return name;
   const initials = name.trim().split(/\s+/).slice(0, 2).map(word => word[0]).join('');
   return <span className="crm-owner crm-forecast-owner"><span aria-hidden="true">{initials}</span><bdi>{name}</bdi></span>;
 }
@@ -518,18 +519,12 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
       setFeedback(null);
       setRemediateValues({});
       applyOptimisticStageMove(deal, targetStageSlug, { ...extraPatch, ...(json.record ?? {}) });
-      const targetMeta = stageList.find((s) => s.slug === targetStageSlug);
-      const isWon = targetMeta?.stageCategory === 'won' || targetStageSlug === 'closed_won';
-      const isLost =
-        !isWon &&
-        (targetMeta?.stageCategory === 'lost' ||
-          targetStageSlug === 'closed_lost' ||
-          targetStageSlug === 'declined');
-      if (isWon || isLost) {
+      const outcome = resolveClosedDealOutcome(json.record);
+      if (outcome) {
         setOutcomePrompt({
           dealId,
           dealTitle: [deal.company_name, deal.title ?? 'Deal'].filter(Boolean).join(', '),
-          defaultOutcome: isWon ? 'won' : 'lost',
+          defaultOutcome: outcome,
           existingCustomFields: ((json.record?.custom_fields ?? deal.custom_fields) as Record<string, unknown> | undefined) ?? undefined,
         });
       }
@@ -789,9 +784,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
   };
   const ownerNames = new Map<string, string>();
   for (const deal of allDeals) {
-    if (typeof deal.owner_id === 'string' && deal.owner_id) ownerNames.set(deal.owner_id, recordOwnerLabel(deal.owner_id, deal.owner_name));
+    if (typeof deal.owner_id !== 'string' || !deal.owner_id) continue;
+    const label = recordOwnerLabel(deal.owner_id, deal.owner_name);
+    if (label !== 'Assigned owner' && label !== 'Unassigned') ownerNames.set(deal.owner_id, label);
   }
-  const ownerOptions = [...ownerNames].filter(([, name]) => name !== 'Name unavailable')
+  const ownerOptions = [...ownerNames]
     .map(([value,label]) => ({value,label})).sort((a,b) => a.label.localeCompare(b.label));
   const openDeals = visibleColumns.flatMap(column => column.deals)
     .filter(deal => deal.status === 'open');
@@ -1321,7 +1318,7 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                   share:forecastShare(forecast.totals),
                 }}}
                 columns={[
-                  {id:'owner', label:'Owner', phone:'primary', cell:row => forecastOwner(recordOwnerLabel(row.owner_id, ownerNames.get(row.owner_id)))},
+                  {id:'owner', label:'Owner', phone:'primary', cell:row => forecastOwner(recordOwnerLabel(row.owner_id, row.owner_name || ownerNames.get(row.owner_id)))},
                   {id:'count', label:'Deals closing', align:'right', phone:'extra', cell:row => row.deal_count ?? '—'},
                   {id:'quota', label:'Target', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.quota_cents, forecast.currency)},
                   {id:'won', label:'Won', phone:'extra', align:'right', cell:row => formatCurrencyCents(row.closed_won_cents, forecast.currency)},
@@ -1433,10 +1430,11 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
               <SidePanel title={[selectedDeal.company_name, dealTitle].filter(Boolean).join(', ')} recordKey={dealId} onClose={() => setSelectedDealId(null)}
                 footer={<div className="crm-panel-buttons">
                   <Link href={`/records/deal/${encodeURIComponent(dealId)}`} className="crm-btn crm-btn-primary crm-preview-open">Open deal</Link>
-                  <Button variant="secondary" onClick={() => setOutcomePrompt({ dealId, dealTitle: [selectedDeal.company_name, dealTitle].filter(Boolean).join(', '),
-                    amount: amountText,
-                    defaultOutcome:stageCategory === 'lost' ? 'lost' : 'won',
-                    existingCustomFields:selectedDeal.custom_fields as Record<string, unknown> | undefined })}>Won or lost</Button>
+                  <DealOutcomeButton deal={selectedDeal} onOpen={outcome => setOutcomePrompt({
+                    dealId, dealTitle: [selectedDeal.company_name, dealTitle].filter(Boolean).join(', '),
+                    amount: amountText, defaultOutcome: outcome,
+                    existingCustomFields: selectedDeal.custom_fields as Record<string, unknown> | undefined,
+                  })}/>
                   <Button variant="secondary" onClick={() => dispatchRevenueAgentAsk({
                     question:`Review ${dealTitle} and suggest the next step.`, routeContext:'/pipeline',
                     recordObjectSlug:'deal',recordId:dealId,recordTitle:dealTitle,

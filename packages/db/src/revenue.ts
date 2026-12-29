@@ -112,6 +112,12 @@ export function fiscalQuarterRange(quarter: string): { start: string; end: strin
   };
 }
 
+/** A pipeline transition owns the outcome. Feedback fields must never book revenue. */
+export function forecastOutcome(deal: { status: string; forecast_category?: string | null }): 'won' | 'lost' | 'open' {
+  if (deal.status === 'lost') return 'lost';
+  return deal.status === 'won' || deal.forecast_category === 'closed' ? 'won' : 'open';
+}
+
 export type CurrencyConversionResult =
   | { ok: true; convertedCents: number }
   | { ok: false; missingPair: string };
@@ -461,7 +467,8 @@ export class CrmRevenueRepository {
     }
 
     for (const deal of deals) {
-      if (deal.status === 'lost') continue;
+      const outcome = forecastOutcome(deal);
+      if (outcome === 'lost') continue;
       const effDate = deal.close_date ?? (deal.status === 'won' ? deal.updated_at.slice(0, 10) : null);
       const inQuarter = effDate ? effDate >= range.start && effDate <= range.end : isCurrentQuarter;
       if (!inQuarter) continue;
@@ -477,7 +484,7 @@ export class CrmRevenueRepository {
       const rep = ensureRep(deal.owner_id ?? 'unassigned');
       rep.deal_count += 1;
 
-      if (deal.status === 'won' || deal.forecast_category === 'closed') {
+      if (outcome === 'won') {
         totals.closed_won_cents += amt;
         rep.closed_won_cents += amt;
       } else {

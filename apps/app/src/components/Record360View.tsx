@@ -61,7 +61,7 @@ import { MeetingPrepPanel } from './MeetingPrepPanel';
 import { RelationshipHealthCard, type RelationshipScoreData } from './RelationshipHealthCard';
 import { RecordLayoutEditorDrawer, getDefaultRecordLayout, type RecordLayoutConfig } from './RecordLayoutEditorDrawer';
 import { DealTransferPipelineDialog } from './DealTransferPipelineDialog';
-import { DealOutcomeDialog } from './DealOutcomeDialog';
+import { DealOutcomeButton, DealOutcomeDialog, resolveClosedDealOutcome } from './DealOutcomeDialog';
 import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 
 interface RecordContextData {
@@ -221,6 +221,7 @@ export function Record360View({
   };
   const [linkOpen, setLinkOpen] = useState(false);
   const [outcomeOpen, setOutcomeOpen] = useState(false);
+  const closedDealOutcome = slug === 'deal' ? resolveClosedDealOutcome(record) : null;
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiving, setArchiving] = useState(false);
   const [crudNotice, setCrudNotice] = useState<string | null>(null);
@@ -305,7 +306,8 @@ export function Record360View({
   const title = recordDisplayTitle(slug, record);
   const recordId = String(record.id);
   const remember = useContext(RememberRecord);
-  const recentDetail = [record.lifecycle_stage ? formatHumanLabel(String(record.lifecycle_stage)) : undefined, record.company_name, record.owner_name ?? record.domain_norm]
+  const owner = recordOwnerLabel(record.owner_id, record.owner_name);
+  const recentDetail = [record.lifecycle_stage ? formatHumanLabel(String(record.lifecycle_stage)) : undefined, record.company_name, owner === 'Assigned owner' || owner === 'Unassigned' ? record.domain_norm : owner]
     .filter(value => typeof value === 'string' && value.trim()).join(', ');
   useEffect(() => { remember?.(slug, recordId, title, recentDetail); }, [remember, slug, recordId, title, recentDetail]);
   const isCustom = String(object.kind ?? '') === 'custom';
@@ -946,7 +948,6 @@ export function Record360View({
       ? `${Math.round(warmthScoreForPinned)}/100${warmthBandForPinned ? ` · ${formatHumanLabel(warmthBandForPinned)}` : ''}`
       : '-';
 
-  const owner = recordOwnerLabel(record.owner_id, record.owner_name);
   const contact = related.people[0];
   const buyer = slug === 'person' ? record : related.people.find(person => !!record.primary_person_id && person.id === record.primary_person_id);
   const sharedQuote = sharedPortal?.quoteId ? quotes.find(row => row.id === sharedPortal.quoteId) : null;
@@ -1102,7 +1103,7 @@ export function Record360View({
         ) : slug === 'company' ? <Button variant="secondary" onClick={() => setNewDeal(true)}>New deal</Button>
           : slug !== 'deal' && <Button variant="secondary" onClick={() => setEditOpen(true)}>Edit</Button>}
             {slug === 'deal' && (
-              <Button variant="secondary" onClick={() => setOutcomeOpen(true)}>Won or lost</Button>
+              <DealOutcomeButton deal={record} onOpen={() => setOutcomeOpen(true)}/>
             )}
             <div className="crm-menu-anchor" ref={menuRef}>
               <Button variant="secondary"
@@ -2467,11 +2468,8 @@ export function Record360View({
           dealId={recordId}
           dealTitle={title}
           amount={record.amount_cents == null ? undefined : formatCurrencyCents(Number(record.amount_cents), String(record.currency ?? ''))}
-          defaultOutcome={
-            String(record.status ?? '') === 'won' || String(record.stage_slug ?? '') === 'closed_won'
-              ? 'won'
-              : 'lost'
-          }
+          defaultOutcome={closedDealOutcome ?? 'lost'}
+          closedOutcome={closedDealOutcome}
           existingCustomFields={(record.custom_fields as Record<string, unknown> | undefined) ?? undefined}
           onClose={() => setOutcomeOpen(false)}
           onRecorded={(res) => {

@@ -153,7 +153,11 @@ jobs:
           CRM_TEST_DATABASE_URL: postgres://postgres:ci_postgres_password@127.0.0.1:5432/postgres
           CRM_REQUIRE_PG: "1"
           CRM_LIVE_DOMAIN_ENRICH: "0"
-        run: pnpm -r --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
+        run: |
+          # Migrations inspect cluster-wide roles. Check before sibling tests create logins.
+          pnpm db:privileges:provision
+          pnpm --filter @archwayai/crm-db test
+          pnpm -r --filter '!@archwayai/crm-db' --filter '!@archwayai/crm-workspace' --filter '!@archwayai/crm-app' --workspace-concurrency=1 test
       - name: Run Astro Portals, Python SDK & Estate contract checks
         run: |
           PYTHONPATH=packages/sdk-python python3 -m unittest discover -s packages/sdk-python/tests -v
@@ -172,3 +176,24 @@ jobs:
           WORKSPACE_RESULT: ${{ needs.workspace.result }}
           APP_RESULT: ${{ needs.next-app.result }}
         run: test "$WORKSPACE_RESULT" = success && test "$APP_RESULT" = success
+
+  standalone:
+    name: Bootstrap and read seeded records without Console
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Archway-AI/.github/actions/setup-node-pnpm@0bc28ba90e3c3d41d5e733190a6dc97a661bac2f
+        with:
+          node-version: '24'
+          pnpm-version: '10'
+          install: 'false'
+          cache: 'false'
+      - name: Check Console resource agreement in Compose
+        run: node scripts/check-compose-resource.mjs
+      - name: Exercise the documented self-hosted installation
+        run: |
+          set -euo pipefail
+          export CRM_ENV_FILE="$RUNNER_TEMP/crm.env"
+          ./deploy/single-host/up.sh --seed
+          node --env-file="$CRM_ENV_FILE" scripts/smoke-standalone.mjs

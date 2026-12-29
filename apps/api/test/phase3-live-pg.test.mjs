@@ -170,6 +170,53 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
     const adv2 = await api('POST', `/v1/cadences/${cad2.json.run.id}/advance`, {});
     assert.equal(adv2.json.outcome, 'stopped_consent');
 
+    await t.test('manual approval requires a verified warrant and cannot override withdrawal', async t => {
+      const send = t.mock.fn(async () => ({ externalMessageId: 'synthetic-receipt' }));
+      const approvedWarrant = crypto.randomUUID();
+      const verifyWarrant = t.mock.fn(async (token, action) => ({
+        valid: token === approvedWarrant && action === 'crm.send.cadence_email',
+      }));
+      const { app: manual } = createCrmApp({
+        repo: new CrmRepository(appPool),
+        mail: new SandboxMailTransport(),
+        ledger: { verifyWarrant },
+        mailboxAdapters: { imap_smtp: { send } },
+        auth: { standaloneToken: 'phase3_token', defaultOrgId: 'org_p3_a' },
+      });
+      const box = await api('POST', '/v1/mailboxes', {
+        email_address: 'approver@fixture.example', provider: 'imap_smtp',
+        connect_binding_ref: 'connect:fixture/test',
+      });
+      const enroll = async person_id => {
+        const enrolled = await api('POST', '/v1/cadences/enroll', {
+          cadence_slug: 'approval_fixture', mailbox_id: box.json.mailbox.id, person_id,
+          steps: [{ delay_hours: 24, subject: 'Synthetic', body_text: 'Review', requires_approval: true }],
+        });
+        assert.equal(enrolled.status, 201);
+        return enrolled.json.run.id;
+      };
+      const advance = async (id, warrant) => {
+        const res = await manual.request(`/v1/cadences/${id}/advance`, {
+          method: 'POST',
+          headers: {
+            authorization: 'Bearer phase3_token',
+            ...(warrant ? { 'x-archway-warrant': warrant } : {}),
+          },
+        });
+        return { status: res.status, body: await res.json() };
+      };
+      const eligible = await enroll(p3Id);
+      const withdrawn = await enroll(p2Id);
+      assert.equal((await advance(eligible)).body.outcome, 'awaiting_approval');
+      assert.equal((await advance(eligible, 'unverified')).status, 403);
+      assert.equal((await advance(withdrawn, approvedWarrant)).body.outcome, 'stopped_consent');
+      assert.equal(send.mock.callCount(), 0);
+      assert.equal((await advance(eligible, approvedWarrant)).body.outcome, 'completed');
+      assert.equal(verifyWarrant.mock.callCount(), 3);
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(send.mock.calls[0].arguments[0].toEmail, 'morgan@summitgoods.io');
+    });
+
     // 6. Deal closed stops cadence + approval-gated step pauses cleanly
     const cad3 = await api('POST', '/v1/cadences/enroll', {
       cadence_slug: 'closing_check',
