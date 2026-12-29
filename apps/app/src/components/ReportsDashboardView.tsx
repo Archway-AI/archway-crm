@@ -1,6 +1,6 @@
 'use client';
 
-import { mixedCurrencies, windowAmount, windowTotal } from '@/lib/report-totals';
+import { mixedCurrencies, snapshotNotice, windowAmount, windowTotal } from '@/lib/report-totals';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { Notice } from './Notice';
 import { Initials } from './Initials';
@@ -648,10 +648,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({}),
       });
-      const json = (await res.json().catch(() => null)) as { ok?: boolean; snapshot_date?: string; deal_count?: number } | null;
-      if (res.ok && json?.ok) {
-        setNotice(`Captured pipeline snapshot for ${json.snapshot_date ?? 'today'} (${json.deal_count ?? 0} ${json.deal_count === 1 ? 'deal' : 'deals'}).`);
-      }
+      setNotice(snapshotNotice(res.ok ? await res.json() : null));
+    } catch {
+      setNotice(snapshotNotice(null));
     } finally {
       setCapturing(false);
     }
@@ -1007,7 +1006,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         </div>}
       </SidePanel>}
 
-      {view !== 'Your charts' && <small className="crm-help">All time unless dated. Time sets the forecast and summary quarter. Unlabelled amounts combine currencies without conversion.</small>}
+      {view !== 'Your charts' && <small className="crm-help">All time unless dated. Time sets the forecast and summary quarter. Open and won totals are unavailable across currencies. Other unlabelled amounts may combine currencies without conversion.</small>}
       {notice && !denied && (
         <div
           className="crm-subtle-banner"

@@ -1225,7 +1225,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'analytics/snapshots' && req.method === 'POST') {
-    return NextResponse.json({ ok: true, previewMode: true, snapshot_date: new Date().toISOString().slice(0, 10), deal_count: 3 }, { status: 201 });
+    return NextResponse.json({ ok: true, previewMode: true });
   }
 
   if (joined === 'workspace/sync-readiness' && req.method === 'GET') {
