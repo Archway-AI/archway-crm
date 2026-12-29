@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  CrmWave6Repository,
   computeDeterministicEmbedding,
   computeHybridRrfRanking,
   cosineSimilarity,
@@ -65,4 +66,36 @@ describe('@archwayai/crm-db Hybrid Search RRF & Semantic Vectorizer', () => {
     assert.ok(cosineSimilarity(a, a) > 0.99);
     assert.ok(cosineSimilarity(a, b) > cosineSimilarity(a, c));
   });
+});
+
+it('hybrid search preserves exact known cents before masking and omits uncertain amounts', async () => {
+  const cases = [
+    ['deal', 'GBP', 123456, ' · GBP 1,234.56'],
+    ['quote', 'EUR', 1, ' · EUR 0.01'],
+    ['quote', 'USD', 0, ' · USD 0.00'],
+    ['deal', 'USD', Number.MAX_SAFE_INTEGER, ' · USD 90,071,992,547,409.91'],
+    ['deal', 'USD', Number.MAX_SAFE_INTEGER + 1, ''],
+    ['quote', 'USD', null, ''],
+    ['deal', null, 4234, ''],
+    ['quote', 'ZZZ', 4234, ''],
+    ['quote', 'JPY', 4234, ''],
+    ['deal', 'KWD', 4234, ''],
+    ['company', 'USD', 4234, ''],
+  ];
+  const rows = cases.map(([slug, currency, cents], i) => ({
+    object_slug: slug, record_id: String(i), title: 'North', href: '/records/deal/d1',
+    subtitle: 'North · proposal', snippet: 'North', searchable_text: 'North', fts_score: 1, trgm_score: 1,
+    metadata_json: { currency, [slug === 'quote' ? 'total_cents' : 'amount_cents']: cents },
+  }));
+  const client = {
+    async query(sql) { return { rows: sql.includes('deal_rows AS') ? rows : [] }; },
+    release() {},
+  };
+  const repo = new CrmWave6Repository({ connect: async () => client });
+  const { hits } = await repo.hybridSearch({ orgId: 'sample' }, { query: 'North' });
+  assert.equal(hits.length, rows.length);
+  for (const hit of hits) {
+    const i = Number(hit.record_id);
+    assert.equal(hit.subtitle, rows[i].subtitle + cases[i][3]);
+  }
 });

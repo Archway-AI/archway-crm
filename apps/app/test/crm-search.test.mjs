@@ -100,3 +100,24 @@ test('search distinguishes emails, other activity, quotes and memories on record
   const icon = name => result(name).icon.props.children.type;
   assert.equal(new Set(['email','quote','memory'].map(icon)).size, 3);
 });
+
+test('a deal and its quotes keep distinct search rows even when they all open the deal', async t => {
+  const href = '/records/deal/d1';
+  const deal = { object_slug: 'deal', record_id: 'd1', href, title: 'North', subtitle: 'Proposal · GBP 12.34' };
+  const quote = { object_slug: 'quote', record_id: 'q1', href, title: 'North 1', subtitle: 'Approved · EUR 12.01' };
+  const restricted = {
+    ...quote, record_id: 'q2', title: 'North 2', subtitle: 'Quote',
+    metadata: { total_cents: 987654, currency: 'USD' },
+  };
+  const hits = [quote, deal, restricted, quote, { ...quote, record_id: 'q3', href: '//outside.invalid' }];
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, hits }));
+  const open = t.mock.fn();
+  const recent = [{ id: 'd1', objectSlug: 'deal', title: 'North' }];
+  const search = crmSearch([], recent, [], open, () => {}, () => {}, () => {}, recent);
+  const rows = (await search('North', new AbortController().signal)).filter(row => row.group === 'Deals and quotes');
+  assert.deepEqual(rows.map(row => row.label), ['North', 'North 1', 'North 2']);
+  assert.deepEqual(rows.map(row => row.detail), [deal.subtitle, quote.subtitle, 'Quote']);
+  assert.equal(new Set(rows.map(row => row.id)).size, 3);
+  for (const row of rows) row.onSelect();
+  assert.deepEqual(open.mock.calls.map(call => call.arguments), [[href], [href], [href]]);
+});
