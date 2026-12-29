@@ -566,6 +566,20 @@ test('Remember distinguishes a failed read from an empty result', () => {
   assert.match(render(MemoryStatus, {status:'ready'}), /No notes saved/);
 });
 
+test('the sales preview counts the open board and keeps its mixed currencies visible to Reports', () => {
+  const { getPreviewReportsBootstrap } = require('../src/lib/preview-bootstraps.ts');
+  const { getDemoPipelineBoard } = require('../src/lib/demo-data.ts');
+  const { mixedCurrencies } = require('../src/lib/report-totals.ts');
+  const { measures, board } = getPreviewReportsBootstrap();
+  const pipeline = getDemoPipelineBoard();
+  const open = (board.stages ?? board.columns).flatMap(stage => stage.deals ?? []).filter(deal => deal.status === 'open');
+  assert.equal(open.length, pipeline.totals.dealCount);
+  assert.equal(mixedCurrencies(open), true);
+  assert.equal(measures.deals_created - measures.deals_won - measures.deals_lost, open.length);
+  assert.equal(measures.open_pipeline_cents, pipeline.totals.rawCents);
+  assert.equal(measures.weighted_pipeline_cents, pipeline.totals.weightedCents);
+});
+
 test('the sales notice identifies refused delivery even when figures are readable', () => {
   const { DeliveryRefusal } = require('../src/components/ReportsDashboardView.tsx');
   const html = render(DeliveryRefusal, {pipelineReadable:true});
