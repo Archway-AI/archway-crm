@@ -53,6 +53,8 @@ export class CrmPhase4Repository {
            WHERE archived_at IS NULL
            ON CONFLICT (org_id, snapshot_date, deal_id) DO UPDATE SET
              title = EXCLUDED.title,
+             pipeline_slug = EXCLUDED.pipeline_slug,
+             currency = EXCLUDED.currency,
              stage_slug = EXCLUDED.stage_slug,
              status = EXCLUDED.status,
              amount_cents = EXCLUDED.amount_cents,

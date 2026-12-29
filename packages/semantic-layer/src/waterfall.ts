@@ -4,6 +4,7 @@ export interface PipelineSnapshotRow {
   stage_slug: string;
   status: 'open' | 'won' | 'lost';
   amount_cents: number;
+  currency?: string;
   probability_bps: number;
 }
 
@@ -11,26 +12,39 @@ export interface PipelineWaterfallBridge {
   startDate: string;
   endDate: string;
   pipelineSlug: string | null;
-  beginningOpenCents: number;
-  newPipelineCents: number;
-  expandedCents: number;
-  contractedCents: number;
-  closedWonCents: number;
-  closedLostCents: number;
-  endingOpenCents: number;
+  beginningOpenCents: number | null;
+  newPipelineCents: number | null;
+  expandedCents: number | null;
+  contractedCents: number | null;
+  closedWonCents: number | null;
+  closedLostCents: number | null;
+  endingOpenCents: number | null;
   reconciled: boolean;
+  unavailableReason?: 'mixed_currencies';
   dealMovements: {
     added: number;
-    expanded: number;
-    contracted: number;
+    expanded: number | null;
+    contracted: number | null;
     won: number;
     lost: number;
   };
 }
 
+function emptyAmounts() {
+  return {
+    beginningOpenCents: 0,
+    newPipelineCents: 0,
+    expandedCents: 0,
+    contractedCents: 0,
+    closedWonCents: 0,
+    closedLostCents: 0,
+    endingOpenCents: 0,
+  };
+}
+
 /**
  * Deterministic Point-in-Time Pipeline Waterfall Calculator (exact integer cents).
- * Conserves value strictly:
+ * Within one currency, conserves value strictly:
  *   beginningOpenCents + newPipelineCents + expandedCents
  *   - contractedCents - closedWonCents - closedLostCents === endingOpenCents
  */
@@ -47,83 +61,93 @@ export function computePipelineWaterfall(
   const endMap = new Map<string, PipelineSnapshotRow>();
   for (const r of endRows) if (filterFn(r)) endMap.set(r.deal_id, r);
 
-  let beginningOpenCents = 0;
-  let newPipelineCents = 0;
-  let expandedCents = 0;
-  let contractedCents = 0;
-  let closedWonCents = 0;
-  let closedLostCents = 0;
-  let endingOpenCents = 0;
+  const byCurrency = new Map<string, ReturnType<typeof emptyAmounts>>();
   const dealMovements = { added: 0, expanded: 0, contracted: 0, won: 0, lost: 0 };
+  let changedCurrency = false;
 
-  const allDealIds = new Set([...startMap.keys(), ...endMap.keys()]);
+  for (const id of new Set([...startMap.keys(), ...endMap.keys()])) {
+    const start = startMap.get(id);
+    const end = endMap.get(id);
+    const opening = start?.status === 'open' ? start : undefined;
+    const ending = end?.status === 'open' ? end : undefined;
+    const entry = opening ?? ending;
+    if (!entry) continue;
 
-  for (const id of allDealIds) {
-    const s = startMap.get(id);
-    const e = endMap.get(id);
-    const startOpen = s?.status === 'open' ? s.amount_cents : 0;
-    const endOpen = e?.status === 'open' ? e.amount_cents : 0;
+    const currency = entry.currency ?? 'USD';
+    const amounts = byCurrency.get(currency) ?? emptyAmounts();
+    byCurrency.set(currency, amounts);
 
-    beginningOpenCents += startOpen;
-    endingOpenCents += endOpen;
-
-    if (startOpen === 0 && endOpen > 0) {
-      // Newly entered open pipeline during window
-      newPipelineCents += endOpen;
+    if (!opening) {
+      amounts.newPipelineCents += entry.amount_cents;
+      amounts.endingOpenCents += entry.amount_cents;
       dealMovements.added += 1;
-    } else if (startOpen > 0 && endOpen > 0) {
-      // Remained open: capture expansion or contraction
-      const delta = endOpen - startOpen;
-      if (delta > 0) {
-        expandedCents += delta;
-        dealMovements.expanded += 1;
-      } else if (delta < 0) {
-        contractedCents += Math.abs(delta);
-        dealMovements.contracted += 1;
-      }
-    } else if (startOpen > 0 && endOpen === 0) {
-      // Exited open pipeline: classify won, lost, or removed (contracted)
-      if (e?.status === 'won') {
-        const delta = e.amount_cents - startOpen;
-        if (delta > 0) {
-          expandedCents += delta;
-          dealMovements.expanded += 1;
-        } else if (delta < 0) {
-          contractedCents += Math.abs(delta);
-          dealMovements.contracted += 1;
-        }
-        closedWonCents += e.amount_cents;
-        dealMovements.won += 1;
-      } else if (e?.status === 'lost') {
-        closedLostCents += startOpen;
-        dealMovements.lost += 1;
-      } else {
-        contractedCents += startOpen;
-        dealMovements.contracted += 1;
-      }
+      continue;
+    }
+
+    amounts.beginningOpenCents += opening.amount_cents;
+    if (end?.status === 'lost') {
+      amounts.closedLostCents += opening.amount_cents;
+      dealMovements.lost += 1;
+      continue;
+    }
+    if (!end) {
+      amounts.contractedCents += opening.amount_cents;
+      if (opening.amount_cents > 0) dealMovements.contracted += 1;
+      continue;
+    }
+
+    // Both a continuing deal and a win are valued at the ending amount.
+    if (end.status === 'won') dealMovements.won += 1;
+    if ((end.currency ?? 'USD') !== currency) {
+      changedCurrency = true;
+      continue;
+    }
+    if (ending) amounts.endingOpenCents += ending.amount_cents;
+    else amounts.closedWonCents += end.amount_cents;
+
+    const delta = end.amount_cents - opening.amount_cents;
+    if (delta > 0) {
+      amounts.expandedCents += delta;
+      dealMovements.expanded += 1;
+    } else if (delta < 0) {
+      amounts.contractedCents -= delta;
+      dealMovements.contracted += 1;
     }
   }
 
+  if (changedCurrency || byCurrency.size > 1) {
+    return {
+      startDate,
+      endDate,
+      pipelineSlug,
+      beginningOpenCents: null,
+      newPipelineCents: null,
+      expandedCents: null,
+      contractedCents: null,
+      closedWonCents: null,
+      closedLostCents: null,
+      endingOpenCents: null,
+      reconciled: false,
+      unavailableReason: 'mixed_currencies',
+      dealMovements: changedCurrency ? { ...dealMovements, expanded: null, contracted: null } : dealMovements,
+    };
+  }
+
+  const amounts = byCurrency.values().next().value ?? emptyAmounts();
   const computedEnd =
-    beginningOpenCents +
-    newPipelineCents +
-    expandedCents -
-    contractedCents -
-    closedWonCents -
-    closedLostCents;
+    amounts.beginningOpenCents +
+    amounts.newPipelineCents +
+    amounts.expandedCents -
+    amounts.contractedCents -
+    amounts.closedWonCents -
+    amounts.closedLostCents;
 
   return {
     startDate,
     endDate,
     pipelineSlug,
-    beginningOpenCents,
-    newPipelineCents,
-    expandedCents,
-    contractedCents,
-    closedWonCents,
-    closedLostCents,
-    endingOpenCents,
-    reconciled: computedEnd === endingOpenCents,
+    ...amounts,
+    reconciled: computedEnd === amounts.endingOpenCents,
     dealMovements,
   };
 }
