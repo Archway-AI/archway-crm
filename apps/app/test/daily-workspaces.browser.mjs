@@ -404,8 +404,14 @@ export async function checkDailyChanges(browser, origin) {
       await name.fill('Draft company');
       const tab = page.getByRole('tab',{name:'Company',exact:true});
       await tab.focus();
+      const switchPrompt = page.waitForEvent('dialog').then(async dialog => {
+        await dialog.dismiss();
+        assert.equal(dialog.type(), 'confirm');
+        assert.equal(dialog.message(), 'Switch record type with unsaved changes?');
+      });
       await page.keyboard.press('ArrowLeft');
-      await page.keyboard.press('Enter');
+      await Promise.all([switchPrompt, page.keyboard.press('Enter')]);
+      assert.equal(await tab.getAttribute('aria-selected'), 'true');
       assert.equal(await name.inputValue(), 'Draft company');
       await confirmDiscard(page, () => button('Cancel').click());
       await name.waitFor({ state: 'hidden' });
