@@ -9,9 +9,14 @@ const COMPONENTS_URL = new URL('../src/components/', import.meta.url).href;
 const UI_DECISION = '@archwayai/ui/decision';
 const uiDecisionUrl = import.meta.resolve(UI_DECISION);
 const STUB_NEXT_NAV = 'stub:next/navigation';
+const uiUrl = import.meta.resolve('@archwayai/ui/ui');
+const STATIC_PANEL = 'stub:static-panel';
 
 registerHooks({
   resolve: (specifier, context, next) => {
+    if (specifier === '@archwayai/ui/ui') {
+      return { url: STATIC_PANEL, format: 'module', shortCircuit: true };
+    }
     if (specifier === UI_DECISION) return { url: uiDecisionUrl, format: 'module', shortCircuit: true };
     if (specifier === 'next/navigation') return { url: STUB_NEXT_NAV, format: 'commonjs', shortCircuit: true };
     if (context.parentURL?.startsWith(COMPONENTS_URL) && /^\.\/[\w-]+$/.test(specifier)) {
@@ -20,6 +25,20 @@ registerHooks({
     return next(specifier, context);
   },
   load: (url, context, next) => {
+    if (url === STATIC_PANEL) {
+      // SidePanel portals its form and footer only after mounting in a browser.
+      return {
+        format: 'module',
+        source: `
+          export * from ${JSON.stringify(uiUrl)};
+          import { createElement, Fragment } from ${JSON.stringify(import.meta.resolve('react'))};
+          export function SidePanel({ children, footer }) {
+            return createElement(Fragment, null, children, footer);
+          }
+        `,
+        shortCircuit: true,
+      };
+    }
     if (url === STUB_NEXT_NAV) {
       return {
         format: 'commonjs',
@@ -182,7 +201,7 @@ describe('resolveClosedDealOutcome and DealOutcomeDialog', () => {
     assert.doesNotMatch(wonHtml, /crm-chip-toggle/);
     assert.match(wonHtml, /Newsletter signup/);
     assert.match(wonHtml, /It cannot change/);
-    assert.doesNotMatch(submitButton(wonHtml), /\sdisabled\b/);
+    assert.doesNotMatch(submitButton(wonHtml), /\sdisabled=""/);
 
     // Backwards compatibility with PipelineBoard (omits closedOutcome after moving to a lost stage)
     const pipelineLostHtml = renderToStaticMarkup(
@@ -199,7 +218,7 @@ describe('resolveClosedDealOutcome and DealOutcomeDialog', () => {
     assert.match(pipelineLostHtml, /Why did we lose\?/);
     assert.match(pipelineLostHtml, /Demo or early access request/);
     assert.match(pipelineLostHtml, /<textarea\b(?=[^>]*required)(?=[^>]*minlength="4")[^>]*>/i);
-    assert.doesNotMatch(submitButton(pipelineLostHtml), /\sdisabled\b/);
+    assert.doesNotMatch(submitButton(pipelineLostHtml), /\sdisabled=""/);
     assert.doesNotMatch(pipelineLostHtml, /crm-chip-toggle/);
   });
 
@@ -216,7 +235,7 @@ describe('resolveClosedDealOutcome and DealOutcomeDialog', () => {
     );
     assert.match(openHtml, /Move this deal to a Closed Won or Closed Lost stage before recording outcome feedback\./);
     assert.match(openHtml, /Open deal/);
-    assert.match(submitButton(openHtml), /\sdisabled\b/);
+    assert.match(submitButton(openHtml), /\sdisabled=""/);
     assert.doesNotMatch(openHtml, /Why did we (?:lose|win)\?/);
   });
 });
@@ -232,10 +251,10 @@ describe('Record and Pipeline outcome controls', () => {
       const html = renderToStaticMarkup(createElement(DealOutcomeButton, { deal: record, onOpen() {} }));
       assert.match(html, /Won or lost/);
       if (!expected) {
-        assert.match(html, /<button\b[^>]*\sdisabled\b/);
+        assert.match(html, /<button\b[^>]*\sdisabled=""/);
         assert.match(html, /Move this deal to a Closed Won or Closed Lost stage before logging outcome feedback\./);
       } else {
-        assert.doesNotMatch(html, /<button\b[^>]*\sdisabled\b/);
+        assert.doesNotMatch(html, /<button\b[^>]*\sdisabled=""/);
         assert.ok(html.includes(`Log Closed ${expected} outcome feedback`));
       }
     });
