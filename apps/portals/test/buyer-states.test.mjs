@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { bookingAvailability, pendingPayment } from '../src/lib/buyer-states.ts';
 
-test('pending checkout refers buyers to billing email without offering an intent URL', () => {
+test('pending checkout after reload warns against a second payment without promising email', () => {
   for (const reference of ['PO:123', 'intent_wire_po_123', 'intent_card_123', 'intent_ach_123', 'intent_commerce_checkout_123', null]) {
     assert.deepEqual(pendingPayment(reference), {
       heading: reference === 'PO:123' ? 'Purchase order recorded.' : 'Payment pending.',
       offline: reference === 'PO:123' || reference === 'intent_wire_po_123',
-      guidance: 'Payment is pending. We will use the billing email for next steps.',
+      guidance: reference === 'PO:123'
+        ? 'Payment is not confirmed. Follow the payment terms agreed with the seller.'
+        : 'Payment is not confirmed. Check with the seller before submitting another payment request.',
     });
   }
 });

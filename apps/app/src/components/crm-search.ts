@@ -45,10 +45,14 @@ export function crmSearch(
   return async (query: string, signal: AbortSignal) => {
     const trimmed = query.trim();
     const results: FrameSearchResult[] = [];
-    function link(group: string, label: string, href: string, detail?: string, keywords = '', hint?: string, alreadyMatched = false) {
+    function link(group: string, label: string, href: string, detail?: string, keywords = '', hint?: string, alreadyMatched = false, hit?: HybridHit) {
       if (!href.startsWith('/') || href.startsWith('//') || href.includes('\\')) return;
       if (!alreadyMatched && ![label, detail, keywords, hint].join(' ').toLowerCase().includes(trimmed.toLowerCase())) return;
-      const id = group + ':' + href;
+      // Quotes and activities open their parent record. Match recent and pinned rows by their own record path.
+      const identity = hit?.record_id
+        ? '/records/' + encodeURIComponent(hit.object_slug) + '/' + encodeURIComponent(hit.record_id)
+        : href;
+      const id = group + ':' + identity;
       if ([...results, ...pages].some(item => item.id === id)) return;
       const isPage = group === 'Pages';
       const icon = hint === 'Memory' ? createElement(BookOpen,{size:14})
@@ -90,7 +94,7 @@ export function crmSearch(
         for (const hit of data.hits.sort((a,b) => order.indexOf(a.object_slug) - order.indexOf(b.object_slug))) {
           const group = kind(hit.object_slug);
           const detail = hit.subtitle?.replace(/ · ([a-z]+(?:_[a-z]+)+)$/, (_, value) => ' · ' + formatHumanLabel(value));
-          link(group, hit.title, hit.href, detail, '', formatHumanLabel(hit.object_slug), true);
+          link(group, hit.title, hit.href, detail, '', formatHumanLabel(hit.object_slug), true, hit);
         }
       } catch (error) {
         if (signal.aborted) throw error;
