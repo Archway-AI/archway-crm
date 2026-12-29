@@ -1779,6 +1779,7 @@ CREATE TABLE public.crm_pipeline_snapshots (
     currency text DEFAULT 'USD'::text NOT NULL,
     probability_bps smallint DEFAULT 0 NOT NULL,
     captured_at timestamp with time zone DEFAULT now() NOT NULL,
+    superseded_at timestamp with time zone,
     CONSTRAINT crm_pipeline_snapshots_amount_cents_check CHECK ((amount_cents >= 0)),
     CONSTRAINT crm_pipeline_snapshots_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text)),
     CONSTRAINT crm_pipeline_snapshots_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
@@ -1793,6 +1794,12 @@ ALTER TABLE ONLY public.crm_pipeline_snapshots FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_pipeline_snapshots IS 'Daily point-in-time deal pipeline snapshots for historical trend and slippage analytics.';
+
+--
+-- Name: COLUMN crm_pipeline_snapshots.superseded_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_pipeline_snapshots.superseded_at IS 'Time a new capture for this same date excluded the deal. NULL for current members.';
 
 --
 -- Name: crm_pipeline_stages; Type: TABLE; Schema: public; Owner: -
