@@ -11,15 +11,19 @@ const {Changes} = require('../src/components/RecordEvents.tsx');
 const {emailFailure, unconfirmedEmail} = require('../src/lib/delivery.ts');
 
 test('changes show who and both values and preserve the source with the receipt', () => {
-  for (const [actor_kind,actor_id,expected] of [
-    ['agent','assistant','Assistant'], ['person','casey','Casey'], ['agent','reply_agent','Agent · Reply Agent'],
+  for (const [actor_kind,actor_id,actor_name,expected] of [
+    ['agent','assistant',null,'Assistant'],
+    ['person','internal_user_487','Casey','Casey'],
+    ['person','internal_user_487',null,'Name unavailable'],
+    ['user','internal_user_487','internal_user_487','Name unavailable'],
+    ['agent','reply_agent',null,'Agent · Reply Agent'],
   ]) {
-    const history = [{id:'change',actor_kind,actor_id,source_kind:'api',ledger_receipt_id:'receipt-id',
+    const history = [{id:'change',actor_kind,actor_id,actor_name,source_kind:'api',ledger_receipt_id:'receipt-id',
       occurred_at:'2024-12-01',field_changes_json:{stage_slug:{before:'proposal',after:'negotiation'}}}];
     const html = renderToStaticMarkup(createElement(Changes,{history,currency:'USD'}));
     const [visible, receipt] = html.split('For developers');
     assert.match(visible, new RegExp(expected));
-    assert.doesNotMatch(visible, /via API|Person ·/);
+    assert.doesNotMatch(visible, /via API|Person ·|internal_user_487|Assigned owner|Unassigned/);
     assert.match(receipt, /source_kind.*api/s);
     assert.match(visible, /Before.*After.*Proposal.*Negotiation/s);
     assert.doesNotMatch(visible, /receipt-id|field_changes_json/);

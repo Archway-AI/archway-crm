@@ -35,3 +35,23 @@ test('only omitted revenue measures use forecast amounts', () => {
   assert.equal(fallback.kpis.open_pipeline_cents, 90_000);
   assert.equal(fallback.kpis.weighted_pipeline_cents, 60_000);
 });
+
+test('a missing revival report is different from a measured zero in USD', () => {
+  const base = { ...input, currency: null };
+  const missing = buildExecutivePipelineDigest(base);
+  assert.equal(missing.gtm_command_center.revivable_pipeline_currency, null);
+  assert.equal(missing.gtm_command_center.revivable_pipeline_cents, null);
+  assert.equal(missing.gtm_command_center.ready_revivals, null);
+  assert.match(missing.markdown, /Closed-Lost Revival Radar:\*\* Unavailable/);
+  assert.doesNotMatch(missing.slack_summary, /0 revivals ready/);
+
+  const measured = buildExecutivePipelineDigest({
+    ...base,
+    revivalRadar: { currency: 'USD', total_revivable_pipeline_cents: 0, counts: { ready_now: 0 } },
+  });
+  assert.equal(measured.gtm_command_center.revivable_pipeline_currency, 'USD');
+  assert.equal(measured.gtm_command_center.revivable_pipeline_cents, 0);
+  assert.equal(measured.gtm_command_center.ready_revivals, 0);
+  assert.match(measured.markdown, /0 ready now · \$0 total revivable pipeline/);
+  assert.match(measured.slack_summary, /0 revivals ready/);
+});
