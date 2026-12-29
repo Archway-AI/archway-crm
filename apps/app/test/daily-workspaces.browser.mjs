@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { directoryControls, directoryReviews, refusedListRead, reviewImportOptions } from './directory-controls.browser.mjs';
+import { confirmDiscard, directoryControls, directoryReviews, refusedListRead, reviewImportOptions } from './directory-controls.browser.mjs';
 
 export async function checkDailyWorkspaces(browser, origin) {
   await checkDailyChanges(browser, origin);
@@ -407,6 +407,8 @@ export async function checkDailyChanges(browser, origin) {
       await page.keyboard.press('ArrowLeft');
       await page.keyboard.press('Enter');
       assert.equal(await name.inputValue(), 'Draft company');
+      await confirmDiscard(page, () => button('Cancel').click());
+      await name.waitFor({ state: 'hidden' });
     });
     await check('/directory/company', async () => {
       await button(/^Quick preview/).click();

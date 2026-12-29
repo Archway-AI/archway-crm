@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
 
+export async function confirmDiscard(page, action) {
+  const question = page.waitForEvent('dialog').then(async dialog => {
+    if (dialog.type() !== 'confirm' || dialog.message() !== 'Discard your unsaved changes?') {
+      await dialog.dismiss();
+      assert.fail('Expected a confirmation before discarding the draft');
+    }
+    await dialog.accept();
+  });
+  await Promise.all([question, action()]);
+}
+
 export async function directoryControls(page, origin) {
   await page.goto(origin + '/directory/company');
   const button = name => page.getByRole('button',{name,exact:true}).first();
@@ -396,16 +407,6 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     await retry.waitFor();
     await retry.click({trial:true});
   };
-  const confirmDiscard = async action => {
-    const question = page.waitForEvent('dialog').then(async dialog => {
-      if (dialog.type() !== 'confirm' || dialog.message() !== 'Discard your unsaved changes?') {
-        await dialog.dismiss();
-        assert.fail('Expected a confirmation before discarding the draft');
-      }
-      await dialog.accept();
-    });
-    await Promise.all([question, action()]);
-  };
   await check('quick edit recovery and discard', async () => {
     await draft();
     await pauseWrites();
@@ -415,14 +416,14 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     await editor.locator('button[type=submit]:enabled').waitFor();
     assert.equal(await first.inputValue(), 'Unsaved');
     await pauseWrites();
-    await confirmDiscard(() => editor.getByRole('button',{name:'Discard'}).click());
+    await confirmDiscard(page, () => editor.getByRole('button',{name:'Discard'}).click());
     await editor.waitFor({state:'hidden'});
     assert.deepEqual(state.patches, []);
   });
   await check('quick edit Escape', async () => {
     await draft();
     await pauseWrites();
-    await confirmDiscard(() => first.press('Escape'));
+    await confirmDiscard(page, () => first.press('Escape'));
     await editor.waitFor({state:'hidden'});
     assert.deepEqual(state.patches, []);
   });
@@ -439,7 +440,7 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     await retry.waitFor({state:'detached'});
     assert.equal(await name.inputValue(),'Synthetic draft');
     await pauseWrites();
-    await confirmDiscard(() => panel.getByRole('button',{name:'Cancel',exact:true}).click());
+    await confirmDiscard(page, () => panel.getByRole('button',{name:'Cancel',exact:true}).click());
     await name.waitFor({state:'hidden'});
     assert.equal(state.log.filter(line => line === 'POST /v1/objects/company/records').length,0);
   });
