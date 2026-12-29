@@ -14,6 +14,7 @@ import { checkEstimatePeriod } from '../apps/portals/test/estimate.browser.mjs';
 import { checkCommentSides, checkQuoteSync } from '../apps/portals/test/quote.browser.mjs';
 import { checkQuoteShareRefusal, checkFormRedirect, checkRefusedRules, checkTeamMembers, checkSellerComments, checkRoutingCollision, checkSettingsDrafts, checkBuyerLinks, checkFormRevoke, checkRules, checkRoles, checkSlack, checkSequenceDrafts } from '../apps/app/test/settings.browser.mjs';
 import { checkDeliveryScreens } from '../apps/app/test/record-panel.browser.mjs';
+import { checkDirectoryRefresh } from '../apps/app/test/directory-refresh.browser.mjs';
 import { checkDecisionContext, checkPipelineQuestions, checkDailyWorkspaces } from '../apps/app/test/daily-workspaces.browser.mjs';
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -198,6 +199,7 @@ try {
     await alerts.close();
     console.log('Delivery and saved alert checks passed');
     await checkDailyWorkspaces(browser, baseUrl);
+    await checkDirectoryRefresh(browser);
     console.log('Daily workspace interaction and panel checks passed');
   } finally {
     await browser.close();

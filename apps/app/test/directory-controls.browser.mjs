@@ -396,6 +396,16 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     await retry.waitFor();
     await retry.click({trial:true});
   };
+  const confirmDiscard = async action => {
+    const question = page.waitForEvent('dialog').then(async dialog => {
+      if (dialog.type() !== 'confirm' || dialog.message() !== 'Discard your unsaved changes?') {
+        await dialog.dismiss();
+        assert.fail('Expected a confirmation before discarding the draft');
+      }
+      await dialog.accept();
+    });
+    await Promise.all([question, action()]);
+  };
   await check('quick edit recovery and discard', async () => {
     await draft();
     await pauseWrites();
@@ -405,14 +415,14 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     await editor.locator('button[type=submit]:enabled').waitFor();
     assert.equal(await first.inputValue(), 'Unsaved');
     await pauseWrites();
-    await editor.getByRole('button',{name:'Discard'}).click();
+    await confirmDiscard(() => editor.getByRole('button',{name:'Discard'}).click());
     await editor.waitFor({state:'hidden'});
     assert.deepEqual(state.patches, []);
   });
   await check('quick edit Escape', async () => {
     await draft();
     await pauseWrites();
-    await first.press('Escape');
+    await confirmDiscard(() => first.press('Escape'));
     await editor.waitFor({state:'hidden'});
     assert.deepEqual(state.patches, []);
   });
@@ -429,7 +439,7 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     await retry.waitFor({state:'detached'});
     assert.equal(await name.inputValue(),'Synthetic draft');
     await pauseWrites();
-    await panel.getByRole('button',{name:'Cancel',exact:true}).click();
+    await confirmDiscard(() => panel.getByRole('button',{name:'Cancel',exact:true}).click());
     await name.waitFor({state:'hidden'});
     assert.equal(state.log.filter(line => line === 'POST /v1/objects/company/records').length,0);
   });
@@ -547,8 +557,8 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
   const search = page.locator('.crm-list-search input');
   const prompt = page.getByRole('dialog').filter({hasText:'Discard your unsaved changes?'});
   const parseRoute = '**/api/crm/nl-filter';
-  const matchName = value => ({ok:true, filter:{type:'and',children:[
-    {type:'condition',field:'first_name',op:'contains',value},
+  const matchName = value => ({ok:true, filter:{op:'and',children:[
+    {field:'first_name',op:'contains',value},
   ]}});
   const optOut = async () => {
     await page.keyboard.press('e');
@@ -737,7 +747,10 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
     let release;
     const hold = new Promise(resolve => {release = resolve});
     const questions = [];
-    const record = dialog => questions.push(dialog.message());
+    const record = async dialog => {
+      questions.push(dialog.message());
+      await dialog.dismiss();
+    };
     await page.route(personRoute, async route => {
       if (route.request().method() === 'PATCH') await hold;
       await route.fallback();
