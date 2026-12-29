@@ -844,7 +844,8 @@ export async function directoryRefreshCases(page, origin, state, reset, check) {
   await check('Not asked consent conflict keeps Owner height', async () => {
     await open('person?category=unknown', () => {state.person[0].consent_state = 'unknown'});
     await page.keyboard.press('e');
-    const owner = editor.getByRole('combobox', {name: 'Owner', exact: true});
+    const owner = editor.getByLabel('Owner', { exact: true });
+    assert.ok(await owner.isEditable());
     const height = await owner.evaluate(el => el.offsetHeight);
     await choose('Granted');
     await changeConsent('withdrawn');

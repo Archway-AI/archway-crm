@@ -170,7 +170,11 @@ try {
     assert.doesNotMatch(await editor.innerText(), /\/private/);
     await editor.getByRole('button',{name:'Cancel',exact:true}).click();
     await alerts.getByRole('button',{name:'New alert',exact:true}).click();
-    await alerts.getByRole('checkbox',{name:'Top new leads'}).click();
+    const assignments = alerts.getByRole('checkbox', { name: 'New lead assignments', exact: true });
+    assert.equal(await assignments.isChecked(), true);
+    assert.match(await alerts.locator('#wh-events').inputValue(), /crm_lead_routed/);
+    await assignments.click();
+    assert.equal(await assignments.isChecked(), false);
     assert.doesNotMatch(await alerts.locator('#wh-events').inputValue(), /crm_lead_routed/);
     await alerts.goto(baseUrl+'/governance?section=mailboxes');
     await alerts.getByRole('button',{name:'Set up',exact:true}).click();
@@ -343,11 +347,15 @@ try {
   await choose('Create live test records');
   await new Promise(resolve=>setTimeout(resolve,450));
   assert.equal(await runB('js', `document.body.innerText.includes('No records or drafts were created')`),'true');
-  const hasSimSteps = await runB(
-    'js',
-    `Boolean(document.body.textContent?.includes('Original source · Linkedin Post Engager') && document.body.textContent?.includes('Draft queued in Today'))`,
-  );
-  assert.equal(hasSimSteps, 'true', 'Expected Test the buyer journey to pass all 3 smoke-test steps');
+  const journey = await runB('js', 'document.body.innerText');
+  assert.match(journey, /Original source · Linkedin Post Engager/);
+  assert.match(journey, /1\. Capture LinkedIn Post Engager/);
+  assert.match(journey, /2\. Detect \/pricing \+ \/security intent burst/);
+  assert.match(journey, /Low to High \(91\/100\)/);
+  assert.match(journey, /3\. Queue Today draft and speed-to-lead alert/);
+  assert.match(journey, /No draft was queued\./);
+  assert.match(journey, /No alerts were sent\./);
+  assert.doesNotMatch(journey, /Draft queued in Today/);
   await snap('01-web-forms-studio-desktop.png');
   await runB('js', `document.documentElement.setAttribute('data-ds-mode', 'dark')`);
   await new Promise((r) => setTimeout(r, 150));
@@ -427,7 +435,7 @@ try {
   await choose('New alert');
   const hasTeamAlerts = await runB(
     'js',
-    `Boolean(document.body.textContent?.includes('Add alert') && document.body.textContent?.includes('Top new leads'))`,
+    `Boolean(document.body.textContent?.includes('Add alert') && document.body.textContent?.includes('New lead assignments'))`,
   );
   assert.equal(hasTeamAlerts, 'true', 'Expected Real-Time Team Alerts & Outbound Webhooks Studio on /catalog?tab=playbooks');
   await snap('06-playbooks-alerts-desktop.png');
