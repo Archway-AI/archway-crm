@@ -1020,6 +1020,21 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(totals.total_won_deals, 401);
     assert.equal(totals.total_won_revenue_cents, 401 * 1200);
 
+    // Only deals with the same status contribute to a monetary measure.
+    const mixedOrg = 'org_p2_mixed_revenue';
+    await withOrgTx(appPool, mixedOrg, client => client.query(
+      `INSERT INTO crm_deals (org_id, title, status, currency, amount_cents, probability_bps)
+       VALUES ($1, 'First', 'open', 'GBP', 5000, 2000), ($1, 'Second', 'open', 'USD', 10000, 5000),
+              ($1, 'Third', 'won', 'GBP', 700, 10000)`, [mixedOrg],
+    ));
+    const mixedRevenue = await api('GET', '/v1/analytics/revenue', undefined, { orgId: mixedOrg });
+    assert.equal(mixedRevenue.status, 200);
+    const mixedMeasures = mixedRevenue.json.measures;
+    assert.equal(mixedMeasures.deals_created, 3);
+    assert.equal(mixedMeasures.open_pipeline_cents, null);
+    assert.equal(mixedMeasures.weighted_pipeline_cents, null);
+    assert.equal(mixedMeasures.closed_won_revenue_cents, 700);
+
     // 5g. Wave R: Closed-Lost Revival Radar, Revival Proposal Queue & Zero-PII Evidence Drop under FORCE RLS
     const revivalComp = await api('POST', '/v1/objects/company/records', {
       name: 'Revival Window Co',

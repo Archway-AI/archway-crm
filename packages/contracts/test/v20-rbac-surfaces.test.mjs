@@ -88,6 +88,29 @@ describe('filterAndMaskPipelineBoard', () => {
     assert.deepEqual(run(OPEN), BOARD);
   });
 
+  it('checks currency separately for the visible board and each column', () => {
+    const mine = deal('mine', ME, 600, { currency: 'GBP' });
+    const theirs = deal('theirs', PEER, 1000);
+    const board = {
+      ...BOARD,
+      totals: { ...BOARD.totals, dealCount: 2 },
+      columns: [column('proposal', [mine, theirs])],
+    };
+    const both = filterAndMaskPipelineBoard(board, OPEN, ME);
+    assert.deepEqual(both.totals, { dealCount: 2, rawCents: null, weightedCents: null, currency: null });
+    assert.equal(both.columns[0].rawCents, null);
+    assert.equal(both.columns[0].weightedCents, null);
+    const split = filterAndMaskPipelineBoard({
+      ...board, columns: [column('proposal', [mine]), column('won', [theirs])],
+    }, OPEN, ME);
+    assert.deepEqual(split.totals, both.totals);
+    assert.deepEqual(split.columns.map(col => col.rawCents), [600, 1000]);
+    const owned = filterAndMaskPipelineBoard(board, scoped('deal'), ME);
+    assert.deepEqual(owned.totals, { dealCount: 1, rawCents: 600, weightedCents: 300, currency: 'GBP' });
+    const hidden = filterAndMaskPipelineBoard(board, hide('deal', 'amount_cents', 'currency'), ME);
+    assert.deepEqual(hidden.totals, { dealCount: 2, rawCents: 0, weightedCents: 0, currency: null });
+  });
+
   it('keeps an unscoped deal count that includes deals without a column', () => {
     const orphaned = { ...BOARD, totals: { ...BOARD.totals, dealCount: 5 } };
     assert.equal(filterAndMaskPipelineBoard(orphaned, OPEN, ME).totals.dealCount, 5);
@@ -627,6 +650,15 @@ describe('filterAndMaskTodayBriefing', () => {
       currency: 'USD',
       openTotalsPartial: true,
     });
+  });
+
+  it('keeps Today counts and computes amounts only for one visible currency', () => {
+    const briefing = { ...TODAY, openDeals: [deal('d1', ME, 600, { currency: 'GBP' }), deal('d2', PEER, 100)] };
+    const money = ({ summary: s }) => [s.openDealsCount, s.openPipelineCents, s.weightedPipelineCents, s.currency];
+    assert.deepEqual(money(run(OPEN, briefing)), [2, null, null, null]);
+    assert.deepEqual(money(run(scoped('deal'), briefing)), [1, 600, 300, 'GBP']);
+    assert.deepEqual(money(run(hide('deal', 'amount_cents'), briefing)), [2, 0, 0, null]);
+    assert.deepEqual(money(run(OPEN, { ...briefing, openDeals: [] })), [0, 0, 0, 'USD']);
   });
 
   it('computes exact scoped totals when the full open-deal list is supplied', () => {
