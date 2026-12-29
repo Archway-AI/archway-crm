@@ -520,27 +520,24 @@ try {
   assert.equal(hasDreamDiff, 'true', 'Expected GTM Knowledge Dreaming diff preview and Approve & Write button on /catalog?tab=knowledge');
   await snap('12-knowledge-dreaming-desktop.png');
 
-  // Wave U: Morning review on /today & Active Multi-Inbox Sequence Console on /inbox?tab=sequences
+  // Daily pipeline review and the sequence console.
   await runB('goto', `${baseUrl}/today`);
-  await runB('wait', '--load');
-  await new Promise((r) => setTimeout(r, 450));
-  await runB('js', `document.querySelector('button[aria-label="More Today actions"]')?.click()`);
-  await runB('wait', '[aria-label="Morning review"]');
-  const hasCommandStrip = await runB(
-    'js',
-    `Boolean(document.body.textContent?.includes('Morning review') && document.body.textContent?.includes('Run review'))`,
-  );
-  assert.equal(hasCommandStrip, 'true', 'Expected Morning review strip on /today');
-  await runB('js', `
-    const sweepBtn = [...document.querySelectorAll('button')].find((b) => b.textContent?.includes('Run review'));
-    if (sweepBtn) sweepBtn.click();
-  `);
-  await new Promise((r) => setTimeout(r, 500));
-  const hasSweepMetrics = await runB(
-    'js',
-    `Boolean(document.body.textContent?.includes('Revivals Ready') && document.body.textContent?.includes('Multi-thread 2 high-value deals'))`,
-  );
-  assert.equal(hasSweepMetrics, 'true', 'Expected Morning review results and action links on /today');
+  await runB('wait', 'button[aria-label="More Today actions"]');
+  await runB('click', 'button[aria-label="More Today actions"]');
+  const review = 'section[aria-label="Daily pipeline review"]';
+  await runB('wait', review);
+  const panel = `document.querySelector('${review}')`;
+  const reviewText = await runB('js', `${panel}.innerText`);
+  assert.match(reviewText, /Daily pipeline review/);
+  assert.match(reviewText, /You approve drafts/);
+  assert.match(reviewText, /Run review/);
+  await choose('Run review');
+  await runB('wait', `${review} a[href="/reports"] strong`);
+  const results = await runB('js', `${panel}.innerText`);
+  assert.match(results, /Ready to revisit\s+1\b/);
+  const actions = await runB('js', `[...${panel}.querySelectorAll('a[href="/reports"] strong')].map(el => el.innerText).join(' | ')`);
+  assert.match(actions, /Multi-thread 2 high-value deals/);
+  assert.match(actions, /1 closed-lost account is ready to revive/);
   await snap('13-today-command-sweep-desktop.png');
 
   await runB('goto', `${baseUrl}/inbox?tab=sequences`);
