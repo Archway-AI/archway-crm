@@ -465,17 +465,18 @@ export const DEMO_METADATA = {
 };
 
 export function getDemoTodayBriefing() {
+  const { totals } = getDemoPipelineBoard();
   return {
     source: 'preview' as const,
     generatedAt: '2026-12-22T12:00:00Z',
     summary: {
-      openDealsCount: 3,
-      openPipelineCents: 20_500_000,
-      weightedPipelineCents: 14_625_000,
+      openDealsCount: totals.dealCount,
+      openPipelineCents: totals.rawCents,
+      weightedPipelineCents: totals.weightedCents,
       rottingDealsCount: 1,
       openTasksCount: 3,
       pendingDecisionsCount: 2,
-      currency: 'USD',
+      currency: totals.currency,
     },
     onboardingCounts: {
       mailboxCount: 0,
@@ -659,25 +660,24 @@ export function getDemoTodayBriefing() {
 
 export function getDemoPipelineBoard() {
   const pip = DEMO_METADATA.pipelines[0]!;
+  const currency = 'USD';
+  const open = DEMO_DEALS.filter(deal => deal.pipeline_slug === pip.slug && deal.status === 'open');
+  function summarize(deals: typeof DEMO_DEALS) {
+    const priced = deals.filter(deal => deal.currency === currency);
+    return {
+      dealCount: deals.length,
+      rawCents: priced.reduce((sum, deal) => sum + Number(deal.amount_cents ?? 0), 0),
+      weightedCents: priced.reduce((sum, deal) => sum + Number(deal.weighted_cents ?? 0), 0),
+    };
+  }
   return {
     source: 'preview' as const,
     pipeline: { slug: pip.slug, name: pip.name, is_default: true },
     availablePipelines: [{ slug: pip.slug, name: pip.name, is_default: true }],
-    totals: {
-      dealCount: DEMO_DEALS.length,
-      rawCents: 20_500_000,
-      weightedCents: 14_625_000,
-      currency: 'USD',
-    },
+    totals: { ...summarize(open), currency },
     columns: pip.stages.map((stage) => {
-      const deals = DEMO_DEALS.filter((d) => d.stage_slug === stage.slug);
-      return {
-        stage,
-        dealCount: deals.length,
-        rawCents: deals.reduce((s, d) => s + Number(d.amount_cents ?? 0), 0),
-        weightedCents: deals.reduce((s, d) => s + Number(d.weighted_cents ?? 0), 0),
-        deals,
-      };
+      const deals = open.filter(deal => deal.stage_slug === stage.slug);
+      return { stage, ...summarize(deals), deals };
     }),
   };
 }

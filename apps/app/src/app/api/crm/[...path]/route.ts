@@ -22,6 +22,7 @@ import {
   DEMO_METADATA,
   DEMO_OWNERS,
   DEMO_PEOPLE,
+  getDemoPipelineBoard,
   getDemoRecordContext,
 } from '@/lib/demo-data';
 import {
@@ -1158,37 +1159,12 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'analytics/revenue' && req.method === 'GET') {
-    return NextResponse.json({
-      ok: true,
-      previewMode: true,
-      measures: {
-        open_pipeline_cents: 20_500_000,
-        weighted_pipeline_cents: 14_625_000,
-        closed_won_revenue_cents: 34_200_000,
-        deals_created: 12,
-        deals_won: 5,
-        deals_lost: 2,
-        win_rate_bps: 7140,
-        quotes_issued: 9,
-        quotes_accepted: 6,
-        quote_acceptance_rate_bps: 6667,
-        bookings_confirmed: 11,
-      },
-    });
+    const { measures } = getPreviewReportsBootstrap();
+    return NextResponse.json({ ok: true, previewMode: true, measures });
   }
 
   if (joined === 'pipelines/board' && req.method === 'GET') {
-    return NextResponse.json({
-      ok: true,
-      previewMode: true,
-      stages: [
-        { slug: 'qualification', name: 'Qualification', probability_bps: 1500, deal_count: 2, raw_cents: 4_500_000, weighted_cents: 675_000 },
-        { slug: 'sample_review', name: 'Sample Review', probability_bps: 3500, deal_count: 1, raw_cents: 3_200_000, weighted_cents: 1_120_000 },
-        { slug: 'proposal', name: 'Proposal', probability_bps: 6000, deal_count: 1, raw_cents: 4_800_000, weighted_cents: 2_880_000 },
-        { slug: 'negotiation', name: 'Negotiation', probability_bps: 8500, deal_count: 1, raw_cents: 12_500_000, weighted_cents: 10_625_000 },
-        { slug: 'closed_won', name: 'Closed Won', probability_bps: 10000, deal_count: 5, raw_cents: 34_200_000, weighted_cents: 34_200_000 },
-      ],
-    });
+    return NextResponse.json({ ok: true, previewMode: true, ...getDemoPipelineBoard() });
   }
 
   if (joined === 'pipelines' && req.method === 'GET') {
