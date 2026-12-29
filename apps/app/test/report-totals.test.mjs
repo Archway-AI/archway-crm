@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { windowTotal } from '../src/lib/report-totals.ts';
+import { snapshotNotice, windowTotal } from '../src/lib/report-totals.ts';
 
 test('window totals need a complete set of known values', () => {
   assert.equal(windowTotal([100, 200], 2), 300);
@@ -22,4 +22,18 @@ test('totals distinguish mixed currencies, missing amounts and truncated results
   assert.match(windowAmount([100, 100], 1, false), /—.*incomplete/i);
   assert.match(windowAmount([null], 1, false), /—.*amount/i);
   assert.match(windowAmount([], NaN, false), /—.*count/i);
+});
+
+test('snapshot confirmation uses the date and count from the save response', () => {
+  for (const [capturedDeals, label] of [[0, '0 deals'], [1, '1 deal'], [8, '8 deals']]) {
+    const message = snapshotNotice({ok: true, snapshotDate: '2026-12-02', capturedDeals});
+    assert.equal(message, `Saved figures for 2026-12-02 (${label}).`);
+  }
+});
+
+test('preview, incomplete responses and failed saves never claim success', () => {
+  assert.equal(snapshotNotice({ok: true, previewMode: true}), 'Preview only. No figures were saved.');
+  for (const input of [null, {ok: false}, {ok: true}, {ok: true, snapshotDate: '2026-12-02', capturedDeals: -1}]) {
+    assert.match(snapshotNotice(input), /Could not confirm/);
+  }
 });
