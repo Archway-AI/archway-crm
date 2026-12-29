@@ -532,7 +532,7 @@ try {
   assert.match(reviewText, /You approve drafts/);
   assert.match(reviewText, /Run review/);
   await choose('Run review');
-  await runB('wait', `${review} a[href="/reports"] strong`);
+  await runB('wait', `${review}:has(a[href="/reports"] strong)`);
   const results = await runB('js', `${panel}.innerText`);
   assert.match(results, /Ready to revisit\s+1\b/);
   const actions = await runB('js', `[...${panel}.querySelectorAll('a[href="/reports"] strong')].map(el => el.innerText).join(' | ')`);
