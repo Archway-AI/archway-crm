@@ -1,4 +1,5 @@
 ---
+import { pendingPayment } from '../../lib/buyer-states';
 import { buyerError } from '../../lib/buyer-errors';
 import PortalLayout from '../../layouts/PortalLayout.astro';
 import PortalReadIssue from '../../components/PortalReadIssue.astro';
@@ -235,10 +236,10 @@ const settlementView = rawStatus === 'accepted' && !Astro.url.searchParams.has('
 const roomUrl = new URL(Astro.url);
 roomUrl.searchParams.set('room', '1');
 const paymentStatus = paymentReceipt?.paymentStatus ?? (result.ok ? result.data.quote.payment_status ?? 'unpaid' : 'unpaid');
-const paymentReference = paymentReceipt?.paymentReference ?? (result.ok ? result.data.quote.payment_reference ?? null : null);
-const checkoutUrl = paymentReceipt?.quote?.payment_checkout_url ?? (result.ok ? result.data.quote.payment_checkout_url : null);
-const payLink = paymentStatus === 'pending' && checkoutUrl?.startsWith('https://') ? checkoutUrl : null;
-const paymentDetails = paymentStatus === 'paid' || (!payLink && paymentReference?.startsWith('PO:'));
+const paymentReference = paymentReceipt?.paymentReference ?? paymentReceipt?.quote?.payment_reference ?? (result.ok ? result.data.quote.payment_reference ?? null : null);
+const pending = pendingPayment(paymentReference);
+const checkoutOpen = rawStatus === 'accepted' && paymentStatus !== 'paid' && paymentStatus !== 'pending' && !paymentUnconfirmed;
+const paymentDetails = paymentStatus === 'paid' || pending.offline;
 const paymentQuote = paymentReceipt?.quote ?? (result.ok ? result.data.quote : null);
 const hasCurrency = (value: unknown): value is string => typeof value === 'string' && /^[A-Z]{3}$/.test(value);
 const currency = result.ok && hasCurrency(result.data.quote.currency) ? result.data.quote.currency : null;
@@ -520,10 +521,9 @@ const safeBookingHref =
       {rawStatus === 'accepted' && (paymentStatus === 'paid' || paymentStatus === 'pending') && (
         <section class={paymentStatus === 'paid' ? 'paid-line' : 'buyer-warning'} role="status">
           <strong>
-            {isPreview ? 'Sample payment' : paymentStatus === 'paid' ? 'Payment confirmed' : !payLink && paymentReference?.startsWith('PO:') ? 'Purchase order recorded.' : 'Payment pending.'}
+            {isPreview ? 'Sample payment' : paymentStatus === 'paid' ? 'Payment confirmed' : pending.heading}
           </strong>
-          {isPreview ? <p>No payment was taken.</p> : paymentStatus === 'pending' ? <span>{payLink ? 'Your quote is signed. Continue to the payment page.' : 'Payment is pending. We will use the billing email for next steps.'}</span> : paymentAmount && <span> We received {paymentAmount} for this quote.</span>}
-          {payLink && <a class="btn btn-sm" href={payLink}>Pay now</a>}
+          {isPreview ? <p>No payment was taken.</p> : paymentStatus === 'pending' ? <span>{pending.guidance}</span> : paymentAmount && <span> We received {paymentAmount} for this quote.</span>}
         </section>
       )}
       {rawStatus === 'accepted' && (paymentStatus === 'paid' || paymentStatus === 'pending') && (
@@ -546,7 +546,13 @@ const safeBookingHref =
           {paymentStatus === 'pending' && <p>Payment stays pending until we receive confirmation.</p>}
         </section>
       )}
-      {rawStatus === 'accepted' && paymentStatus !== 'paid' && paymentStatus !== 'pending' && !paymentUnconfirmed && (
+      {checkoutOpen && pending.offline && (
+        <section class="buyer-warning" role="status">
+          <strong>Payment has not been confirmed.</strong>
+          <p>Contact the seller about your existing reference before taking any further steps.</p>
+        </section>
+      )}
+      {checkoutOpen && !pending.offline && (
         <section class="card payment-card">
           <div>
             <h2>Payment method</h2>

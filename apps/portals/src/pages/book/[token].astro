@@ -1,4 +1,5 @@
 ---
+import { bookingAvailability } from '../../lib/buyer-states';
 import { buyerError } from '../../lib/buyer-errors';
 import { sampleBrand } from '../../lib/portal-client';
 import PortalLayout from '../../layouts/PortalLayout.astro';
@@ -84,6 +85,7 @@ if (sample) {
     const data = (await res.json()) as {
       ok?: boolean;
       branding?: PublicPortalBranding | null;
+      working_hours_only?: boolean;
       external_calendar_synced?: boolean;
       external_calendar_provider?: string | null;
       timezone?: string;
@@ -95,11 +97,9 @@ if (sample) {
       bookingMeta = { ...bookingMeta, ...data.booking_meta };
       branding = data.branding ?? null;
       calendarTimezone = data.timezone;
-      // An organization using CRM working hours alone has no external calendar to sync.
-      const provider = data.external_calendar_provider;
-      const calendarRead = !provider || provider === 'local' || data.external_calendar_synced;
-      if (calendarRead && Array.isArray(data.slots)) {
-        calendarConfirmed = Boolean(provider && provider !== 'local' && data.external_calendar_synced);
+      const source = bookingAvailability(data);
+      if (source !== 'unavailable' && Array.isArray(data.slots)) {
+        calendarConfirmed = source === 'calendar';
         availability = { kind: 'ready', slots: data.slots.slice(0, 6) };
       }
     } else if (isExpired(data.error?.code)) {

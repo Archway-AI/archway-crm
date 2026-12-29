@@ -1,5 +1,6 @@
 'use client';
 
+import { calendarStatus } from '@/lib/calendar-status';
 import { Notice } from './Notice';
 
 import {useSettingsReview} from './SettingsReview';
@@ -810,16 +811,17 @@ export function CatalogSettingsView({
           <div className="crm-brand-review">
           <form id="hours" className="crm-setting-stack" onSubmit={handleSaveCalendar} onChange={()=>setCalChanged(true)}>
             <Card>
-              <CardHeader><CardTitle>Connected calendar</CardTitle></CardHeader>
+              <CardHeader><CardTitle>Calendar account</CardTitle></CardHeader>
               {connected && !editAccount ? <div className="crm-calendar-row">
                 <button type="button" className="crm-role-name" onClick={()=>setEditAccount(true)}>
                   {connected.calendar_email}
-                  <small>{formatHumanLabel(connected.provider)}. Busy times are not offered to buyers.</small>
+                  <small>{formatHumanLabel(connected.provider)}. Bookings require a successful calendar check.</small>
                 </button>
                 <Button type="button" variant="secondary" disabled={calChanged || savingCal || loading}
                   onClick={()=>void disconnectCalendar()}>Disconnect</Button>
               </div> : <div className="crm-setting-stack" style={{padding:'1rem'}}>
             <Link href="/governance?section=mailboxes">Connect a calendar</Link>
+            <p className="crm-help">Saving hours does not connect an account. If no account has ever been connected, booking can use working hours and CRM bookings alone. Failed or uncertain calendar checks block booking.</p>
             <div className="crm-setting-stack">
                 <div className="crm-form-field">
                   <label htmlFor="cal-provider" className="crm-form-label">Calendar provider</label>
@@ -934,8 +936,9 @@ export function CatalogSettingsView({
                     {hours ? (hours.days.join() === '1,2,3,4,5' ? 'Mon to Fri' : hours.days.map(day=>WEEKDAYS[day]?.label).join(', ')) + ', ' + hours.startHour + ':00 to ' + hours.endHour + ':00' : 'Working hours only'} · {c.timezone}
                   </small>
                 </span>
-                <small className="crm-help">{c.provider==='local' ? 'Not connected' : c.provider==='google_calendar' ? 'Google' : formatHumanLabel(c.provider)}
-                  {c.status!=='active' && ' · '+formatHumanLabel(c.status,'Not known')}
+                <small className="crm-help">
+                  {c.provider !== 'local' && (c.provider === 'google_calendar' ? 'Google' : formatHumanLabel(c.provider)) + ' · '}
+                  {calendarStatus(c)}
                 </small>
               </div>;
             }) : !errorMsg && !loading && <p>No calendars yet</p>}

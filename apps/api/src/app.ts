@@ -6163,6 +6163,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const [availability, branding] = await Promise.all([
       workspace.computeFreeBusySlots(verified.orgId, hostOwnerId, {
         daysAhead: days,
+        observedProvider: externalBusy.provider,
         externalBusy: externalBusy.busy,
       }),
       phase2.getPortalBranding(verified.orgId),
@@ -6186,7 +6187,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         description:
           typeof portalCfg.description === 'string' && portalCfg.description.trim()
             ? portalCfg.description.trim()
-            : 'Choose an open window below. Your meeting syncs straight to your account team with instant calendar details.',
+            : 'Choose an available time below.',
         duration_minutes:
           typeof portalCfg.duration_minutes === 'number' && portalCfg.duration_minutes >= 15 && portalCfg.duration_minutes <= 120
             ? Math.round(portalCfg.duration_minutes)

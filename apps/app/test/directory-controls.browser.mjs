@@ -107,6 +107,9 @@ export async function directoryReviews(page, origin) {
   await page.locator('tbody tr').first().getByRole('checkbox').click();
   await button('Add to sequence').click();
   await page.getByRole('combobox', {name:'Choose sequence'}).waitFor();
+  const automatic = page.getByRole('checkbox', {name:/Send this sequence automatically/});
+  assert.equal(await automatic.isChecked(), false);
+  assert.ok(await automatic.isDisabled());
   assert.ok(await button('Enroll').isDisabled());
   await page.keyboard.press('Escape');
 }

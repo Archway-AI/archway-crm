@@ -814,6 +814,8 @@ function Directory({
     confirm: string;
     field?: 'consent_state' | 'status';
     sequence?: boolean;
+    automaticTemplate?: boolean;
+    enrollmentSelection?: string[];
     draftIndex?: number;
     list?: boolean;
     entries: Array<{id: string; title: string; company?: string; detail?: string}>;
@@ -828,12 +830,17 @@ function Directory({
   const [sequenceSlug, setSequenceSlug] = useState('');
   const [mailboxes, setMailboxes] = useState<MailboxOption[]>([]);
   const [reviewSender, setReviewSender] = useState('');
-  const [reviewFirst, setReviewFirst] = useState(true);
   const [plan, setPlan] = useState<{key:string; review?:ReturnType<typeof enrollmentReview>; error?:string} | null>(null);
   const reviewEntries = bulkReview?.sequence ? bulkReview.entries : undefined;
   const planKey = JSON.stringify([sequenceSlug, reviewSender, reviewEntries]);
   const currentPlan = plan?.key === planKey ? plan : null;
   const enrollment = currentPlan?.review;
+  // Only the exact preview checked by the user can start automatic email. Changing the
+  // sequence or sender, refreshing eligibility, or opening a new panel replaces that preview.
+  const automaticPreview = bulkReview?.sequence ? enrollment : bulkReview?.automaticTemplate ? bulkReview : null;
+  const [confirmedPreview, setConfirmedPreview] = useState<typeof automaticPreview>(null);
+  const automaticConfirmed = !!automaticPreview && automaticPreview === confirmedPreview;
+  const needsConfirmation = (bulkReview?.sequence || bulkReview?.automaticTemplate) && !automaticConfirmed;
   useEffect(() => {
     if (!reviewEntries || !sequenceSlug || reviewSender === 'choose') return;
     const controller = new AbortController();
@@ -2379,6 +2386,20 @@ function Directory({
     archiveReview.every(({id, title}, index) => id === archiveTargets[index]?.id && title === archiveTargets[index]?.title);
   if (archiveReview && (!archiveMatches || paused || readError || throttled)) setArchiveReview(null);
   if (selectedIds.some(id => !visibleIds.has(id))) setSelectedIds(selectedIds.filter(id => visibleIds.has(id)));
+  // Compare the whole selection, including people beyond the first 50 in a batch preview.
+  // A refresh can prune the last person and unmount the panel without closing it.
+  const capturedSelection = bulkReview?.enrollmentSelection;
+  const selectionChanged = !!capturedSelection && (
+    !selectedIds.length || capturedSelection.length !== selectedIds.length ||
+    capturedSelection.length !== selectedRows.length ||
+    capturedSelection.some((id, index) => !visibleIds.has(id) || id !== String(selectedRows[index]?.id))
+  );
+  if (selectionChanged) {
+    setBulkReview(null);
+    setConfirmedPreview(null);
+    setPlan(null);
+  }
+  const enrollmentBlocked = !!capturedSelection && (selectionChanged || loading || !!readError || !!throttled);
   const allSelected = allVisibleIds.length > 0 && allVisibleIds.every((id) => selectedIds.includes(id));
 
   const toggleSelectAll = () => {
@@ -2533,11 +2554,11 @@ function Directory({
   };
 
   const runBulkEnrollMultiInbox = async (ids: string[], template: SequenceTemplateOption, skipped: number) => {
-    if (ids.length === 0 || activeSlug !== 'person') return;
+    if (!automaticConfirmed || ids.length === 0 || activeSlug !== 'person') return;
     setBulkBusy(true);
     setBulkNotice(null);
     try {
-      const res = await write(reviewFirst ? '/api/crm/cadences/enroll-reviewed' : '/api/crm/cadences/enroll-batch', {
+      const res = await write('/api/crm/cadences/enroll-batch', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -3561,7 +3582,8 @@ function Directory({
   </>;
   const inlineBulkActions = bulkReview?.field === 'status' || bulkReview?.list;
   const bulkActions = bulkReview && <div className="crm-panel-buttons">
-    <Button variant="ink" disabled={paused || bulkBusy || !bulkReview.entries.length || (bulkReview.sequence && (!enrollment?.ids.length || !sequenceTemplate)) || (bulkReview.list && (!targetList || selectedIds.length !== bulkReview.entries.length))} onClick={() => {
+    <Button variant="ink" disabled={paused || bulkBusy || enrollmentBlocked || needsConfirmation || !bulkReview.entries.length || (bulkReview.sequence && (!enrollment?.ids.length || !sequenceTemplate)) || (bulkReview.list && (!targetList || selectedIds.length !== bulkReview.entries.length))} onClick={() => {
+      if (enrollmentBlocked || needsConfirmation) return;
       const {submit} = bulkReview;
       setBulkReview(null);
       if (bulkReview.sequence && enrollment && sequenceTemplate) {
@@ -4142,10 +4164,10 @@ function Directory({
                   <button type="button" className="crm-btn crm-btn-sm"
                     disabled={bulkBusy || !selectedRows.length || !sequenceTemplates.length} onClick={() => {
                       setReviewSender('');
-                      setReviewFirst(true);
                       setPlan(null);
                       setBulkReview({
                         title: 'Enroll selected people', sequence:true,
+                        enrollmentSelection: selectedRows.map(row => String(row.id)),
                         description: '', confirm: 'Enroll',
                         entries: previewSelectedRows(50).map((entry,index) => {
                           const person = selectedRows[index]!;
@@ -4215,9 +4237,13 @@ function Directory({
                         return;
                       }
                       setBulkReview({
-                        title: 'Start this sequence?',
-                        description: `All eligible people use ${sender.email_address}. Steps without approval can send on schedule.`,
-                        confirm: 'Start sequence',
+                        title: sequenceTemplate ? 'Start this sequence?' : 'Enroll on hold?',
+                        automaticTemplate: !!sequenceTemplate,
+                        enrollmentSelection: selectedRows.map(row => String(row.id)),
+                        description: sequenceTemplate
+                          ? `${sequenceTemplate.name} will use ${sender.email_address} for eligible people. The first email may send immediately.`
+                          : `All steps from ${sender.email_address} will stay on hold. Each email needs separate authorization outside this screen.`,
+                        confirm: sequenceTemplate ? 'Start sequence' : 'Enroll on hold',
                         entries: previewSelectedRows(),
                         submit: () => runBulkEnroll(selectedRows.map(row => String(row.id)), sender.id),
                       });
@@ -4272,7 +4298,7 @@ function Directory({
                       <span className="crm-dim" style={{ fontSize: '0.75rem' }}>
                         {cadenceTemplate ? 'Reuses' : 'New cadence:'} {cadenceSteps.length} step
                         {cadenceSteps.length === 1 ? '' : 's'}, first &ldquo;{cadenceSteps[0]!.subject}&rdquo;. Every send
-                        waits for approval.
+                        stays on hold until separately authorized outside this screen.
                       </span>
                     )}
                   </form>
@@ -4332,8 +4358,7 @@ function Directory({
                       <dt>Mailbox</dt><dd>{reviewSender ? mailboxOptions.find(option => option.value === reviewSender)?.label || 'Not chosen' : 'Available mailboxes'}</dd>
                     </dl>
                     <Notice title="Starting a sequence can send email."/>
-                    <p className="crm-muted">The multi-mailbox option uses the selected sequence for up to 50 selected people.
-                      {!reviewFirst && ' Emails can send on schedule without your approval.'}</p>
+                    <p className="crm-muted">The first email may send immediately to up to 50 eligible people. You cannot review individual emails here.</p>
                     <div className="crm-form-field"><span>Send from</span>
                     <CrmSelect ariaLabel="Send from" value={reviewSender ? 'one' : 'many'}
                       options={[{value:'many', label:'Use available mailboxes'}, {value:'one',label:'One mailbox'}]}
@@ -4346,7 +4371,6 @@ function Directory({
                         options={[{value:'choose',label:'Choose mailbox'}, ...mailboxOptions]} onChange={setReviewSender}/></div>
                       {!mailboxOptions.length && <p>No active mailbox is available.</p>}
                     </>}
-                    <label className="crm-checkbox-label"><Checkbox checked={reviewFirst} onCheckedChange={e => setReviewFirst(e === true)}/> Review each email first</label>
                     {currentPlan?.error ? <p role="alert">{currentPlan.error}</p> : sequenceTemplate && !enrollment && reviewSender !== 'choose' ?
                       <p role="status">Checking eligibility…</p> : null}
                     {selectedIds.length > bulkReview.entries.length && <p>{selectedIds.length - bulkReview.entries.length} outside this batch will be skipped.</p>}
@@ -4396,6 +4420,16 @@ function Directory({
                     <strong>{entry.title}</strong>
                     {entry.detail && <p className="crm-bulk-draft">{entry.detail}</p>}
                   </li>)}</ul>}
+                  {(bulkReview.sequence || bulkReview.automaticTemplate) && (
+                    <label className="crm-checkbox-label">
+                      <Checkbox
+                        disabled={bulkBusy || (bulkReview.sequence && !enrollment?.ids.length)}
+                        checked={automaticConfirmed}
+                        onCheckedChange={checked => setConfirmedPreview(checked === true ? automaticPreview : null)}
+                      />
+                      Send this sequence automatically without asking me to approve each email.
+                    </label>
+                  )}
                   {inlineBulkActions && bulkActions}
               </SidePanel>}
               {archiveMatches && <Dialog open onOpenChange={open => {if (!open && !bulkBusy) setArchiveReview(null);}}>
