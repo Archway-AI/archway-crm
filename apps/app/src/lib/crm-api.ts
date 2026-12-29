@@ -246,8 +246,15 @@ export const fetchShellSummary = cache(async () => {
   };
 });
 
+// The preview has a labelled USD subtotal. The API leaves cross-currency amounts unavailable.
+type LiveToday = Omit<ReturnType<typeof getDemoTodayBriefing>, 'source'>;
+type LiveBoard = Omit<ReturnType<typeof getDemoPipelineBoard>, 'source'>;
+type NullableFields<T, K extends keyof T> = Omit<T, K> & { [P in K]: T[P] | null };
+
 export const fetchTodayBriefing = cache(async () => {
-  const live = await crmServerFetch<Omit<ReturnType<typeof getDemoTodayBriefing>, 'source'>>('/v1/today');
+  const live = await crmServerFetch<Omit<LiveToday, 'summary'> & {
+    summary: NullableFields<LiveToday['summary'], 'openPipelineCents' | 'weightedPipelineCents' | 'currency'>;
+  }>('/v1/today');
   if (live.ok) return { ...live.data, source: 'live' as const };
   if (getApiConfig().baseUrl) throw new ReadFailure(live.status);
   return getDemoTodayBriefing();
@@ -257,7 +264,10 @@ export const fetchPipelineBoard = cache(async (pipelineSlug?: string) => {
   const path = pipelineSlug
     ? `/v1/pipelines/${encodeURIComponent(pipelineSlug)}/board`
     : '/v1/pipelines/board';
-  const live = await crmServerFetch<Omit<ReturnType<typeof getDemoPipelineBoard>, 'source'>>(path);
+  const live = await crmServerFetch<Omit<LiveBoard, 'totals' | 'columns'> & {
+    totals: NullableFields<LiveBoard['totals'], 'rawCents' | 'weightedCents' | 'currency'>;
+    columns: NullableFields<LiveBoard['columns'][number], 'rawCents' | 'weightedCents'>[];
+  }>(path);
   if (live.ok) return { ...live.data, source: 'live' as const };
   if (live.status === 404) {
     return {

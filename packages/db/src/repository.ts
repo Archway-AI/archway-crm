@@ -7,6 +7,7 @@ import {
   gtmOriginBucketSchema,
   normalizeDomain,
   normalizeEmail,
+  summarizeDealMoney,
   type CdpCohortSyncRequest,
   type CompositeRequest,
   type CrmConfigPack,
@@ -3708,12 +3709,12 @@ export class CrmRepository {
     generatedAt: string;
     summary: {
       openDealsCount: number;
-      openPipelineCents: number;
-      weightedPipelineCents: number;
+      openPipelineCents: number | null;
+      weightedPipelineCents: number | null;
       rottingDealsCount: number;
       openTasksCount: number;
       pendingDecisionsCount: number;
-      currency: string;
+      currency: string | null;
     };
     pendingQuotes: Array<Record<string, unknown>>;
     agentProposals: Array<Record<string, unknown>>;
@@ -3869,18 +3870,11 @@ export class CrmRepository {
       );
 
       const p = res.rows[0]!.payload;
-      let openPipelineCents = 0;
-      let weightedPipelineCents = 0;
-      let currency = 'USD';
+      const openDeals = p.deals.map(hydrateNumericCols);
+      const money = summarizeDealMoney(openDeals);
       const rottingDeals: Array<Record<string, unknown>> = [];
 
-      for (const raw of p.deals) {
-        const d = hydrateNumericCols(raw);
-        const amount = Number(d.amount_cents ?? 0);
-        const prob = Number(d.probability_bps ?? 0);
-        openPipelineCents += amount;
-        weightedPipelineCents += Math.round((amount * prob) / 10000);
-        if (typeof d.currency === 'string') currency = d.currency;
+      for (const d of openDeals) {
         const daysInStage = Math.floor(Number(d.days_in_stage ?? 0));
         const rottingDays = Number(d.rotting_days ?? 14);
         if (daysInStage >= rottingDays) {
@@ -3890,18 +3884,17 @@ export class CrmRepository {
 
       const pendingQuotes = p.pendingQuotes.map(hydrateNumericCols);
       const agentProposals = (p.agentProposals ?? []).map(hydrateNumericCols);
-      const openDeals = p.deals.map(hydrateNumericCols);
 
       return {
         generatedAt: new Date().toISOString(),
         summary: {
           openDealsCount: p.deals.length,
-          openPipelineCents,
-          weightedPipelineCents,
+          openPipelineCents: money.rawCents,
+          weightedPipelineCents: money.weightedCents,
           rottingDealsCount: rottingDeals.length,
           openTasksCount: p.openTasks.length,
           pendingDecisionsCount: pendingQuotes.length + agentProposals.length + rottingDeals.length,
-          currency,
+          currency: money.currency,
         },
         pendingQuotes,
         agentProposals,
@@ -3927,12 +3920,12 @@ export class CrmRepository {
   ): Promise<{
     pipeline: Record<string, unknown>;
     availablePipelines: Array<{ slug: string; name: string; is_default: boolean }>;
-    totals: { dealCount: number; rawCents: number; weightedCents: number; currency: string };
+    totals: { dealCount: number } & ReturnType<typeof summarizeDealMoney>;
     columns: Array<{
       stage: Record<string, unknown>;
       dealCount: number;
-      rawCents: number;
-      weightedCents: number;
+      rawCents: number | null;
+      weightedCents: number | null;
       deals: Array<Record<string, unknown>>;
     }>;
   }> {
@@ -4007,9 +4000,6 @@ export class CrmRepository {
       }
 
       const dealsByStage = new Map<string, Array<Record<string, unknown>>>();
-      let totalRaw = 0;
-      let totalWeighted = 0;
-      let currency = 'USD';
 
       for (const raw of rawDeals) {
         const d = hydrateNumericCols(raw);
@@ -4033,7 +4023,6 @@ export class CrmRepository {
           const prob =
             stageCat === 'lost' ? 0 : stageCat === 'won' ? 10000 : Number(d.probability_bps ?? stageProb);
           const weighted = Math.round((amount * prob) / 10000);
-          if (typeof d.currency === 'string') currency = d.currency;
           return {
             ...d,
             probability_bps: prob,
@@ -4043,10 +4032,7 @@ export class CrmRepository {
           };
         });
 
-        const rawCents = deals.reduce((acc, d) => acc + Number(d.amount_cents ?? 0), 0);
-        const weightedCents = deals.reduce((acc, d) => acc + Number(d.weighted_cents ?? 0), 0);
-        totalRaw += rawCents;
-        totalWeighted += weightedCents;
+        const { rawCents, weightedCents } = summarizeDealMoney(deals);
 
         return {
           stage,
@@ -4062,9 +4048,7 @@ export class CrmRepository {
         availablePipelines: availablePipelines.map(({ slug, name, is_default }) => ({ slug, name, is_default })),
         totals: {
           dealCount: rawDeals.length,
-          rawCents: totalRaw,
-          weightedCents: totalWeighted,
-          currency,
+          ...summarizeDealMoney(columns.flatMap((column) => column.deals)),
         },
         columns,
       };

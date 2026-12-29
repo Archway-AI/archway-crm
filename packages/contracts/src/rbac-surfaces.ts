@@ -9,6 +9,7 @@
  * `teamMemberIds` has the same meaning as in `matchesRowScope`; without it, `team` scope admits
  * only the actor's own records.
  */
+import { summarizeDealMoney } from './deal-totals.js';
 import {
   applyReadFieldMask,
   assertObjectAccess,
@@ -70,10 +71,6 @@ function objectLabel(objectSlug: string): string {
   return objectSlug.charAt(0).toUpperCase() + objectSlug.slice(1).replaceAll('_', ' ');
 }
 
-function sumCents(rows: Row[], centsOf: (row: Row) => number): number {
-  return rows.reduce((total, row) => total + centsOf(row), 0);
-}
-
 /**
  * Weighted value is amount x probability, so it reveals either factor to anyone who knows the
  * other. Hiding `amount_cents` or `probability_bps` therefore hides it too.
@@ -87,16 +84,6 @@ function concealedDealMoney(policy: EffectiveRolePolicy): { amount: boolean; wei
       isFieldConcealed(policy, 'deal', 'weighted_cents') ||
       isFieldConcealed(policy, 'deal', 'probability_bps'),
   };
-}
-
-function amountCents(deal: Row): number {
-  return Number(deal.amount_cents ?? 0);
-}
-
-function weightedCents(deal: Row): number {
-  return deal.weighted_cents === undefined
-    ? Math.round((amountCents(deal) * Number(deal.probability_bps ?? 0)) / 10_000)
-    : Number(deal.weighted_cents ?? 0);
 }
 
 function maskJoinedFields(row: Row, policy: EffectiveRolePolicy): Row {
@@ -183,29 +170,34 @@ export function filterAndMaskPipelineBoard<T extends Record<string, unknown>>(
   assertObjectAccess(policy, 'deal', 'read');
   const concealed = concealedDealMoney(policy);
 
+  const visibleDeals: Row[] = [];
   const columns = toRows(board.columns).map((column) => {
     const deals = toRows(column.deals).filter((deal) =>
       matchesRowScope(deal, policy, 'deal', actorId, teamMemberIds),
     );
+    for (const deal of deals) visibleDeals.push(deal);
+    const money = summarizeDealMoney(deals);
     return {
       ...column,
       dealCount: deals.length,
-      rawCents: concealed.amount ? 0 : sumCents(deals, amountCents),
-      weightedCents: concealed.weighted ? 0 : sumCents(deals, weightedCents),
+      rawCents: concealed.amount ? 0 : money.rawCents,
+      weightedCents: concealed.weighted ? 0 : money.weightedCents,
       deals: deals.map((deal) => maskRecord(deal, policy, 'deal')),
     };
   });
 
   const totals = isRow(board.totals) ? board.totals : {};
-  const columnDealCount = columns.reduce((count, column) => count + column.dealCount, 0);
+  const money = summarizeDealMoney(visibleDeals);
+  const currency = isFieldConcealed(policy, 'deal', 'currency') ? null : money.currency;
   return {
     ...board,
     totals: {
       ...totals,
       // The unscoped count also covers deals whose stage no longer has a column.
-      dealCount: isRowScoped(policy, 'deal') ? columnDealCount : (totals.dealCount ?? columnDealCount),
-      rawCents: columns.reduce((total, column) => total + column.rawCents, 0),
-      weightedCents: columns.reduce((total, column) => total + column.weightedCents, 0),
+      dealCount: isRowScoped(policy, 'deal') ? visibleDeals.length : (totals.dealCount ?? visibleDeals.length),
+      rawCents: concealed.amount ? 0 : money.rawCents,
+      weightedCents: concealed.weighted ? 0 : money.weightedCents,
+      ...('currency' in totals ? { currency } : {}),
     },
     columns,
   };
@@ -484,10 +476,15 @@ export function filterAndMaskTodayBriefing<T extends Record<string, unknown>>(
     // Org-wide totals stay valid only when the actor can see every deal.
     if (openDeals || !dealsReadable || isRowScoped(policy, 'deal')) {
       const counted = openDeals ?? rottingDeals;
+      const money = summarizeDealMoney(counted);
       summary.openDealsCount = counted.length;
-      summary.openPipelineCents = sumCents(counted, amountCents);
-      summary.weightedPipelineCents = sumCents(counted, weightedCents);
+      summary.openPipelineCents = money.rawCents;
+      summary.weightedPipelineCents = money.weightedCents;
+      if ('currency' in summary) summary.currency = money.currency;
       if (!openDeals && dealsReadable) summary.openTotalsPartial = true;
+    }
+    if (dealsReadable && 'currency' in summary && isFieldConcealed(policy, 'deal', 'currency')) {
+      summary.currency = null;
     }
     if (concealed.amount) summary.openPipelineCents = 0;
     if (concealed.weighted) summary.weightedPipelineCents = 0;

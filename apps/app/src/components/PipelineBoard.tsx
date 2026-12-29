@@ -52,8 +52,6 @@ const PipelineBuilderDrawer = dynamic(
 interface StageColumn {
   stage: Record<string, unknown>;
   dealCount: number;
-  rawCents: number;
-  weightedCents: number;
   deals: Array<Record<string, unknown>>;
 }
 
@@ -61,7 +59,6 @@ interface BoardData {
   source: 'live' | 'preview';
   pipeline: Record<string, unknown>;
   availablePipelines: Array<{ slug: string; name: string; is_default: boolean }>;
-  totals: { dealCount: number; rawCents: number; weightedCents: number; currency: string };
   columns: StageColumn[];
 }
 
@@ -436,8 +433,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
         return {
           ...col,
           dealCount: nextDeals.length,
-          rawCents: nextDeals.reduce((sum, d) => sum + Number(d.amount_cents ?? 0), 0),
-          weightedCents: nextDeals.reduce((sum, d) => sum + Number(d.weighted_cents ?? 0), 0),
           deals: nextDeals,
         };
       }),
@@ -1508,8 +1503,6 @@ export function PipelineBoard({ initialBoard }: { initialBoard: BoardData }) {
                 ...col,
                 deals: nextDeals,
                 dealCount: nextDeals.length,
-                rawCents: col.rawCents + amt,
-                weightedCents: col.weightedCents + weighted,
               };
             }),
           );

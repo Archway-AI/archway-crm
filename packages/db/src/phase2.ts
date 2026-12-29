@@ -1903,9 +1903,9 @@ export class CrmPhase2Repository {
     basis: 'business';
     generatedAt: string;
     measures: {
-      open_pipeline_cents: number;
-      weighted_pipeline_cents: number;
-      closed_won_revenue_cents: number;
+      open_pipeline_cents: number | null;
+      weighted_pipeline_cents: number | null;
+      closed_won_revenue_cents: number | null;
       deals_created: number;
       deals_won: number;
       deals_lost: number;
@@ -1917,9 +1917,9 @@ export class CrmPhase2Repository {
     };
   }> {
     const res = await withOrgReadQuery<{
-      open_pipeline_cents: string;
-      weighted_pipeline_cents: string;
-      closed_won_revenue_cents: string;
+      open_pipeline_cents: string | null;
+      weighted_pipeline_cents: string | null;
+      closed_won_revenue_cents: string | null;
       deals_created: string;
       deals_won: string;
       deals_lost: string;
@@ -1941,9 +1941,15 @@ export class CrmPhase2Repository {
          b.cnt AS bookings_confirmed
        FROM (
          SELECT
-           COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text AS open_pipeline_cents,
-           COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text AS weighted_pipeline_cents,
-           COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text AS closed_won_revenue_cents,
+           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+             THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'open'), 0)::text
+           END AS open_pipeline_cents,
+           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+             THEN COALESCE(SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open'), 0)::text
+           END AS weighted_pipeline_cents,
+           CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') <= 1
+             THEN COALESCE(SUM(amount_cents) FILTER (WHERE status = 'won'), 0)::text
+           END AS closed_won_revenue_cents,
            COUNT(*)::text AS deals_created,
            COUNT(*) FILTER (WHERE status = 'won')::text AS deals_won,
            COUNT(*) FILTER (WHERE status = 'lost')::text AS deals_lost
@@ -1974,9 +1980,9 @@ export class CrmPhase2Repository {
       basis: 'business',
       generatedAt: new Date().toISOString(),
       measures: {
-        open_pipeline_cents: Number(row.open_pipeline_cents),
-        weighted_pipeline_cents: Number(row.weighted_pipeline_cents),
-        closed_won_revenue_cents: Number(row.closed_won_revenue_cents),
+        open_pipeline_cents: row.open_pipeline_cents === null ? null : Number(row.open_pipeline_cents),
+        weighted_pipeline_cents: row.weighted_pipeline_cents === null ? null : Number(row.weighted_pipeline_cents),
+        closed_won_revenue_cents: row.closed_won_revenue_cents === null ? null : Number(row.closed_won_revenue_cents),
         deals_created: Number(row.deals_created),
         deals_won: won,
         deals_lost: lost,

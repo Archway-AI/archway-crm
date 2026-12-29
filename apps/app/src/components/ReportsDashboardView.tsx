@@ -18,9 +18,9 @@ import { dispatchRevenueAgentAsk } from '@/lib/revenue-agent-events';
 import { CustomWidgetsSection } from './CustomWidgetsSection';
 
 interface RevenueMeasures {
-  open_pipeline_cents: number;
-  weighted_pipeline_cents: number;
-  closed_won_revenue_cents: number;
+  open_pipeline_cents: number | null;
+  weighted_pipeline_cents: number | null;
+  closed_won_revenue_cents: number | null;
   deals_created: number;
   deals_won: number;
   deals_lost: number;
@@ -1167,9 +1167,9 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
 
       {view === 'Sales' && <>
         {measures ? <MetricStrip label="Sales across unarchived deals and all quotes" items={[
-          {label:'Open deals', value:mixedOpen ? 'Multiple currencies' : salesAmount(measures.open_pipeline_cents), caption:openCount == null ? 'Open count unavailable' : openCount + (openCount === 1 ? ' deal' : ' deals')},
-          {label:'Expected', value:mixedOpen ? 'Multiple currencies' : salesAmount(measures.weighted_pipeline_cents), caption:'By chance to win'},
-          {label:'Won', value:mixedWon ? 'Multiple currencies' : salesAmount(measures.closed_won_revenue_cents), caption:measures.win_rate_bps == null || measures.deals_won + measures.deals_lost === 0 || ![measures.deals_won, measures.deals_lost, measures.win_rate_bps].every(Number.isFinite) ? 'Win rate unavailable' : measures.deals_won + ' won · ' + measures.deals_lost + ' lost · ' + measures.win_rate_bps / 100 + '% of closed deals won'},
+          {label:'Open deals', value:mixedOpen ? 'Multiple currencies' : amount(measures.open_pipeline_cents), caption:openCount == null ? 'Open count unavailable' : openCount + (openCount === 1 ? ' deal' : ' deals')},
+          {label:'Expected', value:mixedOpen ? 'Multiple currencies' : amount(measures.weighted_pipeline_cents), caption:'By chance to win'},
+          {label:'Won', value:mixedWon ? 'Multiple currencies' : amount(measures.closed_won_revenue_cents), caption:measures.win_rate_bps == null || measures.deals_won + measures.deals_lost === 0 || ![measures.deals_won, measures.deals_lost, measures.win_rate_bps].every(Number.isFinite) ? 'Win rate unavailable' : measures.deals_won + ' won · ' + measures.deals_lost + ' lost · ' + measures.win_rate_bps / 100 + '% of closed deals won'},
           {label:'Quotes accepted', value:![measures.quotes_accepted, measures.quotes_issued].every(Number.isFinite) ? 'Unavailable' : measures.quotes_accepted + ' of ' + measures.quotes_issued, caption:measures.quote_acceptance_rate_bps == null || !measures.quotes_issued || !Number.isFinite(measures.quote_acceptance_rate_bps) ? denied ? 'Access limited' : 'Quote totals unavailable' : Math.round(measures.quote_acceptance_rate_bps / 100) + '%'},
         ]}/> : unavailable('Sales totals')}
         {stages.length ? <section className="crm-card">
@@ -1645,6 +1645,6 @@ function salesAmount(cents: number | null) {
   return amount(cents);
 }
 
-export function amount(cents: number, currency?: string | null) {
+export function amount(cents: number | null, currency?: string | null) {
   return cents == null || !Number.isFinite(Number(cents)) ? "Unavailable" : currency ? formatCurrencyCents(cents, currency) : (cents / 100).toLocaleString('en-US', { maximumFractionDigits: 2 }) + ' · Currency unavailable';
 }

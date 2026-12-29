@@ -45,12 +45,12 @@ interface TodayData {
   generatedAt: string;
   summary: {
     openDealsCount: number;
-    openPipelineCents: number;
-    weightedPipelineCents: number;
+    openPipelineCents: number | null;
+    weightedPipelineCents: number | null;
     rottingDealsCount: number;
     openTasksCount: number;
     pendingDecisionsCount: number;
-    currency: string;
+    currency: string | null;
   };
   pendingQuotes: Array<Record<string, unknown>>;
   agentProposals?: Array<Record<string, unknown>>;

@@ -20,9 +20,9 @@ export interface ExecutiveDigestOutput {
   generated_at: string;
   headline: string;
   kpis: {
-    open_pipeline_cents: number;
-    weighted_pipeline_cents: number;
-    closed_won_cents: number;
+    open_pipeline_cents: number | null;
+    weighted_pipeline_cents: number | null;
+    closed_won_cents: number | null;
     commit_cents: number;
     win_rate_bps: number | null;
     quote_acceptance_bps: number | null;
@@ -69,8 +69,12 @@ export interface ExecutiveDigestOutput {
   slack_summary: string;
 }
 
-function formatAmount(cents: number, currency: string | null): string {
-  if (!Number.isFinite(cents)) return 'Unavailable';
+function revenueCents(measure: unknown, forecast: unknown): number | null {
+  return measure === null ? null : Number(measure ?? forecast ?? 0);
+}
+
+function formatAmount(cents: number | null, currency: string | null): string {
+  if (cents === null || !Number.isFinite(cents)) return 'Unavailable';
   if (!currency) return (cents / 100).toLocaleString('en-US') + ' · Currency unavailable';
   return new Intl.NumberFormat('en-US', {
     style: 'currency',
@@ -100,9 +104,9 @@ export function buildExecutivePipelineDigest(input: {
   const fcTotals = ((input.forecast?.totals ?? {}) as Record<string, unknown>) ?? {};
   const f = input.funnel ?? {};
 
-  const openPipelineCents = Number(m.open_pipeline_cents ?? fcTotals.pipeline_cents ?? 0);
-  const weightedPipelineCents = Number(m.weighted_pipeline_cents ?? fcTotals.weighted_pipeline_cents ?? 0);
-  const closedWonCents = Number(m.closed_won_revenue_cents ?? fcTotals.closed_won_cents ?? 0);
+  const openPipelineCents = revenueCents(m.open_pipeline_cents, fcTotals.pipeline_cents);
+  const weightedPipelineCents = revenueCents(m.weighted_pipeline_cents, fcTotals.weighted_pipeline_cents);
+  const closedWonCents = revenueCents(m.closed_won_revenue_cents, fcTotals.closed_won_cents);
   const commitCents = Number(fcTotals.commit_cents ?? 0);
   const winRateBps = rateBps(m.win_rate_bps);
   const quoteAcceptanceBps = rateBps(m.quote_acceptance_rate_bps);

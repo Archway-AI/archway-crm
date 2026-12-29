@@ -224,9 +224,15 @@ SELECT
   org_id,
   pipeline_slug,
   date_trunc('day', created_at)::date AS metric_date,
-  SUM(amount_cents) FILTER (WHERE status = 'open') AS open_pipeline_cents,
-  SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open') AS weighted_pipeline_cents,
-  SUM(amount_cents) FILTER (WHERE status = 'won') AS closed_won_revenue_cents,
+  CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+    THEN SUM(amount_cents) FILTER (WHERE status = 'open')
+  END AS open_pipeline_cents,
+  CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'open') <= 1
+    THEN SUM(ROUND((amount_cents * probability_bps) / 10000.0)) FILTER (WHERE status = 'open')
+  END AS weighted_pipeline_cents,
+  CASE WHEN COUNT(DISTINCT currency) FILTER (WHERE status = 'won') <= 1
+    THEN SUM(amount_cents) FILTER (WHERE status = 'won')
+  END AS closed_won_revenue_cents,
   COUNT(*) AS deals_created,
   COUNT(*) FILTER (WHERE status = 'won') AS deals_won,
   COUNT(*) FILTER (WHERE status = 'lost') AS deals_lost
