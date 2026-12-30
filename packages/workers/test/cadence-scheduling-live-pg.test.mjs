@@ -379,12 +379,12 @@ test('scheduled cadence work must respect a newer stop, step or due time',
         await withOrgWriteQuery(pool, actor.orgId, 'UPDATE public.crm_people SET primary_email_norm = NULL WHERE id = $1', [missing.id]);
         await withOrgWriteQuery(pool, actor.orgId, 'UPDATE public.crm_people SET archived_at = now() WHERE id = $1', [archived.id]);
 
-        const enroll = id => enrollRepCadence(deps, actor, {
-          mailbox_id: box.id, person_id: id, cadence_slug: 'ordinary',
+        const enroll = (id, index) => enrollRepCadence(deps, actor, {
+          mailbox_id: box.id, person_id: id, cadence_slug: 'ordinary_' + index,
           steps: [{ subject: 'Synthetic', body_text: 'Follow up', delay_hours: 0 }],
         });
-        for (let i = 0; i < 20; i++) await enroll(i < errors ? missing.id : archived.id);
-        const ready = await enroll(valid.id);
+        for (let i = 0; i < 20; i++) await enroll(i < errors ? missing.id : archived.id, i);
+        const ready = await enroll(valid.id, 20);
         const blocked = async () => (await withOrgReadQuery(pool, actor.orgId,
           'SELECT id, status, current_step, next_run_at, updated_at FROM public.crm_cadence_runs WHERE id <> $1 ORDER BY id',
           [ready.id])).rows;
