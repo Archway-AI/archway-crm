@@ -440,4 +440,47 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
         checkDates((await api('GET', path + '/gtm-journey')).journey);
       }
     });
+
+    await t.test('an unrelated ticket cannot release outreach while a critical ticket is open', async () => {
+      const lead = await api('POST', 'public/forms/' + portal.token + '/submit', {
+        first_name: 'Kai', email: 'kai@orchard.example', company_name: 'Orchard', domain: 'orchard.example',
+      }, 201);
+      const { record: colleague } = await api('POST', 'objects/person/records', {
+        first_name: 'Liv', email: 'liv@orchard.example', company_id: lead.company_id,
+      }, 201);
+      const { record: other } = await api('POST', 'objects/person/records', {
+        first_name: 'Sol', email: 'sol@other-shop.example',
+      }, 201);
+      const run = await enroll(lead.person_id, lead.deal_id, 'Demo', 'Follow up');
+      assert.equal(await run.advance(), 'awaiting_approval');
+      await api('POST', 'sequence-templates', {
+        slug: 'orchard_follow_up', name: 'Follow up',
+        steps: [{ delay_days: 0, subject: 'Demo', body_template: 'Following up on the demo.' }],
+      }, 201);
+      const preview = async () => {
+        const { assigned, skipped } = await api('POST', 'cadences/preview-batch', {
+          sequence_slug: 'orchard_follow_up', person_ids: [lead.person_id, colleague.id, other.id],
+        });
+        const reasons = new Map(skipped.map(row => [row.person_id, row.reason]));
+        assert.ok(assigned.includes(other.id));
+        return [lead.person_id, colleague.id].map(id => assigned.includes(id) ? 'eligible' : reasons.get(id));
+      };
+      const ticket = (ticket_id, priority, status) => api('POST', 'estate/helpdesk/ticket', {
+        contact_email: 'kai@orchard.example', ticket_id, priority, status, subject: 'Order update',
+      });
+      const blocked = ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'OPEN_CRITICAL_SUPPORT_ESCALATION'];
+      await ticket('HD-1', 'urgent', 'escalated');
+      assert.deepEqual(await preview(), blocked);
+      await ticket('HD-10', 'normal', 'open');
+      const afterRoutine = await preview();
+      const outcome = await run.advance();
+      assert.deepEqual({ afterRoutine, outcome }, { afterRoutine: blocked, outcome: 'paused_support_escalation' });
+      assert.equal(await run.advance(), 'noop');
+      await ticket('HD-10', 'high', 'open');
+      await ticket('HD-1', 'urgent', 'resolved');
+      assert.deepEqual(await preview(), blocked);
+      await ticket('HD-10', 'high', 'resolved');
+      assert.deepEqual(await preview(), ['eligible', 'eligible']);
+      assert.equal(mail.sent.length, 0);
+    });
   });
