@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
-  applyCrmMigrations, assertNonPrivilegedRuntimeRole, createCrmPool, CrmDomainError, CrmPhase2Repository, CrmRepository, withOrgReadQuery,
+  applyCrmMigrations, assertNonPrivilegedRuntimeRole, createCrmPool, CrmDomainError, CrmPhase2Repository, CrmRepository, withOrgReadQuery, withOrgTx,
 } from '@archwayai/crm-db';
 import { runOrgMailboxSyncSweep } from '@archwayai/crm-workers';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
@@ -465,8 +465,8 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
         assert.ok(assigned.includes(other.id));
         return [lead.person_id, colleague.id].map(id => assigned.includes(id) ? 'eligible' : reasons.get(id));
       };
-      const ticket = (ticket_id, priority, status) => api('POST', 'estate/helpdesk/ticket', {
-        contact_email: 'kai@orchard.example', ticket_id, priority, status, subject: 'Order update',
+      const ticket = (ticket_id, priority, status, subject = 'Order update') => api('POST', 'estate/helpdesk/ticket', {
+        contact_email: 'kai@orchard.example', ticket_id, priority, status, subject,
       });
       const blocked = ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'OPEN_CRITICAL_SUPPORT_ESCALATION'];
       await ticket('HD-1', 'urgent', 'escalated');
@@ -482,6 +482,27 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       await ticket('HD-10', 'high', 'resolved');
       assert.deepEqual(await preview(), ['eligible', 'eligible']);
 
+      await ticket('ACME: 17', 'urgent', 'escalated', 'Customer asked: [resolved]?');
+      await ticket('ACME: 18', 'normal', 'open');
+      assert.deepEqual(await preview(), blocked);
+      await ticket('ACME: 18', 'urgent', 'resolved');
+      assert.deepEqual(await preview(), blocked);
+      const synced = await withOrgReadQuery(pool, org,
+        `SELECT object_slug, helpdesk_ticket_json FROM public.crm_activities
+         WHERE helpdesk_ticket_json->>'ticket_id' = $1 ORDER BY object_slug`, ['ACME: 17']);
+      assert.deepEqual(synced.rows, ['company', 'person'].map(object_slug => ({
+        object_slug, helpdesk_ticket_json: { ticket_id: 'ACME: 17', priority: 'urgent', status: 'escalated' },
+      })));
+      await ticket('ACME: 17', 'urgent', 'resolved');
+      assert.deepEqual(await preview(), ['eligible', 'eligible']);
+      await withOrgTx(pool, org, async () => {
+        await ticket('ACME: 17', 'high', 'open');
+        await ticket('ACME: 17', 'high', 'resolved');
+      });
+      assert.deepEqual(await preview(), blocked);
+      await ticket('ACME: 17', 'normal', 'open');
+      assert.deepEqual(await preview(), ['eligible', 'eligible']);
+
       const loggedAt = Date.now();
       const manual = (summary, daysAgo = 0) => api('POST', 'activities', {
         object_slug: 'person', record_id: lead.person_id, kind: 'helpdesk_ticket', summary,
@@ -493,11 +514,30 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.deepEqual(await preview(), ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'eligible']);
       await ticket('HD-2', 'urgent', 'resolved');
       assert.deepEqual(await preview(), ['eligible', 'eligible']);
-      await manual('Helpdesk [HIGH · open] #HD-3: Customer asked: [resolved]?', 1);
+      await manual('Helpdesk [HIGH · open] #HD-3: Customer asked [resolved]?', 1);
       await manual('Helpdesk [HIGH · resolved] #HD-3: Response', 1);
       assert.deepEqual(await preview(), ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'eligible']);
       await ticket('HD-3', 'normal', 'open');
       assert.deepEqual(await preview(), ['eligible', 'eligible']);
+      await manual('Helpdesk [HIGH · open] #ACME: 19: Delivery problem', 3);
+      await manual('Helpdesk [HIGH · resolved] #ACME: 20: Reply', 2);
+      await ticket('ACME', 'normal', 'open');
+      assert.deepEqual(await preview(), ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'eligible']);
       assert.equal(mail.sent.length, 0);
+    });
+
+    await t.test('a newer malformed activity cannot release an unrelated legacy hold', async () => {
+      const { record } = await api('POST', 'objects/person/records', {
+        first_name: 'Ren', email: 'ren@legacy.example',
+      }, 201);
+      for (const [summary, days] of [['Helpdesk [URGENT] missing ID', 2], ['Helpdesk [normal] another note', 1]]) {
+        await api('POST', 'activities', {
+          object_slug: 'person', record_id: record.id, kind: 'helpdesk_ticket', summary,
+          occurred_at: new Date(Date.now() - days * 86_400_000).toISOString(),
+        }, 201);
+      }
+      const phase2 = new CrmPhase2Repository(pool, repo);
+      const flags = await phase2.getCommercialEligibilityFlags({ orgId: org }, [record.id]);
+      assert.equal(flags[record.id].has_open_critical_support, true);
     });
   });
