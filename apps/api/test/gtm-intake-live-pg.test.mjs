@@ -252,11 +252,25 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
         kind: 'ingest', object_slug: 'person', unique_field: 'email',
         rows: [
           { email: address, consent_state: 'unknown', title: 'Buyer' },
-          { email: 'invalid@choices.example', consent_state: 'unsupported' },
+          { email: 'invalid@choices.example', company_id: 'invalid-company-id' },
         ],
       }, 201);
       assert.equal(job.processed_rows, 1);
       assert.equal(job.failed_rows, 1);
+      const updated = await read('person', record.id);
+      assert.equal(updated.title, 'Buyer');
+      assert.equal(updated.consent_state, 'withdrawn');
+    });
+
+    await t.test('editing a title loaded before an opt-out preserves the newer withdrawal', async () => {
+      const { record } = await api('POST', 'objects/person/records', {
+        email: 'edit@choices.example', consent_state: 'granted',
+      }, 201);
+      const saved = await read('person', record.id);
+      assert.equal(saved.consent_state, 'granted');
+      await api('PATCH', 'objects/person/records/' + record.id, { consent_state: 'withdrawn' });
+      const actor = { orgId: org, actorId: 'operator', actorKind: 'person', sourceKind: 'api', role: 'admin' };
+      await repo.updateRecord(actor, 'person', record.id, { title: 'Buyer' }, { preloadedExisting: saved });
       const updated = await read('person', record.id);
       assert.equal(updated.title, 'Buyer');
       assert.equal(updated.consent_state, 'withdrawn');
