@@ -227,6 +227,7 @@ export function getPreviewInboxBootstrap() {
         {
           id: '01890000-0000-7000-8000-000000000801',
           slug: 'post_demo_followup',
+          template_revision: 'preview-1',
           name: 'Post-Demo Wholesale Follow-up',
           description: 'Three-step rep follow-up with automatic reply and deal-close stop.',
           status: 'active',

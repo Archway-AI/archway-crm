@@ -174,7 +174,7 @@ class GtmMixin:
 
     # -- Multi-Inbox Sequence Rotation (Commercial Eligibility Guarded) ----
 
-    def enroll_cadence_batch(
+    def preview_cadence_batch(
         self,
         sequence_slug: str,
         person_ids: Sequence[str],
@@ -182,10 +182,30 @@ class GtmMixin:
         mailbox_ids: Optional[Sequence[str]] = None,
         idempotency_key: Optional[str] = None,
     ) -> Json:
+        """Returns eligibility, template_id and template_revision for the caller to review."""
+        body = _present(
+            sequence_slug=sequence_slug,
+            person_ids=list(person_ids),
+            mailbox_ids=list(mailbox_ids) if mailbox_ids is not None else None,
+        )
+        return self._gtm_write("POST", "/v1/cadences/preview-batch", body, idempotency_key)
+
+    def enroll_cadence_batch(
+        self,
+        sequence_slug: str,
+        person_ids: Sequence[str],
+        *,
+        template_id: str,
+        template_revision: str,
+        mailbox_ids: Optional[Sequence[str]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Json:
         """Round-robin enrolls contacts across active rep mailboxes, suppressing existing customers,
         contacts with unresolved critical Helpdesk escalations, opted-out contacts, and interlocks."""
         body = _present(
             sequence_slug=sequence_slug,
+            template_id=template_id,
+            template_revision=template_revision,
             person_ids=list(person_ids),
             mailbox_ids=list(mailbox_ids) if mailbox_ids is not None else None,
         )

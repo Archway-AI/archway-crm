@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
@@ -71,7 +72,17 @@ export interface SequenceTemplateRow {
   updated_at: Date;
 }
 
+type StoredSequence = SequenceTemplateRow & { revision_time: string };
+type VersionedSequence = SequenceTemplateRow & { template_revision: string };
 export type SequenceTemplateWithMetrics = SequenceTemplateRow & { metrics: SequenceMetrics };
+
+function versionedSequence({ revision_time, ...template }: StoredSequence): VersionedSequence {
+  const revision = createHash('sha256').update(JSON.stringify([
+    revision_time, template.name, template.description, template.status, template.steps_json,
+    template.stop_on_reply, template.stop_on_deal_close,
+  ])).digest('hex');
+  return { ...template, template_revision: revision };
+}
 
 /** On update, omitted optional fields keep their stored value. */
 export interface UpsertSequenceTemplateInput {
@@ -410,16 +421,17 @@ export class CrmV20Repository {
   }
 
   /** Runs store the enrolled cadence in `cadence_slug`; some callers enroll by name, so both match. */
-  async listSequenceTemplates(ctx: ActorContext): Promise<SequenceTemplateWithMetrics[]> {
+  async listSequenceTemplates(ctx: ActorContext): Promise<Array<VersionedSequence & { metrics: SequenceMetrics }>> {
     const res = await withOrgReadQuery<{
-      templates: SequenceTemplateRow[];
+      templates: StoredSequence[];
       runs: Array<{ cadence_name: string; status: string; count: number }>;
     }>(
       this.pool,
       ctx.orgId,
       `SELECT
          COALESCE((
-           SELECT jsonb_agg(row_to_json(t.*) ORDER BY t.updated_at DESC, t.id DESC)
+           SELECT jsonb_agg(to_jsonb(t) || jsonb_build_object('revision_time', extract(epoch FROM t.updated_at)::text)
+                            ORDER BY t.updated_at DESC, t.id DESC)
            FROM public.crm_sequence_templates t
          ), '[]'::jsonb) AS templates,
          COALESCE((
@@ -440,18 +452,45 @@ export class CrmV20Repository {
       const matching = runs
         .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
         .map((run) => ({ ...run, cadence_name: template.slug }));
-      return { ...template, metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
+      return { ...versionedSequence(template), metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
     });
   }
 
-  async getSequenceTemplateBySlug(ctx: ActorContext, slug: string): Promise<SequenceTemplateRow | null> {
-    const res = await withOrgReadQuery<SequenceTemplateRow>(
-      this.pool,
-      ctx.orgId,
-      `SELECT * FROM public.crm_sequence_templates WHERE slug = $1`,
-      [slug],
+  async getSequenceTemplateBySlug(ctx: ActorContext, slug: string, lock?: 'for-update'): Promise<VersionedSequence | null> {
+    const sql = `SELECT *, extract(epoch FROM updated_at)::text AS revision_time
+                 FROM public.crm_sequence_templates WHERE slug = $1`;
+    const res = await withOrgReadQuery<StoredSequence>(this.pool, ctx.orgId, lock ? `${sql} FOR UPDATE` : sql, [slug]);
+    return res.rows[0] ? versionedSequence(res.rows[0]) : null;
+  }
+
+  async withSequenceEnrollment<T>(
+    ctx: ActorContext,
+    slug: string,
+    expected: { template_id?: unknown; template_revision?: unknown } | null,
+    run: (template: VersionedSequence) => Promise<T>,
+  ): Promise<T> {
+    return withOrgTx(this.pool, ctx.orgId, async () => {
+      // The same row serializes competing enrollments through the duplicate check and inserts.
+      const template = await this.getSequenceTemplateBySlug(ctx, slug, expected ? 'for-update' : undefined);
+      if (!template && !expected) {
+        throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${slug}' not found`);
+      }
+      if (!template || template.status !== 'active' ||
+          (expected && (template.id !== expected.template_id || template.template_revision !== expected.template_revision))) {
+        throw new CrmDomainError(409, 'CADENCE_TEMPLATE_CHANGED', 'This sequence has changed or is inactive. Preview it again before enrolling.');
+      }
+      return run(template);
+    }, { readOnly: expected === null });
+  }
+
+  async listOpenSequenceRuns(ctx: ActorContext, slug: string, personIds: string[]) {
+    const res = await withOrgReadQuery<{ person_id: string; cadence_slug: string; status: string }>(
+      this.pool, ctx.orgId,
+      `SELECT DISTINCT person_id, cadence_slug, status FROM public.crm_cadence_runs
+       WHERE cadence_slug = $1 AND person_id = ANY($2::uuid[]) AND status IN ('active', 'paused')`,
+      [slug, personIds],
     );
-    return res.rows[0] ?? null;
+    return res.rows;
   }
 
   async upsertSequenceTemplate(ctx: ActorContext, input: UpsertSequenceTemplateInput): Promise<SequenceTemplateRow> {
