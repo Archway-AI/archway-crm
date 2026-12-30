@@ -119,6 +119,7 @@ const renewalWindowDays = 60;
 const renewalDraftLimit = 5;
 
 interface RenewalRadarData {
+  source_incomplete?: boolean;
   generated_at: string;
   active_arr_cents: number | null;
   active_arr_currency: string | null;
@@ -1477,12 +1478,13 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       {view === 'Renewals' && <>
       {renewals ? (
       <div className="crm-runs" style={{ gap: '0.875rem' }}>
+        {renewals.source_incomplete && <p role="status">Some companies or deals are missing. Counts and lists are partial. Revenue totals and retention are unavailable.</p>}
         {renewals.counts.overdue > 0 && <p role="alert">{renewals.counts.overdue} {renewals.counts.overdue === 1 ? 'renewal is' : 'renewals are'} overdue.</p>}
         <MetricStrip label="Recurring revenue" items={[
           {label:'Yearly supply, now', value:amount(renewals.active_arr_cents, renewals.active_arr_currency), caption:renewals.customer_count == null ? 'Account count unavailable' : renewals.customer_count === 1 ? '1 company' : renewals.customer_count + ' companies'},
           {label:'Per month', value:amount(renewals.implied_mrr_cents, renewals.implied_mrr_currency)},
           {label:'Kept and grown', value:renewals.net_dollar_retention_bps == null ? '—' : renewals.net_dollar_retention_bps / 100 + '%', caption:renewals.retention_unavailable_reason ?? 'Implied net retention'},
-          {label:'Renewing in 90 days', value:renewalWindowAmount(renewing, upcomingCount), caption:!Number.isFinite(upcomingCount) ? 'Not known' : upcomingCount === 1 ? '1 company' : upcomingCount + ' companies'},
+          {label:'Renewing in 90 days', value:renewals.source_incomplete ? 'Unavailable' : renewalWindowAmount(renewing, upcomingCount), caption:!Number.isFinite(upcomingCount) ? 'Not known' : upcomingCount === 1 ? '1 company' : upcomingCount + ' companies'},
         ]}/>
 
         <DataTable label="Upcoming renewals" compactColumns={['company','date','window','amount']} rows={renewals.upcoming_renewals}
