@@ -92,3 +92,55 @@ test('same-currency renewals retain known amounts and stable currency codes', ()
   assert.equal(radar.at_risk_renewal_arr_currency, 'EUR');
   assert.equal(radar.expansion_pipeline_cents, 0);
 });
+
+const usdCompanies = Array.from({ length: 200 }, (_, i) => ({
+  id: 'customer-' + i, name: 'Customer ' + i, currency: 'USD', arr_cents: 10_000,
+}));
+
+test('a won EUR renewal outside the 200 USD companies prevents a false 100% retention rate', () => {
+  const radar = computeRenewalRadar({
+    nowIso, companies: usdCompanies, deals: [{ ...euro, status: 'won', company_id: 'customer-201' }],
+  });
+  assert.equal(radar.customer_count, 201);
+  assert.equal(radar.active_arr_cents, null);
+  assert.equal(radar.implied_mrr_cents, null);
+  assert.equal(radar.expansion_pipeline_cents, null);
+  assert.equal(radar.renewal_pipeline_cents, null);
+  assert.equal(radar.at_risk_renewal_arr_cents, null);
+  assert.equal(radar.net_dollar_retention_bps, null);
+  assert.match(radar.retention_unavailable_reason, /incomplete/i);
+  assert.equal(radar.source_incomplete, true);
+  for (const key of Object.keys(radar).filter(key => key.endsWith('_currency'))) {
+    assert.equal(radar[key], null, key);
+  }
+});
+
+test('mixed-currency renewals select day 9 before day 75 in either order and keep ARR unavailable', () => {
+  const company = { id: 'account', name: 'Account', arr_cents: 0 };
+  const usd75 = { ...renewal, company_id: company.id, amount_cents: 5_000, close_date: '2027-02-14' };
+  const eur9 = { ...euro, company_id: company.id, close_date: '2026-12-10' };
+  for (const deals of [[usd75, eur9], [eur9, usd75]]) {
+    const radar = computeRenewalRadar({ nowIso, companies: [company], deals });
+    assert.equal(radar.counts.next_30d, 1);
+    assert.equal(radar.counts.total_upcoming, 1);
+    assert.equal(radar.upcoming_renewals[0].deal_id, eur9.id);
+    assert.equal(radar.upcoming_renewals[0].days_until_renewal, 9);
+    assert.equal(radar.upcoming_renewals[0].arr_cents, null);
+    assert.equal(radar.upcoming_renewals[0].currency, null);
+    assert.equal(radar.renewal_pipeline_cents, null);
+    assert.equal(radar.at_risk_renewal_arr_cents, null);
+  }
+});
+
+test('the earliest date in the renewal window wins, with ties broken by deal id', () => {
+  const company = { id: 'account', name: 'Account', arr_cents: 0 };
+  const first = { ...renewal, company_id: company.id, id: 'a' };
+  const other = { ...first, id: 'b', amount_cents: 20_000 };
+  const old = { ...first, id: 'c', close_date: '2025-01-01', amount_cents: 30_000 };
+  const undated = { ...first, id: 'd', close_date: null, amount_cents: 40_000 };
+  for (const deals of [[other, first, old, undated], [undated, old, first, other]]) {
+    const radar = computeRenewalRadar({ nowIso, companies: [company], deals });
+    assert.equal(radar.counts.total_upcoming, 1);
+    assert.equal(radar.upcoming_renewals[0].deal_id, first.id);
+  }
+});
