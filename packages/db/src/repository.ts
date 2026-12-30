@@ -77,6 +77,14 @@ export class CrmDomainError extends Error {
   }
 }
 
+function personConsent(value: unknown, previous?: unknown): 'granted' | 'withdrawn' | 'unknown' {
+  if (value === 'granted' || value === 'withdrawn') return value;
+  if (value != null && value !== 'unknown') {
+    throw new CrmDomainError(422, 'INVALID_CONSENT_STATE', 'Expected granted, withdrawn or unknown');
+  }
+  return previous === 'granted' || previous === 'withdrawn' ? previous : 'unknown';
+}
+
 const RECOGNIZED_ORIGIN_BUCKETS = new Set<string>(gtmOriginBucketSchema.options);
 
 const RECOGNIZED_ORIGIN_BUCKETS_SQL = `ARRAY[${[...RECOGNIZED_ORIGIN_BUCKETS].map((b) => `'${b}'`).join(', ')}]`;
@@ -1293,8 +1301,8 @@ export class CrmRepository {
           ctx.orgId,
           `WITH ins AS (
              INSERT INTO public.crm_people
-               (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields)
-             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb)
+               (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+             VALUES ($1, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17::jsonb, $18)
              RETURNING *
            ),
            ${auditCte}
@@ -1317,6 +1325,7 @@ export class CrmRepository {
             Number(data.relationship_score ?? 0),
             data.cdp_profile_id ?? null,
             JSON.stringify(data.custom_fields ?? {}),
+            personConsent(data.consent_state),
           ],
         );
         return res.rows[0]!;
@@ -1433,7 +1442,7 @@ export class CrmRepository {
           Number(data.relationship_score ?? 0),
           data.cdp_profile_id ?? null,
           JSON.stringify(data.custom_fields ?? {}),
-          data.consent_state ?? 'unknown',
+          personConsent(data.consent_state),
         ],
       );
       const row = res.rows[0]!;
@@ -2215,11 +2224,11 @@ export class CrmRepository {
 
     const res = await client.query<{ id: string; primary_email_norm: string; inserted: boolean }>(
       `INSERT INTO public.crm_people
-        (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields)
-       SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, u.owner_id, u.team_id, u.visibility_scope, u.relationship_score, u.cdp_profile_id, u.custom_fields
+        (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+       SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, u.owner_id, u.team_id, u.visibility_scope, u.relationship_score, u.cdp_profile_id, u.custom_fields, u.consent_state
        FROM unnest(
-         $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::uuid[], $9::text[], $10::smallint[], $11::text[], $12::jsonb[]
-       ) AS u(first_name, last_name, email, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields)
+         $2::text[], $3::text[], $4::text[], $5::text[], $6::uuid[], $7::text[], $8::uuid[], $9::text[], $10::smallint[], $11::text[], $12::jsonb[], $13::text[]
+       ) AS u(first_name, last_name, email, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
        ON CONFLICT (org_id, primary_email_norm) WHERE primary_email_norm IS NOT NULL AND archived_at IS NULL
        DO UPDATE SET
          first_name = COALESCE(EXCLUDED.first_name, public.crm_people.first_name),
@@ -2231,6 +2240,7 @@ export class CrmRepository {
          visibility_scope = COALESCE(EXCLUDED.visibility_scope, public.crm_people.visibility_scope),
          relationship_score = CASE WHEN EXCLUDED.relationship_score > 0 THEN EXCLUDED.relationship_score ELSE public.crm_people.relationship_score END,
          cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
+         consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
          custom_fields = public.crm_people.custom_fields || EXCLUDED.custom_fields,
          updated_at = now()
        RETURNING id, primary_email_norm, (xmax = 0) AS inserted`,
@@ -2247,6 +2257,7 @@ export class CrmRepository {
         entries.map((e) => Number(e.merged.relationship_score ?? 0)),
         entries.map((e) => (e.merged.cdp_profile_id ? String(e.merged.cdp_profile_id) : null)),
         entries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
+        entries.map((e) => personConsent(e.merged.consent_state)),
       ],
     );
 
@@ -2515,10 +2526,11 @@ export class CrmRepository {
         throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid ${uniqueField} '${rawVal}'`);
       }
       const prev = coalesced.get(normKey);
-      coalesced.set(normKey, {
-        raw: rawVal,
-        merged: prev ? { ...prev.merged, ...rec } : { ...rec },
-      });
+      const merged = { ...prev?.merged, ...rec };
+      if (isPersonEmail && prev) {
+        merged.consent_state = personConsent(rec.consent_state, prev.merged.consent_state);
+      }
+      coalesced.set(normKey, { raw: rawVal, merged });
     }
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
@@ -5263,9 +5275,7 @@ export class CrmRepository {
 
       const action = m.action ?? 'upsert';
       const prevPerson = personMap.get(emailNorm);
-      const consentState = m.consent_state === 'granted' || m.consent_state === 'withdrawn'
-        ? m.consent_state
-        : prevPerson?.consentState ?? 'unknown';
+      const consentState = personConsent(m.consent_state, prevPerson?.consentState);
       personMap.set(emailNorm, {
         emailNorm,
         firstName: m.first_name ?? prevPerson?.firstName ?? null,
