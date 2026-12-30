@@ -1645,19 +1645,31 @@ export class CrmPhase2Repository {
            SELECT 1
            FROM public.crm_activities a
            LEFT JOIN LATERAL regexp_matches(
-             a.summary, '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+)$', 'i'
+             CASE WHEN a.helpdesk_ticket_json IS NULL THEN a.summary END,
+             '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+)$', 'i'
            ) AS ticket(parts) ON true
+           CROSS JOIN LATERAL (SELECT string_to_array(ticket.parts[3], ': ') AS fields) legacy
            WHERE a.kind = 'helpdesk_ticket'
              AND a.occurred_at >= now() - interval '30 days'
              AND (
                (a.object_slug = 'person' AND a.record_id = p.id)
                OR (p.company_id IS NOT NULL AND a.object_slug = 'company' AND a.record_id = p.company_id)
              )
-           GROUP BY split_part(ticket.parts[3], ': ', 1)
+           -- Only one separator identifies a legacy ticket. Ambiguous holds expire per activity.
+           GROUP BY COALESCE(
+             'ticket:' || (a.helpdesk_ticket_json->>'ticket_id'),
+             CASE WHEN cardinality(legacy.fields) = 2 AND legacy.fields[1] <> '' AND legacy.fields[2] <> ''
+               THEN 'ticket:' || legacy.fields[1] END,
+             'activity:' || a.id::text
+           )
            HAVING max(a.occurred_at) = max(a.occurred_at) FILTER (
-             WHERE CASE WHEN ticket.parts IS NULL
-               THEN a.summary ~* 'Helpdesk \\[(HIGH|URGENT)' AND a.summary !~* 'resolved\\]'
-               ELSE lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) IS DISTINCT FROM 'resolved'
+             WHERE CASE
+               WHEN a.helpdesk_ticket_json IS NOT NULL THEN
+                 a.helpdesk_ticket_json->>'priority' IN ('high', 'urgent')
+                 AND a.helpdesk_ticket_json->>'status' IS DISTINCT FROM 'resolved'
+               WHEN ticket.parts IS NOT NULL THEN
+                 lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) IS DISTINCT FROM 'resolved'
+               ELSE a.summary ~* 'Helpdesk \\[(HIGH|URGENT)'
              END
            )
          ) AS has_open_critical_support
@@ -1867,6 +1879,7 @@ export class CrmPhase2Repository {
       const person = pRes.rows[0] ?? null;
       let loggedActivities = 0;
       const summary = `Helpdesk [${input.priority.toUpperCase()} · ${input.status}] #${input.ticket_id}: ${input.subject}`;
+      const ticket = JSON.stringify({ ticket_id: input.ticket_id, priority: input.priority, status: input.status });
 
       if (person) {
         if (input.helpdesk_contact_id) {
@@ -1876,17 +1889,17 @@ export class CrmPhase2Repository {
           );
         }
         await client.query(
-          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
-           VALUES ($1, 'person', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk')`,
-          [ctx.orgId, person.id, summary],
+          `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, helpdesk_ticket_json)
+           VALUES ($1, 'person', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk', $4::jsonb)`,
+          [ctx.orgId, person.id, summary, ticket],
         );
         loggedActivities += 1;
 
         if (person.company_id) {
           await client.query(
-            `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id)
-             VALUES ($1, 'company', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk')`,
-            [ctx.orgId, person.company_id, summary],
+            `INSERT INTO public.crm_activities (org_id, object_slug, record_id, kind, summary, actor_kind, actor_id, helpdesk_ticket_json)
+             VALUES ($1, 'company', $2, 'helpdesk_ticket', $3, 'sync', 'archway-helpdesk', $4::jsonb)`,
+            [ctx.orgId, person.company_id, summary, ticket],
           );
           loggedActivities += 1;
         }

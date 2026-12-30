@@ -166,6 +166,7 @@ CREATE TABLE public.crm_activities (
     ledger_receipt_id text,
     occurred_at timestamp with time zone DEFAULT now() NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
+    helpdesk_ticket_json jsonb,
     CONSTRAINT crm_activities_actor_kind_check CHECK ((actor_kind = ANY (ARRAY['person'::text, 'agent'::text, 'flow'::text, 'sync'::text, 'buyer'::text]))),
     CONSTRAINT crm_activities_kind_check CHECK ((kind = ANY (ARRAY['email'::text, 'meeting'::text, 'call'::text, 'note'::text, 'task_done'::text, 'stage_change'::text, 'quote_sent'::text, 'deal_won'::text, 'commerce_order'::text, 'helpdesk_ticket'::text, 'ledger_receipt'::text]))),
     CONSTRAINT crm_activities_org_id_check CHECK ((org_id ~ '^[A-Za-z0-9_-]{1,128}$'::text)),
@@ -179,6 +180,12 @@ ALTER TABLE ONLY public.crm_activities FORCE ROW LEVEL SECURITY;
 --
 
 COMMENT ON TABLE public.crm_activities IS 'Timeline events (emails, meetings, calls, notes, stage changes, buyer Q&A, receipts) attached to CRM records.';
+
+--
+-- Name: COLUMN crm_activities.helpdesk_ticket_json; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.crm_activities.helpdesk_ticket_json IS 'Helpdesk ticket_id, priority and status at sync time. NULL for legacy or other activities.';
 
 --
 -- Name: crm_agent_ask_sessions; Type: TABLE; Schema: public; Owner: -

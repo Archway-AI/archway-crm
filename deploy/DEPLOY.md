@@ -4,7 +4,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0027` (91 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0028` (91 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
 
 ```sh
 ./deploy/single-host/up.sh --seed
@@ -48,7 +48,7 @@ Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_A
 
 ### 1. Database on Neon Postgres 18
 
-Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0027_snapshot_recapture.sql` (91 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
+Create a Neon Postgres 18 project and run migrations `sql/0001_init.sql` through `sql/0028_helpdesk_ticket_metadata.sql` (91 tenant-isolated `FORCE RLS` tables plus `pg_trgm`, `tsvector` GIN indexes, and pure SQL `crm_cosine_similarity`) together with `sql/setup-app-role.sql` to create the least-privilege `crm_app` role (`NOSUPERUSER NOBYPASSRLS`).
 
 ```sh
 CRM_APP_PASSWORD=$(openssl rand -hex 24)
@@ -115,7 +115,7 @@ Restore into a fresh, isolated PostgreSQL 18 cluster with the matching CRM schem
    psql -X -qAt -v ON_ERROR_STOP=1 -f deploy/single-host/verify-restore.sql
    ```
 
-3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0027. It cannot verify passwords, row contents or tenant policy semantics.
+3. Require exit code zero and exactly `CRM_RESTORE_READY`. Any error, missing result or `CRM_RESTORE_NOT_READY` means keep traffic and workers stopped. Review the reported privilege categories and rerun the check after correcting the target. The check reads PostgreSQL catalogs for the schema through migration 0028. It cannot verify passwords, row contents or tenant policy semantics.
 4. Check worker discovery before resuming senders. With a fresh app login, row security on and no active organization, compare the results of `crm_discover_active_orgs` and `crm_connections_due_orgs` against known eligible organizations. Forced row security can silently hide every organization when a restored function has the wrong owner. Each function needs a trusted owner independent of both service roles, with superuser or `BYPASSRLS` status, schema usage and read access to its source tables. Preserve the hardened search path from migration 0020. Never grant bypass to the app. Keep traffic stopped if discovery or permissions are unexpected.
 5. A scheduler column failure requires checking the type and name of `crm_cadence_runs.scheduler_polled_at` and following the upgrade instructions below for earlier approval-only candidates. Verify actual app and backup logins, compare records to a trusted snapshot and test tenant isolation. Reconcile uncertain dispatch claims against external acknowledgements before resuming senders.
 
@@ -139,6 +139,8 @@ rewrite that date with current values.
 ## Cadence dispatch upgrades and recovery
 
 Stop scheduled workers and prevent manual advancement on every API instance before upgrading. Drain outstanding sends and reconcile any uncertain handoffs from the old version. Migration `0026_cadence_dispatch_claims.sql` cannot infer earlier deliveries. Apply it, rerun `sql/setup-app-role.sql` and refresh `sql/setup-backup-role.sql` for logical backups, including custom roles. Upgrade every sender before resuming. Older versions ignore claims. Keep outbound work stopped during a rollback or point-in-time restore until you have accounted for sends outside the restored snapshot.
+
+Apply [migration 0028](../sql/0028_helpdesk_ticket_metadata.sql) before deploying the ticket-aware API or worker. Verify that `crm_activities.helpdesk_ticket_json` exists and has type `jsonb`. Keep manual and scheduled sends paused until all Helpdesk writers and cadence senders use this version. Old writers only store a summary. See [legacy ticket holds](../docs/database.md) for the 30-day expiry rule.
 
 Each sender commits a claim for an organization, run and step before dispatch. Manual and scheduled attempts share this key. No database lock is held while sending. A late opt-out can stop the next step, but it cannot recall an in-flight message. Acknowledgement means the chosen transport returned an identifier. It does not prove recipient delivery. Sandbox and shadow identifiers are local test evidence.
 
