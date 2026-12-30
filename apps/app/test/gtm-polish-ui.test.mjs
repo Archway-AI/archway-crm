@@ -372,6 +372,14 @@ describe('ReportsDashboardView revivable pipeline currency and missing FX disclo
     assert.match(html, /Missing FX: CAD-&gt;USD/);
   });
 
+  it('shows the renewal sample warning in the executive digest', () => {
+    const warning = 'Renewal counts are partial because company or deal data exceeded the sample limit.';
+    const html = renderToStaticMarkup(createElement(ExecutiveDigestCommandPills, {
+      digest: { source_incomplete: true, incomplete_reason: warning, gtm_command_center: {} },
+    }));
+    assert.ok(html.includes(warning));
+  });
+
   it('uses attribution currency and discloses excluded deals on the sources tab', () => {
     const html = renderReport('attribution', {
       ok: true,

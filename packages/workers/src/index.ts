@@ -6,6 +6,7 @@ import {
   CrmOAuthVaultRepository,
   CrmPhase2Repository,
   CrmRepository,
+  openCadenceRuns,
   withOrgReadQuery,
   withOrgTx,
   withOrgWriteQuery,
@@ -329,6 +330,10 @@ export async function enrollRepCadence(
     throw new CrmDomainError(422, 'EMPTY_CADENCE', 'Cadence requires at least one step');
   }
   return withOrgTx(deps.pool, ctx.orgId, async (client) => {
+    const open = await openCadenceRuns(client, ctx.orgId, [input.person_id], [input.cadence_slug], 'enroll');
+    if (open.length) {
+      throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
+    }
     const firstDelay = input.steps[0]?.delay_hours ?? 0;
     const res = await client.query<Record<string, unknown>>(
       `INSERT INTO public.crm_cadence_runs

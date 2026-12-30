@@ -2,6 +2,7 @@ import {publicGovernanceData} from '@/lib/governance-bootstrap';
 import { NextRequest, NextResponse } from 'next/server';
 import {
   gtmConfigBundleSchema,
+  slugSchema,
   dealOutcomeReturnStrokeSchema,
   gtmCaptureRequestSchema,
   gtmOriginBucketSchema,
@@ -2007,6 +2008,12 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'sequence-templates' && req.method === 'POST') {
+    const slug = slugSchema.safeParse(parsedBody.slug);
+    if (!slug.success) {
+      return NextResponse.json({ ok: false, error: {
+        code: 'INVALID_CADENCE_SLUG', message: 'Use 2 to 63 lowercase letters, digits or underscores, starting with a letter.',
+      } }, { status: 422 });
+    }
     return NextResponse.json(
       {
         ok: true,
@@ -2014,7 +2021,7 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
         outbound_simulated: true,
         template: {
           id: `01890000-0000-7000-8000-${String(Date.now()).slice(-12)}`,
-          slug: String(parsedBody.slug ?? 'custom_sequence'),
+          slug: slug.data,
           name: String(parsedBody.name ?? 'Custom Sequence'),
           description: typeof parsedBody.description === 'string' ? parsedBody.description : null,
           status: 'active',

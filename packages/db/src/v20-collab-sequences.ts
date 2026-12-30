@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import { slugSchema } from '@archwayai/crm-contracts';
+import { slugify, slugSchema } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -74,9 +74,53 @@ export interface SequenceTemplateRow {
 }
 
 export type StoredSequence = SequenceTemplateRow & { revision_time: string };
-type OpenSequenceRun = { person_id: string; cadence_slug: string; status: string };
+type OpenSequenceRun = {
+  person_id: string;
+  cadence_slug: string;
+  status: string;
+  legacy_alias_ambiguous?: boolean;
+};
 type VersionedSequence = SequenceTemplateRow & { template_revision: string };
 export type SequenceTemplateWithMetrics = VersionedSequence & { metrics: SequenceMetrics };
+
+export async function openCadenceRuns(
+  client: PoolClient, orgId: string, personIds: string[], slugs: string[], mode: 'preview' | 'enroll',
+): Promise<OpenSequenceRun[]> {
+  if (mode === 'enroll') {
+    // Lock the whole batch in one order. Read in a new statement after waiting for concurrent commits.
+    await client.query(
+      `SELECT pg_advisory_xact_lock(lock_id)
+       FROM (
+         SELECT DISTINCT hashtextextended('crm-cadence:' || $1::text || ':' || person_id::text || ':' || slug, 0) AS lock_id
+         FROM unnest($2::uuid[]) AS person_id CROSS JOIN unnest($3::text[]) AS slug
+       ) keys ORDER BY lock_id`,
+      [orgId, personIds, slugs],
+    );
+  }
+  const result = await client.query<OpenSequenceRun>(
+    `SELECT DISTINCT person_id, cadence_slug, status FROM public.crm_cadence_runs
+     WHERE cadence_slug = ANY($1::text[]) AND person_id = ANY($2::uuid[]) AND status IN ('active', 'paused')`,
+    [slugs, personIds],
+  );
+  return result.rows;
+}
+
+async function openSequenceRuns(
+  client: PoolClient, orgId: string, personIds: string[], slug: string, mode: 'preview' | 'enroll',
+): Promise<OpenSequenceRun[]> {
+  const alias = slugify(slug);
+  const hasAlias = alias !== slug && slugSchema.safeParse(alias).success;
+  const runs = await openCadenceRuns(client, orgId, personIds, hasAlias ? [slug, alias] : [slug], mode);
+  if (!hasAlias || !runs.some(row => row.cadence_slug === alias)) return runs;
+
+  const templates = await client.query<{ slug: string }>(
+    'SELECT slug FROM public.crm_sequence_templates WHERE slug <> $1', [slug],
+  );
+  const ambiguous = templates.rows.some(other => other.slug === alias || slugify(other.slug) === alias);
+  return runs.map(row => row.cadence_slug === alias
+    ? { ...row, cadence_slug: slug, legacy_alias_ambiguous: ambiguous }
+    : row);
+}
 
 function versionedSequence({ revision_time, ...template }: StoredSequence): VersionedSequence {
   const revision = createHash('sha256').update(JSON.stringify([
@@ -109,7 +153,6 @@ const NOTIFICATION_KINDS: readonly NotificationKind[] = [
 const TEMPLATE_STATUSES: readonly SequenceTemplateStatus[] = ['active', 'paused', 'archived'];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TEMPLATE_SLUG_RE = /^[a-z][a-z0-9_-]{1,62}$/;
 const HREF_RE = /^(\/|https?:\/\/)/i;
 // The lookbehind rejects email addresses. The lookahead rejects handles over 64 characters
 // instead of cutting them down to a different, valid handle.
@@ -132,6 +175,15 @@ function invalidNotification(message: string): CrmDomainError {
 
 function invalidSteps(message: string): CrmDomainError {
   return new CrmDomainError(422, 'INVALID_SEQUENCE_STEPS', message);
+}
+
+function cadenceSlug(value: unknown): string {
+  const slug = slugSchema.safeParse(value);
+  if (!slug.success) {
+    throw new CrmDomainError(422, 'INVALID_CADENCE_SLUG',
+      'Use 2 to 63 lowercase letters, digits or underscores, starting with a letter.');
+  }
+  return slug.data;
 }
 
 function invalidTemplate(message: string): CrmDomainError {
@@ -476,8 +528,7 @@ export class CrmV20Repository {
     expected: { template_id?: unknown; template_revision?: unknown } | null,
     run: (template: VersionedSequence, openRuns: (people: string[]) => Promise<OpenSequenceRun[]>) => Promise<T>,
   ): Promise<T> {
-    return withOrgTx(this.pool, ctx.orgId, async () => {
-      // The same row serializes competing enrollments through the duplicate check and inserts.
+    return withOrgTx(this.pool, ctx.orgId, async (client) => {
       const template = await this.getSequenceTemplateBySlug(ctx, slug, expected ? 'for-update' : undefined);
       if (!template && !expected) {
         throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${slug}' not found`);
@@ -486,29 +537,14 @@ export class CrmV20Repository {
           (expected && (template.id !== expected.template_id || template.template_revision !== expected.template_revision))) {
         throw new CrmDomainError(409, 'CADENCE_TEMPLATE_CHANGED', 'This sequence has changed or is inactive. Preview it again before enrolling.');
       }
-      if (!slugSchema.safeParse(template.slug).success) {
-        throw new CrmDomainError(422, 'INVALID_CADENCE_SLUG', 'Choose a sequence whose identifier uses only lowercase letters, digits and underscores.');
-      }
-      return run(template, people => this.listOpenSequenceRuns(ctx, template.slug, people));
+      cadenceSlug(template.slug);
+      return run(template, people => openSequenceRuns(client, ctx.orgId, people, template.slug, expected ? 'enroll' : 'preview'));
     }, { readOnly: expected === null });
-  }
-
-  private async listOpenSequenceRuns(ctx: ActorContext, slug: string, personIds: string[]) {
-    const res = await withOrgReadQuery<OpenSequenceRun>(
-      this.pool, ctx.orgId,
-      `SELECT DISTINCT person_id, cadence_slug, status FROM public.crm_cadence_runs
-       WHERE cadence_slug = $1 AND person_id = ANY($2::uuid[]) AND status IN ('active', 'paused')`,
-      [slug, personIds],
-    );
-    return res.rows;
   }
 
   async upsertSequenceTemplate(ctx: ActorContext, input: UpsertSequenceTemplateInput): Promise<SequenceTemplateRow> {
     assertCanEditTemplates(ctx);
-    const slug = trimmed(input.slug);
-    if (!TEMPLATE_SLUG_RE.test(slug)) {
-      throw invalidTemplate('slug must be 2 to 63 lowercase letters, digits, "_" or "-", starting with a letter');
-    }
+    const slug = cadenceSlug(input.slug);
     const name = trimmed(input.name);
     if (!name || name.length > 160) throw invalidTemplate('name is required and must be at most 160 characters');
     const description = trimmed(input.description) || null;

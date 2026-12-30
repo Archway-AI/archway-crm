@@ -121,6 +121,30 @@ Restore into a fresh, isolated PostgreSQL 18 cluster with the matching CRM schem
 
 For an offline regression test with PostgreSQL 18 tools on PATH, run `bash scripts/test-restore-check.sh` as an unprivileged user. It creates its own disposable socket-only cluster and uses no configured database.
 
+## Verify migration history before promotion
+
+Require both `CRM_RESTORE_READY` from [the catalog check](#verify-a-logical-restore-before-opening-traffic) and a matching migration ledger. The catalog check can pass without a ledger. Run both checks after migration and role setup on the target, including after a restore. Keep traffic, workers and automatic deployments stopped until both pass.
+
+From the approved release root, use a protected libpq service for the target administrator. Compare the ordered filenames and SHA-256 values byte for byte. Use the same query before an upgrade to check that the existing ledger matches a contiguous prefix of the release. Only pending files at the end may be absent before migration.
+
+```bash
+(
+  set -eu
+  export LC_ALL=C PGSERVICE=crm_recovery_admin
+  expected=$(sha256sum sql/[0-9][0-9][0-9][0-9]_*.sql)
+  recorded=$(psql -X -qAt -v ON_ERROR_STOP=1 <<'SQL'
+SELECT sha256 || '  sql/' || filename
+FROM public.crm_schema_migrations
+ORDER BY filename COLLATE "C";
+SQL
+  )
+  diff -u <(printf '%s\n' "$expected") <(printf '%s\n' "$recorded")
+  printf '%s\n' "$recorded" | sha256sum
+)
+```
+
+For the combined release, apply migrations through `0028` from the combined checkout. Require exit code zero, no diff and the 28-file digest `9c05f8dc2d3110f8100e1ffc5520bdff71f1f119d000422b6f2adab781552f42`. Stop on a missing ledger, an unexpected entry or any mismatch. Investigate the private `0026` candidate as described [below](#cadence-dispatch-upgrades-and-recovery). Never edit checksums to pass this check or run an older migration job against a newer ledger.
+
 ## Pipeline snapshot upgrades and recovery
 
 Pause snapshot saves, reports and exports during the upgrade. Apply migration
@@ -135,6 +159,81 @@ when the set is empty. Previous dates stay intact. The migration leaves existing
 snapshots unchanged. If a historical save was inaccurate, reconcile it with
 contemporaneous records. Saving today’s figures under an earlier date would
 rewrite that date with current values.
+
+## Reconcile saved sequences before cutover
+
+Stop template edits, enrollment through every entry point, manual advancement and scheduled workers. Drain outstanding sends. Enable `CRM_DISABLE_AUTOMATED_OUTBOUND=1` on the API and worker. Keep these operations paused through reconciliation and the service upgrade.
+
+Run this audit for each organization in a direct administrative `psql` session with `ON_ERROR_STOP` on. Set the `org_id` variable to that organization's ID. Saved slugs start with a letter. Older clients replaced each group of hyphens with an underscore, removed trailing underscores, then kept the first 62 characters. The query includes paused and archived templates because they can also own an alias.
+
+```sql
+BEGIN READ ONLY;
+SET LOCAL app.org_id = :'org_id';
+WITH templates AS (
+  SELECT id, slug, status,
+         left(rtrim(regexp_replace(slug, '-+', '_', 'g'), '_'), 62) AS legacy_slug
+  FROM public.crm_sequence_templates WHERE org_id = :'org_id'
+)
+SELECT t.id AS template_id, t.slug, t.status, t.legacy_slug, other.slug AS other_owner,
+       r.id AS run_id, r.person_id, r.cadence_slug, r.status AS run_status
+FROM templates t
+LEFT JOIN templates other ON other.id <> t.id
+  AND t.legacy_slug ~ '^[a-z][a-z0-9_]{1,62}$'
+  AND t.legacy_slug IN (other.slug, other.legacy_slug)
+LEFT JOIN public.crm_cadence_runs r ON r.org_id = :'org_id'
+  AND r.cadence_slug IN (t.slug, t.legacy_slug) AND r.status IN ('active', 'paused')
+WHERE t.slug LIKE '%-%' OR other.id IS NOT NULL
+   OR (t.slug <> t.legacy_slug AND r.id IS NOT NULL)
+ORDER BY t.slug, other.slug, r.person_id, r.id;
+ROLLBACK;
+```
+
+An open `intro` run blocks a second enrollment in `intro_` for the same person. An unambiguous alias needs no rewrite. If another template owns `intro` or normalizes to it, resolve the collision before enrollment. An ambiguous open run cannot establish ownership. Compare the original enrollment request, stored steps, audit history and transport receipts. Keep unresolved cases paused. Never infer ownership from a slug alone.
+
+### Rename a template and reconcile its runs
+
+A hyphenated slug such as `intro-test` fails preview and enrollment with `422 INVALID_CADENCE_SLUG`. Resolve hyphens and shared aliases one template at a time. Set `template_id` and `old_slug` from the audit. Pick a fresh `new_slug` that older clients would leave unchanged. The query rejects names owned by another template or alias and names used by any run. Do not replace hyphens across the table.
+
+```sql
+BEGIN ISOLATION LEVEL SERIALIZABLE;
+SET LOCAL app.org_id = :'org_id';
+UPDATE public.crm_sequence_templates t
+SET slug = :'new_slug', updated_at = clock_timestamp()
+WHERE t.org_id = :'org_id' AND t.id = :'template_id' AND t.slug = :'old_slug'
+  AND :'new_slug' ~ '^[a-z][a-z0-9_]{0,60}[a-z0-9]$'
+  AND NOT EXISTS (
+    SELECT FROM public.crm_sequence_templates s
+    WHERE s.org_id = t.org_id AND s.id <> t.id
+      AND :'new_slug' IN (s.slug, left(rtrim(regexp_replace(s.slug, '-+', '_', 'g'), '_'), 62))
+  )
+  AND NOT EXISTS (
+    SELECT FROM public.crm_cadence_runs r
+    WHERE r.org_id = t.org_id AND r.cadence_slug = :'new_slug'
+  )
+RETURNING t.id, t.slug;
+```
+
+Require one returned template. In the same transaction, repeat this statement once per **confirmed** open run of that template. Set `run_id` and `person_id` from the audit. Leave runs owned by other templates untouched.
+
+```sql
+UPDATE public.crm_cadence_runs r
+SET cadence_slug = :'new_slug', updated_at = clock_timestamp()
+WHERE r.org_id = :'org_id' AND r.id = :'run_id' AND r.person_id = :'person_id'
+  AND r.status IN ('active', 'paused')
+  AND r.cadence_slug IN (:'old_slug', left(rtrim(regexp_replace(:'old_slug', '-+', '_', 'g'), '_'), 62))
+  AND EXISTS (
+    SELECT FROM public.crm_sequence_templates t
+    WHERE t.org_id = r.org_id AND t.id = :'template_id' AND t.slug = :'new_slug'
+  )
+  AND NOT EXISTS (
+    SELECT FROM public.crm_cadence_runs sibling
+    WHERE sibling.org_id = r.org_id AND sibling.person_id = r.person_id
+      AND sibling.cadence_slug = :'new_slug' AND sibling.status IN ('active', 'paused')
+  )
+RETURNING r.id, r.person_id, r.cadence_slug, r.status;
+```
+
+Require one returned row per confirmed run. Issue `ROLLBACK` on any discrepancy or uncertain ownership. Otherwise `COMMIT` after checking the full set. This preserves run IDs, dispatch claims and progress. Rerun the audit, update saved references and require fresh previews before resuming. Never re-enroll to repair a historical run.
 
 ## Cadence dispatch upgrades and recovery
 
@@ -176,7 +275,12 @@ Run migration `0025_connections_outbox.sql` and the role setup before upgrading 
 
 For a paired deployment set `ARCHWAY_CONNECTIONS_URL` and `ARCHWAY_CONNECTIONS_WEBHOOK_SECRET` in the API environment. Leave both unset for standalone use. Shadow mode skips the live queue and leaves existing retries paused. Drain before changing the URL. Pending rows are bound to the original URL digest and will resume only with the original URL configured.
 
-The API persists the event before the first HTTP attempt. This is separate from the originating business transaction. If a write reports a delivery error, check the record before repeating it. The receiver must deduplicate by `event_id`, also sent as `Idempotency-Key`. Network failures, HTTP 408, 429 and 5xx responses retry up to six total attempts. The API checks every five seconds. A crashed attempt becomes eligible after sixty seconds. Subscribers and playbooks do not run again on a transport retry.
+With live delivery enabled, the API persists the event before the first HTTP attempt. Check which transaction wrote the outbox row before retrying.
+
+- For staged record writes, [`mutateWithRecordEvent`](../apps/api/src/record-events.ts) passes the mutation's database client to [`stage`](../apps/api/src/events.ts). The record and outbox row commit together. An enqueue failure rolls back both and returns `503 CONNECTIONS_ENQUEUE_FAILED`. The caller can retry the rolled-back mutation. Local hooks and the first POST run only after commit.
+- For writes without staging, the API can commit the record first and enqueue the event in a separate transaction. A crash or enqueue error can leave a saved record without a queued event. Check the record and outbox by organization and event ID. A missing row cannot retry automatically. Reconcile the event before taking action. Repeating the business write can duplicate its effects.
+
+Once the row commits, let the outbox retry transport failures. An unconfirmed settlement can cause another POST even after the receiver accepted the first one. The receiver must deduplicate by `event_id`, also sent as `Idempotency-Key`. Network failures, HTTP 408, 429 and 5xx responses retry up to six total attempts. The API checks every five seconds. A crashed attempt becomes eligible after sixty seconds. Subscribers and playbooks do not run again on a transport retry.
 
 Inspect status using an organization-scoped database session with `app.org_id` set. Alert on dead letters and overdue attempts. The API logs event IDs, attempt numbers and status without payloads. A successful POST clears the stored payload. Dead letters retain the payload for review. The live queue retires terminal rows older than seven days in batches. Retention pauses when live delivery is disabled.
 

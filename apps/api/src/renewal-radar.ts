@@ -44,9 +44,13 @@ export interface UpcomingRenewalItem {
   has_open_renewal_deal: boolean;
 }
 
-export interface RenewalRadarSummary {
-  generated_at: string;
+export interface RenewalSourceStatus {
   source_incomplete: boolean;
+  incomplete_reason?: string | null;
+}
+
+export interface RenewalRadarSummary extends RenewalSourceStatus {
+  generated_at: string;
   active_arr_cents: number | null;
   active_arr_currency: string | null;
   implied_mrr_cents: number | null;
@@ -70,6 +74,16 @@ export interface RenewalRadarSummary {
     total_upcoming: number;
   };
   upcoming_renewals: UpcomingRenewalItem[];
+}
+
+const SAMPLE_LIMIT_WARNING = 'Renewal counts are partial because company or deal data exceeded the sample limit.';
+
+export function renewalSourceStatus(radar?: RenewalRadarSummary | null): RenewalSourceStatus {
+  if (!radar) return { source_incomplete: true, incomplete_reason: 'Renewal counts are unavailable.' };
+  return {
+    source_incomplete: radar.source_incomplete,
+    incomplete_reason: radar.source_incomplete ? radar.incomplete_reason ?? SAMPLE_LIMIT_WARNING : null,
+  };
 }
 
 const RENEWAL_HINT_RE = /\b(renew|renewal|retainer|annual|subscription|contract)\b/i;
@@ -146,10 +160,15 @@ export function computeRenewalRadar(input: {
   // Group deals by company so we never double-count ARR and can detect active renewal / expansion motions
   const wonArrByCompany = new Map<string, Amount>();
   const latestWonDealByCompany = new Map<string, RenewalRadarDealInput>();
-  const openRenewalDealByCompany = new Map<string, { deal: RenewalRadarDealInput; dueDay: number; value: Amount }>();
+  const openRenewalDealByCompany = new Map<string, { deal: RenewalRadarDealInput; dueDay: number; pipeline: Amount }>();
   const customerCompanyIds = new Set<string>();
 
-  const incomplete = input.source_incomplete || input.deals.some(d => d.company_id && !companyById.has(d.company_id));
+  const incompleteReason = input.source_incomplete
+    ? SAMPLE_LIMIT_WARNING
+    : input.deals.some(d => d.company_id && !companyById.has(d.company_id))
+      ? 'Renewal counts are partial because some linked companies are missing.'
+      : null;
+  const incomplete = incompleteReason !== null;
   const initialTotal: Amount = incomplete
     ? { cents: null, currency: null, reason: 'Incomplete company or deal data' }
     : empty;
@@ -209,15 +228,13 @@ export function computeRenewalRadar(input: {
       renewalPipeline = combine(renewalPipeline, val);
       if (d.company_id) {
         const existing = openRenewalDealByCompany.get(d.company_id);
-        const value = combine(existing?.value ?? empty, val, 'max');
+        const pipeline = combine(existing?.pipeline ?? empty, val);
         const date = parseIsoDateOnly(d.close_date);
         const days = date ? daysBetweenUtc(todayUtc, date) : Infinity;
         const dueDay = Math.abs(days) <= 90 ? days : Infinity;
-        if (!existing || dueDay < existing.dueDay || (dueDay === existing.dueDay && d.id < existing.deal.id)) {
-          openRenewalDealByCompany.set(d.company_id, { deal: d, dueDay, value });
-        } else {
-          existing.value = value;
-        }
+        const selected = !existing || dueDay < existing.dueDay || (dueDay === existing.dueDay && d.id < existing.deal.id)
+          ? { deal: d, dueDay } : existing;
+        openRenewalDealByCompany.set(d.company_id, { ...selected, pipeline });
       }
     } else if (isExpansion || (d.company_id && customerCompanyIds.has(d.company_id))) {
       openExpansions += 1;
@@ -252,8 +269,11 @@ export function computeRenewalRadar(input: {
     const daysUntil = daysBetweenUtc(todayUtc, renewalDate);
     if (daysUntil > 90 || daysUntil < -90) continue;
 
-    const arrValue = companyArr.cents === 0 && open ? open.value : companyArr;
-    if (arrValue.cents === 0) continue;
+    let arrValue = companyArr;
+    if (companyArr.cents === 0) {
+      if (!open || !Number.isFinite(open.dueDay) || open.pipeline.cents === 0) continue;
+      arrValue = open.pipeline.cents === null ? open.pipeline : recurringAmount(open.deal);
+    }
 
     const window: UpcomingRenewalItem['window'] =
       daysUntil < 0 ? 'overdue' : daysUntil <= 30 ? '30d' : daysUntil <= 60 ? '60d' : '90d';
@@ -355,6 +375,7 @@ export function computeRenewalRadar(input: {
   return {
     generated_at: now.toISOString(),
     source_incomplete: incomplete,
+    incomplete_reason: incompleteReason,
     active_arr_cents: activeArr.cents,
     active_arr_currency: activeArr.currency,
     implied_mrr_cents: activeArr.cents === null ? null : Math.round(activeArr.cents / 12),

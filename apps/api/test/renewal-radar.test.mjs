@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { buildGtmCommandSweepSummary, summarizeCadenceRunHealth } from '../dist/cadence-rotation.js';
 import { buildExecutivePipelineDigest } from '../dist/executive-digest.js';
 import { buildRenewalCheckinProposal, computeRenewalRadar } from '../dist/renewal-radar.js';
 
@@ -129,6 +130,9 @@ test('mixed-currency renewals select day 9 before day 75 in either order and kee
     assert.equal(radar.upcoming_renewals[0].currency, null);
     assert.equal(radar.renewal_pipeline_cents, null);
     assert.equal(radar.at_risk_renewal_arr_cents, null);
+    const draft = buildRenewalCheckinProposal(radar.upcoming_renewals[0]);
+    assert.doesNotMatch(draft.headline, /[$€]|ARR/);
+    assert.doesNotMatch(draft.rationale, /[$€]|ARR/);
   }
 });
 
@@ -142,5 +146,112 @@ test('the earliest date in the renewal window wins, with ties broken by deal id'
     const radar = computeRenewalRadar({ nowIso, companies: [company], deals });
     assert.equal(radar.counts.total_upcoming, 1);
     assert.equal(radar.upcoming_renewals[0].deal_id, first.id);
+    assert.equal(radar.upcoming_renewals[0].arr_cents, 10_000);
+    assert.equal(radar.at_risk_renewal_arr_cents, 10_000);
   }
+});
+
+for (const [scenario, selected, other, companyArr, expected] of [
+  ['overdue', 5_000, { close_date: '2025-01-02', amount_cents: 100_000 }, 0, 5_000],
+  ['undated', 10_000, { close_date: null, amount_cents: 40_000 }, 0, 10_000],
+  ['same day', 10_000, { close_date: '2026-12-10', amount_cents: 20_000 }, 0, 10_000],
+  ['later in the window', 5_000, { close_date: '2027-02-14', amount_cents: 20_000 }, 0, 5_000],
+  ['recorded company ARR', 5_000, { close_date: null, amount_cents: 40_000 }, 15_000, 15_000],
+]) {
+  test(`renewal ARR and proposal use the selected deal or recorded company ARR in either order (${scenario})`, () => {
+    const company = { id: 'account', name: 'Account', arr_cents: companyArr, currency: 'USD' };
+    const a = { ...renewal, id: 'a', company_id: company.id, close_date: '2026-12-10', amount_cents: selected };
+    const b = { ...a, id: 'b', ...other };
+    for (const deals of [[a, b], [b, a]]) {
+      const radar = computeRenewalRadar({ nowIso, companies: [company], deals });
+      assert.equal(radar.counts.next_30d, 1);
+      const [row] = radar.upcoming_renewals;
+      assert.equal(row.deal_id, a.id);
+      assert.equal(row.days_until_renewal, 9);
+      assert.equal(row.arr_cents, expected);
+      assert.equal(row.currency, 'USD');
+      assert.equal(radar.at_risk_renewal_arr_cents, expected);
+      assert.equal(radar.at_risk_renewal_arr_currency, 'USD');
+      const draft = buildRenewalCheckinProposal(row);
+      const label = `$${expected / 100} ARR`;
+      assert.equal(draft.headline, `Renewal check-in: Account (${label}, renews in 9 days (2026-12-10))`);
+      assert.ok(draft.rationale.includes(label));
+      assert.doesNotMatch(draft.rationale, /\$(1,000|400|200) ARR/);
+    }
+  });
+}
+
+test('a zero-value selected renewal does not fall through to a larger standalone deal', () => {
+  const company = { id: 'account', name: 'Account', arr_cents: 0 };
+  const first = { ...renewal, company_id: company.id, amount_cents: 0, close_date: '2026-12-10' };
+  const later = { ...renewal, company_id: company.id, id: 'later' };
+  for (const deals of [[first, later], [later, first]]) {
+    const radar = computeRenewalRadar({ nowIso, companies: [company], deals });
+    assert.equal(radar.counts.total_upcoming, 1);
+    const [row] = radar.upcoming_renewals;
+    assert.equal(row.deal_id, first.id);
+    assert.equal(row.arr_cents, 0);
+    assert.equal(row.currency, null);
+    assert.equal(radar.at_risk_renewal_arr_cents, 0);
+    assert.doesNotMatch(buildRenewalCheckinProposal(row).headline, /ARR/);
+  }
+  const empty = computeRenewalRadar({ nowIso, companies: [company], deals: [first] });
+  assert.equal(empty.counts.total_upcoming, 0);
+});
+
+test('the digest and sweep distinguish a truncated sample from a complete renewal count', () => {
+  const unrelated = Array.from({ length: 300 }, (_, i) => ({ ...renewal, id: String(i), title: 'New sale' }));
+  const allDeals = [...unrelated, renewal];
+  for (const [deals, partial, expected] of [
+    [allDeals.slice(0, 300), true, 0],
+    [allDeals.slice(1), true, 1],
+    [allDeals, false, 1],
+  ]) {
+    const renewals = computeRenewalRadar({ nowIso, companies: [], deals, source_incomplete: partial });
+    const digest = buildExecutivePipelineDigest({ quarter: '2026-Q4', renewals });
+    const sweep = buildGtmCommandSweepSummary({
+      dryRun: true, cadenceHealth: summarizeCadenceRunHealth([]), queuedRevivals: 0, queuedThreading: 0, renewals,
+    });
+    assert.equal(digest.kpis.upcoming_renewals_90d, expected);
+    assert.equal(sweep.counts.renewals_upcoming_90d, expected);
+    assert.equal(digest.source_incomplete, partial);
+    assert.equal(sweep.source_incomplete, partial);
+    assert.equal(digest.kpis.renewals_incomplete, partial);
+    assert.equal(sweep.counts.renewals_incomplete, partial);
+    const action = sweep.top_actions.find(action => action.href === '/reports?tab=renewals');
+    assert.ok(action);
+    const sweepText = action.label + ' ' + action.detail;
+    assert.ok(!sweep.top_actions.some(action => action.code === 'ALL_CLEAR'));
+    if (partial) {
+      if (expected > 0) assert.match(digest.recommended_actions.join(' '), /1 upcoming 90-day renewal in the partial sample/);
+      for (const text of [digest.incomplete_reason, sweep.incomplete_reason, digest.markdown, digest.slack_summary, sweepText]) {
+        assert.match(text, /renewal counts are partial.*sample limit/i);
+        assert.doesNotMatch(text, /0 upcoming renewals|radar is clear/i);
+      }
+    } else {
+      assert.match(sweepText, /1 upcoming renewal/);
+      assert.equal(digest.incomplete_reason, null);
+      assert.equal(sweep.incomplete_reason, null);
+      assert.match(digest.markdown, /1 upcoming renewal/);
+      assert.doesNotMatch(digest.markdown + digest.slack_summary + sweepText, /partial|sample limit/i);
+    }
+  }
+});
+
+test('the original source_incomplete flag warns even without a reason from the source', () => {
+  const renewals = { counts: { total_upcoming: 0 }, source_incomplete: true };
+  const digest = buildExecutivePipelineDigest({ quarter: '2026-Q4', renewals });
+  assert.match(digest.markdown, /renewal counts are partial/i);
+  assert.doesNotMatch(digest.markdown, /0 upcoming renewals/);
+});
+
+test('a missing renewal source cannot produce an all-clear or a measured zero in the digest', () => {
+  const digest = buildExecutivePipelineDigest({ quarter: '2026-Q4', renewals: null });
+  const sweep = buildGtmCommandSweepSummary({
+    dryRun: true, cadenceHealth: summarizeCadenceRunHealth([]), queuedRevivals: 0, queuedThreading: 0, renewals: null,
+  });
+  assert.match(digest.markdown, /Renewal counts are unavailable/);
+  assert.doesNotMatch(digest.markdown, /0 upcoming renewals/);
+  assert.ok(sweep.top_actions.some(action => /Renewal counts are unavailable/.test(action.detail)));
+  assert.ok(!sweep.top_actions.some(action => action.code === 'ALL_CLEAR'));
 });

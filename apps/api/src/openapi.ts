@@ -558,7 +558,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
           requestBody: jsonBody('Executive digest options', { type: 'object' }),
-          responses: okResponse('Executive GTM digest'),
+          responses: okResponse('Digest with source_incomplete and incomplete_reason for renewals'),
         },
       },
       '/v1/products': {
@@ -983,7 +983,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       },
       '/v1/sequence-templates': {
         get: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics', responses: okResponse('Sequence templates') },
-        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', { type: 'object', required: ['slug', 'name', 'steps'] }), responses: okResponse('Saved sequence template') },
+        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', {
+          type: 'object', required: ['slug', 'name', 'steps'], properties: { slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' } },
+        }), responses: okResponse('Saved sequence template') },
       },
       '/v1/sequence-templates/{slug}': {
         delete: {
@@ -2014,7 +2016,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           tags: ['GTM Router'],
           security: bearerSecurity,
           summary: 'Run daily GTM command sweep',
-          responses: okResponse('Command sweep'),
+          responses: okResponse('Sweep with source_incomplete and incomplete_reason for renewals'),
         },
       },
       '/v1/cadences/preview-batch': {
