@@ -8336,6 +8336,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             renewal_date: item.renewal_date,
             days_until_renewal: item.days_until_renewal,
             arr_cents: item.arr_cents,
+            currency: item.currency,
             risk_level: item.risk_level,
           },
         })

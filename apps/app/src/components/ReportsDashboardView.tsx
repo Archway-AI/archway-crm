@@ -1,6 +1,6 @@
 'use client';
 
-import { mixedCurrencies, snapshotNotice, windowAmount, windowTotal } from '@/lib/report-totals';
+import { mixedCurrencies, renewalWindowAmount, snapshotNotice, windowAmount, windowTotal } from '@/lib/report-totals';
 import { CreateRecordDialog } from './CreateRecordDialog';
 import { Notice } from './Notice';
 import { Initials } from './Initials';
@@ -120,11 +120,16 @@ const renewalDraftLimit = 5;
 
 interface RenewalRadarData {
   generated_at: string;
-  active_arr_cents: number;
-  implied_mrr_cents: number;
-  expansion_pipeline_cents: number;
-  renewal_pipeline_cents: number;
-  at_risk_renewal_arr_cents: number;
+  active_arr_cents: number | null;
+  active_arr_currency: string | null;
+  implied_mrr_cents: number | null;
+  implied_mrr_currency: string | null;
+  expansion_pipeline_cents: number | null;
+  expansion_pipeline_currency: string | null;
+  renewal_pipeline_cents: number | null;
+  renewal_pipeline_currency: string | null;
+  at_risk_renewal_arr_cents: number | null;
+  at_risk_renewal_arr_currency: string | null;
   retention_unavailable_reason?: string | null;
   net_dollar_retention_bps: number | null;
   customer_count: number;
@@ -143,7 +148,7 @@ interface RenewalRadarData {
     deal_title: string | null;
     owner_id: string | null;
     owner_name?: string | null;
-    arr_cents: number;
+    arr_cents: number | null;
     renewal_date: string;
     days_until_renewal: number;
     window: 'overdue' | '30d' | '60d' | '90d';
@@ -849,7 +854,6 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
     return mixed || total === null ? windowAmount(values, count, mixed) : amount(total, revivalCurrency);
   };
   const upcoming = renewals?.upcoming_renewals ?? [];
-  const mixedRenewals = renewals?.retention_unavailable_reason === 'Multiple currencies' || mixedCurrencies(upcoming);
   const renewing = upcoming.filter(item => item.window !== 'overdue');
   const candidates = upcoming
     .filter(item => Number.isFinite(item.days_until_renewal) && item.days_until_renewal <= renewalWindowDays)
@@ -960,10 +964,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             </button>
           </div>
         <section>
-          {renewals.upcoming_renewals.map(item => <p key={String(item.company_id) + item.renewal_date}>{item.company_name} · Per month (implied) {item.arr_cents == null ? 'Unavailable' : amount(Math.round(item.arr_cents / 12))}</p>)}
+          {renewals.upcoming_renewals.map(item => <p key={String(item.company_id) + item.renewal_date}>{item.company_name} · Per month (implied) {item.arr_cents == null ? 'Unavailable' : amount(Math.round(item.arr_cents / 12), item.currency)}</p>)}
           <dl className="crm-plain-facts">
-            <dt>Expansion pipeline</dt><dd>{amount(renewals.expansion_pipeline_cents)}</dd>
-            <dt>Open renewals</dt><dd>{amount(renewals.renewal_pipeline_cents)}</dd>
+            <dt>Expansion pipeline</dt><dd>{amount(renewals.expansion_pipeline_cents, renewals.expansion_pipeline_currency)}</dd>
+            <dt>Open renewals</dt><dd>{amount(renewals.renewal_pipeline_cents, renewals.renewal_pipeline_currency)}</dd>
           </dl>
         </section>
         </>}
@@ -1475,10 +1479,10 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
       <div className="crm-runs" style={{ gap: '0.875rem' }}>
         {renewals.counts.overdue > 0 && <p role="alert">{renewals.counts.overdue} {renewals.counts.overdue === 1 ? 'renewal is' : 'renewals are'} overdue.</p>}
         <MetricStrip label="Recurring revenue" items={[
-          {label:'Yearly supply, now', value:mixedRenewals ? 'Multiple currencies' : salesAmount(renewals.active_arr_cents), caption:renewals.customer_count == null ? 'Account count unavailable' : renewals.customer_count === 1 ? '1 company' : renewals.customer_count + ' companies'},
-          {label:'Per month', value:mixedRenewals ? 'Multiple currencies' : salesAmount(renewals.implied_mrr_cents)},
+          {label:'Yearly supply, now', value:amount(renewals.active_arr_cents, renewals.active_arr_currency), caption:renewals.customer_count == null ? 'Account count unavailable' : renewals.customer_count === 1 ? '1 company' : renewals.customer_count + ' companies'},
+          {label:'Per month', value:amount(renewals.implied_mrr_cents, renewals.implied_mrr_currency)},
           {label:'Kept and grown', value:renewals.net_dollar_retention_bps == null ? '—' : renewals.net_dollar_retention_bps / 100 + '%', caption:renewals.retention_unavailable_reason ?? 'Implied net retention'},
-          {label:'Renewing in 90 days', value:windowAmount(renewing.map(item => item.arr_cents), upcomingCount, mixedRenewals), caption:!Number.isFinite(upcomingCount) ? 'Not known' : upcomingCount === 1 ? '1 company' : upcomingCount + ' companies'},
+          {label:'Renewing in 90 days', value:renewalWindowAmount(renewing, upcomingCount), caption:!Number.isFinite(upcomingCount) ? 'Not known' : upcomingCount === 1 ? '1 company' : upcomingCount + ' companies'},
         ]}/>
 
         <DataTable label="Upcoming renewals" compactColumns={['company','date','window','amount']} rows={renewals.upcoming_renewals}
@@ -1494,7 +1498,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
             {id:'window', label:'In', phone:'secondary', cell:item => item.days_until_renewal == null ? 'Unavailable' : item.days_until_renewal < 0
               ? <span className="crm-job-failed">{Math.abs(item.days_until_renewal)} days overdue</span> : `${item.days_until_renewal} days`},
             {id:'owner', label:'Owner', cell:item => <><Initials name={recordOwnerLabel(item.owner_id, item.owner_name)}/>{recordOwnerLabel(item.owner_id, item.owner_name)}</>},
-            {id:'amount', label:'Per year', phone:'value', align:'right', cell:item => salesAmount(item.arr_cents)},
+            {id:'amount', label:'Per year', phone:'value', align:'right', cell:item => amount(item.arr_cents, item.currency)},
           ]}
           rowActions={item => item.company_id && <Button size="sm" variant="secondary"
             onClick={() => setRenewalCompany({id:item.company_id!, name:item.company_name})}>New deal</Button>}/>
