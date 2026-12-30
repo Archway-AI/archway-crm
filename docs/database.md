@@ -69,6 +69,23 @@ pnpm db:schema:dump
 pnpm db:schema:check
 ```
 
+#### Saved sequence identifiers and historical enrollment
+
+The database permits hyphens in `crm_sequence_templates.slug`. The API uses the stricter `crm_cadence_runs.cadence_slug` rule for saved sequences, `^[a-z][a-z0-9_]{1,62}$`. Start with a lowercase letter and use 2 to 63 lowercase letters, digits or underscores. A legacy template such as `intro-test` returns `422 INVALID_CADENCE_SLUG` on preview or enrollment until renamed.
+
+Runs store the slug, without a template ID. For a saved template, an active or paused run for the same organization and person can match either its literal slug or its historical alias. For stored slugs, the SQL equivalent of the old client normalization is `left(rtrim(regexp_replace(slug, '-+', '_', 'g'), '_'), 62)`. Only a different, execution-compatible result contributes an alias. A unique alias such as `intro` for `intro_` prevents a second enrollment. A shared alias cannot identify a template. Archived and paused templates still count as owners.
+
+For a matching open run, single enrollment returns HTTP 409 and batch preview and enrollment skip that person. The code is `ALREADY_ENROLLED` for a literal or unique alias match and `CADENCE_LEGACY_ALIAS_AMBIGUOUS` for a shared historical alias. Without an open alias run, distinct saved slugs remain separate. No lookup rewrites a stored run.
+
+All insertion paths take a transaction advisory lock per organization, person and literal cadence slug. Saved enrollments also lock valid historical aliases. Batches acquire these locks in order before planning. A separate read at the default `READ COMMITTED` isolation level sees earlier commits. Detached requests return HTTP 409 on replay, MCP returns a tool error and playbook rules skip the duplicate. Completed and stopped runs do not block re-enrollment.
+
+Use the [audit and guarded rename SQL](../deploy/DEPLOY.md#reconcile-saved-sequences-before-cutover) before cutover. Repeat this procedure per organization with writers and senders paused.
+
+1. Find hyphenated slugs and conflicts between literal slugs and historical aliases. Establish ownership of each affected open run from enrollment records. Leave uncertain cases paused.
+2. Choose a new slug that normalizes to itself. Reject any match to another template, another alias or an existing run. A blanket replacement of `-` with `_` can assign `intro-test` to an unrelated `intro_test`.
+3. In one serializable transaction, update the template by organization, ID and old slug. Refresh `updated_at`. Move only confirmed active or paused runs by run ID and person. Preserve each run's ID, step, status and claims. Roll back on a row count mismatch or a duplicate.
+4. Rerun the audit, update references and request new template previews.
+
 ### 6. Live PostgreSQL 18 Contract Verification Gate
 The `workspace` job sets `CRM_REQUIRE_PG=1`. It checks privileges before other test files create cluster-wide logins.
 
