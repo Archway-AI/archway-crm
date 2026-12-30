@@ -252,7 +252,8 @@ test('saved enrollment resolves prior client slugs without guessing at shared al
   const runs = [];
   const query = async (sql, params) => {
     if (sql.includes('FROM public.crm_sequence_templates')) {
-      return { rows: sql.includes('slug = $1') ? templates.filter(row => row.slug === params[0]) : templates };
+      const matches = sql.includes('slug = $1');
+      return { rows: templates.filter(row => (row.slug === params[0]) === matches) };
     }
     if (sql.includes('FROM public.crm_mailboxes')) return { rows: [mailbox] };
     if (sql.includes('FROM public.crm_cadence_runs')) {

@@ -648,6 +648,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
                 requires_approval: true,
               },
             ],
+          }).catch(error => {
+            if (!(error instanceof CrmDomainError && error.code === 'ALREADY_ENROLLED')) throw error;
           });
         },
       });
@@ -8518,7 +8520,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (typeof sequence_slug === 'string' && sequence_slug.trim()) {
       const run = await v20.withSequenceEnrollment(actor, sequence_slug.trim(), { template_id, template_revision }, async (tpl, openRuns) => {
         const input = enrollCadenceRequestSchema.omit({ cadence_slug: true, steps: true }).parse(recipient);
-        if ((await openRuns([input.person_id])).length) {
+        const existing = await openRuns([input.person_id]);
+        if (existing.some(row => row.legacy_alias_ambiguous)) {
+          throw new CrmDomainError(409, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS',
+            'Multiple saved sequences match an open historical enrollment. Ask an administrator to reconcile it before retrying.');
+        }
+        if (existing.length) {
           throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
         }
         return enrollRepCadence(workerDeps, actor, {

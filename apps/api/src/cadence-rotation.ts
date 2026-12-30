@@ -32,6 +32,7 @@ export interface RotationExistingRunInput {
   person_id: string;
   cadence_slug: string;
   status: string;
+  legacy_alias_ambiguous?: boolean;
 }
 
 export interface MultiInboxAssignment {
@@ -48,6 +49,7 @@ export interface MultiInboxSkippedItem {
     | 'MISSING_EMAIL'
     | 'CONSENT_WITHDRAWN'
     | 'ALREADY_ENROLLED'
+    | 'CADENCE_LEGACY_ALIAS_AMBIGUOUS'
     | 'EXISTING_CUSTOMER_SUPPRESSED'
     | 'OPEN_CRITICAL_SUPPORT_ESCALATION'
     | 'OUTBOUND_INTERLOCK_ACTIVE'
@@ -83,11 +85,12 @@ export function planMultiInboxBatchEnrollment(input: {
   const allowedMailboxSet =
     input.mailboxIds && input.mailboxIds.length > 0 ? new Set(input.mailboxIds) : null;
 
-  const activeEnrolledPeople = new Set(
-    input.existingRuns
-      .filter((r) => r.cadence_slug === input.cadenceSlug && (r.status === 'active' || r.status === 'paused'))
-      .map((r) => r.person_id),
-  );
+  const openByPerson = new Map<string, 'ALREADY_ENROLLED' | 'CADENCE_LEGACY_ALIAS_AMBIGUOUS'>();
+  for (const run of input.existingRuns) {
+    if (run.cadence_slug !== input.cadenceSlug || (run.status !== 'active' && run.status !== 'paused')) continue;
+    if (run.legacy_alias_ambiguous) openByPerson.set(run.person_id, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+    else if (!openByPerson.has(run.person_id)) openByPerson.set(run.person_id, 'ALREADY_ENROLLED');
+  }
 
   const pool = input.mailboxes
     .filter((m) => (m.status ?? 'active') === 'active' && (!allowedMailboxSet || allowedMailboxSet.has(m.id)))
@@ -136,8 +139,9 @@ export function planMultiInboxBatchEnrollment(input: {
       skipped.push({ person_id: person.id, reason: 'OPEN_CRITICAL_SUPPORT_ESCALATION' });
       continue;
     }
-    if (activeEnrolledPeople.has(person.id)) {
-      skipped.push({ person_id: person.id, reason: 'ALREADY_ENROLLED' });
+    const duplicate = openByPerson.get(person.id);
+    if (duplicate) {
+      skipped.push({ person_id: person.id, reason: duplicate });
       continue;
     }
 
@@ -159,7 +163,6 @@ export function planMultiInboxBatchEnrollment(input: {
 
     picked.assigned_now += 1;
     picked.remaining_after -= 1;
-    activeEnrolledPeople.add(person.id);
     assignments.push({
       person_id: person.id,
       email,
