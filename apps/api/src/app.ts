@@ -8628,12 +8628,18 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, ...out }, 201);
   });
 
+  const snapshotReportPolicy = async (actor: ActorContext) => {
+    const policy = await v17.getEffectivePolicyForActor(actor);
+    assertObjectAccess(policy, 'deal', 'read');
+    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide pipeline snapshots');
+    }
+    return policy;
+  };
+
   app.post('/v1/analytics/pipeline-waterfall', async (c) => {
     const actor = c.get('actor');
-    const policy = await resolveActorPolicy(actor);
-    if (getObjectRule(policy, 'deal').row_scope !== 'all') {
-      throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide pipeline waterfall');
-    }
+    const policy = await snapshotReportPolicy(actor);
     const parsed = pipelineWaterfallRequestSchema.parse(await c.req.json());
     const startRows = await phase4.getPipelineSnapshotRows(actor.orgId, parsed.start_date);
     const endRows = await phase4.getPipelineSnapshotRows(actor.orgId, parsed.end_date);
@@ -8650,7 +8656,15 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
   app.get('/v1/analytics/snapshots/export.ndjson', async (c) => {
     const actor = c.get('actor');
-    const ndjson = await phase4.exportSnapshotsNdjson(actor.orgId);
+    const policy = await snapshotReportPolicy(actor);
+    const rows = await phase4.listSnapshotExportRows(actor.orgId);
+    const filtered = filterAndMaskRevenueReport({ rows }, policy);
+    const hideDealId = getObjectRule(policy, 'deal').hidden_fields.includes('id');
+    const ndjson = filtered.rows.map((row) => {
+      const visible = applyReadFieldMask(row, policy, 'deal');
+      if (hideDealId) delete visible.deal_id;
+      return JSON.stringify(visible);
+    }).join('\n');
     return new Response(ndjson, {
       status: 200,
       headers: { 'content-type': 'application/x-ndjson; charset=utf-8' },
