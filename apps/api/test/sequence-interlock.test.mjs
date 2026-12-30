@@ -33,17 +33,17 @@ test('only the exact active sequence preview can create automatic or reviewed ru
   const person = { id: '01944444-2000-7000-8000-000000000002', primary_email_norm: 'buyer@example.test' };
   const mailbox = { id: '01944444-9000-7000-8000-000000000001', email_address: 'rep@example.test' };
   const original = {
-    id: '01944444-1000-7000-8000-000000000001', slug: 'intro', name: 'Intro', status: 'active',
+    id: '01944444-1000-7000-8000-000000000001', slug: 'intro_', name: 'Intro', status: 'active',
     revision_time: '1800000000.000001',
     steps_json: [{ delay_days: 1, subject: 'Hello', body_template: 'Following up.' }],
   };
   let template = original;
   const runs = [];
   const query = async (sql, params) => {
-    if (sql.includes('FROM public.crm_sequence_templates')) return { rows: template ? [template] : [] };
+    if (sql.includes('FROM public.crm_sequence_templates')) return { rows: template?.slug === params[0] ? [template] : [] };
     if (sql.includes('FROM public.crm_mailboxes')) return { rows: [mailbox] };
     if (sql.includes('INSERT INTO public.crm_cadence_runs')) {
-      const run = { id: 'run-' + runs.length, steps: JSON.parse(params[5]) };
+      const run = { id: 'run-' + runs.length, cadence_slug: params[1], steps: JSON.parse(params[5]) };
       runs.push(run);
       return { rows: [run] };
     }
@@ -94,12 +94,38 @@ test('only the exact active sequence preview can create automatic or reviewed ru
   assert.ok(template_revision);
   assert.equal(runs.length, 0);
   for (const endpoint of ['enroll-batch', 'enroll-reviewed', 'enroll']) {
-    const result = await request(endpoint, confirmation);
+    const result = await request(endpoint, { ...confirmation, cadence_slug: 'intro' });
     assert.equal(result.status, 201);
+    assert.equal(runs.at(-1).cadence_slug, 'intro_');
     if (endpoint === 'enroll') assert.equal(result.json.run.id, runs.at(-1).id);
     else assert.equal(result.json.enrolled_count, 1);
     assert.deepEqual(runs.at(-1).steps, [
       { delay_hours: 24, subject: 'Hello', body_text: 'Following up.', requires_approval: endpoint === 'enroll-reviewed' },
     ]);
+  }
+
+  const copied = { ...confirmation, steps: [{ delay_hours: 0, subject: 'Other', body_text: 'Different.' }] };
+  template = { ...original, status: 'paused' };
+  const stale = await request('enroll', copied);
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.error.code, 'CADENCE_TEMPLATE_CHANGED');
+  template = original;
+  const saved = await request('enroll', copied);
+  assert.equal(saved.status, 201);
+  assert.equal(saved.json.run.steps[0].subject, 'Hello');
+
+  const custom = { sequence_slug: undefined, cadence_slug: original.slug, steps: copied.steps };
+  const collision = await request('enroll', custom);
+  assert.equal(collision.status, 409);
+  assert.equal(collision.json.error.code, 'CADENCE_SLUG_IN_USE');
+  const detached = await request('enroll', { ...custom, cadence_slug: 'my_custom_intro' });
+  assert.equal(detached.status, 201);
+  assert.equal(detached.json.run.steps[0].subject, 'Other');
+
+  template = { ...original, slug: 'intro-test' };
+  for (const endpoint of ['preview-batch', 'enroll-batch', 'enroll']) {
+    const invalid = await request(endpoint, { ...confirmation, sequence_slug: template.slug });
+    assert.equal(invalid.status, 422);
+    assert.equal(invalid.json.error.code, 'INVALID_CADENCE_SLUG');
   }
 });
