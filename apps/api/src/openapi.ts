@@ -983,7 +983,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       },
       '/v1/sequence-templates': {
         get: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics', responses: okResponse('Sequence templates') },
-        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', { type: 'object', required: ['slug', 'name', 'steps'] }), responses: okResponse('Saved sequence template') },
+        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', {
+          type: 'object', required: ['slug', 'name', 'steps'], properties: { slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' } },
+        }), responses: okResponse('Saved sequence template') },
       },
       '/v1/sequence-templates/{slug}': {
         delete: {

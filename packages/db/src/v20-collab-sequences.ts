@@ -109,7 +109,6 @@ const NOTIFICATION_KINDS: readonly NotificationKind[] = [
 const TEMPLATE_STATUSES: readonly SequenceTemplateStatus[] = ['active', 'paused', 'archived'];
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const TEMPLATE_SLUG_RE = /^[a-z][a-z0-9_-]{1,62}$/;
 const HREF_RE = /^(\/|https?:\/\/)/i;
 // The lookbehind rejects email addresses. The lookahead rejects handles over 64 characters
 // instead of cutting them down to a different, valid handle.
@@ -132,6 +131,15 @@ function invalidNotification(message: string): CrmDomainError {
 
 function invalidSteps(message: string): CrmDomainError {
   return new CrmDomainError(422, 'INVALID_SEQUENCE_STEPS', message);
+}
+
+function cadenceSlug(value: unknown): string {
+  const slug = slugSchema.safeParse(value);
+  if (!slug.success) {
+    throw new CrmDomainError(422, 'INVALID_CADENCE_SLUG',
+      'Use 2 to 63 lowercase letters, digits or underscores, starting with a letter.');
+  }
+  return slug.data;
 }
 
 function invalidTemplate(message: string): CrmDomainError {
@@ -486,9 +494,7 @@ export class CrmV20Repository {
           (expected && (template.id !== expected.template_id || template.template_revision !== expected.template_revision))) {
         throw new CrmDomainError(409, 'CADENCE_TEMPLATE_CHANGED', 'This sequence has changed or is inactive. Preview it again before enrolling.');
       }
-      if (!slugSchema.safeParse(template.slug).success) {
-        throw new CrmDomainError(422, 'INVALID_CADENCE_SLUG', 'Choose a sequence whose identifier uses only lowercase letters, digits and underscores.');
-      }
+      cadenceSlug(template.slug);
       return run(template, people => this.listOpenSequenceRuns(ctx, template.slug, people));
     }, { readOnly: expected === null });
   }
@@ -505,10 +511,7 @@ export class CrmV20Repository {
 
   async upsertSequenceTemplate(ctx: ActorContext, input: UpsertSequenceTemplateInput): Promise<SequenceTemplateRow> {
     assertCanEditTemplates(ctx);
-    const slug = trimmed(input.slug);
-    if (!TEMPLATE_SLUG_RE.test(slug)) {
-      throw invalidTemplate('slug must be 2 to 63 lowercase letters, digits, "_" or "-", starting with a letter');
-    }
+    const slug = cadenceSlug(input.slug);
     const name = trimmed(input.name);
     if (!name || name.length > 160) throw invalidTemplate('name is required and must be at most 160 characters');
     const description = trimmed(input.description) || null;
