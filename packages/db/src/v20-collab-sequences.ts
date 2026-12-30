@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { slugSchema } from '@archwayai/crm-contracts';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import { CrmDomainError, type ActorContext } from './repository.js';
 
@@ -72,9 +73,10 @@ export interface SequenceTemplateRow {
   updated_at: Date;
 }
 
-type StoredSequence = SequenceTemplateRow & { revision_time: string };
+export type StoredSequence = SequenceTemplateRow & { revision_time: string };
+type OpenSequenceRun = { person_id: string; cadence_slug: string; status: string };
 type VersionedSequence = SequenceTemplateRow & { template_revision: string };
-export type SequenceTemplateWithMetrics = SequenceTemplateRow & { metrics: SequenceMetrics };
+export type SequenceTemplateWithMetrics = VersionedSequence & { metrics: SequenceMetrics };
 
 function versionedSequence({ revision_time, ...template }: StoredSequence): VersionedSequence {
   const revision = createHash('sha256').update(JSON.stringify([
@@ -211,6 +213,18 @@ export function computeSequenceMetrics(
     metrics.reply_rate_bps = metrics.enrolled ? Math.round((metrics.replied * 10_000) / metrics.enrolled) : null;
   }
   return Object.fromEntries(byName);
+}
+
+export function sequenceTemplatesWithMetrics(
+  templates: StoredSequence[],
+  runs: Array<{ cadence_name: string; status: string; count: number }>,
+): SequenceTemplateWithMetrics[] {
+  return templates.map((template) => {
+    const matching = runs
+      .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
+      .map((run) => ({ ...run, cadence_name: template.slug }));
+    return { ...versionedSequence(template), metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
+  });
 }
 
 function assertCanEditTemplates(ctx: ActorContext): void {
@@ -421,7 +435,7 @@ export class CrmV20Repository {
   }
 
   /** Runs store the enrolled cadence in `cadence_slug`; some callers enroll by name, so both match. */
-  async listSequenceTemplates(ctx: ActorContext): Promise<Array<VersionedSequence & { metrics: SequenceMetrics }>> {
+  async listSequenceTemplates(ctx: ActorContext): Promise<SequenceTemplateWithMetrics[]> {
     const res = await withOrgReadQuery<{
       templates: StoredSequence[];
       runs: Array<{ cadence_name: string; status: string; count: number }>;
@@ -446,14 +460,7 @@ export class CrmV20Repository {
            ) r
          ), '[]'::jsonb) AS runs`,
     );
-    const templates = res.rows[0]?.templates ?? [];
-    const runs = res.rows[0]?.runs ?? [];
-    return templates.map((template) => {
-      const matching = runs
-        .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
-        .map((run) => ({ ...run, cadence_name: template.slug }));
-      return { ...versionedSequence(template), metrics: computeSequenceMetrics(matching)[template.slug] ?? emptyMetrics() };
-    });
+    return sequenceTemplatesWithMetrics(res.rows[0]?.templates ?? [], res.rows[0]?.runs ?? []);
   }
 
   async getSequenceTemplateBySlug(ctx: ActorContext, slug: string, lock?: 'for-update'): Promise<VersionedSequence | null> {
@@ -467,7 +474,7 @@ export class CrmV20Repository {
     ctx: ActorContext,
     slug: string,
     expected: { template_id?: unknown; template_revision?: unknown } | null,
-    run: (template: VersionedSequence) => Promise<T>,
+    run: (template: VersionedSequence, openRuns: (people: string[]) => Promise<OpenSequenceRun[]>) => Promise<T>,
   ): Promise<T> {
     return withOrgTx(this.pool, ctx.orgId, async () => {
       // The same row serializes competing enrollments through the duplicate check and inserts.
@@ -479,12 +486,15 @@ export class CrmV20Repository {
           (expected && (template.id !== expected.template_id || template.template_revision !== expected.template_revision))) {
         throw new CrmDomainError(409, 'CADENCE_TEMPLATE_CHANGED', 'This sequence has changed or is inactive. Preview it again before enrolling.');
       }
-      return run(template);
+      if (!slugSchema.safeParse(template.slug).success) {
+        throw new CrmDomainError(422, 'INVALID_CADENCE_SLUG', 'Choose a sequence whose identifier uses only lowercase letters, digits and underscores.');
+      }
+      return run(template, people => this.listOpenSequenceRuns(ctx, template.slug, people));
     }, { readOnly: expected === null });
   }
 
-  async listOpenSequenceRuns(ctx: ActorContext, slug: string, personIds: string[]) {
-    const res = await withOrgReadQuery<{ person_id: string; cadence_slug: string; status: string }>(
+  private async listOpenSequenceRuns(ctx: ActorContext, slug: string, personIds: string[]) {
+    const res = await withOrgReadQuery<OpenSequenceRun>(
       this.pool, ctx.orgId,
       `SELECT DISTINCT person_id, cadence_slug, status FROM public.crm_cadence_runs
        WHERE cadence_slug = $1 AND person_id = ANY($2::uuid[]) AND status IN ('active', 'paused')`,

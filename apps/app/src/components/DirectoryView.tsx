@@ -2670,8 +2670,7 @@ function Directory({
   };
 
   const sequenceTemplate = sequenceTemplates.find((t) => t.slug === sequenceSlug);
-  // Template slugs may contain hyphens but cadence slugs may not, so both sources are normalized.
-  const cadenceSlug = slugify(sequenceTemplate?.slug ?? cadenceName, { prefix: 'v', maxLength: 62 });
+  const cadenceSlug = sequenceTemplate?.slug ?? slugify(cadenceName, { prefix: 'v', maxLength: 62 });
   const cadenceTemplate = cadenceRuns.find((r) => r.cadence_slug === cadenceSlug && r.steps_json?.length);
   const cadenceSteps = toBulkCadenceSteps(cadenceTemplate?.steps_json ?? DEFAULT_CADENCE_STEPS);
 

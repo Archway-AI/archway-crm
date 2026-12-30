@@ -142,6 +142,7 @@ import {
   type PolicyAccess,
   type PolicyChannel,
   type PolicyDomain,
+  type SequenceStep,
   type TerritoryRuleRow,
   type UserMemoryKind,
   type WorkspacePolicy,
@@ -8380,6 +8381,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return c.json({ ok: true, runs, health: summarizeCadenceRunHealth(runs) });
   });
 
+  const savedSteps = (steps: SequenceStep[], requiresApproval: boolean) => steps.map(step => ({
+    delay_hours: step.delay_days * 24,
+    subject: step.subject,
+    body_text: step.body_template,
+    requires_approval: requiresApproval,
+  }));
+
   const batchEnrollment = async (c: Context<{ Variables: ApiVariables }>, mode: 'preview' | 'review' | 'enroll') => {
     const actor = c.get('actor');
     if (actor.role === 'read_only') {
@@ -8405,11 +8413,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
 
     const { tpl, plan, enrolled } = await v20.withSequenceEnrollment(
-      actor, sequenceSlug, mode === 'preview' ? null : body, async (tpl) => {
+      actor, sequenceSlug, mode === 'preview' ? null : body, async (tpl, openRuns) => {
         const personRecords = await cfg.repo.getRecordsByIds(actor, 'person', personIds.slice(0, 100));
         const recordIds = personRecords.map(person => String(person.id));
         const mailboxes = await phase2.listMailboxes(actor);
-        const existingRuns = await v20.listOpenSequenceRuns(actor, tpl.slug, recordIds);
+        const existingRuns = await openRuns(recordIds);
         const eligibilityFlags = await phase2.getCommercialEligibilityFlags(actor, recordIds);
 
         const people = personRecords
@@ -8446,12 +8454,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
 
         if (mode === 'preview') return { tpl, plan, enrolled: [] };
 
-        const steps = tpl.steps_json.map((step) => ({
-          delay_hours: step.delay_days * 24,
-          subject: step.subject,
-          body_text: step.body_template,
-          requires_approval: mode === 'review',
-        }));
+        const steps = savedSteps(tpl.steps_json, mode === 'review');
 
         const enrolled: Array<{ run_id: string; person_id: string; email: string; mailbox_id: string; mailbox_email: string }> = [];
         for (const assignment of plan.assignments) {
@@ -8511,25 +8514,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enroll cadences');
     const raw = (await c.req.json()) as Record<string, unknown>;
-    const { sequence_slug, template_id, template_revision, ...rest } = raw;
-    if (typeof sequence_slug === 'string' && sequence_slug.trim() && !Array.isArray(raw.steps)) {
-      const run = await v20.withSequenceEnrollment(actor, sequence_slug.trim(), { template_id, template_revision }, async tpl => {
-        const input = enrollCadenceRequestSchema.parse({
-          ...rest,
-          cadence_slug: typeof raw.cadence_slug === 'string' && raw.cadence_slug.trim() ? raw.cadence_slug.trim() : tpl.slug,
-          steps: tpl.steps_json.map(step => ({
-            delay_hours: step.delay_days * 24, subject: step.subject, body_text: step.body_template,
-            requires_approval: false,
-          })),
-        });
-        if ((await v20.listOpenSequenceRuns(actor, input.cadence_slug, [input.person_id])).length) {
+    const { sequence_slug, template_id, template_revision, steps: _steps, cadence_slug: _slug, ...recipient } = raw;
+    if (typeof sequence_slug === 'string' && sequence_slug.trim()) {
+      const run = await v20.withSequenceEnrollment(actor, sequence_slug.trim(), { template_id, template_revision }, async (tpl, openRuns) => {
+        const input = enrollCadenceRequestSchema.omit({ cadence_slug: true, steps: true }).parse(recipient);
+        if ((await openRuns([input.person_id])).length) {
           throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
         }
-        return enrollRepCadence(workerDeps, actor, input);
+        return enrollRepCadence(workerDeps, actor, {
+          ...input, cadence_slug: tpl.slug, steps: savedSteps(tpl.steps_json, false),
+        });
       });
       return c.json({ ok: true, run }, 201);
     }
-    const run = await enrollRepCadence(workerDeps, actor, enrollCadenceRequestSchema.parse(raw));
+    const input = enrollCadenceRequestSchema.parse(raw);
+    if (await v20.getSequenceTemplateBySlug(actor, input.cadence_slug)) {
+      throw new CrmDomainError(409, 'CADENCE_SLUG_IN_USE', 'This identifier belongs to a saved sequence. Choose a different custom identifier.');
+    }
+    const run = await enrollRepCadence(workerDeps, actor, input);
     return c.json({ ok: true, run }, 201);
   });
 
