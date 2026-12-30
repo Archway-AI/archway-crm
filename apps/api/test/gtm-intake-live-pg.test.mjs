@@ -262,6 +262,31 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.equal(updated.consent_state, 'withdrawn');
     });
 
+    await t.test('person imports preserve ownership and visibility unless supplied, including row retries', async () => {
+      const email = 'owned@choices.example';
+      const { record } = await api('POST', 'objects/person/records', {
+        email, owner_id: 'key_rep', visibility_scope: 'owner_only', consent_state: 'withdrawn',
+      }, 201);
+      const current = async () => (await withOrgReadQuery(pool, org,
+        'SELECT owner_id, visibility_scope, consent_state, title FROM public.crm_people WHERE id=$1', [record.id])).rows[0];
+      const expected = { owner_id: 'key_rep', visibility_scope: 'owner_only', consent_state: 'withdrawn' };
+      for (const retry of [true, false]) {
+        const title = retry ? 'Buyer' : 'Lead buyer';
+        const rows = [{ email, title }];
+        if (retry) rows.push({ email: 'bad@choices.example', company_id: 'invalid-company-id' });
+        const { job } = await api('POST', 'bulk/jobs', { kind: 'ingest', object_slug: 'person', unique_field: 'email', rows }, 201);
+        assert.equal(job.processed_rows, 1);
+        assert.equal(job.failed_rows, Number(retry));
+        assert.deepEqual(await current(), { ...expected, title });
+      }
+      await api('POST', 'objects/person/batch/upsert', {
+        uniqueField: 'email', records: [{ email, owner_id: 'new_rep', visibility_scope: 'team' }],
+      });
+      assert.deepEqual(await current(), {
+        owner_id: 'new_rep', visibility_scope: 'team', consent_state: 'withdrawn', title: 'Lead buyer',
+      });
+    });
+
     await t.test('editing a title loaded before an opt-out preserves the newer withdrawal', async () => {
       const { record } = await api('POST', 'objects/person/records', {
         email: 'edit@choices.example', consent_state: 'granted',
