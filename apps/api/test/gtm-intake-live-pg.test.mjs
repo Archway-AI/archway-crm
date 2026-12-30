@@ -219,6 +219,20 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       }
     });
 
+    await t.test('batch imports keep a withdrawal when later rows only change contact details', async () => {
+      const address = 'import@choices.example';
+      const batch = records => api('POST', 'objects/person/batch/upsert', { uniqueField: 'email', records });
+      const { results } = await batch([{ email: address, consent_state: 'withdrawn' }]);
+      const id = results[0].id;
+      assert.equal((await read('person', id)).consent_state, 'withdrawn');
+      await batch([{ email: address, first_name: 'Fran' }]);
+      assert.equal((await read('person', id)).consent_state, 'withdrawn');
+      await batch([{ email: address, consent_state: 'granted' }]);
+      assert.equal((await read('person', id)).consent_state, 'granted');
+      await batch([{ email: address, consent_state: 'withdrawn' }, { email: address.toUpperCase(), consent_state: 'unknown' }]);
+      assert.equal((await read('person', id)).consent_state, 'withdrawn');
+    });
+
     await t.test('cohort refreshes preserve opt-outs until an explicit grant', async () => {
       const address = 'customer@choices.example';
       const control = 'other@choices.example';
