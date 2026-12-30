@@ -200,10 +200,18 @@ interface SequenceDraftStep {
 }
 
 export interface SavedSequenceTemplate {
+  id: string;
+  template_revision: string;
   slug: string;
   name: string;
   status?: string;
   steps_json: Array<{ delay_days: number; subject: string; body_template: string }>;
+}
+
+interface SequenceDraft {
+  template: Pick<SavedSequenceTemplate, 'id' | 'name' | 'template_revision'> | null;
+  slug: string;
+  steps: SequenceDraftStep[];
 }
 
 /** Matches how the API expands a saved template when it enrolls by `sequence_slug`. */
@@ -409,11 +417,11 @@ export function InboxWorkspace({
   const templateTrigger = useRef<HTMLElement | null>(null);
   const [savingTpl, setSavingTpl] = useState(false);
 
-  const [seqSlug, setSeqSlug] = useState('post_sample_followup');
   const [seqMailboxId, setSeqMailboxId] = useState('');
   const [seqPersonId, setSeqPersonId] = useState('');
   const [seqDealId, setSeqDealId] = useState('');
-  const initialSteps: SequenceDraftStep[] = [    {
+  const initialSteps: SequenceDraftStep[] = [
+    {
       delay_hours: 0,
       subject: 'Checking in on your wholesale tasting kit',
       body_text: 'Hi there, wanted to make sure the samples arrived cleanly and see what questions your team has.',
@@ -426,23 +434,28 @@ export function InboxWorkspace({
       requires_approval: false,
     },
   ];
-  const [seqSteps, setSeqSteps] = useState(initialSteps);
+  const initialSequence = { template: null, slug: 'post_sample_followup', steps: initialSteps };
+  const [{ template: selectedSequence, slug: seqSlug, steps: seqSteps }, setSequenceDraft] = useState<SequenceDraft>(initialSequence);
+  const editSeqSteps = (update: (steps: SequenceDraftStep[]) => SequenceDraftStep[]) => {
+    setSequenceDraft(draft => ({
+      template: null,
+      slug: draft.template ? `custom_${draft.slug}`.slice(0, 62) : draft.slug,
+      steps: update(draft.steps),
+    }));
+  };
   const [showIdentifier, setShowIdentifier] = useState(false);
   const [previewEnrollment, setPreviewEnrollment] = useState(false);
   const closeEnrollment = () => {
     setShowIdentifier(false);
     setPreviewEnrollment(false);
-    setSeqSteps(initialSteps);
-    setSeqSlug('post_sample_followup');
+    setSequenceDraft(initialSequence);
     setSeqPersonId('');
     setSeqMailboxId('');
     setSeqDealId('');
-    setSelectedSequenceSlug('');
     setPanel(null);
   };
   const [enrollingSeq, setEnrollingSeq] = useState(false);
   const [savedSequenceTemplates, setSavedSequenceTemplates] = useState<SavedSequenceTemplate[]>(initialSeqTemplates);
-  const [selectedSequenceSlug, setSelectedSequenceSlug] = useState('');
   const [cadenceRefreshTick, setCadenceRefreshTick] = useState(0);
 
   const loadAll = useCallback(async () => {
@@ -824,11 +837,9 @@ export function InboxWorkspace({
   };
 
   const applySequenceTemplate = (slug: string) => {
-    setSelectedSequenceSlug(slug);
     const template = savedSequenceTemplates.find((t) => t.slug === slug);
     if (!template) return;
-    setSeqSlug(template.slug);
-    setSeqSteps(hydrateSequenceSteps(template));
+    setSequenceDraft({ template, slug: template.slug, steps: hydrateSequenceSteps(template) });
   };
 
   const handleEnrollSequence = async (e: React.FormEvent) => {
@@ -838,7 +849,11 @@ export function InboxWorkspace({
       setErrorMsg(!seqSlug.trim() ? 'Enter a sequence identifier.' : 'Enter a delay of zero hours or more.');
       return;
     }
-    const normalizedSlug = slugify(seqSlug, { prefix: 't', maxLength: 62 });
+    if (selectedSequence && (!selectedSequence.id || !selectedSequence.template_revision)) {
+      setErrorMsg('This sequence has no confirmed revision. Refresh Inbox and select it again.');
+      return;
+    }
+    const normalizedSlug = selectedSequence ? seqSlug : slugify(seqSlug, { prefix: 't', maxLength: 62 });
     if (!normalizedSlug || !seqMailboxId || !seqPersonId || seqSteps.length === 0) {
       if (!normalizedSlug) setShowIdentifier(true);
       setErrorMsg('Select a rep mailbox, target contact, sequence name, and at least 1 step.');
@@ -863,12 +878,18 @@ export function InboxWorkspace({
           mailbox_id: seqMailboxId,
           person_id: seqPersonId,
           ...(seqDealId ? { deal_id: seqDealId } : {}),
-          steps: seqSteps.map((s) => ({
-            delay_hours: Math.max(0, Math.round(Number(s.delay_hours) || 0)),
-            subject: s.subject.trim() || 'Follow-up',
-            body_text: s.body_text.trim() || 'Checking in.',
-            requires_approval: s.requires_approval,
-          })),
+          ...(selectedSequence ? {
+            sequence_slug: seqSlug,
+            template_id: selectedSequence.id,
+            template_revision: selectedSequence.template_revision,
+          } : {
+            steps: seqSteps.map((s) => ({
+              delay_hours: Math.max(0, Math.round(Number(s.delay_hours) || 0)),
+              subject: s.subject.trim() || 'Follow-up',
+              body_text: s.body_text.trim() || 'Checking in.',
+              requires_approval: s.requires_approval,
+            })),
+          }),
         }),
       });
       const json = (await res.json()) as { ok?: boolean; run?: CadenceRunRow; error?: { message?: string } };
@@ -1478,7 +1499,7 @@ export function InboxWorkspace({
 
           {panel === 'contact' && <RecordPanel
             title={previewEnrollment
-              ? 'Preview ' + (savedSequenceTemplates.find(t => t.slug === selectedSequenceSlug)?.name ?? 'custom sequence') +
+              ? 'Preview ' + (selectedSequence?.name ?? 'custom sequence') +
                 ' for ' + (sequenceContact?.first_name || sequenceContact?.primary_email_norm || 'contact')
               : 'Add a contact to a sequence'}
             submit={previewEnrollment ? 'Start sequence' : 'Preview sequence'}
@@ -1486,6 +1507,9 @@ export function InboxWorkspace({
               onClick={() => setPreviewEnrollment(false)}>Back</Button> : null}
             busy={enrollingSeq} onSubmit={handleEnrollSequence} onClose={closeEnrollment}>
               {errorMsg && <p role="alert">{errorMsg}</p>}
+              <small className="crm-help" role="status">{selectedSequence
+                ? 'Editing the steps or identifier creates a custom copy. The saved sequence stays unchanged.'
+                : 'Custom sequence. It runs independently of saved sequences.'}</small>
               {previewEnrollment ? <>
                 <dl className="crm-plain-facts">
                   <dt>Recipient</dt><dd>{sequenceContact?.primary_email_norm || 'Not known'}</dd>
@@ -1511,7 +1535,7 @@ export function InboxWorkspace({
                     placeholder="Checking in." disabled={enrollingSeq}
                     onChange={event => {
                       const body_text = event.currentTarget.value;
-                      setSeqSteps(steps => steps.map((step, i) => i ? step : {...step, body_text}));
+                      editSeqSteps(steps => steps.map((step, i) => i ? step : {...step, body_text}));
                     }}/>
                 </label>
                 {!seqSteps[0]?.body_text.trim() && <p>The empty first email will say “Checking in.”</p>}
@@ -1536,7 +1560,8 @@ export function InboxWorkspace({
                 <CrmSelect
                   id="inbox-seq-template"
                   ariaLabel="Sequence"
-                  value={selectedSequenceSlug}
+                  value={selectedSequence ? seqSlug : ''}
+                  triggerLabel={selectedSequence?.name}
                   options={savedSequenceOptions}
                   placeholder="Custom sequence"
                   disabled={savedSequenceTemplates.length === 0}
@@ -1587,10 +1612,7 @@ export function InboxWorkspace({
                   onInvalid={() => { setShowIdentifier(true); setErrorMsg("Enter a sequence identifier."); }}
                   placeholder="e.g. post_sample_followup"
                   value={seqSlug}
-                  onChange={(e) => {
-                    setSeqSlug(e.target.value);
-                    setSelectedSequenceSlug('');
-                  }}
+                  onChange={(e) => setSequenceDraft({ template: null, slug: e.target.value, steps: seqSteps })}
                 />
               </div>
 
@@ -1621,7 +1643,7 @@ export function InboxWorkspace({
                             min="0"
                             value={step.delay_hours}
                             onChange={(e) =>
-                              setSeqSteps((prev) =>
+                              editSeqSteps((prev) =>
                                 prev.map((s, i) => (i === idx ? { ...s, delay_hours: Number(e.target.value) || 0 } : s)),
                               )
                             }
@@ -1631,7 +1653,7 @@ export function InboxWorkspace({
                           <Checkbox
                             checked={step.requires_approval}
                             onCheckedChange={(checked) =>
-                              setSeqSteps((prev) =>
+                              editSeqSteps((prev) =>
                                 prev.map((s, i) => (i === idx ? { ...s, requires_approval: checked === true } : s)),
                               )
                             }
@@ -1642,7 +1664,7 @@ export function InboxWorkspace({
                           type="button"
                           className="crm-btn crm-btn-ghost crm-btn-sm"
                           disabled={seqSteps.length <= 1}
-                          onClick={() => setSeqSteps((prev) => prev.filter((_, i) => i !== idx))}
+                          onClick={() => editSeqSteps((prev) => prev.filter((_, i) => i !== idx))}
                           aria-label={`Remove step ${idx + 1}`}
                         >
                           <Trash2 size={12} />
@@ -1657,7 +1679,7 @@ export function InboxWorkspace({
                         placeholder="Email subject line"
                         value={step.subject}
                         onChange={(e) =>
-                          setSeqSteps((prev) =>
+                          editSeqSteps((prev) =>
                             prev.map((s, i) => (i === idx ? { ...s, subject: e.target.value } : s)),
                           )
                         }
@@ -1672,7 +1694,7 @@ export function InboxWorkspace({
                         placeholder="Email message body"
                         value={step.body_text}
                         onChange={(e) =>
-                          setSeqSteps((prev) =>
+                          editSeqSteps((prev) =>
                             prev.map((s, i) => (i === idx ? { ...s, body_text: e.target.value } : s)),
                           )
                         }
@@ -1687,7 +1709,7 @@ export function InboxWorkspace({
                   type="button"
                   className="crm-btn crm-btn-sm"
                   onClick={() =>
-                    setSeqSteps((prev) => [
+                    editSeqSteps((prev) => [
                       ...prev,
                       { delay_hours: 96, subject: 'Quick follow-up', body_text: 'Let me know if you want to review options.', requires_approval: false },
                     ])
