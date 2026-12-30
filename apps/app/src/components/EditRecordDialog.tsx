@@ -306,9 +306,9 @@ export function EditRecordDialog({
         last_name: lastName.trim() || null,
         primary_email_norm: email.trim() || null,
         title: jobTitle.trim() || null,
-        consent_state: consentState,
         company_id: personCompanyId || null,
       };
+      if (consentState !== (record.consent_state ?? 'unknown')) patch.consent_state = consentState;
     } else if (slug === 'company') {
       if (!companyName.trim()) {
         setError('Company name is required.');
