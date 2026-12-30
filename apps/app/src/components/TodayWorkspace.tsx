@@ -69,6 +69,8 @@ interface TodayData {
 }
 
 interface GtmSweepView {
+  source_incomplete?: boolean;
+  incomplete_reason?: string | null;
   generated_at: string;
   dry_run: boolean;
   counts: {
@@ -77,6 +79,7 @@ interface GtmSweepView {
     single_threaded_deals: number;
     threading_at_risk_cents: number;
     renewals_upcoming_90d: number;
+    renewals_incomplete?: boolean;
     dreaming_has_drift: boolean;
     dreaming_lines_added: number;
   };

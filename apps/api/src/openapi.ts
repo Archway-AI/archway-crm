@@ -558,7 +558,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
           requestBody: jsonBody('Executive digest options', { type: 'object' }),
-          responses: okResponse('Executive GTM digest'),
+          responses: okResponse('Digest with source_incomplete and incomplete_reason for renewals'),
         },
       },
       '/v1/products': {
@@ -2016,7 +2016,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           tags: ['GTM Router'],
           security: bearerSecurity,
           summary: 'Run daily GTM command sweep',
-          responses: okResponse('Command sweep'),
+          responses: okResponse('Sweep with source_incomplete and incomplete_reason for renewals'),
         },
       },
       '/v1/cadences/preview-batch': {

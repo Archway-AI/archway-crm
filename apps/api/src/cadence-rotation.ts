@@ -6,7 +6,7 @@
  */
 
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
-import type { RenewalRadarSummary } from './renewal-radar.js';
+import { renewalSourceStatus, type RenewalRadarSummary, type RenewalSourceStatus } from './renewal-radar.js';
 import type { RevivalRadarSummary } from './revival-and-evidence.js';
 
 export interface RotationMailboxInput {
@@ -223,7 +223,7 @@ export function summarizeCadenceRunHealth(runs: readonly Record<string, unknown>
   };
 }
 
-export interface GtmCommandSweepSummary {
+export interface GtmCommandSweepSummary extends RenewalSourceStatus {
   generated_at: string;
   dry_run: boolean;
   counts: {
@@ -232,6 +232,7 @@ export interface GtmCommandSweepSummary {
     single_threaded_deals: number;
     threading_at_risk_cents: number;
     renewals_upcoming_90d: number;
+    renewals_incomplete: boolean;
     dreaming_has_drift: boolean;
     dreaming_lines_added: number;
   };
@@ -265,6 +266,7 @@ export function buildGtmCommandSweepSummary(input: {
   const revivalsTotal = input.revivalRadar?.total_revivable_deals ?? 0;
   const singleThreaded = input.threadingGaps?.single_threaded_count ?? 0;
   const threadingAtRisk = input.threadingGaps?.at_risk_pipeline_cents ?? 0;
+  const renewalStatus = renewalSourceStatus(input.renewals);
   const renewalsUpcoming = input.renewals?.counts.total_upcoming ?? 0;
   const dreamingHasDrift = Boolean(input.dreamingProposal?.changed);
   const dreamingLinesAdded = input.dreamingProposal?.lines_added ?? 0;
@@ -313,6 +315,17 @@ export function buildGtmCommandSweepSummary(input: {
     });
   }
 
+  if (renewalStatus.source_incomplete || renewalsUpcoming > 0) {
+    topActions.push({
+      code: 'REVIEW_RENEWALS',
+      label: renewalStatus.source_incomplete
+        ? 'Check renewal data'
+        : `Review ${renewalsUpcoming} upcoming ${renewalsUpcoming === 1 ? 'renewal' : 'renewals'}`,
+      detail: renewalStatus.incomplete_reason ?? 'Review renewal dates and opportunities in the next 90 days.',
+      href: '/reports?tab=renewals',
+    });
+  }
+
   if (topActions.length === 0) {
     topActions.push({
       code: 'ALL_CLEAR',
@@ -324,6 +337,7 @@ export function buildGtmCommandSweepSummary(input: {
 
   return {
     generated_at: generatedAt,
+    ...renewalStatus,
     dry_run: input.dryRun,
     counts: {
       revivals_ready_now: revivalsReady,
@@ -331,6 +345,7 @@ export function buildGtmCommandSweepSummary(input: {
       single_threaded_deals: singleThreaded,
       threading_at_risk_cents: threadingAtRisk,
       renewals_upcoming_90d: renewalsUpcoming,
+      renewals_incomplete: renewalStatus.source_incomplete,
       dreaming_has_drift: dreamingHasDrift,
       dreaming_lines_added: dreamingLinesAdded,
     },

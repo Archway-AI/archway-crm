@@ -306,6 +306,8 @@ interface EvidenceDropData {
 }
 
 interface ExecutiveDigestPayload {
+  source_incomplete?: boolean;
+  incomplete_reason?: string | null;
   quarter: string;
   currency: string | null;
   generated_at: string;
@@ -473,13 +475,14 @@ export function formatMissingFxNotice(
 export function ExecutiveDigestCommandPills({
   digest,
 }: {
-  digest: Pick<ExecutiveDigestPayload, 'currency' | 'gtm_command_center'>;
+  digest: Pick<ExecutiveDigestPayload, 'currency' | 'gtm_command_center' | 'source_incomplete' | 'incomplete_reason'>;
 }) {
   const gtm = digest.gtm_command_center;
   if (!gtm) return null;
   const missingFx = formatMissingFxNotice(gtm.missing_fx_pairs, 'digest');
   return (
     <>
+      {digest.source_incomplete && <p className="crm-subtle-banner" role="status">{digest.incomplete_reason}</p>}
       {missingFx && <p className="crm-subtle-banner" role="status">{missingFx}</p>}
       <dl className="crm-plain-facts">
         <dt>Top source</dt><dd>{!missingFx && gtm.top_origin_bucket ? formatHumanLabel(gtm.top_origin_bucket) : 'Not known'}</dd>
