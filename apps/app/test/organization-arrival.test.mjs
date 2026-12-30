@@ -43,7 +43,7 @@ test('failed account changes do not show the previous workspace', () => {
   for (const error of ['invalid', 'expired', 'token_failed', 'refused']) {
     const failed = new Response(null, { status: 302, headers: { Location: '/today?auth=' + error } });
     assert.equal(afterConsoleCallback(failed, consoleUrl, false), failed);
-    assert.equal(afterConsoleCallback(failed, consoleUrl, true).headers.get('location'), consoleUrl + '/apps?launch=unavailable');
+    assert.equal(afterConsoleCallback(failed, consoleUrl, true).headers.get('location'), consoleUrl + '/apps?launch=retry');
   }
 });
 

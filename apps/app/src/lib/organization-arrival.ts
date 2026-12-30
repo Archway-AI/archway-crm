@@ -31,7 +31,7 @@ function unavailable(consoleUrl: string) {
 // On a cancelled account switch, Today could still show the previous workspace.
 export function afterConsoleCallback(response: Response, consoleUrl: string, couldOpenWorkspace: boolean) {
   if (couldOpenWorkspace && !response.headers.has('Set-Cookie') && response.headers.get('Location')?.startsWith('/today?auth=')) {
-    return unavailable(consoleUrl);
+    return redirect(new URL('/apps?launch=retry', consoleUrl).href);
   }
   return response;
 }

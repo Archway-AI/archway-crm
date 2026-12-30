@@ -64,7 +64,7 @@ export default async function RootLayout({ children }: { children: ReactNode }) 
     >
       <body>
         {requiresSignIn ? (
-          <CrmSignIn />
+          <CrmSignIn consoleUrl={auth.cfg?.consoleUrl} />
         ) : (
           <CrmAppFrame
             organizationName={process.env.ARCHWAY_CRM_ORG_NAME || (shell.source === 'preview' ? 'Sample organization' : undefined)}
