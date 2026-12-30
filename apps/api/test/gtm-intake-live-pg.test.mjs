@@ -233,6 +233,35 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.equal((await read('person', id)).consent_state, 'withdrawn');
     });
 
+    await t.test('CSV import keeps an opt-out when the next row has no decision', async () => {
+      const address = 'csv@choices.example';
+      const { record } = await api('POST', 'objects/person/records', { email: address, consent_state: 'granted' }, 201);
+      const { job } = await api('POST', 'bulk/csv', {
+        object_slug: 'person', unique_field: 'primary_email_norm', dry_run: false,
+        csv_text: 'email,consent_state\n' + address + ',withdrawn\n' + address.toUpperCase() + ',unknown',
+      }, 201);
+      assert.equal(job.processed_rows, 2);
+      assert.equal(job.failed_rows, 0);
+      assert.equal((await read('person', record.id)).consent_state, 'withdrawn');
+    });
+
+    await t.test('a bad row cannot release an unrelated opted-out buyer during bulk import', async () => {
+      const address = 'mixed@choices.example';
+      const { record } = await api('POST', 'objects/person/records', { email: address, consent_state: 'withdrawn' }, 201);
+      const { job } = await api('POST', 'bulk/jobs', {
+        kind: 'ingest', object_slug: 'person', unique_field: 'email',
+        rows: [
+          { email: address, consent_state: 'unknown', title: 'Buyer' },
+          { email: 'invalid@choices.example', consent_state: 'unsupported' },
+        ],
+      }, 201);
+      assert.equal(job.processed_rows, 1);
+      assert.equal(job.failed_rows, 1);
+      const updated = await read('person', record.id);
+      assert.equal(updated.title, 'Buyer');
+      assert.equal(updated.consent_state, 'withdrawn');
+    });
+
     await t.test('cohort refreshes preserve opt-outs until an explicit grant', async () => {
       const address = 'customer@choices.example';
       const control = 'other@choices.example';
