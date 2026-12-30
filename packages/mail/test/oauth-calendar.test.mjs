@@ -37,7 +37,9 @@ test('AES-256-GCM sealed envelope roundtrips and rejects tampered AAD or ciphert
   assert.deepEqual(restored, payload);
 
   assert.throws(() => unsealJsonEnvelope(sealed, 'org_beta:wrong_aad', MASTER_KEY));
-  assert.throws(() => unsealJsonEnvelope({ ...sealed, ciphertext: sealed.ciphertext.slice(0, -2) + 'AA' }, aad, MASTER_KEY));
+  const first = sealed.ciphertext.startsWith('A') ? 'B' : 'A';
+  const ciphertext = first + sealed.ciphertext.slice(1);
+  assert.throws(() => unsealJsonEnvelope({ ...sealed, ciphertext }, aad, MASTER_KEY));
 });
 
 test('PKCE S256, signed OAuth state, authorize URL, exchange, refresh, and email lookup', async () => {
