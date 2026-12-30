@@ -1646,7 +1646,7 @@ export class CrmPhase2Repository {
            FROM public.crm_activities a
            LEFT JOIN LATERAL regexp_matches(
              CASE WHEN a.helpdesk_ticket_json IS NULL THEN a.summary END,
-             '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+)$', 'i'
+             '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\](?: #(.+))?', 'i'
            ) AS ticket(parts) ON true
            CROSS JOIN LATERAL (SELECT string_to_array(ticket.parts[3], ': ') AS fields) legacy
            WHERE a.kind = 'helpdesk_ticket'

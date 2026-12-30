@@ -530,14 +530,18 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       const { record } = await api('POST', 'objects/person/records', {
         first_name: 'Ren', email: 'ren@legacy.example',
       }, 201);
-      for (const [summary, days] of [['Helpdesk [URGENT] missing ID', 2], ['Helpdesk [normal] another note', 1]]) {
+      const phase2 = new CrmPhase2Repository(pool, repo);
+      const hasHold = async () => (await phase2.getCommercialEligibilityFlags({ orgId: org }, [record.id]))[record.id].has_open_critical_support;
+      const log = async (summary, days) => {
         await api('POST', 'activities', {
           object_slug: 'person', record_id: record.id, kind: 'helpdesk_ticket', summary,
           occurred_at: new Date(Date.now() - days * 86_400_000).toISOString(),
         }, 201);
-      }
-      const phase2 = new CrmPhase2Repository(pool, repo);
-      const flags = await phase2.getCommercialEligibilityFlags({ orgId: org }, [record.id]);
-      assert.equal(flags[record.id].has_open_critical_support, true);
+      };
+      await log('Helpdesk [HIGH · resolved] missing ID', 1);
+      assert.equal(await hasHold(), false);
+      await log('Helpdesk [URGENT] missing ID, subject mentions [resolved]', 2);
+      await log('Helpdesk [normal] another note', 1);
+      assert.equal(await hasHold(), true);
     });
   });
