@@ -2248,9 +2248,11 @@ export class CrmRepository {
          last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
          title = COALESCE(EXCLUDED.title, public.crm_people.title),
          company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
-         owner_id = COALESCE(EXCLUDED.owner_id, public.crm_people.owner_id),
+         owner_id = CASE WHEN EXCLUDED.primary_email_norm = ANY($14::text[])
+           THEN EXCLUDED.owner_id ELSE public.crm_people.owner_id END,
          team_id = COALESCE(EXCLUDED.team_id, public.crm_people.team_id),
-         visibility_scope = COALESCE(EXCLUDED.visibility_scope, public.crm_people.visibility_scope),
+         visibility_scope = CASE WHEN EXCLUDED.primary_email_norm = ANY($15::text[])
+           THEN EXCLUDED.visibility_scope ELSE public.crm_people.visibility_scope END,
          relationship_score = CASE WHEN EXCLUDED.relationship_score > 0 THEN EXCLUDED.relationship_score ELSE public.crm_people.relationship_score END,
          cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
          consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
@@ -2271,6 +2273,8 @@ export class CrmRepository {
         entries.map((e) => (e.merged.cdp_profile_id ? String(e.merged.cdp_profile_id) : null)),
         entries.map((e) => JSON.stringify(e.merged.custom_fields ?? {})),
         entries.map((e) => personConsent(e.merged.consent_state)),
+        entries.filter((e) => e.merged.owner_id != null).map((e) => e.normKey),
+        entries.filter((e) => e.merged.visibility_scope != null).map((e) => e.normKey),
       ],
     );
 
