@@ -85,6 +85,18 @@ function personConsent(value: unknown, previous?: unknown): 'granted' | 'withdra
   return previous === 'granted' || previous === 'withdrawn' ? previous : 'unknown';
 }
 
+function mergeImportFields(
+  previous: Record<string, unknown> | undefined,
+  row: Record<string, unknown>,
+  isPersonEmail: boolean,
+): Record<string, unknown> {
+  const merged = { ...previous, ...row };
+  if (isPersonEmail && previous && (row.consent_state == null || row.consent_state === 'unknown')) {
+    merged.consent_state = previous.consent_state;
+  }
+  return merged;
+}
+
 const RECOGNIZED_ORIGIN_BUCKETS = new Set<string>(gtmOriginBucketSchema.options);
 
 const RECOGNIZED_ORIGIN_BUCKETS_SQL = `ARRAY[${[...RECOGNIZED_ORIGIN_BUCKETS].map((b) => `'${b}'`).join(', ')}]`;
@@ -1686,7 +1698,7 @@ export class CrmRepository {
                first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
                company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
                relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
-             WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $19
+             WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $19 AND consent_state = $20
              RETURNING *
            ),
            aud AS (
@@ -1716,6 +1728,7 @@ export class CrmRepository {
             ctx.ledgerReceiptId ?? null,
             JSON.stringify(diff),
             existing.owner_id ?? null,
+            existing.consent_state,
           ],
         );
         if (res.rows[0]) return res.rows[0];
@@ -2222,7 +2235,7 @@ export class CrmRepository {
       });
     }
 
-    const res = await client.query<{ id: string; primary_email_norm: string; inserted: boolean }>(
+    const res = await client.query<{ id: string; primary_email_norm: string; consent_state: string; inserted: boolean }>(
       `INSERT INTO public.crm_people
         (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
        SELECT $1, u.first_name, u.last_name, u.email, u.title, u.company_id, u.owner_id, u.team_id, u.visibility_scope, u.relationship_score, u.cdp_profile_id, u.custom_fields, u.consent_state
@@ -2243,7 +2256,7 @@ export class CrmRepository {
          consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
          custom_fields = public.crm_people.custom_fields || EXCLUDED.custom_fields,
          updated_at = now()
-       RETURNING id, primary_email_norm, (xmax = 0) AS inserted`,
+       RETURNING id, primary_email_norm, consent_state, (xmax = 0) AS inserted`,
       [
         ctx.orgId,
         entries.map((e) => (e.merged.first_name !== undefined && e.merged.first_name !== null ? String(e.merged.first_name) : null)),
@@ -2270,7 +2283,7 @@ export class CrmRepository {
         ctx.orgId,
         res.rows.map((r) => r.id),
         res.rows.map((r) => (r.inserted ? 'record.created' : 'record.updated')),
-        res.rows.map((r) => JSON.stringify({ primary_email_norm: r.primary_email_norm })),
+        res.rows.map((r) => JSON.stringify({ primary_email_norm: r.primary_email_norm, consent_state: r.consent_state })),
         ctx.sourceKind,
         ctx.actorKind,
         ctx.actorId,
@@ -2526,11 +2539,10 @@ export class CrmRepository {
         throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid ${uniqueField} '${rawVal}'`);
       }
       const prev = coalesced.get(normKey);
-      const merged = { ...prev?.merged, ...rec };
-      if (isPersonEmail && prev) {
-        merged.consent_state = personConsent(rec.consent_state, prev.merged.consent_state);
-      }
-      coalesced.set(normKey, { raw: rawVal, merged });
+      coalesced.set(normKey, {
+        raw: rawVal,
+        merged: mergeImportFields(prev?.merged, rec, isPersonEmail),
+      });
     }
 
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
@@ -3342,7 +3354,7 @@ export class CrmRepository {
           }
           const prev = validMap.get(normKey);
           validMap.set(normKey, {
-            merged: prev ? { ...prev.merged, ...row } : { ...row },
+            merged: mergeImportFields(prev?.merged, row, isPersonEmail),
             rowCount: (prev?.rowCount ?? 0) + 1,
           });
         }
@@ -3370,14 +3382,12 @@ export class CrmRepository {
               const rsp = `bulk_row_${off + j}`;
               try {
                 await client.query(`SAVEPOINT ${rsp}`);
-                await this.upsertByUniqueFieldTx(
-                  client,
-                  { ...ctx, sourceKind: 'bulk' },
-                  objectSlug,
-                  uniqueField,
-                  entry.normKey,
-                  entry.merged,
-                );
+                const bulkCtx = { ...ctx, sourceKind: 'bulk' as const };
+                if (isPersonEmail) {
+                  await this.batchUpsertStandardTx(client, bulkCtx, 'person', [entry]);
+                } else {
+                  await this.upsertByUniqueFieldTx(client, bulkCtx, objectSlug, uniqueField, entry.normKey, entry.merged);
+                }
                 await client.query(`RELEASE SAVEPOINT ${rsp}`);
                 processed += entry.rowCount;
               } catch (err) {
