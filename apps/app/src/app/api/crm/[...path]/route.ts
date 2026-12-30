@@ -1019,7 +1019,12 @@ async function handleProxy(req: NextRequest, context: { params: Promise<{ path: 
   }
 
   if (joined === 'cadences/preview-batch' && req.method === 'POST') {
-    return NextResponse.json({ok:true, previewMode:true, assigned:parsedBody.person_ids, skipped:[]});
+    const template = getPreviewInboxBootstrap().sequence_templates.find(row => row.slug === parsedBody.sequence_slug);
+    if (!template) return NextResponse.json({ ok: false, previewMode: true }, { status: 404 });
+    return NextResponse.json({
+      ok: true, previewMode: true, assigned: parsedBody.person_ids, skipped: [],
+      template_id: template.id, template_revision: template.template_revision, template_name: template.name,
+    });
   }
 
   if ((joined === 'cadences/enroll-batch' || joined === 'cadences/enroll-reviewed') && req.method === 'POST') {

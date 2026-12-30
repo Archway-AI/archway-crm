@@ -1200,7 +1200,15 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(preview.status, 200);
     assert.deepEqual(new Set(preview.json.assigned), new Set([rotP1.json.record.id, rotP2.json.record.id]));
 
+    const confirmation = {
+      template_id: preview.json.template_id,
+      template_revision: preview.json.template_revision,
+    };
+    assert.equal(confirmation.template_id, seqTpl.json.template.id);
+    assert.ok(confirmation.template_revision);
+
     const batchEnroll = await api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [rotP1.json.record.id, rotP2.json.record.id],
     });
@@ -1213,6 +1221,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     );
 
     const batchReplay = await api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [rotP1.json.record.id],
     });
@@ -1234,6 +1243,24 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(waveUExecDigest.status, 200, `Expected 200 generating unified executive digest: ${JSON.stringify(waveUExecDigest.json)}`);
     assert.ok(waveUExecDigest.json.digest.gtm_command_center.single_threaded_deals >= 1);
     assert.match(waveUExecDigest.json.digest.markdown, /GTM Command Center/);
+
+    await withOrgTx(appPool, 'org_p2_a', async client => {
+      await client.query("UPDATE public.crm_cadence_runs SET status = 'paused' WHERE id = $1", [batchEnroll.json.enrolled[1].run_id]);
+      await client.query(
+        `INSERT INTO public.crm_cadence_runs (org_id, cadence_slug, mailbox_id, person_id, status, started_by, started_at)
+         SELECT org_id, 'unrelated', mailbox_id, person_id, 'completed', started_by, started_at + interval '1 day'
+         FROM public.crm_cadence_runs CROSS JOIN generate_series(1, 101) WHERE id = $1`,
+        [batchEnroll.json.enrolled[0].run_id],
+      );
+    });
+    for (const endpoint of ['preview-batch', 'enroll-reviewed']) {
+      const older = await api('POST', '/v1/cadences/' + endpoint, {
+        ...confirmation, sequence_slug: 'wave_u_rotation_test',
+        person_ids: [rotP1.json.record.id, rotP2.json.record.id],
+      });
+      assert.equal(older.status, endpoint === 'preview-batch' ? 200 : 201);
+      assert.deepEqual(older.json.skipped.map(row => row.reason), ['ALREADY_ENROLLED', 'ALREADY_ENROLLED']);
+    }
 
     // 5k. Wave V: Capture Idempotency (HTTP + Durable Postgres submission_id), Consumer-Domain Hygiene & Execution-Time Commercial Eligibility Interlock
     const idemKey = 'wave-v-capture-idem-001';
@@ -1321,6 +1348,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.equal(escTicket.status, 200, `Expected 200 syncing urgent Helpdesk escalation: ${JSON.stringify(escTicket.json)}`);
 
     const guardBatch = await api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [custPerson.json.record.id, escPerson.json.record.id],
     });
@@ -1344,12 +1372,16 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       company_id: convComp.json.record.id,
     });
     assert.equal(convPerson.status, 201);
-    const convEnroll = await api('POST', '/v1/cadences/enroll-batch', {
+    const enrollConverted = () => api('POST', '/v1/cadences/enroll-batch', {
+      ...confirmation,
       sequence_slug: 'wave_u_rotation_test',
       person_ids: [convPerson.json.record.id],
     });
-    assert.equal(convEnroll.status, 201);
-    assert.equal(convEnroll.json.enrolled_count, 1);
+    const attempts = await Promise.all([enrollConverted(), enrollConverted()]);
+    assert.deepEqual(attempts.map(result => result.status), [201, 201]);
+    assert.deepEqual(attempts.map(result => result.json.enrolled_count).sort(), [0, 1]);
+    assert.equal(attempts.flatMap(result => result.json.skipped)[0].reason, 'ALREADY_ENROLLED');
+    const convEnroll = attempts.find(result => result.json.enrolled_count === 1);
     const convRunId = convEnroll.json.enrolled[0].run_id;
 
     // Convert company to paying customer AFTER enrollment

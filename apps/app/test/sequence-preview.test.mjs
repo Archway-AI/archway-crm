@@ -83,6 +83,17 @@ test('preview outcome requires the stored close state and preserves first touch'
   }
 });
 
+test('the directory preview identifies the selected sequence revision', async () => {
+  const [template] = (await preview('sequence-templates')).json.templates;
+  const batch = await preview('cadences/preview-batch', { sequence_slug: template.slug, person_ids: ['contact'] });
+  assert.equal(batch.status, 200);
+  assert.equal(batch.json.template_id, template.id);
+  assert.ok(batch.json.template_revision);
+  assert.equal(batch.json.template_revision, template.template_revision);
+  assert.equal(batch.json.template_name, template.name);
+  assert.deepEqual(batch.json.assigned, ['contact']);
+});
+
 test('sequence notices distinguish simulated outbound, paused sending and normal operation', async () => {
   const templates = await preview('sequence-templates');
   assert.equal(templates.json.outbound_simulated, true);

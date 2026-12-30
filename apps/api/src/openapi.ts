@@ -2017,12 +2017,28 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           responses: okResponse('Command sweep'),
         },
       },
+      '/v1/cadences/preview-batch': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Preview assignments and obtain template_id and template_revision for enrollment',
+          responses: { ...okResponse('Batch preview'), '409': { description: 'Inactive sequence' } },
+        },
+      },
       '/v1/cadences/enroll-batch': {
         post: {
           tags: ['Mail'],
           security: bearerSecurity,
-          summary: 'Batch enroll contacts with multi-inbox rotation',
-          responses: okResponse('Batch enrollment'),
+          summary: 'Enroll with multi-inbox rotation using template_id and template_revision from preview-batch',
+          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
+        },
+      },
+      '/v1/cadences/enroll-reviewed': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Enroll for step approval using template_id and template_revision from preview-batch',
+          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
         },
       },
       '/v1/agent/ask/apply-pipeline': {

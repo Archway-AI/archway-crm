@@ -8387,6 +8387,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const body = (await c.req.json().catch(() => ({}))) as {
       sequence_slug?: string;
+      template_id?: string;
+      template_revision?: string;
       person_ids?: string[];
       mailbox_ids?: string[];
       max_batch_size?: number;
@@ -8402,79 +8404,79 @@ export function createCrmApp(cfg: CrmApiConfig) {
       throw new CrmDomainError(422, 'MISSING_PEOPLE', 'At least one person_id is required');
     }
 
-    const tpl = await v20.getSequenceTemplateBySlug(actor, sequenceSlug);
-    if (!tpl) {
-      throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${sequenceSlug}' not found`);
-    }
+    const { tpl, plan, enrolled } = await v20.withSequenceEnrollment(
+      actor, sequenceSlug, mode === 'preview' ? null : body, async (tpl) => {
+        const personRecords = await cfg.repo.getRecordsByIds(actor, 'person', personIds.slice(0, 100));
+        const recordIds = personRecords.map(person => String(person.id));
+        const mailboxes = await phase2.listMailboxes(actor);
+        const existingRuns = await v20.listOpenSequenceRuns(actor, tpl.slug, recordIds);
+        const eligibilityFlags = await phase2.getCommercialEligibilityFlags(actor, recordIds);
 
-    const [mailboxes, existingRuns, eligibilityFlags, personRecords] = await Promise.all([
-      phase2.listMailboxes(actor),
-      listCadenceRuns(workerDeps, actor.orgId),
-      phase2.getCommercialEligibilityFlags(actor, personIds),
-      cfg.repo.getRecordsByIds(actor, 'person', personIds.slice(0, 100)),
-    ]);
+        const people = personRecords
+          .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
+          .map((r) => {
+            const pid = String(r.id);
+            const flags = eligibilityFlags[pid];
+            return {
+              id: pid,
+              primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
+              primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
+              consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
+              is_existing_customer: flags?.is_existing_customer ?? false,
+              has_open_critical_support: flags?.has_open_critical_support ?? false,
+            };
+          });
 
-    const people = personRecords
-      .filter((r): r is Record<string, unknown> => Boolean(r && r.id))
-      .map((r) => {
-        const pid = String(r.id);
-        const flags = eligibilityFlags[pid];
-        return {
-          id: pid,
-          primary_email_norm: typeof r.primary_email_norm === 'string' ? r.primary_email_norm : null,
-          primary_email: typeof r.primary_email === 'string' ? r.primary_email : null,
-          consent_state: typeof r.consent_state === 'string' ? r.consent_state : 'unknown',
-          is_existing_customer: flags?.is_existing_customer ?? false,
-          has_open_critical_support: flags?.has_open_critical_support ?? false,
-        };
-      });
+        const plan = planMultiInboxBatchEnrollment({
+          cadenceSlug: tpl.slug,
+          mailboxes: mailboxes.map((m) => ({
+            id: String(m.id),
+            email_address: String(m.email_address ?? ''),
+            provider: typeof m.provider === 'string' ? m.provider : 'gmail',
+            status: typeof m.status === 'string' ? m.status : 'active',
+            daily_send_cap: Number(m.daily_send_cap ?? 100),
+            sent_today: Number(m.sent_today ?? 0),
+          })),
+          people,
+          existingRuns,
+          mailboxIds: Array.isArray(body.mailbox_ids) ? body.mailbox_ids : null,
+          maxBatchSize: body.max_batch_size,
+          outboundInterlocked: isAutomatedOutboundInterlocked(),
+        });
 
-    const plan = planMultiInboxBatchEnrollment({
-      cadenceSlug: tpl.slug,
-      mailboxes: mailboxes.map((m) => ({
-        id: String(m.id),
-        email_address: String(m.email_address ?? ''),
-        provider: typeof m.provider === 'string' ? m.provider : 'gmail',
-        status: typeof m.status === 'string' ? m.status : 'active',
-        daily_send_cap: Number(m.daily_send_cap ?? 100),
-        sent_today: Number(m.sent_today ?? 0),
-      })),
-      people,
-      existingRuns: existingRuns.map((r) => ({
-        person_id: String(r.person_id ?? ''),
-        cadence_slug: String(r.cadence_slug ?? ''),
-        status: String(r.status ?? ''),
-      })),
-      mailboxIds: Array.isArray(body.mailbox_ids) ? body.mailbox_ids : null,
-      maxBatchSize: body.max_batch_size,
-      outboundInterlocked: isAutomatedOutboundInterlocked(),
-    });
+        if (mode === 'preview') return { tpl, plan, enrolled: [] };
 
+        const steps = tpl.steps_json.map((step) => ({
+          delay_hours: step.delay_days * 24,
+          subject: step.subject,
+          body_text: step.body_template,
+          requires_approval: mode === 'review',
+        }));
+
+        const enrolled: Array<{ run_id: string; person_id: string; email: string; mailbox_id: string; mailbox_email: string }> = [];
+        for (const assignment of plan.assignments) {
+          const run = await enrollRepCadence(workerDeps, actor, {
+            cadence_slug: tpl.slug,
+            mailbox_id: assignment.mailbox_id,
+            person_id: assignment.person_id,
+            steps,
+          });
+          enrolled.push({
+            run_id: String(run.id),
+            person_id: assignment.person_id,
+            email: assignment.email,
+            mailbox_id: assignment.mailbox_id,
+            mailbox_email: assignment.mailbox_email,
+          });
+        }
+
+        return { tpl, plan, enrolled };
+      },
+    );
     if (mode === 'preview') {
-      return c.json({ok:true, assigned:plan.assignments.map(row => row.person_id), skipped:plan.skipped});
-    }
-
-    const steps = tpl.steps_json.map((step) => ({
-      delay_hours: step.delay_days * 24,
-      subject: step.subject,
-      body_text: step.body_template,
-      requires_approval: mode === 'review',
-    }));
-
-    const enrolled: Array<{ run_id: string; person_id: string; email: string; mailbox_id: string; mailbox_email: string }> = [];
-    for (const assignment of plan.assignments) {
-      const run = await enrollRepCadence(workerDeps, actor, {
-        cadence_slug: tpl.slug,
-        mailbox_id: assignment.mailbox_id,
-        person_id: assignment.person_id,
-        steps,
-      });
-      enrolled.push({
-        run_id: String(run.id),
-        person_id: assignment.person_id,
-        email: assignment.email,
-        mailbox_id: assignment.mailbox_id,
-        mailbox_email: assignment.mailbox_email,
+      return c.json({
+        ok: true, template_id: tpl.id, template_revision: tpl.template_revision, template_name: tpl.name,
+        assigned: plan.assignments.map(row => row.person_id), skipped: plan.skipped,
       });
     }
 
@@ -8509,26 +8511,25 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const actor = c.get('actor');
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot enroll cadences');
     const raw = (await c.req.json()) as Record<string, unknown>;
-    let payload: Record<string, unknown> = raw;
-    if (typeof raw.sequence_slug === 'string' && raw.sequence_slug.trim() && !Array.isArray(raw.steps)) {
-      const tpl = await v20.getSequenceTemplateBySlug(actor, raw.sequence_slug.trim());
-      if (!tpl) {
-        throw new CrmDomainError(404, 'SEQUENCE_TEMPLATE_NOT_FOUND', `Sequence template '${raw.sequence_slug.trim()}' not found`);
-      }
-      const { sequence_slug: _omit, ...rest } = raw;
-      payload = {
-        ...rest,
-        cadence_slug: typeof raw.cadence_slug === 'string' && raw.cadence_slug.trim() ? raw.cadence_slug.trim() : tpl.slug,
-        steps: tpl.steps_json.map((step) => ({
-          delay_hours: step.delay_days * 24,
-          subject: step.subject,
-          body_text: step.body_template,
-          requires_approval: false,
-        })),
-      };
+    const { sequence_slug, template_id, template_revision, ...rest } = raw;
+    if (typeof sequence_slug === 'string' && sequence_slug.trim() && !Array.isArray(raw.steps)) {
+      const run = await v20.withSequenceEnrollment(actor, sequence_slug.trim(), { template_id, template_revision }, async tpl => {
+        const input = enrollCadenceRequestSchema.parse({
+          ...rest,
+          cadence_slug: typeof raw.cadence_slug === 'string' && raw.cadence_slug.trim() ? raw.cadence_slug.trim() : tpl.slug,
+          steps: tpl.steps_json.map(step => ({
+            delay_hours: step.delay_days * 24, subject: step.subject, body_text: step.body_template,
+            requires_approval: false,
+          })),
+        });
+        if ((await v20.listOpenSequenceRuns(actor, input.cadence_slug, [input.person_id])).length) {
+          throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
+        }
+        return enrollRepCadence(workerDeps, actor, input);
+      });
+      return c.json({ ok: true, run }, 201);
     }
-    const parsed = enrollCadenceRequestSchema.parse(payload);
-    const run = await enrollRepCadence(workerDeps, actor, parsed);
+    const run = await enrollRepCadence(workerDeps, actor, enrollCadenceRequestSchema.parse(raw));
     return c.json({ ok: true, run }, 201);
   });
 

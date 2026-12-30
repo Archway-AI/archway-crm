@@ -59,7 +59,11 @@ test('only the exact active sequence preview can create automatic or reviewed ru
   const request = async (path, fields = {}) => {
     const res = await app.request('/v1/cadences/' + path, {
       method: 'POST', headers: { authorization: 'Bearer test', 'content-type': 'application/json' },
-      body: JSON.stringify({ sequence_slug: original.slug, person_ids: [person.id], ...fields }),
+      body: JSON.stringify({
+        sequence_slug: original.slug,
+        ...(path === 'enroll' ? { person_id: person.id, mailbox_id: mailbox.id } : { person_ids: [person.id] }),
+        ...fields,
+      }),
     });
     return { status: res.status, json: await res.json() };
   };
@@ -68,7 +72,7 @@ test('only the exact active sequence preview can create automatic or reviewed ru
   assert.deepEqual(preview.json.assigned, [person.id]);
   const { template_id, template_revision } = preview.json;
   const confirmation = { template_id, template_revision };
-  for (const endpoint of ['enroll-batch', 'enroll-reviewed']) {
+  for (const endpoint of ['enroll-batch', 'enroll-reviewed', 'enroll']) {
     for (template of [
       { ...original, steps_json: [{ ...original.steps_json[0], subject: 'Changed' }] },
       { ...original, revision_time: '1800000000.000002' },
@@ -89,10 +93,11 @@ test('only the exact active sequence preview can create automatic or reviewed ru
   assert.equal(template_id, original.id);
   assert.ok(template_revision);
   assert.equal(runs.length, 0);
-  for (const endpoint of ['enroll-batch', 'enroll-reviewed']) {
+  for (const endpoint of ['enroll-batch', 'enroll-reviewed', 'enroll']) {
     const result = await request(endpoint, confirmation);
     assert.equal(result.status, 201);
-    assert.equal(result.json.enrolled_count, 1);
+    if (endpoint === 'enroll') assert.equal(result.json.run.id, runs.at(-1).id);
+    else assert.equal(result.json.enrolled_count, 1);
     assert.deepEqual(runs.at(-1).steps, [
       { delay_hours: 24, subject: 'Hello', body_text: 'Following up.', requires_approval: endpoint === 'enroll-reviewed' },
     ]);
