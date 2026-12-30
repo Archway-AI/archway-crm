@@ -842,6 +842,38 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       });
     }
 
+    await t.test('the digest and sweep warn when a renewal falls beyond the deal sample', async () => {
+      const orgId = 'p2_renewal_reports';
+      const reports = async () => {
+        const digest = await api('POST', '/v1/reports/executive-digest', {}, { orgId });
+        const sweep = await api('POST', '/v1/gtm/command-sweep', { dry_run: true }, { orgId });
+        assert.equal(digest.status, 200);
+        assert.equal(sweep.status, 200);
+        return [digest.json.digest, sweep.json.sweep];
+      };
+      await withOrgTx(appPool, orgId, client => client.query(
+        `INSERT INTO public.crm_deals (org_id, title, amount_cents, currency, close_date, updated_at)
+         VALUES ($1, 'Annual renewal', 5000, 'USD', current_date + 9, now() - interval '1 day')`, [orgId],
+      ));
+      const [digest, sweep] = await reports();
+      assert.equal(digest.source_incomplete, false);
+      assert.equal(sweep.source_incomplete, false);
+      assert.equal(digest.kpis.upcoming_renewals_90d, 1);
+      assert.equal(sweep.counts.renewals_upcoming_90d, 1);
+      assert.doesNotMatch(digest.markdown + JSON.stringify(sweep.top_actions), /partial|sample limit/i);
+      await withOrgTx(appPool, orgId, client => client.query(
+        `INSERT INTO public.crm_deals (org_id, title, amount_cents, currency)
+         SELECT $1, 'New sale ' || i, 10000, 'USD' FROM generate_series(1, 300) i`, [orgId],
+      ));
+      const [partialDigest, partialSweep] = await reports();
+      assert.equal(partialDigest.source_incomplete, true);
+      assert.equal(partialSweep.source_incomplete, true);
+      assert.equal(partialDigest.kpis.upcoming_renewals_90d, 0);
+      assert.equal(partialSweep.counts.renewals_upcoming_90d, 0);
+      assert.match(partialDigest.markdown, /renewal counts are partial.*sample limit/i);
+      assert.match(JSON.stringify(partialSweep.top_actions), /renewal counts are partial.*sample limit/i);
+    });
+
     const queueRenewals = await api('POST', '/v1/renewals/queue-proposals', { max_days: 90, max_count: 3 });
     assert.equal(queueRenewals.status, 200, `Expected 200 queueing renewal proposals: ${JSON.stringify(queueRenewals.json)}`);
     assert.equal(typeof queueRenewals.json.queued, 'number');
