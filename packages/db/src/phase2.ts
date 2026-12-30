@@ -1645,7 +1645,7 @@ export class CrmPhase2Repository {
            SELECT 1
            FROM public.crm_activities a
            LEFT JOIN LATERAL regexp_matches(
-             a.summary, '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+?): ', 'i'
+             a.summary, '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+)$', 'i'
            ) AS ticket(parts) ON true
            WHERE a.kind = 'helpdesk_ticket'
              AND a.occurred_at >= now() - interval '30 days'
@@ -1653,7 +1653,7 @@ export class CrmPhase2Repository {
                (a.object_slug = 'person' AND a.record_id = p.id)
                OR (p.company_id IS NOT NULL AND a.object_slug = 'company' AND a.record_id = p.company_id)
              )
-           GROUP BY ticket.parts[3]
+           GROUP BY split_part(ticket.parts[3], ': ', 1)
            HAVING max(a.occurred_at) = max(a.occurred_at) FILTER (
              WHERE CASE WHEN ticket.parts IS NULL
                THEN a.summary ~* 'Helpdesk \\[(HIGH|URGENT)' AND a.summary !~* 'resolved\\]'
