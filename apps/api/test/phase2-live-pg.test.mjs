@@ -1374,6 +1374,32 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       assert.deepEqual(open.rows, [first.id, second.id].sort().map(person_id => ({ person_id, cadence_slug: 'intro_' })));
     });
 
+    await t.test('hyphenated templates cannot be created, updated, previewed or enrolled', async () => {
+      const template = {
+        slug: 'intro-test', name: 'Legacy intro', steps: [{ delay_days: 0, subject: 'Hi', body_template: 'Hello' }],
+      };
+      const reject = async (path, body) => {
+        const res = await api('POST', path, body);
+        assert.equal(res.status, 422);
+        assert.equal(res.json.error.code, 'INVALID_CADENCE_SLUG');
+      };
+      await reject('/v1/sequence-templates', template);
+      await withOrgTx(appPool, 'org_p2_a', client => client.query(
+        `INSERT INTO public.crm_sequence_templates (org_id, slug, name, steps_json, created_by)
+         VALUES ('org_p2_a', $1, $2, $3, 'alice')`,
+        [template.slug, template.name, JSON.stringify(template.steps)],
+      ));
+      await reject('/v1/sequence-templates', { ...template, name: 'Changed' });
+      const catalog = await api('GET', '/v1/sequence-templates');
+      const legacy = catalog.json.templates.find(row => row.slug === template.slug);
+      assert.equal(legacy.name, template.name);
+      const saved = { sequence_slug: legacy.slug, template_id: legacy.id, template_revision: legacy.template_revision };
+      for (const endpoint of ['preview-batch', 'enroll-batch', 'enroll-reviewed']) {
+        await reject('/v1/cadences/' + endpoint, { ...saved, person_ids: [rotP1.json.record.id] });
+      }
+      await reject('/v1/cadences/enroll', { ...saved, person_id: rotP1.json.record.id, mailbox_id: mbRotA.json.mailbox.id });
+    });
+
     // 5k. Wave V: Capture Idempotency (HTTP + Durable Postgres submission_id), Consumer-Domain Hygiene & Execution-Time Commercial Eligibility Interlock
     const idemKey = 'wave-v-capture-idem-001';
     const subId = 'wave-v-capture-sub-001';

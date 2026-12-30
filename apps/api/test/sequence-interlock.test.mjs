@@ -129,3 +129,18 @@ test('only the exact active sequence preview can create automatic or reviewed ru
     assert.equal(invalid.json.error.code, 'INVALID_CADENCE_SLUG');
   }
 });
+
+test('template writes reject identifiers the cadence runner cannot execute', async () => {
+  const { app } = createCrmApp({
+    repo: { pool: { connect: async () => ({ query: async () => ({ rows: [] }), release() {} }) } },
+    mail: new SandboxMailTransport(), auth: { standaloneToken: 'test' },
+  });
+  for (const slug of ['intro-test', 'Intro', '1start', 'a', 'a'.repeat(64), ' intro ']) {
+    const response = await app.request('/v1/sequence-templates', {
+      method: 'POST', headers: { authorization: 'Bearer test', 'content-type': 'application/json' },
+      body: JSON.stringify({ slug, name: 'Intro', steps: [{ delay_days: 0, subject: 'Hi', body_template: 'Hello' }] }),
+    });
+    assert.equal(response.status, 422, slug);
+    assert.equal((await response.json()).error.code, 'INVALID_CADENCE_SLUG');
+  }
+});
