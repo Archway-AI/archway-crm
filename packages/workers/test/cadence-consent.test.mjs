@@ -48,7 +48,6 @@ function fixture(event, timing) {
         assert.deepEqual(params, [person.id, run.started_at]);
         return { rows: replied ? [{ id: 'reply_1' }] : [] };
       }
-      if (/FROM public\.crm_(deals|activities)/.test(text)) return { rows: [] };
       if (text.startsWith('UPDATE public.crm_cadence_runs')) {
         assert.equal(params[0], run.id);
         const assignment = text.split(' WHERE ')[0];
@@ -63,6 +62,9 @@ function fixture(event, timing) {
     pool: { connect: async () => client },
     repo: {},
     phase2: {
+      async getCommercialEligibilityFlags() {
+        return { [person.id]: { is_existing_customer: false, has_open_critical_support: false } };
+      },
       async getRecipientConsentAndDailyCount() {
         const result = {
           personId: person.id, recipientConsentState: person.consent_state, dailySentCount: 0,

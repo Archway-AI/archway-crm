@@ -1641,21 +1641,21 @@ export class CrmPhase2Repository {
                AND (d.primary_person_id = p.id OR (p.company_id IS NOT NULL AND d.company_id = p.company_id))
            )
          ) AS is_existing_customer,
-         (
-           COALESCE(
-             (
-               SELECT (a.summary ~* 'Helpdesk \\[(HIGH|URGENT)' AND a.summary !~* 'resolved\\]')
-               FROM public.crm_activities a
-               WHERE a.kind = 'helpdesk_ticket'
-                 AND a.occurred_at >= now() - interval '30 days'
-                 AND (
-                   (a.object_slug = 'person' AND a.record_id = p.id)
-                   OR (p.company_id IS NOT NULL AND a.object_slug = 'company' AND a.record_id = p.company_id)
-                 )
-               ORDER BY a.occurred_at DESC
-               LIMIT 1
-             ),
-             false
+         EXISTS (
+           SELECT 1
+           FROM public.crm_activities a
+           CROSS JOIN LATERAL regexp_matches(
+             a.summary, '^Helpdesk \\[(low|normal|high|urgent) · (open|escalated|resolved)\\] #(.+?): ', 'i'
+           ) AS ticket(parts)
+           WHERE a.kind = 'helpdesk_ticket'
+             AND a.occurred_at >= now() - interval '30 days'
+             AND (
+               (a.object_slug = 'person' AND a.record_id = p.id)
+               OR (p.company_id IS NOT NULL AND a.object_slug = 'company' AND a.record_id = p.company_id)
+             )
+           GROUP BY ticket.parts[3]
+           HAVING max(a.occurred_at) = max(a.occurred_at) FILTER (
+             WHERE lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) <> 'resolved'
            )
          ) AS has_open_critical_support
        FROM public.crm_people p

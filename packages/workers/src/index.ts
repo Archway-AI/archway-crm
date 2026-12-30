@@ -413,21 +413,18 @@ export async function advanceRepCadenceStep(
       last_name: string | null;
       primary_email_norm: string | null;
       consent_state: string;
-      company_id: string | null;
       company_name: string | null;
-      company_lifecycle_stage: string | null;
-      company_arr_cents: string | number | null;
     }>(
       `SELECT p.id, p.first_name, p.last_name, p.primary_email_norm, p.consent_state,
-              p.company_id, c.name AS company_name, c.lifecycle_stage AS company_lifecycle_stage,
-              c.arr_cents AS company_arr_cents
+              c.name AS company_name
        FROM public.crm_people p
        LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
-       WHERE p.id = $1`,
+       WHERE p.id = $1 AND p.archived_at IS NULL`,
       [run.person_id],
     );
     const person = personRes.rows[0];
-    if (!person) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
+    const eligibility = person && (await deps.phase2.getCommercialEligibilityFlags(ctx, [person.id]))[person.id];
+    if (!person || !eligibility) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
 
     // Stop Condition 1: Inbound reply received after cadence started
     const replyRes = await client.query<{ id: string }>(
@@ -447,44 +444,13 @@ export async function advanceRepCadenceStep(
       if (dealRes.rows[0] && dealRes.rows[0].status !== 'open') dealClosed = true;
     }
 
-    // Execution-Time Commercial Eligibility Check 1: Existing customer / won deal
-    const wonDealRes = await client.query<{ id: string }>(
-      `SELECT id FROM public.crm_deals
-       WHERE archived_at IS NULL
-         AND (status = 'won' OR stage_slug = 'closed_won')
-         AND (primary_person_id = $1 OR ($2::uuid IS NOT NULL AND company_id = $2::uuid))
-       LIMIT 1`,
-      [person.id, person.company_id],
-    );
-    const isExistingCustomer =
-      String(person.company_lifecycle_stage ?? '').toLowerCase() === 'customer' ||
-      Number(person.company_arr_cents ?? 0) > 0 ||
-      Boolean(wonDealRes.rows[0]);
-
-    // Execution-Time Commercial Eligibility Check 2: Unresolved HIGH/URGENT Helpdesk escalation (last 30d)
-    const supportRes = await client.query<{ summary: string }>(
-      `SELECT summary FROM public.crm_activities
-       WHERE kind = 'helpdesk_ticket'
-         AND occurred_at >= now() - interval '30 days'
-         AND (
-           (object_slug = 'person' AND record_id = $1)
-           OR ($2::uuid IS NOT NULL AND object_slug = 'company' AND record_id = $2::uuid)
-         )
-       ORDER BY occurred_at DESC
-       LIMIT 1`,
-      [person.id, person.company_id],
-    );
-    const latestSupportSummary = supportRes.rows[0]?.summary ?? '';
-    const hasOpenCriticalSupport =
-      /Helpdesk \[(HIGH|URGENT)/i.test(latestSupportSummary) && !/resolved\]/i.test(latestSupportSummary);
-
     return {
       run,
       person,
       hasInboundReply: Boolean(replyRes.rows[0]),
       dealClosed,
-      isExistingCustomer,
-      hasOpenCriticalSupport,
+      isExistingCustomer: eligibility.is_existing_customer,
+      hasOpenCriticalSupport: eligibility.has_open_critical_support,
     };
   });
 
