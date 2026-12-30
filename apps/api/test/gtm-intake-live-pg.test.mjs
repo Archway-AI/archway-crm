@@ -481,6 +481,23 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.deepEqual(await preview(), blocked);
       await ticket('HD-10', 'high', 'resolved');
       assert.deepEqual(await preview(), ['eligible', 'eligible']);
+
+      const loggedAt = Date.now();
+      const manual = (summary, daysAgo = 0) => api('POST', 'activities', {
+        object_slug: 'person', record_id: lead.person_id, kind: 'helpdesk_ticket', summary,
+        occurred_at: new Date(loggedAt - daysAgo * 86_400_000).toISOString(),
+      }, 201);
+      await manual('Helpdesk [URGENT] #HD-2: Delivery problem', 31);
+      assert.deepEqual(await preview(), ['eligible', 'eligible']);
+      await manual('Helpdesk [URGENT] #HD-2: Delivery problem');
+      assert.deepEqual(await preview(), ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'eligible']);
+      await ticket('HD-2', 'urgent', 'resolved');
+      assert.deepEqual(await preview(), ['eligible', 'eligible']);
+      await manual('Helpdesk [HIGH · open] #HD-3: Customer asked: [resolved]?', 1);
+      await manual('Helpdesk [HIGH · resolved] #HD-3: Response', 1);
+      assert.deepEqual(await preview(), ['OPEN_CRITICAL_SUPPORT_ESCALATION', 'eligible']);
+      await ticket('HD-3', 'normal', 'open');
+      assert.deepEqual(await preview(), ['eligible', 'eligible']);
       assert.equal(mail.sent.length, 0);
     });
   });

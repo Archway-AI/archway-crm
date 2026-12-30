@@ -419,12 +419,13 @@ export async function advanceRepCadenceStep(
               c.name AS company_name
        FROM public.crm_people p
        LEFT JOIN public.crm_companies c ON c.org_id = p.org_id AND c.id = p.company_id AND c.archived_at IS NULL
-       WHERE p.id = $1 AND p.archived_at IS NULL`,
+       WHERE p.id = $1`,
       [run.person_id],
     );
     const person = personRes.rows[0];
-    const eligibility = person && (await deps.phase2.getCommercialEligibilityFlags(ctx, [person.id]))[person.id];
-    if (!person || !eligibility) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
+    if (!person) throw new CrmDomainError(404, 'PERSON_NOT_FOUND', 'Cadence recipient no longer exists');
+    const eligibility = (await deps.phase2.getCommercialEligibilityFlags(ctx, [person.id]))[person.id];
+    if (!eligibility) return null;
 
     // Stop Condition 1: Inbound reply received after cadence started
     const replyRes = await client.query<{ id: string }>(
@@ -454,6 +455,7 @@ export async function advanceRepCadenceStep(
     };
   });
 
+  if (!snapshot) return { cadenceRunId, outcome: 'noop' };
   const { run, person, hasInboundReply, dealClosed, isExistingCustomer, hasOpenCriticalSupport } = snapshot;
   if (run.status !== 'active' || (opts.scheduled && !run.is_due)) {
     return { cadenceRunId, outcome: 'noop' };

@@ -1644,9 +1644,9 @@ export class CrmPhase2Repository {
          EXISTS (
            SELECT 1
            FROM public.crm_activities a
-           CROSS JOIN LATERAL regexp_matches(
-             a.summary, '^Helpdesk \\[(low|normal|high|urgent) · (open|escalated|resolved)\\] #(.+?): ', 'i'
-           ) AS ticket(parts)
+           LEFT JOIN LATERAL regexp_matches(
+             a.summary, '^Helpdesk \\[(low|normal|high|urgent)(?: · (open|escalated|resolved))?\\] #(.+?): ', 'i'
+           ) AS ticket(parts) ON true
            WHERE a.kind = 'helpdesk_ticket'
              AND a.occurred_at >= now() - interval '30 days'
              AND (
@@ -1655,7 +1655,10 @@ export class CrmPhase2Repository {
              )
            GROUP BY ticket.parts[3]
            HAVING max(a.occurred_at) = max(a.occurred_at) FILTER (
-             WHERE lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) <> 'resolved'
+             WHERE CASE WHEN ticket.parts IS NULL
+               THEN a.summary ~* 'Helpdesk \\[(HIGH|URGENT)' AND a.summary !~* 'resolved\\]'
+               ELSE lower(ticket.parts[1]) IN ('high', 'urgent') AND lower(ticket.parts[2]) IS DISTINCT FROM 'resolved'
+             END
            )
          ) AS has_open_critical_support
        FROM public.crm_people p
