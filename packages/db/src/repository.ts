@@ -1417,8 +1417,8 @@ export class CrmRepository {
       await enforceValidationAndStageGate(client, meta, { ...data, primary_email_norm: emailNorm });
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_people
-          (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+          (org_id, first_name, last_name, primary_email_norm, title, company_id, owner_id, team_id, visibility_scope, relationship_score, cdp_profile_id, custom_fields, consent_state)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
          RETURNING *`,
         [
           ctx.orgId,
@@ -1433,6 +1433,7 @@ export class CrmRepository {
           Number(data.relationship_score ?? 0),
           data.cdp_profile_id ?? null,
           JSON.stringify(data.custom_fields ?? {}),
+          data.consent_state ?? 'unknown',
         ],
       );
       const row = res.rows[0]!;
@@ -5260,9 +5261,11 @@ export class CrmRepository {
         });
       }
 
-      const consentState = m.consent_state ?? 'granted';
       const action = m.action ?? 'upsert';
       const prevPerson = personMap.get(emailNorm);
+      const consentState = m.consent_state === 'granted' || m.consent_state === 'withdrawn'
+        ? m.consent_state
+        : prevPerson?.consentState ?? 'unknown';
       personMap.set(emailNorm, {
         emailNorm,
         firstName: m.first_name ?? prevPerson?.firstName ?? null,
@@ -5355,13 +5358,14 @@ export class CrmRepository {
         );
       }
 
-      const personIdByEmail = new Map<string, string>();
+      const peopleByEmail = new Map<string, { id: string; previous_consent_state: string | null }>();
       for (let off = 0; off < people.length; off += BATCH_SIZE) {
         const batch = people.slice(off, off + BATCH_SIZE);
         const personRes = await client.query<{
           id: string;
           primary_email_norm: string;
           consent_state: string;
+          previous_consent_state: string | null;
           inserted: boolean;
         }>(
           `INSERT INTO public.crm_people
@@ -5379,9 +5383,10 @@ export class CrmRepository {
              company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
              owner_id = COALESCE(public.crm_people.owner_id, EXCLUDED.owner_id),
              cdp_profile_id = COALESCE(EXCLUDED.cdp_profile_id, public.crm_people.cdp_profile_id),
-             consent_state = EXCLUDED.consent_state,
+             consent_state = COALESCE(NULLIF(EXCLUDED.consent_state, 'unknown'), public.crm_people.consent_state),
              updated_at = now()
-           RETURNING id, primary_email_norm, consent_state, (xmax = 0) AS inserted`,
+           RETURNING id, primary_email_norm, consent_state, OLD.consent_state AS previous_consent_state,
+                     (OLD.id IS NULL) AS inserted`,
           [
             ctx.orgId,
             batch.map((p) => p.firstName),
@@ -5396,7 +5401,7 @@ export class CrmRepository {
         );
 
         for (const row of personRes.rows) {
-          personIdByEmail.set(row.primary_email_norm.toLowerCase(), row.id);
+          peopleByEmail.set(row.primary_email_norm.toLowerCase(), row);
         }
 
         await client.query(
@@ -5421,7 +5426,7 @@ export class CrmRepository {
 
       // Batch-read existing list memberships once, then replay input.members sequentially in JS
       // to preserve exact transition counters and delete->reinsert semantics on duplicate emails.
-      const allPersonIds = [...new Set(personIdByEmail.values())].sort();
+      const allPersonIds = [...peopleByEmail.values()].map(p => p.id).sort();
       const present = new Set<string>();
       for (let off = 0; off < allPersonIds.length; off += BATCH_SIZE) {
         const batch = allPersonIds.slice(off, off + BATCH_SIZE);
@@ -5442,10 +5447,12 @@ export class CrmRepository {
       let consentSuppressed = 0;
 
       for (const m of orderedMembers) {
-        const personId = personIdByEmail.get(m.emailNorm);
-        if (!personId) continue;
+        const person = peopleByEmail.get(m.emailNorm);
+        if (!person) continue;
+        const personId = person.id;
+        const consentState = m.consentState === 'unknown' ? person.previous_consent_state : m.consentState;
 
-        if (m.consentState === 'withdrawn') {
+        if (consentState === 'withdrawn') {
           consentSuppressed += 1;
           present.delete(personId);
           crossedDelete.add(personId);
