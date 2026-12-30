@@ -210,6 +210,56 @@ test('GTM inquiry retains first touch, reaches human review and stops on reply b
       assert.equal(mail.sent.length, 0);
     });
 
+    await t.test('creating a person retains the stated consent decision', async () => {
+      for (const consent_state of ['granted', 'withdrawn']) {
+        const { record } = await api('POST', 'objects/person/records', {
+          email: consent_state + '@choices.example', consent_state,
+        }, 201);
+        assert.equal((await read('person', record.id)).consent_state, consent_state);
+      }
+    });
+
+    await t.test('cohort refreshes preserve opt-outs until an explicit grant', async () => {
+      const address = 'customer@choices.example';
+      const control = 'other@choices.example';
+      const { record } = await api('POST', 'objects/person/records', { email: address }, 201);
+      const { record: other } = await api('POST', 'objects/person/records', { email: control }, 201);
+      const sync = members => api('POST', 'cdp/cohort-sync', {
+        cohort_slug: 'choices', cohort_name: 'Choices', members,
+      });
+      const list = async () => (await api('GET', 'lists/choices/entries')).entries.map(e => e.primary_email_norm).sort();
+      await sync([{ email: address, consent_state: 'granted' }, { email: control }]);
+      const initial = (await read('person', other.id)).consent_state;
+      await api('POST', 'mailboxes/' + mailbox.mailbox.id + '/sync', {
+        messages: [{
+          external_message_id: 'choices_stop', direction: 'inbound', from_email: address,
+          to_emails: [mailbox.mailbox.email_address], subject: 'Please unsubscribe me', occurred_at: new Date().toISOString(),
+        }],
+      });
+      assert.equal((await read('person', record.id)).consent_state, 'withdrawn');
+      const refresh = await sync([{ email: address, traits: { region: 'west' } }, { email: control, consent_state: 'granted' }]);
+      assert.equal(refresh.consentSuppressed, 1);
+      assert.equal(initial, 'unknown');
+      assert.deepEqual(await list(), [control]);
+      await sync([{ email: address, action: 'remove' }, { email: address, consent_state: 'unknown' }]);
+      assert.equal((await read('person', record.id)).consent_state, 'withdrawn');
+      assert.deepEqual(await list(), [control]);
+
+      const changes = await sync([
+        { email: address }, { email: address, consent_state: 'granted' },
+        { email: address, consent_state: 'withdrawn' }, { email: address.toUpperCase() },
+      ]);
+      assert.equal(changes.consentSuppressed, 3);
+      assert.equal(changes.upserted, 1);
+      assert.deepEqual(await list(), [control]);
+      assert.equal((await read('person', record.id)).consent_state, 'withdrawn');
+
+      await sync([{ email: address, consent_state: 'granted' }, { email: control }]);
+      assert.equal((await read('person', record.id)).consent_state, 'granted');
+      assert.equal((await read('person', other.id)).consent_state, 'granted');
+      assert.deepEqual(await list(), [address, control]);
+    });
+
     await t.test('metadata-only sync processes all eleven new replies without storing private text', async () => {
       const address = 'bulk-buyer@other.example';
       const { record } = await api('POST', 'objects/person/records', {
