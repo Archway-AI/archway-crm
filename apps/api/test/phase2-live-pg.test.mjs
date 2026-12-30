@@ -682,7 +682,8 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
       dispatch_webhooks: true,
     });
     assert.equal(execDigest.status, 200, `Expected 200 generating executive digest: ${JSON.stringify(execDigest.json)}`);
-    assert.equal(execDigest.json.webhooks_dispatched, true);
+    assert.equal(execDigest.json.webhooks_dispatched, false);
+    assert.equal(execDigest.json.webhook_status, 'unconfirmed');
     assert.ok(String(execDigest.json.digest.headline).includes('2026-Q4'));
     assert.ok(execDigest.json.digest.kpis.hot_intent_signals >= 1);
     assert.ok(execDigest.json.digest.kpis.grade_a_leads >= 1);

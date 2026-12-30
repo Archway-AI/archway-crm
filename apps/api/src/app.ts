@@ -10861,9 +10861,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       dreamingProposal,
     });
 
-    let webhooksDispatched = false;
+    let webhookStatus = body.dispatch_webhooks === true ? 'forbidden' : 'not_requested';
     if (body.dispatch_webhooks === true && actor.role !== 'read_only') {
-      await events.emit(actor.orgId, 'crm_executive_digest_published', {
+      const receipt = await events.emit(actor.orgId, 'crm_executive_digest_published', {
         quarter: digest.quarter,
         headline: digest.headline,
         at_risk_count: digest.at_risk_deals.length,
@@ -10872,10 +10872,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
         message: digest.slack_summary,
         occurred_at: digest.generated_at,
       });
-      webhooksDispatched = true;
+      webhookStatus = receipt?.connectionsStatus ??
+        (receipt?.deliveryFailure === 'enqueue' || receipt?.deliveryFailure === 'send' ? 'failed' : 'unconfirmed');
     }
 
-    return c.json({ ok: true, digest, webhooks_dispatched: webhooksDispatched });
+    return c.json({ ok: true, digest, webhook_status: webhookStatus, webhooks_dispatched: webhookStatus === 'accepted' });
   });
 
   app.get('/v1/reports/bootstrap', async (c) => {

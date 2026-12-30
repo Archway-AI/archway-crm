@@ -674,7 +674,7 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         ok?: boolean;
         digest?: ExecutiveDigestPayload;
         previewMode?: boolean;
-        webhooks_dispatched?: boolean;
+        webhook_status?: string;
       } | null;
       if (res.ok && json?.ok && json.digest) {
         setDigest(json.digest);
@@ -682,9 +682,13 @@ export function ReportsDashboardView({ initialData = null }: { initialData?: Rec
         if (period !== quarter) {setQuarter(period); setEvidenceDrop(null);}
         if (dispatchWebhooks && json.previewMode) {
           setNotice('Sample data. No report was sent.');
-        } else if (dispatchWebhooks && json.webhooks_dispatched) {
-          setNotice('Report dispatched to subscribed channels.');
-        } else if (dispatchWebhooks && json.webhooks_dispatched === false) {
+        } else if (dispatchWebhooks && json.webhook_status === 'accepted') {
+          setNotice('Connections accepted the report. Channel delivery is unconfirmed.');
+        } else if (dispatchWebhooks && json.webhook_status === 'queued') {
+          setNotice('Connections will retry delivery. No need to send again.');
+        } else if (dispatchWebhooks && json.webhook_status === 'failed') {
+          setNotice('Delivery to Connections failed. Check subscribed channels before sending again.');
+        } else if (dispatchWebhooks && json.webhook_status === 'forbidden') {
           setNotice('Your role does not allow sending reports. Nothing was sent.');
         } else if (dispatchWebhooks) {
           setNotice('Delivery was not confirmed. Check the destination before sending again.');
