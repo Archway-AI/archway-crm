@@ -800,6 +800,48 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     assert.ok(renewalsRes.json.renewals.active_arr_cents > 0);
     assert.ok(renewalsRes.json.renewals.implied_mrr_cents > 0);
 
+    for (const limit of ['companies', 'deals']) {
+      await t.test(`renewal totals stay available at the ${limit} limit and warn on overflow`, async () => {
+        const orgId = `p2_renewal_${limit}_${Date.now()}`;
+        const read = async () => {
+          const res = await api('GET', '/v1/analytics/renewals', undefined, { orgId });
+          assert.equal(res.status, 200);
+          return res.json.renewals;
+        };
+        await withOrgTx(appPool, orgId, async client => {
+          await client.query(`INSERT INTO crm_companies (org_id, name, arr_cents, currency)
+            SELECT $1, 'Customer ' || i, 10000, 'USD' FROM generate_series(1, 200) i`, [orgId]);
+          if (limit === 'deals') {
+            await client.query(`INSERT INTO crm_deals (org_id, title, amount_cents, currency)
+              SELECT $1, 'Renewal ' || i, 10000, 'USD' FROM generate_series(1, 300) i`, [orgId]);
+          }
+        });
+        const complete = await read();
+        assert.equal(complete.active_arr_cents, 2_000_000);
+        assert.equal(complete.net_dollar_retention_bps, 10_000);
+        assert.equal(complete.renewal_pipeline_cents, limit === 'deals' ? 3_000_000 : 0);
+
+        await withOrgTx(appPool, orgId, async client => {
+          if (limit === 'companies') {
+            await client.query(`WITH extra AS (
+              INSERT INTO crm_companies (org_id, name, arr_cents, currency)
+              VALUES ($1, 'Customer 201', 0, 'EUR') RETURNING id
+            )
+            INSERT INTO crm_deals (org_id, company_id, title, status, amount_cents, currency)
+            SELECT $1, id, 'Annual renewal', 'won', 10000, 'EUR' FROM extra`, [orgId]);
+          } else {
+            await client.query(`INSERT INTO crm_deals (org_id, title, amount_cents, currency, updated_at)
+              VALUES ($1, 'Renewal 301', 10000, 'EUR', now() - interval '1 day')`, [orgId]);
+          }
+        });
+        const incomplete = await read();
+        assert.equal(incomplete.active_arr_cents, null);
+        assert.equal(incomplete.renewal_pipeline_cents, null);
+        assert.equal(incomplete.net_dollar_retention_bps, null);
+        assert.equal(incomplete.retention_unavailable_reason, 'Incomplete company or deal data');
+      });
+    }
+
     const queueRenewals = await api('POST', '/v1/renewals/queue-proposals', { max_days: 90, max_count: 3 });
     assert.equal(queueRenewals.status, 200, `Expected 200 queueing renewal proposals: ${JSON.stringify(queueRenewals.json)}`);
     assert.equal(typeof queueRenewals.json.queued, 'number');
