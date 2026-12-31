@@ -289,6 +289,12 @@ class FailureTests(ClientTestCase):
         self.assertEqual(len(self.server.seen), 3)
         self.assertEqual(len({seen["headers"]["idempotency-key"] for seen in self.server.seen}), 1)
 
+    def test_does_not_retry_http_version_not_supported(self):
+        self.reply(*[(505, {})] * 3)
+        err = self.fails(self.crm.create_record, "company", {"name": "Demo"})
+        self.assertEqual(err.status, 505)
+        self.assertEqual(len(self.server.seen), 1)
+
     def test_gives_up_after_max_retries(self):
         self.reply(*[(429, {"error": {"code": "RATE_LIMITED", "message": "Slow down"}})] * 3)
         self.assertEqual(self.fails(self.crm.list_filesystem).code, "RATE_LIMITED")
@@ -366,6 +372,12 @@ class McpTests(ClientTestCase):
     def test_mismatched_response(self):
         self.reply((200, {"jsonrpc": "2.0", "id": 99, "result": {}}))
         self.assertEqual(self.fails(self.crm.mcp_call_tool, "x").code, "INVALID_RESPONSE")
+
+    def test_retries_a_rate_limited_tool_call_with_the_same_rpc_id(self):
+        self.reply((429, {}), self.rpc(result={"structuredContent": {"ok": True}}))
+        self.assertEqual(self.crm.mcp_call_tool("crm_create_record"), {"ok": True})
+        self.assertEqual(len(self.server.seen), 2)
+        self.assertEqual(self.server.seen[0]["body"], self.server.seen[1]["body"])
 
     def test_never_retries_a_call_that_may_have_run(self):
         self.reply((502, {}))

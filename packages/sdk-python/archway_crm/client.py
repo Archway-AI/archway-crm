@@ -134,7 +134,7 @@ class ArchwayCrmClient(V24Mixin, V25Mixin, GtmMixin):
         attempt = 0
         while True:
             status, raw = self._send(method, url, data, all_headers)
-            retryable = status == 429 or (status >= 502 and retry_server_errors)
+            retryable = status == 429 or (retry_server_errors and status in (502, 503, 504))
             if not retryable or attempt >= self.max_retries:
                 return self._decode(status, raw)
             attempt += 1
