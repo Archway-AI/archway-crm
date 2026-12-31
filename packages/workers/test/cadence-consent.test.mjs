@@ -19,7 +19,21 @@ function fixture(event, timing) {
   const person = { id: run.person_id, primary_email_norm: 'buyer@example.invalid', consent_state: 'granted' };
   const effects = [];
   let replied = false;
+  let eligibility = { is_existing_customer: false, has_open_critical_support: false };
   function receive() {
+    if (event === 'critical escalation') {
+      eligibility.has_open_critical_support = true;
+      return;
+    }
+    if (event === 'customer conversion') {
+      eligibility.is_existing_customer = true;
+      return;
+    }
+    if (event === 'recipient archived') {
+      eligibility = null;
+      return;
+    }
+    if (event === 'no change') return;
     if (event === 'withdrawal') {
       person.consent_state = 'withdrawn';
       return;
@@ -37,7 +51,10 @@ function fixture(event, timing) {
     async query(sql, params) {
       const text = sql.replace(/\s+/g, ' ').trim();
       if (/^(BEGIN|COMMIT|ROLLBACK)/.test(text)) return { rows: [] };
-      if (text.includes('public.crm_cadence_dispatch_claims')) return { rows: [], rowCount: 1 };
+      if (text.includes('public.crm_cadence_dispatch_claims')) {
+        if (text.startsWith('INSERT')) effects.push('claim');
+        return { rows: [], rowCount: 1 };
+      }
       if (text.includes('AS has_inbound_reply')) {
         return { rows: [{ status: run.status, current_step: run.current_step,
           consent_state: person.consent_state, has_inbound_reply: replied }] };
@@ -48,12 +65,12 @@ function fixture(event, timing) {
         assert.deepEqual(params, [person.id, run.started_at]);
         return { rows: replied ? [{ id: 'reply_1' }] : [] };
       }
-      if (/FROM public\.crm_(deals|activities)/.test(text)) return { rows: [] };
       if (text.startsWith('UPDATE public.crm_cadence_runs')) {
         assert.equal(params[0], run.id);
         const assignment = text.split(' WHERE ')[0];
         if (/current_step\s*=|next_run_at\s*=/.test(assignment)) effects.push('advance or reschedule');
         if (text.includes('SET status = $2')) run.status = params[1];
+        if (text.includes("SET status = 'paused'")) run.status = 'paused';
         return { rows: [], rowCount: 1 };
       }
       assert.fail(`Unexpected query: ${text}`);
@@ -63,6 +80,9 @@ function fixture(event, timing) {
     pool: { connect: async () => client },
     repo: {},
     phase2: {
+      async getCommercialEligibilityFlags() {
+        return eligibility ? { [person.id]: { ...eligibility } } : {};
+      },
       async getRecipientConsentAndDailyCount() {
         const result = {
           personId: person.id, recipientConsentState: person.consent_state, dailySentCount: 0,
@@ -103,6 +123,21 @@ for (const event of ['reply', 'opt-out', 'withdrawal']) {
   }
 }
 
+for (const [event, expected] of [
+  ['critical escalation', 'paused_support_escalation'],
+  ['customer conversion', 'paused_existing_customer'],
+  ['recipient archived', 'noop'],
+  ['no change', 'sent'],
+]) {
+  test(`${event} during adapter setup is reflected in the dispatch claim`, async () => {
+    const { run, effects, advance } = fixture(event, 'during adapter setup');
+    const { outcome } = await advance();
+    assert.equal(outcome, expected);
+    assert.equal(run.status, expected.startsWith('paused_') ? 'paused' : 'active');
+    assert.deepEqual(effects, expected === 'sent' ? ['claim', 'dispatch', 'outbound recorded', 'advance or reschedule'] : []);
+  });
+}
+
 for (const event of ['reply', 'withdrawal', 'no change']) {
   test(`recheck after sealed mailbox lookup with ${event}`, async t => {
     const { run, deps, receive, effects, advance } = fixture(event, 'during mailbox lookup');
@@ -128,7 +163,7 @@ for (const event of ['reply', 'withdrawal', 'no change']) {
     const { outcome } = await advance();
     if (event === 'no change') {
       assert.equal(outcome, 'sent');
-      assert.deepEqual(effects, ['sealed dispatch', 'outbound recorded', 'advance or reschedule']);
+      assert.deepEqual(effects, ['claim', 'sealed dispatch', 'outbound recorded', 'advance or reschedule']);
       return;
     }
     assert.deepEqual(effects, []);

@@ -37,3 +37,14 @@ test('preview, incomplete responses and failed saves never claim success', () =>
     assert.match(snapshotNotice(input), /Could not confirm/);
   }
 });
+
+test('renewal windows only total complete rows with one known currency', async () => {
+  const { renewalWindowAmount } = await import('../src/lib/report-totals.ts');
+  const euro = { arr_cents: 10_000, currency: 'EUR' };
+  const dollar = { ...euro, currency: 'USD' };
+  assert.equal(renewalWindowAmount([euro, dollar], 2), 'Multiple currencies');
+  assert.equal(renewalWindowAmount([euro, { ...euro, currency: null }], 2), '— · Currency unavailable');
+  assert.equal(renewalWindowAmount([euro], 2), '— · First 1 loaded');
+  assert.equal(renewalWindowAmount([euro, { ...euro, currency: ' eur ' }], 2), '€200');
+  assert.equal(renewalWindowAmount([], 0), '0');
+});

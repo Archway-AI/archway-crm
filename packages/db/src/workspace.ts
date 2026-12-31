@@ -4,8 +4,8 @@ import type { Pool } from 'pg';
 import { withOrgReadQuery, withOrgTx } from './pool.js';
 import type { ActorContext } from './repository.js';
 import {
-  computeSequenceMetrics,
-  type SequenceTemplateRow,
+  sequenceTemplatesWithMetrics,
+  type StoredSequence,
   type SequenceTemplateWithMetrics,
 } from './v20-collab-sequences.js';
 
@@ -838,7 +838,7 @@ export class CrmWorkspaceRepository {
       payload: {
         templates: Array<Record<string, unknown>>;
         cadences: Array<Record<string, unknown>>;
-        seq_templates: SequenceTemplateRow[];
+        seq_templates: StoredSequence[];
         seq_runs: Array<{ cadence_name: string; status: string; count: number }>;
         bindings: Array<Record<string, unknown>>;
         mailboxes: Array<Record<string, unknown>>;
@@ -867,7 +867,8 @@ export class CrmWorkspaceRepository {
            ) c
          ), '[]'::jsonb),
          'seq_templates', COALESCE((
-           SELECT jsonb_agg(row_to_json(st.*) ORDER BY st.updated_at DESC, st.id DESC)
+           SELECT jsonb_agg(to_jsonb(st) || jsonb_build_object('revision_time', extract(epoch FROM st.updated_at)::text)
+                            ORDER BY st.updated_at DESC, st.id DESC)
            FROM public.crm_sequence_templates st
          ), '[]'::jsonb),
          'seq_runs', COALESCE((
@@ -902,26 +903,10 @@ export class CrmWorkspaceRepository {
        ) AS payload`,
     );
     const p = res.rows[0]?.payload;
-    const seqTemplates = p?.seq_templates ?? [];
-    const seqRuns = p?.seq_runs ?? [];
-    const hydratedSeqTemplates: SequenceTemplateWithMetrics[] = seqTemplates.map((template) => {
-      const matching = seqRuns
-        .filter((run) => run.cadence_name === template.slug || run.cadence_name === template.name)
-        .map((run) => ({ ...run, cadence_name: template.slug }));
-      const metrics = computeSequenceMetrics(matching)[template.slug] ?? {
-        enrolled: 0,
-        active: 0,
-        replied: 0,
-        completed: 0,
-        opted_out: 0,
-        reply_rate_bps: null,
-      };
-      return { ...template, metrics };
-    });
     return {
       templates: p?.templates ?? [],
       cadences: p?.cadences ?? [],
-      sequence_templates: hydratedSeqTemplates,
+      sequence_templates: sequenceTemplatesWithMetrics(p?.seq_templates ?? [], p?.seq_runs ?? []),
       bindings: p?.bindings ?? [],
       mailboxes: p?.mailboxes ?? [],
       calendars: p?.calendars ?? [],

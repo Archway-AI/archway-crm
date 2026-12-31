@@ -265,7 +265,10 @@ describe('CrmV20Repository on live Postgres 18 under FORCE RLS', { skip: !ADMIN_
 
   it('rejects invalid templates and read-only editors', async () => {
     const valid = { slug: 'ok', name: 'Ok', steps: [step()] };
-    for (const patch of [{ slug: 'A' }, { slug: '1ab' }, { name: ' ' }, { status: 'x' }, { stop_on_reply: 'no' }]) {
+    for (const slug of ['A', '1ab', 'intro-test']) {
+      await assert.rejects(repo.upsertSequenceTemplate(rep, { ...valid, slug }), { code: 'INVALID_CADENCE_SLUG' });
+    }
+    for (const patch of [{ name: ' ' }, { status: 'x' }, { stop_on_reply: 'no' }]) {
       await assert.rejects(repo.upsertSequenceTemplate(rep, { ...valid, ...patch }), { code: 'INVALID_SEQUENCE_TEMPLATE' });
     }
     await assert.rejects(repo.upsertSequenceTemplate(rep, { ...valid, steps: [] }), { code: 'INVALID_SEQUENCE_STEPS' });
@@ -275,7 +278,7 @@ describe('CrmV20Repository on live Postgres 18 under FORCE RLS', { skip: !ADMIN_
   });
 
   it('merges live run metrics matched by slug or name', async () => {
-    await repo.upsertSequenceTemplate(rep, { slug: 'follow-up', name: 'follow_up_runs', steps: [step()] });
+    await repo.upsertSequenceTemplate(rep, { slug: 'follow_up', name: 'follow_up_runs', steps: [step()] });
     await withOrgTx(appPool, ORG_A, async (client) => {
       const mailbox = await client.query(
         `INSERT INTO public.crm_mailboxes (org_id, owner_id, email_address, provider) VALUES ($1, 'rep', $2, 'gmail') RETURNING id`,
@@ -302,7 +305,7 @@ describe('CrmV20Repository on live Postgres 18 under FORCE RLS', { skip: !ADMIN_
     const metrics = Object.fromEntries((await repo.listSequenceTemplates(rep)).map((t) => [t.slug, t.metrics]));
     assert.deepEqual(metrics, {
       intro: { enrolled: 3, active: 1, replied: 1, completed: 0, opted_out: 1, reply_rate_bps: 3333 },
-      'follow-up': { enrolled: 1, active: 0, replied: 0, completed: 1, opted_out: 0, reply_rate_bps: 0 },
+      'follow_up': { enrolled: 1, active: 0, replied: 0, completed: 1, opted_out: 0, reply_rate_bps: 0 },
     });
   });
 

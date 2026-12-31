@@ -1,7 +1,7 @@
 import { percent, rateBps, roundedPercent } from './report-rates.js';
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
 import type { OriginBucketAnalyticsReport } from './gtm-router.js';
-import type { RenewalRadarSummary } from './renewal-radar.js';
+import { renewalSourceStatus, type RenewalRadarSummary, type RenewalSourceStatus } from './renewal-radar.js';
 import type { RevivalRadarSummary } from './revival-and-evidence.js';
 
 export interface ExecutiveDigestDealRisk {
@@ -14,7 +14,7 @@ export interface ExecutiveDigestDealRisk {
   reason: string;
 }
 
-export interface ExecutiveDigestOutput {
+export interface ExecutiveDigestOutput extends RenewalSourceStatus {
   quarter: string;
   currency: string | null;
   generated_at: string;
@@ -30,10 +30,14 @@ export interface ExecutiveDigestOutput {
     grade_a_leads: number;
     hot_intent_signals: number;
     bookings_confirmed: number;
-    active_arr_cents: number;
-    implied_mrr_cents: number;
+    active_arr_cents: number | null;
+    active_arr_currency: string | null;
+    implied_mrr_cents: number | null;
+    implied_mrr_currency: string | null;
     upcoming_renewals_90d: number;
-    at_risk_renewal_arr_cents: number;
+    renewals_incomplete: boolean;
+    at_risk_renewal_arr_cents: number | null;
+    at_risk_renewal_arr_currency: string | null;
   };
   self_reported_sources: Array<{
     bucket: string;
@@ -114,10 +118,17 @@ export function buildExecutivePipelineDigest(input: {
   const gradeALeads = Number(f.grade_a_leads ?? 0);
   const hotIntentSignals = Number(f.hot_intent_signals ?? 0);
   const bookingsConfirmed = Number(f.bookings_confirmed ?? m.bookings_confirmed ?? 0);
-  const activeArrCents = Number(input.renewals?.active_arr_cents ?? 0);
-  const impliedMrrCents = Number(input.renewals?.implied_mrr_cents ?? 0);
-  const upcomingRenewals90d = Number(input.renewals?.counts?.total_upcoming ?? 0);
-  const atRiskRenewalArrCents = Number(input.renewals?.at_risk_renewal_arr_cents ?? 0);
+  const activeArrCents = input.renewals?.active_arr_cents ?? null;
+  const activeArrCurrency = input.renewals?.active_arr_currency ?? null;
+  const impliedMrrCents = input.renewals?.implied_mrr_cents ?? null;
+  const impliedMrrCurrency = input.renewals?.implied_mrr_currency ?? null;
+  const renewalStatus = renewalSourceStatus(input.renewals);
+  const upcomingRenewals90d = input.renewals?.counts.total_upcoming ?? 0;
+  const atRiskRenewalArrCents = input.renewals?.at_risk_renewal_arr_cents ?? null;
+  const atRiskRenewalArrCurrency = input.renewals?.at_risk_renewal_arr_currency ?? null;
+  const renewalNoun = upcomingRenewals90d === 1 ? 'renewal' : 'renewals';
+  const renewalRisk = `${formatAmount(atRiskRenewalArrCents, atRiskRenewalArrCurrency)} at risk`;
+  const renewalSummary = renewalStatus.incomplete_reason ?? `${upcomingRenewals90d} upcoming ${renewalNoun} (${renewalRisk})`;
   const selfReportedSources = Array.isArray(f.self_reported_sources)
     ? (f.self_reported_sources as Array<Record<string, unknown>>).slice(0, 5).map((s) => ({
         bucket: String(s.bucket ?? 'Other'),
@@ -234,8 +245,9 @@ export function buildExecutivePipelineDigest(input: {
     );
   }
   if (upcomingRenewals90d > 0) {
+    const scope = renewalStatus.source_incomplete ? 'in the partial sample' : `(${renewalRisk})`;
     recommendedActions.push(
-      `Review ${upcomingRenewals90d} upcoming 90-day ${upcomingRenewals90d === 1 ? 'renewal' : 'renewals'} (${formatAmount(atRiskRenewalArrCents, currency)} at risk) and approve renewal check-in drafts on /today.`,
+      `Review ${upcomingRenewals90d} upcoming 90-day ${renewalNoun} ${scope} and approve renewal check-in drafts on /today.`,
     );
   }
   if (topChannels.length > 0) {
@@ -259,7 +271,7 @@ export function buildExecutivePipelineDigest(input: {
     `- **Closed Won:** ${formatAmount(closedWonCents, currency)} (${winRateBps == null ? 'Unavailable' : (winRateBps / 100).toFixed(1) + '%'} win rate)`,
     `- **Open / Weighted Pipeline:** ${formatAmount(openPipelineCents, currency)} open · ${formatAmount(weightedPipelineCents, currency)} weighted · ${formatAmount(commitCents, currency)} commit`,
     `- **Quote Acceptance:** ${quoteAcceptanceBps == null ? 'Unavailable' : (quoteAcceptanceBps / 100).toFixed(1) + '%'}`,
-    `- **Recurring Revenue & Renewals:** ${formatAmount(activeArrCents, currency)} ARR (${formatAmount(impliedMrrCents, currency)}/mo MRR) · ${upcomingRenewals90d} upcoming renewals (${formatAmount(atRiskRenewalArrCents, currency)} at risk)`,
+    `- **Recurring Revenue & Renewals:** ${formatAmount(activeArrCents, activeArrCurrency)} ARR (${formatAmount(impliedMrrCents, impliedMrrCurrency)}/mo MRR) · ${renewalSummary}`,
     `- **Website & Intent Funnel:** ${qualifiedWebLeads} qualified leads (${gradeALeads} Grade A) · ${hotIntentSignals} hot archway.js signals · ${bookingsConfirmed} meetings booked`,
     ...(selfReportedSources.length > 0
       ? [
@@ -290,12 +302,14 @@ export function buildExecutivePipelineDigest(input: {
   }
 
   const revivalSummary = readyRevivals === null ? 'Revival data unavailable' : `${readyRevivals} revivals ready`;
-  const slackSummary = `${headline} | ${singleThreadedDeals} single-threaded · ${revivalSummary} · ${gradeALeads} Grade A leads. Top priority: ${recommendedActions[0]}`;
+  const renewalWarning = renewalStatus.incomplete_reason ? ` ${renewalStatus.incomplete_reason}` : '';
+  const slackSummary = `${headline} | ${singleThreadedDeals} single-threaded · ${revivalSummary} · ${gradeALeads} Grade A leads.${renewalWarning} Top priority: ${recommendedActions[0]}`;
 
   return {
     quarter: input.quarter,
     currency,
     generated_at: generatedAt,
+    ...renewalStatus,
     headline,
     kpis: {
       open_pipeline_cents: openPipelineCents,
@@ -309,9 +323,13 @@ export function buildExecutivePipelineDigest(input: {
       hot_intent_signals: hotIntentSignals,
       bookings_confirmed: bookingsConfirmed,
       active_arr_cents: activeArrCents,
+      active_arr_currency: activeArrCurrency,
       implied_mrr_cents: impliedMrrCents,
+      implied_mrr_currency: impliedMrrCurrency,
       upcoming_renewals_90d: upcomingRenewals90d,
+      renewals_incomplete: renewalStatus.source_incomplete,
       at_risk_renewal_arr_cents: atRiskRenewalArrCents,
+      at_risk_renewal_arr_currency: atRiskRenewalArrCurrency,
     },
     self_reported_sources: selfReportedSources,
     at_risk_deals: topRisks,

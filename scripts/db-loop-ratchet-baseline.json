@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "repository": "Archway-AI/archway-crm",
+  "description": "Grandfathered N+1 DB query loop baseline across packages/db/src, packages/workers/src, and apps/api/src. Monotonic ratchet: counts may only decrease.",
+  "maxTotalHits": 34,
+  "files": {
+    "packages/db/src/enterprise.ts": 3,
+    "packages/db/src/pool.ts": 3,
+    "packages/db/src/repository.ts": 18,
+    "packages/db/src/v18-deal-room.ts": 1,
+    "packages/db/src/v24-platform.ts": 1,
+    "packages/db/src/v25-pipelines.ts": 5,
+    "packages/workers/src/playbooks.ts": 3
+  }
+}

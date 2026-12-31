@@ -82,12 +82,23 @@ WRITES = [
     ),
     ("run_gtm_command_sweep", (), {"dry_run": True}, "POST", "/v1/gtm/command-sweep", {"dry_run": True}),
     (
-        "enroll_cadence_batch",
+        "preview_cadence_batch",
         ("saas_outbound_3step", ["p1", "p2"]),
         {"mailbox_ids": ["mb1"]},
         "POST",
-        "/v1/cadences/enroll-batch",
+        "/v1/cadences/preview-batch",
         {"sequence_slug": "saas_outbound_3step", "person_ids": ["p1", "p2"], "mailbox_ids": ["mb1"]},
+    ),
+    (
+        "enroll_cadence_batch",
+        ("saas_outbound_3step", ["p1", "p2"]),
+        {"mailbox_ids": ["mb1"], "template_id": "t1", "template_revision": "r1"},
+        "POST",
+        "/v1/cadences/enroll-batch",
+        {
+            "sequence_slug": "saas_outbound_3step", "person_ids": ["p1", "p2"], "mailbox_ids": ["mb1"],
+            "template_id": "t1", "template_revision": "r1",
+        },
     ),
 ]
 
@@ -140,9 +151,9 @@ class GtmMixinTests(unittest.TestCase):
         )
         self.assertEqual(headers["Idempotency-Key"], "idem-custom-77")
 
-    def test_gtm_mixin_covers_all_17_methods(self) -> None:
+    def test_gtm_mixin_covers_all_18_methods(self) -> None:
         public_methods = [name for name in GtmMixin.__dict__ if not name.startswith("_")]
-        self.assertEqual(len(public_methods), 17)
+        self.assertEqual(len(public_methods), 18)
         covered = {row[0] for row in READS} | {row[0] for row in WRITES}
         self.assertEqual(set(public_methods), covered)
 
