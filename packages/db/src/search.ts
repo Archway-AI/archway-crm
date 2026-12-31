@@ -319,6 +319,10 @@ export class CrmWave6Repository {
       metadata_json: Record<string, unknown>;
     };
 
+    const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    const isAdmin = ctx.role === 'admin';
+    const teamIds = (ctx.teamIds ?? []).filter((t) => UUID_RE.test(t));
+
     const runHybridQuery = async (indexFiltered: boolean) => {
       const qRes = await withOrgReadQuery<CandidateRow>(
         this.pool,
@@ -364,6 +368,12 @@ export class CrmWave6Repository {
            WHERE $2::boolean
              AND d.archived_at IS NULL
              AND (
+               $10::boolean
+               OR d.visibility_scope = 'org'
+               OR d.owner_id = $11::text
+               OR (d.visibility_scope = 'team' AND d.team_id = ANY($12::uuid[]))
+             )
+             AND (
                NOT $9::boolean
                OR to_tsvector('english', COALESCE(d.title, '') || ' ' || COALESCE(d.stage_slug, '')) @@ q.tsq_exp
                OR q.raw_q <% d.title
@@ -404,6 +414,12 @@ export class CrmWave6Repository {
            WHERE $3::boolean
              AND c.archived_at IS NULL
              AND (
+               $10::boolean
+               OR c.visibility_scope = 'org'
+               OR c.owner_id = $11::text
+               OR (c.visibility_scope = 'team' AND c.team_id = ANY($12::uuid[]))
+             )
+             AND (
                NOT $9::boolean
                OR to_tsvector('english', COALESCE(c.name, '') || ' ' || COALESCE(c.industry, '') || ' ' || COALESCE(c.domain_norm, '')) @@ q.tsq_exp
                OR q.raw_q <% (COALESCE(c.name, '') || ' ' || COALESCE(c.domain_norm, ''))
@@ -442,6 +458,12 @@ export class CrmWave6Repository {
            WHERE $4::boolean
              AND p.archived_at IS NULL
              AND (
+               $10::boolean
+               OR p.visibility_scope = 'org'
+               OR p.owner_id = $11::text
+               OR (p.visibility_scope = 'team' AND p.team_id = ANY($12::uuid[]))
+             )
+             AND (
                NOT $9::boolean
                OR to_tsvector('english', COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.title, '') || ' ' || COALESCE(p.primary_email_norm, '')) @@ q.tsq_exp
                OR q.raw_q <% (COALESCE(p.first_name, '') || ' ' || COALESCE(p.last_name, '') || ' ' || COALESCE(p.primary_email_norm, ''))
@@ -468,11 +490,17 @@ export class CrmWave6Repository {
                'parent_record_id', a.record_id,
                'kind', a.kind,
                'occurred_at', a.occurred_at,
-               'owner_id', a.actor_id
+               'owner_id', a.actor_id,
+               'visibility_level', a.visibility_level
              ) AS metadata_json
            FROM public.crm_activities a
            CROSS JOIN q
            WHERE $5::boolean
+             AND (
+               $10::boolean
+               OR a.visibility_level <> 'private'
+               OR a.actor_id = $11::text
+             )
              AND (
                NOT $9::boolean
                OR to_tsvector('english', COALESCE(a.summary, '') || ' ' || COALESCE(a.body_text, '')) @@ q.tsq_exp
@@ -504,6 +532,13 @@ export class CrmWave6Repository {
            LEFT JOIN public.crm_deals d ON d.org_id = qt.org_id AND d.id = qt.deal_id
            CROSS JOIN q
            WHERE $6::boolean
+             AND (
+               d.id IS NULL
+               OR $10::boolean
+               OR d.visibility_scope = 'org'
+               OR d.owner_id = $11::text
+               OR (d.visibility_scope = 'team' AND d.team_id = ANY($12::uuid[]))
+             )
              AND (
                NOT $9::boolean
                OR to_tsvector('english', COALESCE(qt.title, '')) @@ q.tsq_exp
@@ -560,6 +595,9 @@ export class CrmWave6Repository {
           scopes.has('memory'),
           expandedOrLexemes,
           indexFiltered,
+          isAdmin,
+          ctx.actorId,
+          teamIds,
         ],
       );
       return qRes.rows;

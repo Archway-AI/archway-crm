@@ -18,8 +18,13 @@ import { createCrmApp } from './app.js';
 import { ConnectionsEventEmitter } from './events.js';
 import { resolveApiSecretsFromEnv } from './runtime-config.js';
 
+function nonEmpty(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 async function main() {
-  const databaseUrl = process.env.DATABASE_URL;
+  const databaseUrl = nonEmpty(process.env.DATABASE_URL);
   if (!databaseUrl) throw new Error('DATABASE_URL is required (must connect as least-privilege crm_app)');
   const secrets = resolveApiSecretsFromEnv(process.env);
 
@@ -28,69 +33,72 @@ async function main() {
 
   const { mail, shadow } = resolveCrmMailTransportFromEnv(process.env);
 
+  const ledgerUrl = nonEmpty(process.env.ARCHWAY_ACTION_LEDGER_URL);
+  const ledgerKey = nonEmpty(process.env.ARCHWAY_ACTION_LEDGER_API_KEY);
   const ledger =
-    process.env.ARCHWAY_ACTION_LEDGER_URL && process.env.ARCHWAY_ACTION_LEDGER_API_KEY
+    ledgerUrl && ledgerKey
       ? new HttpActionLedgerClient({
-          url: process.env.ARCHWAY_ACTION_LEDGER_URL,
-          apiKey: process.env.ARCHWAY_ACTION_LEDGER_API_KEY,
+          url: ledgerUrl,
+          apiKey: ledgerKey,
         })
       : undefined;
 
   const ai = resolveCrmAiClientFromEnv(process.env);
   const publicBaseUrl =
-    process.env.CRM_PUBLIC_BASE_URL ??
-    process.env.ARCHWAY_CONSOLE_RESOURCE_URI ??
+    nonEmpty(process.env.CRM_PUBLIC_BASE_URL) ??
+    nonEmpty(process.env.ARCHWAY_CONSOLE_RESOURCE_URI) ??
     'https://api.crm.archwayai.com';
 
   const events = new ConnectionsEventEmitter({
     pool,
-    url: process.env.ARCHWAY_CONNECTIONS_URL,
-    webhookSecret: process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET,
+    url: nonEmpty(process.env.ARCHWAY_CONNECTIONS_URL),
+    webhookSecret: nonEmpty(process.env.ARCHWAY_CONNECTIONS_WEBHOOK_SECRET),
     shadow,
   });
+
+  const consoleUrl = nonEmpty(process.env.ARCHWAY_CONSOLE_URL)?.replace(/\/+$/, '');
+  const consoleClientId = nonEmpty(process.env.ARCHWAY_CONSOLE_CLIENT_ID);
 
   const { app } = createCrmApp({
     repo: new CrmRepository(pool),
     mail,
     shadow,
-    mailFrom: process.env.CRM_MAIL_FROM ?? 'quotes@crm.archway.local',
-    replyToDomain: process.env.CRM_MAIL_REPLY_TO_DOMAIN ?? 'inbound.crm.archwayai.com',
+    mailFrom: nonEmpty(process.env.CRM_MAIL_FROM) ?? 'quotes@crm.archway.local',
+    replyToDomain: nonEmpty(process.env.CRM_MAIL_REPLY_TO_DOMAIN) ?? 'inbound.crm.archwayai.com',
     replySigningSecret: secrets.replySigningSecret,
     portalSigningSecret: secrets.portalSigningSecret,
     webhookMasterSecret: secrets.webhookMasterSecret,
     commerceWebhookSecret: secrets.commerceWebhookSecret,
-    stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET ?? process.env.CRM_STRIPE_WEBHOOK_SECRET,
+    stripeWebhookSecret: nonEmpty(process.env.STRIPE_WEBHOOK_SECRET) ?? nonEmpty(process.env.CRM_STRIPE_WEBHOOK_SECRET),
+    bccForwardSecret: secrets.bccForwardSecret,
     publicBaseUrl,
-    portalsBaseUrl: process.env.PORTALS_URL ?? process.env.CRM_PORTALS_URL ?? 'https://portals.crm.archwayai.com',
-    appBaseUrl: process.env.CRM_APP_URL ?? 'https://crm.archwayai.com',
-    vaultMasterKey: process.env.CRM_VAULT_MASTER_KEY,
+    portalsBaseUrl: nonEmpty(process.env.PORTALS_URL) ?? nonEmpty(process.env.CRM_PORTALS_URL) ?? 'https://portals.crm.archwayai.com',
+    appBaseUrl: nonEmpty(process.env.CRM_APP_URL) ?? 'https://crm.archwayai.com',
+    vaultMasterKey: nonEmpty(process.env.CRM_VAULT_MASTER_KEY),
     oauthProviders: resolveOAuthProvidersFromEnv(process.env, publicBaseUrl),
-    connectBrokerUrl: process.env.ARCHWAY_CONNECT_URL,
-    connectBrokerToken: process.env.ARCHWAY_CONNECT_TOKEN,
+    connectBrokerUrl: nonEmpty(process.env.ARCHWAY_CONNECT_URL),
+    connectBrokerToken: nonEmpty(process.env.ARCHWAY_CONNECT_TOKEN),
     mailboxAdapters: {
       gmail: new GmailWorkspaceAdapter(),
       m365: new Microsoft365GraphAdapter(),
       bcc: new CloudflareBccAdapter(),
     },
-    turnstileSecretKey: process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY,
-    turnstileSiteKey: process.env.CLOUDFLARE_TURNSTILE_SITE_KEY,
+    turnstileSecretKey: nonEmpty(process.env.CLOUDFLARE_TURNSTILE_SECRET_KEY),
+    turnstileSiteKey: nonEmpty(process.env.CLOUDFLARE_TURNSTILE_SITE_KEY),
     ledger,
     ai,
     events,
     auth: {
-      standaloneToken: process.env.ARCHWAY_CRM_TOKEN,
-      defaultOrgId: process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo',
-      ...(process.env.ARCHWAY_CONSOLE_URL
+      standaloneToken: secrets.standaloneToken,
+      allowStandaloneFallback: process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1',
+      defaultOrgId: nonEmpty(process.env.ARCHWAY_CRM_ORG_ID) ?? 'org_demo',
+      ...(consoleUrl
         ? {
             consoleAuth: {
-              issuerUrl: process.env.ARCHWAY_CONSOLE_URL.replace(/\/+$/, ''),
-              resourceUri: process.env.ARCHWAY_CONSOLE_RESOURCE_URI ?? 'https://api.crm.archwayai.com',
-              jwksUri:
-                process.env.ARCHWAY_CONSOLE_JWKS_URL ??
-                `${process.env.ARCHWAY_CONSOLE_URL.replace(/\/+$/, '')}/api/auth/jwks`,
-              allowedClientIds: process.env.ARCHWAY_CONSOLE_CLIENT_ID
-                ? [process.env.ARCHWAY_CONSOLE_CLIENT_ID]
-                : undefined,
+              issuerUrl: consoleUrl,
+              resourceUri: nonEmpty(process.env.ARCHWAY_CONSOLE_RESOURCE_URI) ?? 'https://api.crm.archwayai.com',
+              jwksUri: nonEmpty(process.env.ARCHWAY_CONSOLE_JWKS_URL) ?? `${consoleUrl}/api/auth/jwks`,
+              allowedClientIds: consoleClientId ? [consoleClientId] : undefined,
               allowLoopbackHttp: process.env.ARCHWAY_CONSOLE_ALLOW_LOOPBACK_HTTP === '1',
             },
           }
@@ -98,16 +106,17 @@ async function main() {
     },
   });
 
-  const host = process.env.CRM_API_HOST ?? (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
-  const port = Number(process.env.CRM_API_PORT ?? process.env.PORT ?? '4201');
+  const host = nonEmpty(process.env.CRM_API_HOST) ?? (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
+  const port = Number(nonEmpty(process.env.CRM_API_PORT) ?? nonEmpty(process.env.PORT) ?? '4201');
   const server = serve({ fetch: app.fetch, hostname: host, port }, () => {
     console.log(
       `archway-crm-api listening on http://${host}:${port} (pg_role=${role}, mail=${mail.provider}, shadow=${shadow.enabled ? 'on' : 'off'}, ai=${ai ? `${ai.provider}:${ai.model}` : 'deterministic'})`,
     );
   });
-  if (process.env.ARCHWAY_CONNECTIONS_URL && !shadow.enabled) {
+  let outboxTimer: ReturnType<typeof setInterval> | null = null;
+  if (nonEmpty(process.env.ARCHWAY_CONNECTIONS_URL) && !shadow.enabled) {
     let running = false;
-    const timer = setInterval(async () => {
+    outboxTimer = setInterval(async () => {
       if (running) return;
       running = true;
       try {
@@ -118,8 +127,10 @@ async function main() {
         running = false;
       }
     }, 5_000);
-    timer.unref();
-    server.once('close', () => clearInterval(timer));
+    outboxTimer.unref();
+    server.once('close', () => {
+      if (outboxTimer) clearInterval(outboxTimer);
+    });
   }
   // Keep upstream HTTP keep-alive sockets warm past Node's 5s default so Cloudflare
   // and Vercel reverse proxies reuse connections instead of re-handshaking TLS.
@@ -127,6 +138,36 @@ async function main() {
     server.keepAliveTimeout = 65_000;
     server.headersTimeout = 66_000;
   }
+
+  let shuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`archway-crm-api received ${signal}; draining connections`);
+    if (outboxTimer) {
+      clearInterval(outboxTimer);
+      outboxTimer = null;
+    }
+    const forceTimer = setTimeout(() => {
+      console.error('archway-crm-api shutdown timed out after 10s; forcing exit');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+
+    server.close((closeErr) => {
+      if (closeErr) console.error('Error closing HTTP server:', closeErr);
+      pool
+        .end()
+        .catch((poolErr) => console.error('Error closing PostgreSQL pool:', poolErr))
+        .finally(() => {
+          clearTimeout(forceTimer);
+          process.exit(closeErr ? 1 : 0);
+        });
+    });
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 main().catch((err) => {

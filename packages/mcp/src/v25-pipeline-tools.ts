@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   createPipelineRequestSchema,
   createPipelineStageRequestSchema,
@@ -32,7 +31,7 @@ import {
 } from '@archwayai/crm-db';
 // Type-only, so index.ts can import this module without a runtime cycle.
 import type { McpToolDefinition } from './index.js';
-import type { ActionLedgerPort } from './ledger.js';
+import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
 
 const WARRANT_TOKEN = {
   type: 'string',
@@ -386,15 +385,15 @@ async function runWarrantGated(
     );
   }
 
+  const inputDigest = computeCanonicalInputDigest(proposal.input);
   let token = typeof warrantToken === 'string' ? warrantToken.trim() : '';
   if (!token) {
-    const digest = createHash('sha256').update(JSON.stringify(proposal.input)).digest('hex');
     const day = new Date().toISOString().slice(0, 10);
     const decision = await ledger.propose({
       ...proposal,
       subject: `org:${ctx.orgId}`,
       risk: 'high',
-      idempotencyKey: `${proposal.action}:${ctx.orgId}:${day}:${digest}`,
+      idempotencyKey: `${proposal.action}:${ctx.orgId}:${day}:${inputDigest}`,
     });
     if (decision.status === 'pending_approval') {
       return {
@@ -410,7 +409,11 @@ async function runWarrantGated(
     token = decision.warrantToken;
   }
 
-  const verified = await ledger.verifyWarrant(token, proposal.action);
+  const verified = await ledger.verifyWarrant(token, proposal.action, {
+    target: proposal.target,
+    subject: `org:${ctx.orgId}`,
+    inputDigest,
+  });
   if (!verified.valid) {
     throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? `Invalid warrant for ${toolName}`);
   }

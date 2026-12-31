@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   applyFieldBackfillJobSchema,
   askRequestV24Schema,
@@ -30,7 +29,7 @@ import {
 import { CrmDomainError, type ActorContext } from '@archwayai/crm-db';
 // Type-only, so index.ts can import this module without a runtime cycle.
 import type { McpToolDefinition } from './index.js';
-import type { ActionLedgerPort } from './ledger.js';
+import { computeCanonicalInputDigest, type ActionLedgerPort } from './ledger.js';
 
 const SECRET_REF = {
   type: 'string',
@@ -601,16 +600,16 @@ async function runWithWarrant(
     );
   }
 
+  const inputDigest = computeCanonicalInputDigest(proposal.input);
   let token = typeof warrantToken === 'string' ? warrantToken : '';
   if (!token) {
-    const digest = createHash('sha256').update(JSON.stringify(proposal.input)).digest('hex');
     // The date lets the same bulk run be requested again on a later day.
     const day = new Date().toISOString().slice(0, 10);
     const decision = await ledger.propose({
       ...proposal,
       subject: `org:${ctx.orgId}`,
       risk: 'high',
-      idempotencyKey: `${proposal.action}:${ctx.orgId}:${day}:${digest}`,
+      idempotencyKey: `${proposal.action}:${ctx.orgId}:${day}:${inputDigest}`,
     });
     if (decision.status === 'pending_approval') {
       return {
@@ -626,7 +625,11 @@ async function runWithWarrant(
     token = decision.warrantToken;
   }
 
-  const verified = await ledger.verifyWarrant(token, proposal.action);
+  const verified = await ledger.verifyWarrant(token, proposal.action, {
+    target: proposal.target,
+    subject: `org:${ctx.orgId}`,
+    inputDigest,
+  });
   if (!verified.valid) {
     throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? `Invalid warrant for ${toolName}`);
   }

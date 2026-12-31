@@ -133,6 +133,33 @@ describe('@archwayai/crm-sdk', () => {
       nowUnixSeconds: now + 600,
     });
     assert.equal(expired.valid, false);
+
+    // Strictly reject non-hex or wrong-length signature strings before Buffer.from(..., 'hex')
+    const nonHex = verifyArchwayWebhookSignature({
+      secret,
+      signatureHeader: `t=${now},v1=${'g'.repeat(64)}`,
+      rawBody,
+      nowUnixSeconds: now + 30,
+    });
+    assert.equal(nonHex.valid, false);
+    assert.match(nonHex.reason ?? '', /Malformed/);
+
+    const truncatedHex = verifyArchwayWebhookSignature({
+      secret,
+      signatureHeader: `t=${now},v1=${digest.slice(0, 62)}zz`,
+      rawBody,
+      nowUnixSeconds: now + 30,
+    });
+    assert.equal(truncatedHex.valid, false);
+    assert.match(truncatedHex.reason ?? '', /Malformed/);
+
+    const uppercaseValid = verifyArchwayWebhookSignature({
+      secret,
+      signatureHeader: `t=${now},v1=${digest.toUpperCase()}`,
+      rawBody,
+      nowUnixSeconds: now + 30,
+    });
+    assert.equal(uppercaseValid.valid, true);
   });
 
   it('calls v1.6.0 views, duplicates, inbox, templates, revenue analytics, and binary document endpoints', async () => {

@@ -418,4 +418,202 @@ mod tests {
         assert_eq!(findings[0].path, "$.bad");
         assert_eq!(findings[0].pattern, "resend_api_key");
     }
+
+    #[test]
+    fn formula_preserves_multibyte_utf8_literals_and_short_circuits() {
+        let ctx: Map<String, Value> = serde_json::from_value(json!({
+            "city": "café",
+            "label": "🚀 deal",
+            "d": 0,
+            "n": 100,
+            "amount": null
+        }))
+        .unwrap();
+
+        assert_eq!(eval_formula("\"café\"", &ctx).unwrap(), json!("café"));
+        assert_eq!(eval_formula("'日本語'", &ctx).unwrap(), json!("日本語"));
+        assert_eq!(
+            eval_formula("city == \"café\" && label == '🚀 deal'", &ctx).unwrap(),
+            json!(true)
+        );
+        assert_eq!(eval_formula("len(\"café\")", &ctx).unwrap(), json!(4));
+        assert_eq!(eval_formula("len(\"🚀\")", &ctx).unwrap(), json!(1));
+        assert_eq!(
+            eval_formula("\"a\\\"é\\\\b\"", &ctx).unwrap(),
+            json!("a\"é\\b")
+        );
+
+        // Short-circuit if(), &&, and || avoid evaluating untaken branches
+        assert_eq!(
+            eval_formula("if(d != 0, n / d, 0)", &ctx).unwrap(),
+            json!(0)
+        );
+        assert_eq!(
+            eval_formula("if(d == 0, 42, n / d)", &ctx).unwrap(),
+            json!(42)
+        );
+        assert_eq!(
+            eval_formula("amount != null && amount > 100", &ctx).unwrap(),
+            json!(false)
+        );
+        assert_eq!(
+            eval_formula("amount == null || amount > 100", &ctx).unwrap(),
+            json!(true)
+        );
+        assert_eq!(
+            eval_formula("false && (1 / 0 == 1)", &ctx).unwrap(),
+            json!(false)
+        );
+        assert_eq!(
+            eval_formula("true || (1 / 0 == 1)", &ctx).unwrap(),
+            json!(true)
+        );
+
+        // Taken branch still raises errors; syntax/arity errors in untaken branches still fail
+        assert_eq!(
+            eval_formula("if(d == 0, n / d, 0)", &ctx),
+            Err(FormulaError::DivisionByZero)
+        );
+        assert!(matches!(
+            eval_formula("if(true, 1, +)", &ctx),
+            Err(FormulaError::Parse(_))
+        ));
+        assert_eq!(
+            eval_formula("if(true, 1)", &ctx),
+            Err(FormulaError::InvalidArity("if".to_string()))
+        );
+
+        let nonzero: Map<String, Value> =
+            serde_json::from_value(json!({ "d": 4, "n": 20, "amount": 250 })).unwrap();
+        assert_eq!(
+            eval_formula("if(d != 0, n / d, 0)", &nonzero).unwrap(),
+            json!(5)
+        );
+        assert_eq!(
+            eval_formula("amount != null && amount > 100", &nonzero).unwrap(),
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn query_rejects_indexed_custom_on_standard_table_and_invalid_cursor_types() {
+        let standard_with_indexed_custom = ObjectSchema {
+            slug: "deal".to_string(),
+            kind: ObjectKind::Standard {
+                table: "crm_deals".to_string(),
+            },
+            fields: vec![
+                FieldSchema {
+                    slug: "title".to_string(),
+                    field_type: FieldType::Text,
+                    storage: FieldStorage::CoreColumn {
+                        column: "title".to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "amount_cents".to_string(),
+                    field_type: FieldType::Money,
+                    storage: FieldStorage::CoreColumn {
+                        column: "amount_cents".to_string(),
+                    },
+                },
+                FieldSchema {
+                    slug: "rogue_custom".to_string(),
+                    field_type: FieldType::Text,
+                    storage: FieldStorage::IndexedCustom {
+                        field_id: "01944444-aaaa-7bbb-8ccc-111111111111".to_string(),
+                    },
+                },
+            ],
+        };
+
+        for filter in [
+            FilterNode::In {
+                field: "rogue_custom".to_string(),
+                values: vec![json!("a")],
+            },
+            FilterNode::NotIn {
+                field: "rogue_custom".to_string(),
+                values: vec![json!("a")],
+            },
+            FilterNode::Contains {
+                field: "rogue_custom".to_string(),
+                value: "a".to_string(),
+            },
+            FilterNode::StartsWith {
+                field: "rogue_custom".to_string(),
+                value: "a".to_string(),
+            },
+            FilterNode::IsNull {
+                field: "rogue_custom".to_string(),
+            },
+            FilterNode::IsNotNull {
+                field: "rogue_custom".to_string(),
+            },
+        ] {
+            let err = compile_view_query(&ViewQueryRequest {
+                schema: standard_with_indexed_custom.clone(),
+                filter: Some(filter),
+                sort: None,
+                cursor: None,
+                visibility: None,
+                limit: 10,
+            });
+            assert!(matches!(err, Err(QueryError::UnsupportedTable(_))));
+        }
+
+        let valid_record_id = "01944444-1111-7222-8333-444444444444".to_string();
+
+        // Wrong sort_value type for Money sort field
+        assert!(matches!(
+            compile_view_query(&ViewQueryRequest {
+                schema: standard_with_indexed_custom.clone(),
+                filter: None,
+                sort: Some(SortSpec {
+                    field: "amount_cents".to_string(),
+                    dir: SortDir::Desc,
+                }),
+                cursor: Some(CursorSpec {
+                    sort_value: json!("not-a-number"),
+                    record_id: valid_record_id.clone(),
+                }),
+                visibility: None,
+                limit: 10,
+            }),
+            Err(QueryError::InvalidValue { .. })
+        ));
+
+        // Wrong sort_value type for default created_at (Timestamptz) sort
+        assert!(matches!(
+            compile_view_query(&ViewQueryRequest {
+                schema: standard_with_indexed_custom.clone(),
+                filter: None,
+                sort: None,
+                cursor: Some(CursorSpec {
+                    sort_value: json!(12345),
+                    record_id: valid_record_id.clone(),
+                }),
+                visibility: None,
+                limit: 10,
+            }),
+            Err(QueryError::InvalidValue { .. })
+        ));
+
+        // Valid cursor sort_value matching Money sort compiles cleanly
+        let ok = compile_view_query(&ViewQueryRequest {
+            schema: standard_with_indexed_custom,
+            filter: None,
+            sort: Some(SortSpec {
+                field: "amount_cents".to_string(),
+                dir: SortDir::Desc,
+            }),
+            cursor: Some(CursorSpec {
+                sort_value: json!(50000),
+                record_id: valid_record_id,
+            }),
+            visibility: None,
+            limit: 10,
+        });
+        assert!(ok.is_ok());
+    }
 }

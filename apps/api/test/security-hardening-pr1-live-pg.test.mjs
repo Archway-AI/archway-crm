@@ -1,0 +1,787 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { after, before, describe, it } from 'node:test';
+import {
+  applyCrmMigrations,
+  createCrmPool,
+  CrmRepository,
+  CrmWave6Repository,
+} from '@archwayai/crm-db';
+import { SandboxMailTransport } from '@archwayai/crm-mail';
+import { deriveOrgSlackSigningSecret } from '@archwayai/crm-workers';
+import { createCrmApp } from '../dist/index.js';
+
+const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
+const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
+
+describe('PR-1 Security Hardening Live Postgres 18 Suite (MCP RBAC, Search Visibility, Stage-Gate, Concurrency, Budgets, Connectors, Route RBAC, Slack)', () => {
+  if (!ADMIN_URL) {
+    it('skips when CRM_TEST_DATABASE_URL is not configured', { skip: !REQUIRE_PG }, () => {
+      assert.fail('CRM_REQUIRE_PG=1 requires CRM_TEST_DATABASE_URL');
+    });
+    return;
+  }
+
+  let adminPool;
+  let appPool;
+  let repo;
+  let wave6;
+  let app;
+
+  const suffix = randomBytes(4).toString('hex');
+  const ORG_A = `org_sec_pr1_${suffix}`;
+  const TOKEN = 'pr1_security_hardening_live_token_32_bytes_ok';
+  const WEBHOOK_SECRET = 'pr1_webhook_master_secret_32_bytes_minimum_ok';
+  const connectorSeenAuth = [];
+
+  const authHeaders = (actorId = 'admin_alice', role = 'admin', extra = {}) => ({
+    authorization: `Bearer ${TOKEN}`,
+    'x-archway-org-id': ORG_A,
+    'x-archway-actor-id': actorId,
+    'x-archway-role': role,
+    'content-type': 'application/json',
+    ...extra,
+  });
+
+  const apiJson = async (path, init = {}) => {
+    const res = await app.fetch(new Request(`http://local${path}`, init));
+    const json = await res.json().catch(() => null);
+    return { status: res.status, headers: res.headers, json };
+  };
+
+  const mcpCall = async (toolName, args, headers) => {
+    const res = await apiJson('/v1/mcp', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: toolName, arguments: args },
+      }),
+    });
+    return res;
+  };
+
+  before(async () => {
+    adminPool = createCrmPool(ADMIN_URL);
+    await applyCrmMigrations(adminPool, {
+      appRole: 'crm_app',
+      appPassword: 'crm_app_pr1_sec_test_password_2026',
+    });
+
+    const parsed = new URL(ADMIN_URL);
+    parsed.username = 'crm_app';
+    parsed.password = 'crm_app_pr1_sec_test_password_2026';
+    appPool = createCrmPool(parsed.toString());
+    repo = new CrmRepository(appPool);
+    wave6 = new CrmWave6Repository(appPool);
+
+    const created = createCrmApp({
+      repo,
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archwayai.com',
+      replyToDomain: 'inbound.crm.archwayai.com',
+      replySigningSecret: 'pr1_reply_signing_secret_32_bytes_minimum_ok',
+      portalSigningSecret: 'pr1_portal_signing_secret_32_bytes_minimum_ok',
+      webhookMasterSecret: WEBHOOK_SECRET,
+      vaultMasterKey: 'pr1_vault_master_key_32_bytes_minimum_ok_1234',
+      connectBrokerUrl: 'https://connect.example.com',
+      connectBrokerToken: 'broker_tok',
+      oauthFetch: async (url) => {
+        if (String(url).includes('/v1/bindings/')) {
+          return new Response(JSON.stringify({ access_token: 'resolved_vendor_bearer_tok' }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ ok: false }), { status: 404 });
+      },
+      connectorFetch: async (_url, init) => {
+        const hdrs = new Headers(init?.headers);
+        connectorSeenAuth.push(hdrs.get('authorization'));
+        const body = JSON.parse(String(init?.body ?? '{}'));
+        if (body.method === 'initialize') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { protocolVersion: '2025-11-25', serverInfo: { name: 'vendor', version: '1.0' }, capabilities: { tools: {} } },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (body.method === 'notifications/initialized') {
+          return new Response('', { status: 202 });
+        }
+        if (body.method === 'tools/list') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                tools: [
+                  { name: 'lookup_account', description: 'Read-only lookup', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } },
+                  { name: 'mutate_account', description: 'Write op', annotations: { readOnlyHint: false }, inputSchema: { type: 'object' } },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (body.method === 'tools/call') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: body.id,
+              result: { content: [{ type: 'text', text: 'ok' }], structuredContent: { echoed: body.params?.name } },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'unknown' } }), { status: 200 });
+      },
+      ledger: {
+        propose: async () => ({ status: 'approved', actionId: 'act_sec_1', warrantToken: 'war_v1.sec_ok' }),
+        verifyWarrant: async (tok, _act, binding) => ({
+          valid: tok === 'war_v1.sec_ok',
+          actionId: 'act_sec_1',
+          warrantToken: tok,
+          target: binding?.target,
+          subject: binding?.subject,
+          inputDigest: binding?.inputDigest,
+        }),
+        complete: async () => ({ receiptId: 'rcpt_sec_1', status: 'succeeded' }),
+      },
+      auth: { standaloneToken: TOKEN, defaultOrgId: ORG_A },
+    });
+    app = created.app;
+
+    const pack = JSON.parse(
+      readFileSync(new URL('../../../packs/b2b-wholesale-commerce.crm.json', import.meta.url), 'utf8'),
+    );
+    const cfgRes = await apiJson('/v1/config', {
+      method: 'PUT',
+      headers: authHeaders(),
+      body: JSON.stringify({ pack, dryRun: false }),
+    });
+    assert.equal(cfgRes.status, 200);
+  });
+
+  after(async () => {
+    await appPool?.end();
+    await adminPool?.end();
+  });
+
+  it('enforces crm_role_policies custom RBAC parity across /v1/mcp reads, queries, writes, search, reports, and merges', async () => {
+    // Seed 2 companies + 2 deals owned by different reps
+    const co1 = (
+      await apiJson('/v1/objects/company/records', {
+        method: 'POST',
+        headers: authHeaders('rep_alice', 'rep'),
+        body: JSON.stringify({ name: 'Alice Coffee Co', domain_norm: 'alicecoffee.example', owner_id: 'rep_alice' }),
+      })
+    ).json.record;
+    const co2 = (
+      await apiJson('/v1/objects/company/records', {
+        method: 'POST',
+        headers: authHeaders('rep_bob', 'rep'),
+        body: JSON.stringify({ name: 'Bob Tea Co', domain_norm: 'bobtea.example', owner_id: 'rep_bob' }),
+      })
+    ).json.record;
+
+    const dealAlice = (
+      await apiJson('/v1/objects/deal/records', {
+        method: 'POST',
+        headers: authHeaders('rep_alice', 'rep'),
+        body: JSON.stringify({
+          title: 'Alice Owned Deal',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
+          amount_cents: 500_000,
+          company_id: co1.id,
+          owner_id: 'rep_alice',
+        }),
+      })
+    ).json.record;
+    const dealBob = (
+      await apiJson('/v1/objects/deal/records', {
+        method: 'POST',
+        headers: authHeaders('rep_bob', 'rep'),
+        body: JSON.stringify({
+          title: 'Bob Secret Deal',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
+          amount_cents: 9_900_000,
+          company_id: co2.id,
+          owner_id: 'rep_bob',
+        }),
+      })
+    ).json.record;
+
+    // Assign restrictive custom RBAC policy to rep_alice
+    const polRes = await apiJson('/v1/rbac/policies', {
+      method: 'POST',
+      headers: authHeaders('admin_alice', 'admin'),
+      body: JSON.stringify({
+        slug: 'restricted_rep_mcp',
+        name: 'Restricted Rep',
+        base_role: 'rep',
+        assigned_actor_ids_json: ['rep_alice'],
+        rules_json: {
+          deal: {
+            object_access: { read: true, create: true, update: true, delete: false },
+            hidden_fields: ['amount_cents'],
+            readonly_fields: ['probability_bps'],
+            row_scope: 'owned',
+          },
+          company: {
+            object_access: { read: true, create: true, update: true, delete: false },
+            hidden_fields: [],
+            readonly_fields: [],
+            row_scope: 'owned',
+          },
+        },
+      }),
+    });
+    assert.equal(polRes.status, 201);
+
+    const aliceHdr = authHeaders('rep_alice', 'rep');
+
+    // 1. crm_query_records returns only Alice's deal and strips hidden amount_cents
+    const qRes = await mcpCall('crm_query_records', { object: 'deal', limit: 20 }, aliceHdr);
+    assert.equal(qRes.status, 200);
+    const rows = qRes.json.result.structuredContent.rows;
+    assert.ok(rows.some((r) => r.id === dealAlice.id));
+    assert.ok(!rows.some((r) => r.id === dealBob.id));
+    assert.equal('amount_cents' in rows.find((r) => r.id === dealAlice.id), false);
+
+    // 2. Filtering by hidden amount_cents fails closed with RBAC_FIELD_FORBIDDEN
+    const probeRes = await mcpCall(
+      'crm_query_records',
+      { object: 'deal', filter: { op: 'gte', field: 'amount_cents', value: 100 } },
+      aliceHdr,
+    );
+    assert.equal(probeRes.json.result.isError, true);
+    assert.equal(JSON.parse(probeRes.json.result.content[0].text).code, 'RBAC_FIELD_FORBIDDEN');
+
+    // 3. crm_get_record on Bob's deal fails closed with RBAC_ROW_FORBIDDEN
+    const getBob = await mcpCall('crm_get_record', { object: 'deal', id: dealBob.id }, aliceHdr);
+    assert.equal(getBob.json.result.isError, true);
+    assert.equal(JSON.parse(getBob.json.result.content[0].text).code, 'RBAC_ROW_FORBIDDEN');
+
+    // 4. crm_update_record writing hidden/readonly field fails closed with RBAC_FIELD_FORBIDDEN
+    const writeHidden = await mcpCall(
+      'crm_update_record',
+      { object: 'deal', id: dealAlice.id, patch: { amount_cents: 123 } },
+      aliceHdr,
+    );
+    assert.equal(writeHidden.json.result.isError, true);
+    assert.equal(JSON.parse(writeHidden.json.result.content[0].text).code, 'RBAC_FIELD_FORBIDDEN');
+
+    // 5. crm_get_pipeline_board masks amount_cents and omits Bob's deal
+    const boardRes = await mcpCall('crm_get_pipeline_board', { pipeline_slug: 'wholesale' }, aliceHdr);
+    const board = boardRes.json.result.structuredContent;
+    assert.equal(board.totals.rawCents, 0);
+    const allBoardDeals = board.columns.flatMap((col) => col.deals);
+    assert.ok(!allBoardDeals.some((d) => d.id === dealBob.id));
+
+    // 6. crm_get_forecast & crm_get_revenue_report denied under row_scope='owned'
+    const forecastRes = await mcpCall('crm_get_forecast', {}, aliceHdr);
+    assert.equal(forecastRes.json.result.isError, true);
+    assert.equal(JSON.parse(forecastRes.json.result.content[0].text).code, 'RBAC_OBJECT_FORBIDDEN');
+
+    const reportRes = await mcpCall('crm_get_revenue_report', {}, aliceHdr);
+    assert.equal(reportRes.json.result.isError, true);
+    assert.equal(JSON.parse(reportRes.json.result.content[0].text).code, 'RBAC_OBJECT_FORBIDDEN');
+
+    // 7. crm_hybrid_search omits Bob's out-of-scope deal and masks hidden text
+    const searchRes = await mcpCall('crm_hybrid_search', { query: 'Secret Deal' }, aliceHdr);
+    assert.ok(!searchRes.json.result.structuredContent.hits.some((h) => h.record_id === dealBob.id));
+
+    // 8. REST & MCP merge denied when policy forbids delete or row_scope mismatches
+    const restMergeDenied = await apiJson('/v1/objects/company/merge', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({ winner_id: co1.id, loser_id: co2.id }),
+    });
+    assert.equal(restMergeDenied.status, 403);
+
+    const mcpMergeDenied = await mcpCall(
+      'crm_propose_merge',
+      { object: 'company', winner_id: co1.id, loser_id: co2.id, warrant_token: 'war_v1.sec_ok' },
+      aliceHdr,
+    );
+    assert.equal(mcpMergeDenied.json.result.isError, true);
+    assert.equal(JSON.parse(mcpMergeDenied.json.result.content[0].text).code, 'RBAC_OBJECT_FORBIDDEN');
+
+    // 9. REST enrich-batch denied when record is outside actor row_scope
+    const batchDenied = await apiJson('/v1/objects/company/enrich-batch', {
+      method: 'POST',
+      headers: aliceHdr,
+      body: JSON.stringify({ record_ids: [co2.id], apply_fields: false }),
+    });
+    assert.equal(batchDenied.status, 403);
+  });
+
+  it('enforces activity private visibility_level and company/person/deal visibility_scope in hybridSearch', async () => {
+    const coPrivate = (
+      await apiJson('/v1/objects/company/records', {
+        method: 'POST',
+        headers: authHeaders('rep_owner', 'rep'),
+        body: JSON.stringify({
+          name: 'Zirconium Vault Holdings',
+          domain_norm: 'zirconium.example',
+          owner_id: 'rep_owner',
+          visibility_scope: 'owner_only',
+        }),
+      })
+    ).json.record;
+
+    await apiJson('/v1/activities', {
+      method: 'POST',
+      headers: authHeaders('rep_owner', 'rep'),
+      body: JSON.stringify({
+        object_slug: 'company',
+        record_id: coPrivate.id,
+        kind: 'note',
+        summary: 'Confidential Zirconium Compensation Note',
+        body_text: 'Private founder negotiation details',
+        visibility_level: 'private',
+      }),
+    });
+
+    const ownerHits = await wave6.hybridSearch(
+      { orgId: ORG_A, actorId: 'rep_owner', actorKind: 'person', sourceKind: 'api', role: 'rep', teamIds: [] },
+      { query: 'Zirconium', objectSlugs: ['company', 'activity'], limit: 20 },
+    );
+    assert.ok(ownerHits.hits.some((h) => h.object_slug === 'company' && h.record_id === coPrivate.id));
+    const actHit = ownerHits.hits.find((h) => h.object_slug === 'activity');
+    assert.ok(actHit);
+    assert.equal(actHit.metadata.visibility_level, 'private');
+
+    const outsiderHits = await wave6.hybridSearch(
+      { orgId: ORG_A, actorId: 'rep_outsider', actorKind: 'person', sourceKind: 'api', role: 'rep', teamIds: [] },
+      { query: 'Zirconium', objectSlugs: ['company', 'activity'], limit: 20 },
+    );
+    assert.equal(
+      outsiderHits.hits.some((h) => h.record_id === coPrivate.id || h.object_slug === 'activity'),
+      false,
+      'Outsider must not see owner_only company or private activity in hybridSearch',
+    );
+  });
+
+  it('enforces stage-gate & won-approval on direct deal creation and status=won updates, prevents lost-update races, and persists view columns in metadata', async () => {
+    const co = (
+      await apiJson('/v1/objects/company/records', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ name: 'RaceTest Corp', domain_norm: 'racetest.example' }),
+      })
+    ).json.record;
+
+    // 1. Direct deal creation into closed_won (without gate fields/champion/warrant) fails closed
+    const directWonStage = await apiJson('/v1/objects/deal/records', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        title: 'Bypass Won Stage Create',
+        pipeline_slug: 'wholesale',
+        stage_slug: 'closed_won',
+        amount_cents: 1_000_000,
+      }),
+    });
+    assert.ok(directWonStage.status === 422 || directWonStage.status === 403);
+
+    // 2. Direct deal creation with status='won' in open stage also fails closed
+    const directWonStatus = await apiJson('/v1/objects/deal/records', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        title: 'Bypass Won Status Create',
+        pipeline_slug: 'wholesale',
+        stage_slug: 'inbound_application',
+        status: 'won',
+        amount_cents: 1_000_000,
+      }),
+    });
+    assert.ok(directWonStatus.status === 422 || directWonStatus.status === 403);
+
+    // 3. Normal deal create succeeds, and PATCH { status: 'won' } without changing stage_slug fails closed
+    const deal = (
+      await apiJson('/v1/objects/deal/records', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          title: 'Concurrent Deal Initial',
+          pipeline_slug: 'wholesale',
+          stage_slug: 'inbound_application',
+          amount_cents: 2_000_000,
+          company_id: co.id,
+          close_date: '2027-06-01',
+        }),
+      })
+    ).json.record;
+
+    const wonBypassPatch = await apiJson(`/v1/objects/deal/records/${deal.id}`, {
+      method: 'PATCH',
+      headers: authHeaders(),
+      body: JSON.stringify({ status: 'won' }),
+    });
+    assert.ok(wonBypassPatch.status === 422 || wonBypassPatch.status === 403);
+
+    // 4. Concurrent disjoint PATCHes preserve both fields (zero lost updates)
+    const [pTitle, pAmount] = await Promise.all([
+      apiJson(`/v1/objects/deal/records/${deal.id}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ title: 'Concurrent Deal Renamed' }),
+      }),
+      apiJson(`/v1/objects/deal/records/${deal.id}`, {
+        method: 'PATCH',
+        headers: authHeaders(),
+        body: JSON.stringify({ amount_cents: 7_777_000 }),
+      }),
+    ]);
+    assert.equal(pTitle.status, 200);
+    assert.equal(pAmount.status, 200);
+
+    const finalDeal = (
+      await apiJson(`/v1/objects/deal/records/${deal.id}`, { headers: authHeaders() })
+    ).json.record;
+    assert.equal(finalDeal.title, 'Concurrent Deal Renamed');
+    assert.equal(Number(finalDeal.amount_cents), 7_777_000);
+
+    // 5. PUT /v1/views/:slug/columns enforces workspace admin RBAC and persists into GET /v1/metadata
+    const repColDenied = await apiJson('/v1/views/active_wholesale_contracts/columns', {
+      method: 'PUT',
+      headers: authHeaders('rep_other', 'rep'),
+      body: JSON.stringify({
+        columns: [{ key: 'display_name', visible: true, width: 220, pinned: false }],
+      }),
+    });
+    assert.equal(repColDenied.status, 403);
+
+    const adminColOk = await apiJson('/v1/views/active_wholesale_contracts/columns', {
+      method: 'PUT',
+      headers: authHeaders('admin_alice', 'admin'),
+      body: JSON.stringify({
+        columns: [{ key: 'display_name', visible: true, width: 260, pinned: true }],
+      }),
+    });
+    assert.equal(adminColOk.status, 200);
+
+    const metaRes = await apiJson('/v1/metadata', { headers: authHeaders() });
+    const viewMeta = metaRes.json.views.find((v) => v.slug === 'active_wholesale_contracts');
+    assert.equal(viewMeta?.columns_config_json?.columns?.[0]?.width, 260);
+    assert.equal(viewMeta?.columns_config_json?.columns?.[0]?.pinned, true);
+  });
+
+  it('does not charge read-only POSTs or read-only MCP calls against agent hourly mutation budget, and enforces connector fail-closed + bearerToken', async () => {
+    // Provision an agent principal with budget = 2 mutations/hour
+    const principalRes = await apiJson('/v1/agents/principals', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        slug: 'budget_tester',
+        display_name: 'Budget Tester',
+        role: 'rep',
+        autonomy_rung: 'bounded_autonomous',
+        max_mutations_per_hour: 2,
+        allowed_tools: ['crm_query_records', 'crm_search_semantic', 'crm_create_record'],
+      }),
+    });
+    assert.equal(principalRes.status, 201);
+    const agentToken = principalRes.json.api_key;
+    const agentHdr = { authorization: `Bearer ${agentToken}`, 'content-type': 'application/json' };
+
+    // Seed one deal to simulate against
+    const simDealRes = await apiJson('/v1/objects/deal/records', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        title: 'Sim Target Deal',
+        pipeline_slug: 'wholesale',
+        stage_slug: 'qualification',
+        amount_cents: 100000,
+      }),
+    });
+    assert.equal(simDealRes.status, 201);
+    const simDealId = simDealRes.json.record.id;
+
+    // Read-only POSTs do not decrement X-Agent-Mutations-Remaining
+    for (const [path, body] of [
+      ['/v1/objects/deal/query', { limit: 5 }],
+      ['/v1/analytics/query', { object_slug: 'deal', metric: 'count' }],
+      ['/v1/search/hybrid', { query: 'Concurrent' }],
+      ['/v1/agents/simulate', { kind: 'stage_move', deal_id: simDealId, target_stage: 'proposal' }],
+    ]) {
+      const r = await apiJson(path, { method: 'POST', headers: agentHdr, body: JSON.stringify(body) });
+      assert.equal(r.status, 200, `${path} failed: ${JSON.stringify(r.json)}`);
+      assert.equal(r.headers.get('x-agent-mutations-remaining'), '2');
+    }
+
+    // POST /v1/search/semantic remains default-deny over REST (agents use crm_search_semantic on /v1/mcp)
+    const restSemantic = await apiJson('/v1/search/semantic', {
+      method: 'POST',
+      headers: agentHdr,
+      body: JSON.stringify({ query: 'Concurrent' }),
+    });
+    assert.equal(restSemantic.status, 403);
+    assert.equal(restSemantic.json.error.code, 'AGENT_SCOPED_TO_MCP');
+
+    // Read-only MCP JSON-RPC calls (including crm_search_semantic) do not decrement X-Agent-Mutations-Remaining
+    for (const rpc of [
+      { jsonrpc: '2.0', id: 1, method: 'initialize' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      { jsonrpc: '2.0', id: 3, method: 'resources/list' },
+      { jsonrpc: '2.0', id: 4, method: 'prompts/list' },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'crm_query_records', arguments: { object: 'deal', limit: 5 } } },
+      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'crm_search_semantic', arguments: { query: 'Concurrent' } } },
+    ]) {
+      const r = await apiJson('/v1/mcp', { method: 'POST', headers: agentHdr, body: JSON.stringify(rpc) });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get('x-agent-mutations-remaining'), '2');
+    }
+
+    // Two mutating MCP calls consume budget; 3rd mutating call gets 429 while read-only MCP still works
+    for (let i = 1; i <= 2; i += 1) {
+      const w = await mcpCall('crm_create_record', { object: 'company', data: { name: `Agent Co ${i}` } }, agentHdr);
+      assert.equal(w.status, 200);
+      assert.equal(w.headers.get('x-agent-mutations-remaining'), String(2 - i));
+    }
+    const thirdWrite = await mcpCall('crm_create_record', { object: 'company', data: { name: 'Agent Co 3' } }, agentHdr);
+    assert.equal(thirdWrite.status, 429);
+    assert.equal(thirdWrite.json.error.code, 'AGENT_BUDGET_EXCEEDED');
+
+    const readAfterExhausted = await mcpCall('crm_query_records', { object: 'deal', limit: 2 }, agentHdr);
+    assert.equal(readAfterExhausted.status, 200);
+
+    // Outbound MCP connector: resolves connect: bearerToken and fails closed on uncached/unknown tools
+    const saveConn = await apiJson('/v1/connectors/mcp', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        slug: 'vendor_mcp',
+        name: 'Vendor MCP',
+        endpoint_url: 'https://mcp.vendor.example/rpc',
+        auth_mode: 'connect_binding_ref',
+        credential_ref: 'connect:primary/vendor',
+        allow_writes: false,
+      }),
+    });
+    assert.equal(saveConn.status, 201);
+
+    // Before discovery, invoking an unknown/uncached tool must fail closed (CONNECTOR_WRITES_DISABLED, not treated as readOnly!)
+    const uncachedBlocked = await apiJson('/v1/connectors/mcp/vendor_mcp/invoke', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ tool_name: 'uncached_tool', arguments: {} }),
+    });
+    assert.equal(uncachedBlocked.status, 403);
+    assert.equal(uncachedBlocked.json.error.code, 'CONNECTOR_WRITES_DISABLED');
+
+    // Discovery sends resolved bearer token and caches readOnlyHint
+    connectorSeenAuth.length = 0;
+    const disc = await apiJson('/v1/connectors/mcp/vendor_mcp/discover', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({}),
+    });
+    assert.equal(disc.status, 200);
+    assert.equal(disc.json.discovered_count, 2);
+    assert.ok(connectorSeenAuth.includes('Bearer resolved_vendor_bearer_tok'));
+
+    // Cached readOnly tool succeeds with resolved bearer token; cached write tool still blocked
+    connectorSeenAuth.length = 0;
+    const readInvoke = await apiJson('/v1/connectors/mcp/vendor_mcp/invoke', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ tool_name: 'lookup_account', arguments: { id: '1' } }),
+    });
+    assert.equal(readInvoke.status, 200);
+    assert.ok(connectorSeenAuth.includes('Bearer resolved_vendor_bearer_tok'));
+
+    const writeInvoke = await apiJson('/v1/connectors/mcp/vendor_mcp/invoke', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ tool_name: 'mutate_account', arguments: {} }),
+    });
+    assert.equal(writeInvoke.status, 403);
+    assert.equal(writeInvoke.json.error.code, 'CONNECTOR_WRITES_DISABLED');
+  });
+
+  it('enforces admin/owner RBAC on mailboxes, layouts, dashboards, and hardens Slack callback replay & non-escalated actor', async () => {
+    // 1. Mailbox limits: owner can update, another rep gets 403
+    const mbRes = await apiJson('/v1/mailboxes', {
+      method: 'POST',
+      headers: authHeaders('rep_owner_mb', 'rep'),
+      body: JSON.stringify({
+        email_address: 'rep_owner_mb@archwayai.com',
+        provider: 'bcc',
+        privacy_tier: 'full_content',
+      }),
+    });
+    assert.equal(mbRes.status, 201);
+    const mbId = mbRes.json.mailbox.id;
+
+    const otherRepMb = await apiJson(`/v1/mailboxes/${mbId}/limits`, {
+      method: 'PATCH',
+      headers: authHeaders('rep_intruder', 'rep'),
+      body: JSON.stringify({ daily_send_limit: 50 }),
+    });
+    assert.equal(otherRepMb.status, 403);
+
+    const ownerMbOk = await apiJson(`/v1/mailboxes/${mbId}/limits`, {
+      method: 'PATCH',
+      headers: authHeaders('rep_owner_mb', 'rep'),
+      body: JSON.stringify({ daily_send_limit: 75 }),
+    });
+    assert.equal(ownerMbOk.status, 200);
+    assert.equal(ownerMbOk.json.mailbox.daily_send_limit, 75);
+    assert.equal(ownerMbOk.json.mailbox.email_address, 'rep_owner_mb@archwayai.com');
+
+    // 2. Layouts: non-admin rep gets 403, human admin gets 200
+    const layoutPayload = {
+      compact_header: true,
+      sections: [{ id: 'overview', label: 'Overview', column: 'left', visible: true, pinned: true, order: 0 }],
+    };
+    const repLayout = await apiJson('/v1/layouts/company', {
+      method: 'PUT',
+      headers: authHeaders('rep_intruder', 'rep'),
+      body: JSON.stringify(layoutPayload),
+    });
+    assert.equal(repLayout.status, 403);
+
+    const adminLayout = await apiJson('/v1/layouts/company', {
+      method: 'PUT',
+      headers: authHeaders('admin_alice', 'admin'),
+      body: JSON.stringify(layoutPayload),
+    });
+    assert.equal(adminLayout.status, 200);
+
+    // 3. Report dashboards: another rep cannot overwrite or delete creator's dashboard; owner can
+    const createdDash = await apiJson('/v1/reports/dashboards', {
+      method: 'POST',
+      headers: authHeaders('rep_dash_owner', 'rep'),
+      body: JSON.stringify({ slug: 'rep_own_board', name: 'Rep Board', digest_schedule: 'off', digest_channel: 'slack' }),
+    });
+    assert.equal(createdDash.status, 201);
+
+    const otherDelDash = await apiJson('/v1/reports/dashboards/rep_own_board', {
+      method: 'DELETE',
+      headers: authHeaders('rep_intruder', 'rep'),
+    });
+    assert.equal(otherDelDash.status, 403);
+
+    const ownerDelDash = await apiJson('/v1/reports/dashboards/rep_own_board', {
+      method: 'DELETE',
+      headers: authHeaders('rep_dash_owner', 'rep'),
+    });
+    assert.equal(ownerDelDash.status, 200);
+    assert.equal(ownerDelDash.json.deleted, true);
+
+    // 4. Slack callback: atomic DB replay check + non-escalated actor subject to crm_role_policies
+    await apiJson('/v1/integrations/slack', {
+      method: 'PUT',
+      headers: authHeaders(),
+      body: JSON.stringify({ team_id: 'T_SEC', default_channel_id: 'C_SEC', enabled: true }),
+    });
+
+    const co = (
+      await apiJson('/v1/objects/company/records', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ name: 'Slack Target Co', domain_norm: 'slacktarget.example' }),
+      })
+    ).json.record;
+    const prop = await wave6.createAgentProposal(
+      { orgId: ORG_A, actorId: 'agent_1', actorKind: 'agent', sourceKind: 'agent', role: 'rep' },
+      {
+        kind: 'stage_move',
+        intent: 'advance_stage',
+        confidenceBps: 9000,
+        risk: 'standard',
+        objectSlug: 'company',
+        recordId: co.id,
+        headline: 'Approve Slack Test',
+        rationale: 'Testing Slack callback hardening',
+      },
+    );
+
+    // Assign read_only policy to slack:U_READONLY to prove Slack callbacks do not escalate to admin
+    await apiJson('/v1/rbac/policies', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        slug: 'slack_readonly_user',
+        name: 'Slack Readonly',
+        base_role: 'read_only',
+        assigned_actor_ids_json: ['slack:U_READONLY'],
+        rules_json: {},
+      }),
+    });
+
+    const signSlack = (payloadObj, tsOffset = 0) => {
+      const rawForm = `payload=${encodeURIComponent(JSON.stringify(payloadObj))}`;
+      const ts = String(Math.floor(Date.now() / 1000) + tsOffset);
+      const secret = deriveOrgSlackSigningSecret(WEBHOOK_SECRET, ORG_A);
+      const sig = `v0=${createHmac('sha256', secret).update(`v0:${ts}:${rawForm}`).digest('hex')}`;
+      return { rawForm, ts, sig };
+    };
+
+    const roSlack = signSlack({
+      type: 'block_actions',
+      team: { id: 'T_SEC' },
+      channel: { id: 'C_SEC' },
+      user: { id: 'U_READONLY', username: 'ro_user' },
+      actions: [{ action_id: 'crm_proposal_approve', value: prop.id }],
+    });
+    const roRes = await apiJson(`/v1/public/slack/interactions/${ORG_A}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': roSlack.ts,
+        'x-slack-signature': roSlack.sig,
+      },
+      body: roSlack.rawForm,
+    });
+    assert.equal(roRes.status, 403, 'Slack user with read_only policy must not escalate to admin');
+
+    // Authorized Slack rep approves cleanly, and immediate replay is ignored via atomic DB dedupe
+    const okSlack = signSlack(
+      {
+        type: 'block_actions',
+        team: { id: 'T_SEC' },
+        channel: { id: 'C_SEC' },
+        user: { id: 'U_REP', username: 'rep_user' },
+        actions: [{ action_id: 'crm_proposal_approve', value: prop.id }],
+      },
+      1,
+    );
+    const firstCb = await apiJson(`/v1/public/slack/interactions/${ORG_A}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': okSlack.ts,
+        'x-slack-signature': okSlack.sig,
+      },
+      body: okSlack.rawForm,
+    });
+    assert.equal(firstCb.status, 200);
+    assert.equal(firstCb.json.decision?.status, 'approved');
+
+    const replayCb = await apiJson(`/v1/public/slack/interactions/${ORG_A}`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-slack-request-timestamp': okSlack.ts,
+        'x-slack-signature': okSlack.sig,
+      },
+      body: okSlack.rawForm,
+    });
+    assert.equal(replayCb.status, 200);
+    assert.match(replayCb.json.text ?? '', /Duplicate Slack interaction ignored/);
+  });
+});

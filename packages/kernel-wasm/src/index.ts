@@ -201,7 +201,7 @@ function wrap(wasm: KernelExports, onTrap?: () => void): CrmKernel {
 
   function call<T>(operation: Operation, input: unknown): T {
     const json = JSON.stringify(input);
-    if (json.length > MAX_WASM_INPUT_BYTES) {
+    if (Buffer.byteLength(json, 'utf8') > MAX_WASM_INPUT_BYTES) {
       throw new KernelError('INPUT_TOO_LARGE', 'Kernel input exceeds 16 MiB');
     }
     const bytes = encoder.encode(json);
@@ -283,15 +283,17 @@ async function findWasm(): Promise<BufferSource> {
 
 let singleton: Promise<CrmKernel> | undefined;
 
-export async function loadKernel(source?: KernelSource): Promise<CrmKernel> {
+export async function loadKernel(source?: KernelSource, onTrap?: () => void): Promise<CrmKernel> {
   const bytes = source === undefined ? await findWasm() : await readSource(source);
   const { instance } = await WebAssembly.instantiate(bytes);
-  return wrap(instance.exports as unknown as KernelExports);
+  return wrap(instance.exports as unknown as KernelExports, onTrap);
 }
 
 export function initKernel(source?: KernelSource): Promise<CrmKernel> {
   if (singleton) return singleton;
-  const pending = loadKernel(source).catch((err) => {
+  const pending = loadKernel(source, () => {
+    if (singleton === pending) singleton = undefined;
+  }).catch((err) => {
     if (singleton === pending) singleton = undefined;
     throw err;
   });

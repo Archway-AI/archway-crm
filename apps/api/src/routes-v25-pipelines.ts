@@ -29,7 +29,7 @@ import {
   type PipelineRecord,
   type WorkspacePolicy,
 } from '@archwayai/crm-db';
-import type { ActionLedgerPort } from '@archwayai/crm-mcp';
+import { computeCanonicalInputDigest, type ActionLedgerPort } from '@archwayai/crm-mcp';
 import { mutateWithRecordEvent, type RecordEventEmitter } from './record-events.js';
 
 type ApiVariables = {
@@ -228,7 +228,11 @@ export function registerV25PipelineRoutes(
           { ...baseDetails, ledger_configured: false },
         );
       }
-      const verified = await ledger.verifyWarrant(spec.warrantToken, spec.expectedAction);
+      const verified = await ledger.verifyWarrant(spec.warrantToken, spec.expectedAction, {
+        target: spec.target,
+        subject: `org:${actor.orgId}`,
+        inputDigest: computeCanonicalInputDigest(spec.input),
+      });
       if (!verified.valid || !verified.actionId) {
         throw new CrmDomainError(
           403,
@@ -884,7 +888,16 @@ export function registerV25PipelineRoutes(
           { action: 'crm.transfer_deal_pipeline', deal_id: dealId },
         );
       }
-      const verified = await ledger.verifyWarrant(warrantToken, 'crm.transfer_deal_pipeline');
+      const verified = await ledger.verifyWarrant(warrantToken, 'crm.transfer_deal_pipeline', {
+        target: `deal:${dealId}`,
+        subject: `org:${actor.orgId}`,
+        inputDigest: computeCanonicalInputDigest({
+          deal_id: dealId,
+          pipeline_slug: input.pipeline_slug,
+          stage_slug: input.stage_slug,
+          notes: input.notes ?? null,
+        }),
+      });
       if (!verified.valid || !verified.actionId) {
         throw new CrmDomainError(
           403,

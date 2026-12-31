@@ -59,7 +59,7 @@ export function verifyArchwayWebhookSignature(input: {
   );
   const ts = Number(parts.t);
   const sigHex = parts.v1 ?? '';
-  if (!Number.isFinite(ts) || !sigHex) {
+  if (!Number.isFinite(ts) || !/^[0-9a-f]{64}$/i.test(sigHex)) {
     return { valid: false, reason: 'Malformed x-archway-signature header' };
   }
   const now = input.nowUnixSeconds ?? Math.floor(Date.now() / 1000);

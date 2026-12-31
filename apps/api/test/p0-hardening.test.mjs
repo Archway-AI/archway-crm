@@ -295,4 +295,205 @@ describe('P0 fresh-deploy hardening and Estate alignment (API)', () => {
     const card = await cardRes.json();
     assert.equal(card.capabilities.mcp_protocol_version, '2025-06-18');
   });
+
+  it('enforces production token strength, standalone fallback guard, bodyLimit, public IP rate limits, BCC secret, and in-flight idempotency dedupe', async () => {
+    const strongSecret = 'prod_reply_signing_secret_with_32_plus_bytes_0123';
+    const strongToken = 'prod_standalone_token_with_32_plus_bytes_value_56';
+    const strongBcc = 'prod_bcc_forward_secret_with_32_plus_bytes_val_78';
+
+    // 1. ARCHWAY_CRM_TOKEN and CRM_BCC_FORWARD_SECRET strength in production
+    assert.throws(
+      () =>
+        resolveApiSecretsFromEnv({
+          NODE_ENV: 'production',
+          CRM_REPLY_SIGNING_SECRET: strongSecret,
+          ARCHWAY_CRM_TOKEN: 'short_tok',
+        }),
+      /ARCHWAY_CRM_TOKEN/,
+    );
+    assert.throws(
+      () =>
+        resolveApiSecretsFromEnv({
+          NODE_ENV: 'production',
+          CRM_REPLY_SIGNING_SECRET: strongSecret,
+          CRM_BCC_FORWARD_SECRET: 'short_bcc',
+        }),
+      /CRM_BCC_FORWARD_SECRET/,
+    );
+    const okProd = resolveApiSecretsFromEnv({
+      NODE_ENV: 'production',
+      CRM_REPLY_SIGNING_SECRET: strongSecret,
+      ARCHWAY_CRM_TOKEN: strongToken,
+      CRM_BCC_FORWARD_SECRET: strongBcc,
+    });
+    assert.equal(okProd.standaloneToken, strongToken);
+    assert.equal(okProd.bccForwardSecret, strongBcc);
+
+    // 2. consoleAuth disallows static standaloneToken fallback unless explicitly opted in
+    const consoleOnlyApp = buildTestApp(createBaseRepo(), {
+      auth: {
+        standaloneToken: 'root_fallback_tok',
+        defaultOrgId: 'org_test',
+        consoleAuth: {
+          issuerUrl: 'https://console.example.com',
+          resourceUri: 'https://api.example.com',
+          jwks: { keys: [] },
+        },
+      },
+    });
+    const blockedFallback = await consoleOnlyApp.fetch(
+      new Request('http://local/v1/metadata', {
+        headers: { authorization: 'Bearer root_fallback_tok' },
+      }),
+    );
+    assert.equal(blockedFallback.status, 401);
+
+    const optInApp = buildTestApp(
+      { ...createBaseRepo(), getMetadata: async () => ({ objects: [], relations: [], pipelines: [], views: [], lists: [], teams: [] }) },
+      {
+        auth: {
+          standaloneToken: 'root_fallback_tok',
+          allowStandaloneFallback: true,
+          defaultOrgId: 'org_test',
+          consoleAuth: {
+            issuerUrl: 'https://console.example.com',
+            resourceUri: 'https://api.example.com',
+            jwks: { keys: [] },
+          },
+        },
+      },
+    );
+    const allowedFallback = await optInApp.fetch(
+      new Request('http://local/v1/metadata', {
+        headers: { authorization: 'Bearer root_fallback_tok' },
+      }),
+    );
+    assert.equal(allowedFallback.status, 200);
+
+    // 3. Global bodyLimit: 2 MiB default, 5 MiB for CSV bulk / documents
+    const limitApp = buildTestApp(createBaseRepo());
+    const over2MiB = JSON.stringify({ data: 'x'.repeat(2 * 1024 * 1024 + 1024) });
+    const tooBigJson = await limitApp.fetch(
+      new Request('http://local/v1/tasks', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_admin', 'content-type': 'application/json' },
+        body: over2MiB,
+      }),
+    );
+    assert.equal(tooBigJson.status, 413);
+    assert.equal((await tooBigJson.json()).error.code, 'PAYLOAD_TOO_LARGE');
+
+    const over5MiB = JSON.stringify({ csv_text: 'a'.repeat(5 * 1024 * 1024 + 1024) });
+    const tooBigCsv = await limitApp.fetch(
+      new Request('http://local/v1/bulk/csv', {
+        method: 'POST',
+        headers: { authorization: 'Bearer tok_admin', 'content-type': 'application/json' },
+        body: over5MiB,
+      }),
+    );
+    assert.equal(tooBigCsv.status, 413);
+
+    // 4. Public IP rate limit + BCC forward secret enforcement
+    const rateLimitedApp = buildTestApp(createBaseRepo(), {
+      publicRateLimitRpm: 2,
+      bccForwardSecret: 'edge_forward_secret_32_bytes_min_ok',
+    });
+    const noSecret = await rateLimitedApp.fetch(
+      new Request('http://local/v1/mail/inbound/bcc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(noSecret.status, 401);
+
+    const badSecret = await rateLimitedApp.fetch(
+      new Request('http://local/v1/mail/inbound/reply', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer wrong_secret',
+          'content-type': 'application/json',
+          'cf-connecting-ip': '203.0.113.10',
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(badSecret.status, 401);
+
+    // 3rd request from same IP hits public rate limit (429)
+    const rateHit = await rateLimitedApp.fetch(
+      new Request('http://local/v1/mail/inbound/bcc', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.10' },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.equal(rateHit.status, 429);
+    assert.equal((await rateHit.json()).error.code, 'PUBLIC_RATE_LIMIT_EXCEEDED');
+    assert.equal(rateHit.headers.get('retry-after'), '60');
+
+    // Different IP is not rate limited and passes secret check to schema validation (422)
+    const otherIp = await rateLimitedApp.fetch(
+      new Request('http://local/v1/mail/inbound/bcc', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer edge_forward_secret_32_bytes_min_ok',
+          'content-type': 'application/json',
+          'cf-connecting-ip': '203.0.113.11',
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    assert.notEqual(otherIp.status, 401);
+    assert.notEqual(otherIp.status, 429);
+
+    // 5. Concurrent Idempotency-Key in-flight dedupe executes handler only once
+    let createTaskCalls = 0;
+    let releaseTask;
+    const gate = new Promise((r) => {
+      releaseTask = r;
+    });
+    const idemRepo = {
+      ...createBaseRepo(),
+      createTask: async (_ctx, input) => {
+        createTaskCalls += 1;
+        await gate;
+        return { id: `task_${createTaskCalls}`, title: input.title, status: 'open' };
+      },
+    };
+    const idemApp = buildTestApp(idemRepo);
+    const body = JSON.stringify({ title: 'Follow up with buyer' });
+    const reqInit = () => ({
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer tok_admin',
+        'content-type': 'application/json',
+        'idempotency-key': 'idem-concurrent-1',
+      },
+      body,
+    });
+    const p1 = idemApp.fetch(new Request('http://local/v1/tasks', reqInit()));
+    await new Promise((r) => setTimeout(r, 15));
+    const p2 = idemApp.fetch(new Request('http://local/v1/tasks', reqInit()));
+    const pMismatch = idemApp.fetch(
+      new Request('http://local/v1/tasks', {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer tok_admin',
+          'content-type': 'application/json',
+          'idempotency-key': 'idem-concurrent-1',
+        },
+        body: JSON.stringify({ title: 'Different payload' }),
+      }),
+    );
+    assert.equal((await pMismatch).status, 409);
+
+    releaseTask();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(createTaskCalls, 1);
+    assert.equal(r1.status, 201);
+    assert.equal(r2.status, 201);
+    assert.equal(r2.headers.get('x-idempotent-replayed'), 'true');
+    assert.equal((await r1.json()).task.id, (await r2.json()).task.id);
+  });
 });
