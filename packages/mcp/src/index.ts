@@ -18,6 +18,7 @@ import {
   parseNaturalLanguageFilter,
   priceQuotePreviewSchema,
   queueAgentProposalRequestSchema,
+  RbacDeniedError,
   releaseAgentLeaseSchema,
   renderTemplateVariables,
   simulateActionRequestSchema,
@@ -43,7 +44,12 @@ import {
 } from '@archwayai/crm-db';
 import { initKernel, type FilterNode, type SortSpec } from '@archwayai/crm-kernel-wasm';
 import { buildSignedRecordReplyTo, type TransactionalMailTransport } from '@archwayai/crm-mail';
-import type { ActionLedgerPort } from './ledger.js';
+import {
+  buildQuoteIssueWarrantBinding,
+  buildRecordUpdateWarrantBinding,
+  buildWarrantBinding,
+  type ActionLedgerPort,
+} from './ledger.js';
 
 export * from './ledger.js';
 
@@ -1164,6 +1170,12 @@ export const CRM_MCP_TOOLS: McpToolDefinition[] = [
   ...CRM_V25_PIPELINE_MCP_TOOLS,
 ];
 
+const MCP_TOOL_BY_NAME = new Map<string, McpToolDefinition>(CRM_MCP_TOOLS.map((t) => [t.name, t]));
+
+export function isMcpToolReadOnly(name: string): boolean {
+  return MCP_TOOL_BY_NAME.get(name)?.annotations.readOnlyHint === true;
+}
+
 export interface McpResourceDefinition {
   uri: string;
   name: string;
@@ -1492,7 +1504,7 @@ function assertAgentToolPolicy(ctx: ActorContext, toolName: string): void {
     'crm_release_record',
     'crm_log_handoff',
   ]);
-  const toolDef = CRM_MCP_TOOLS.find((t) => t.name === toolName);
+  const toolDef = MCP_TOOL_BY_NAME.get(toolName);
   if (
     principal.autonomyRung === 'shadow_mode' &&
     toolDef &&
@@ -1665,8 +1677,20 @@ export async function handleCrmMcpRequest(
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      const code = err instanceof CrmDomainError ? err.code : 'TOOL_ERROR';
-      const details = err instanceof CrmDomainError ? err.details : undefined;
+      const code =
+        err instanceof RbacDeniedError
+          ? err.code
+          : err instanceof CrmDomainError
+            ? err.code
+            : 'TOOL_ERROR';
+      const details =
+        err instanceof RbacDeniedError
+          ? err.fields.length > 0
+            ? { fields: err.fields }
+            : undefined
+          : err instanceof CrmDomainError
+            ? err.details
+            : undefined;
       return {
         jsonrpc: '2.0',
         id,
@@ -1702,6 +1726,14 @@ async function dispatchTool(
   name: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
+  const toolDef = MCP_TOOL_BY_NAME.get(name);
+  if (!toolDef) {
+    throw new CrmDomainError(404, 'UNKNOWN_TOOL', `Unknown MCP tool '${name}'`);
+  }
+  if (ctx.role === 'read_only' && toolDef.annotations.readOnlyHint !== true) {
+    throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot invoke mutating tool '${name}'`);
+  }
+
   // === READ-ONLY TOOLS ===
   if (name === 'crm_query_records') {
     const slug = String(args.object);
@@ -1788,17 +1820,6 @@ async function dispatchTool(
       throw new CrmDomainError(501, 'INTEGRATIONS_NOT_CONFIGURED', 'Integrations inspection is not enabled on this server');
     }
     return runtime.getIntegrationsStatus(ctx);
-  }
-
-  if (name === 'crm_sync_mailbox') {
-    if (!runtime.syncMailbox) {
-      throw new CrmDomainError(501, 'MAILBOX_SYNC_NOT_CONFIGURED', 'Mailbox sync runtime is not enabled on this server');
-    }
-    const mailboxId = String(args.mailbox_id ?? '');
-    if (!mailboxId) {
-      throw new CrmDomainError(422, 'INVALID_REQUEST', 'mailbox_id is required');
-    }
-    return runtime.syncMailbox(ctx, mailboxId);
   }
 
   if (name === 'crm_get_record') {
@@ -1909,8 +1930,15 @@ async function dispatchTool(
   }
 
   // === LOW/STANDARD-RISK AUDITED WRITES ===
-  if (ctx.role === 'read_only') {
-    throw new CrmDomainError(403, 'FORBIDDEN', `Read-only role cannot invoke mutating tool '${name}'`);
+  if (name === 'crm_sync_mailbox') {
+    if (!runtime.syncMailbox) {
+      throw new CrmDomainError(501, 'MAILBOX_SYNC_NOT_CONFIGURED', 'Mailbox sync runtime is not enabled on this server');
+    }
+    const mailboxId = String(args.mailbox_id ?? '');
+    if (!mailboxId) {
+      throw new CrmDomainError(422, 'INVALID_REQUEST', 'mailbox_id is required');
+    }
+    return runtime.syncMailbox(ctx, mailboxId);
   }
 
   if (name === 'crm_add_deal_memory') {
@@ -2648,16 +2676,12 @@ async function dispatchTool(
 
     const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
     if (!warrantToken) {
+      const binding = buildQuoteIssueWarrantBinding(quote, recipientEmail);
       const proposal = await runtime.ledger.propose({
-        action: 'crm.issue_quote',
-        target: `quote:${quoteId}`,
-        subject: `deal:${String(quote.deal_id)}`,
-        input: {
-          quoteId,
-          recipientEmail,
-          totalCents: Number(quote.total_cents),
-          currency: String(quote.currency),
-        },
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
         amountCents: Number(quote.total_cents),
         currency: String(quote.currency),
@@ -2710,6 +2734,12 @@ async function dispatchTool(
     const patch = { ...extraPatch, stage_slug: targetStage };
     const before = (await runtime.repo.getRecord(ctx, 'deal', dealId)).record;
     const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
+    const binding = buildRecordUpdateWarrantBinding({
+      objectSlug: 'deal',
+      recordId: String(before.id ?? dealId),
+      subject: `org:${ctx.orgId}`,
+      patch,
+    });
 
     let hasApprovalWarrant = false;
     let ledgerActionId: string | null = null;
@@ -2717,7 +2747,11 @@ async function dispatchTool(
       if (!runtime.ledger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to verify deal stage warrants');
       }
-      const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.update.deal');
+      const verified = await runtime.ledger.verifyWarrant(warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
+      });
       if (!verified.valid) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
       }
@@ -2749,14 +2783,14 @@ async function dispatchTool(
           );
         }
         const proposal = await runtime.ledger.propose({
-          action: 'crm.update.deal',
-          target: `deal:${dealId}`,
-          subject: `deal:${dealId}`,
-          input: { dealId, fromStage: before.stage_slug, toStage: targetStage, patch },
+          action: binding.action,
+          target: binding.target,
+          subject: binding.subject,
+          input: binding.input,
           risk: 'high',
           amountCents: Number(before.amount_cents ?? 0),
           currency: String(before.currency ?? 'USD'),
-          idempotencyKey: `crm:advance_stage:${dealId}:${targetStage}`,
+          idempotencyKey: `crm:advance_stage:${dealId}:${targetStage}:${binding.inputDigest.slice(0, 16)}`,
         });
         if (proposal.status === 'pending_approval') {
           await emitMcpEvent(runtime, ctx.orgId, 'crm_approval_requested', {
@@ -2810,12 +2844,18 @@ async function dispatchTool(
     }
 
     const warrantToken = args.warrant_token ? String(args.warrant_token) : null;
+    const binding = buildWarrantBinding({
+      action: 'crm.merge_records',
+      target: `${objectSlug}:${winnerId}`,
+      subject: `${objectSlug}:${loserId}`,
+      input: { objectSlug, winnerId, loserId, reason: reason ?? null },
+    });
     if (!warrantToken) {
       const proposal = await runtime.ledger.propose({
-        action: 'crm.merge_records',
-        target: `${objectSlug}:${winnerId}`,
-        subject: `${objectSlug}:${loserId}`,
-        input: { objectSlug, winnerId, loserId, reason: reason ?? null },
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
         idempotencyKey: `crm:merge:${objectSlug}:${winnerId}:${loserId}`,
       });
@@ -2854,7 +2894,11 @@ async function dispatchTool(
       return { ...merged, ledgerActionId: proposal.actionId, ledgerReceiptId: completion.receiptId };
     }
 
-    const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.merge_records');
+    const verified = await runtime.ledger.verifyWarrant(warrantToken, binding.action, {
+      target: binding.target,
+      subject: binding.subject,
+      inputDigest: binding.inputDigest,
+    });
     if (!verified.valid) {
       throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid merge warrant');
     }
@@ -2895,7 +2939,12 @@ export async function executeGovernedQuoteSend(
   if (!runtime.ledger) {
     throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required for governed quote issuance');
   }
-  const verified = await runtime.ledger.verifyWarrant(warrantToken, 'crm.issue_quote');
+  const binding = buildQuoteIssueWarrantBinding(quote, recipientEmail);
+  const verified = await runtime.ledger.verifyWarrant(warrantToken, binding.action, {
+    target: binding.target,
+    subject: binding.subject,
+    inputDigest: binding.inputDigest,
+  });
   if (!verified.valid) {
     throw new CrmDomainError(403, 'INVALID_WARRANT', `Warrant verification failed: ${verified.reason ?? 'invalid'}`);
   }

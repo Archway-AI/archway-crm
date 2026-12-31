@@ -1,3 +1,5 @@
+import { sha256Hex } from '@archwayai/crm-contracts/server';
+
 export interface ActionLedgerClientConfig {
   url: string;
   apiKey: string;
@@ -15,11 +17,28 @@ export interface ActionProposalInput {
   idempotencyKey: string;
 }
 
+export interface WarrantVerificationBinding {
+  target?: string;
+  subject?: string;
+  inputDigest?: string;
+}
+
+export interface GovernedWarrantBinding {
+  action: string;
+  target: string;
+  subject: string;
+  input: Record<string, unknown>;
+  inputDigest: string;
+}
+
 export interface WarrantVerificationResult {
   valid: boolean;
   actionId: string;
   warrantToken: string;
   reason?: string;
+  target?: string;
+  subject?: string;
+  inputDigest?: string;
 }
 
 export interface ActionCompletionResult {
@@ -41,13 +60,89 @@ export interface ActionLedgerPort {
     | { status: 'denied'; actionId: string; reason: string }
   >;
   dryRun?(input: ActionProposalInput): Promise<ActionDryRunResult>;
-  verifyWarrant(warrantToken: string, expectedAction: string): Promise<WarrantVerificationResult>;
+  verifyWarrant(
+    warrantToken: string,
+    expectedAction: string,
+    binding?: WarrantVerificationBinding,
+  ): Promise<WarrantVerificationResult>;
   complete(
     actionId: string,
     warrantToken: string,
     outcome: 'succeeded' | 'failed' | 'unknown',
     providerRef?: string,
   ): Promise<ActionCompletionResult>;
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalizeValue);
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+    const v = (value as Record<string, unknown>)[key];
+    if (v !== undefined) out[key] = canonicalizeValue(v);
+  }
+  return out;
+}
+
+export function computeCanonicalInputDigest(input: unknown): string {
+  return sha256Hex(JSON.stringify(canonicalizeValue(input)) ?? 'null');
+}
+
+export function buildWarrantBinding(spec: {
+  action: string;
+  target: string;
+  subject: string;
+  input: Record<string, unknown>;
+}): GovernedWarrantBinding {
+  return {
+    ...spec,
+    inputDigest: computeCanonicalInputDigest(spec.input),
+  };
+}
+
+export function buildQuoteIssueWarrantBinding(
+  quote: {
+    id?: unknown;
+    deal_id?: unknown;
+    version_num?: unknown;
+    total_cents?: unknown;
+    currency?: unknown;
+  },
+  recipientEmail: string,
+): GovernedWarrantBinding {
+  const quoteId = String(quote.id ?? '');
+  const dealId = String(quote.deal_id ?? '');
+  return buildWarrantBinding({
+    action: 'crm.issue_quote',
+    target: `quote:${quoteId}`,
+    subject: `deal:${dealId}`,
+    input: {
+      quote_id: quoteId,
+      deal_id: dealId,
+      version_num: Number(quote.version_num ?? 1),
+      recipient_email: recipientEmail.trim().toLowerCase(),
+      total_cents: Number(quote.total_cents ?? 0),
+      currency: String(quote.currency ?? 'USD'),
+    },
+  });
+}
+
+export function buildRecordUpdateWarrantBinding(opts: {
+  objectSlug: string;
+  recordId: string;
+  subject: string;
+  patch: Record<string, unknown>;
+}): GovernedWarrantBinding {
+  return buildWarrantBinding({
+    action: `crm.update.${opts.objectSlug}`,
+    target: `${opts.objectSlug}:${opts.recordId}`,
+    subject: opts.subject,
+    input: {
+      object_slug: opts.objectSlug,
+      record_id: opts.recordId,
+      patch: opts.patch,
+    },
+  });
 }
 
 /**
@@ -158,30 +253,108 @@ export class HttpActionLedgerClient implements ActionLedgerPort {
     };
   }
 
-  async verifyWarrant(warrantToken: string, expectedAction: string): Promise<WarrantVerificationResult> {
+  async verifyWarrant(
+    warrantToken: string,
+    expectedAction: string,
+    binding?: WarrantVerificationBinding,
+  ): Promise<WarrantVerificationResult> {
+    const reqBody: Record<string, unknown> = {
+      warrant: warrantToken,
+      expected_action: expectedAction,
+    };
+    if (binding?.target) reqBody.expected_target = binding.target;
+    if (binding?.subject) reqBody.expected_subject = binding.subject;
+    if (binding?.inputDigest) reqBody.expected_input_digest = binding.inputDigest;
+
     const res = await this.fetchImpl(`${this.baseUrl}/v1/warrants/verify`, {
       method: 'POST',
       headers: this.headers(),
-      body: JSON.stringify({ warrant: warrantToken, expected_action: expectedAction }),
+      body: JSON.stringify(reqBody),
     });
     if (!res.ok) {
       const text = await res.text();
       return { valid: false, actionId: '', warrantToken, reason: `HTTP ${res.status}: ${text}` };
     }
     const body = (await res.json()) as Record<string, unknown>;
-    const returnedAction = typeof body.action === 'string' ? body.action : undefined;
+    const actionObj =
+      body.action && typeof body.action === 'object' && !Array.isArray(body.action)
+        ? (body.action as Record<string, unknown>)
+        : undefined;
+    const actionId = String(body.actionId ?? actionObj?.id ?? '');
+    const returnedAction =
+      typeof body.action === 'string'
+        ? body.action
+        : typeof actionObj?.action === 'string'
+          ? actionObj.action
+          : undefined;
     if (returnedAction && expectedAction && returnedAction !== expectedAction) {
       return {
         valid: false,
-        actionId: String(body.actionId ?? ''),
+        actionId,
         warrantToken,
         reason: `Warrant action mismatch: expected ${expectedAction}, got ${returnedAction}`,
       };
     }
+
+    const returnedTarget =
+      typeof body.target === 'string'
+        ? body.target
+        : typeof actionObj?.target === 'string'
+          ? actionObj.target
+          : undefined;
+    if (binding?.target && returnedTarget && returnedTarget !== binding.target) {
+      return {
+        valid: false,
+        actionId,
+        warrantToken,
+        target: returnedTarget,
+        reason: `Warrant target mismatch: expected ${binding.target}, got ${returnedTarget}`,
+      };
+    }
+
+    const returnedSubject =
+      typeof body.subject === 'string'
+        ? body.subject
+        : typeof actionObj?.subject === 'string'
+          ? actionObj.subject
+          : undefined;
+    if (binding?.subject && returnedSubject && returnedSubject !== binding.subject) {
+      return {
+        valid: false,
+        actionId,
+        warrantToken,
+        subject: returnedSubject,
+        reason: `Warrant subject mismatch: expected ${binding.subject}, got ${returnedSubject}`,
+      };
+    }
+
+    const returnedDigest =
+      typeof body.inputDigest === 'string'
+        ? body.inputDigest
+        : typeof body.input_digest === 'string'
+          ? body.input_digest
+          : typeof actionObj?.inputDigest === 'string'
+            ? actionObj.inputDigest
+            : typeof actionObj?.input_digest === 'string'
+              ? actionObj.input_digest
+              : undefined;
+    if (binding?.inputDigest && returnedDigest && returnedDigest !== binding.inputDigest) {
+      return {
+        valid: false,
+        actionId,
+        warrantToken,
+        inputDigest: returnedDigest,
+        reason: 'Warrant input digest mismatch',
+      };
+    }
+
     return {
       valid: Boolean(body.valid ?? body.ok),
-      actionId: String(body.actionId ?? ''),
+      actionId,
       warrantToken,
+      target: returnedTarget,
+      subject: returnedSubject,
+      inputDigest: returnedDigest,
       reason: body.reason ? String(body.reason) : undefined,
     };
   }

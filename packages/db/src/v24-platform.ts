@@ -1016,6 +1016,38 @@ export class CrmV24Repository {
     return res.rows.length > 0;
   }
 
+  async claimSlackDeliveryDedupeKey(
+    ctx: ActorContext,
+    input: {
+      event_kind: string;
+      channel_id: string;
+      message_ts?: string | null;
+      dedupe_key: string;
+      payload: Record<string, unknown>;
+      status: string;
+    },
+  ): Promise<boolean> {
+    const res = await withOrgWriteQuery<{ id: string }>(
+      this.pool,
+      ctx.orgId,
+      `INSERT INTO public.crm_slack_deliveries (
+         org_id, event_kind, channel_id, message_ts, dedupe_key, payload_json, status
+       ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+       ON CONFLICT (org_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
+       RETURNING id`,
+      [
+        ctx.orgId,
+        input.event_kind,
+        input.channel_id,
+        input.message_ts ?? null,
+        input.dedupe_key,
+        JSON.stringify(input.payload),
+        input.status,
+      ],
+    );
+    return res.rows.length > 0;
+  }
+
   async recordSlackDelivery(
     ctx: ActorContext,
     input: {
@@ -1397,6 +1429,22 @@ export class CrmV24Repository {
     };
   }
 
+  async getViewMeta(
+    ctx: ActorContext,
+    viewSlug: string,
+  ): Promise<{ id: string; slug: string; object_slug: string; visibility: string } | null> {
+    const res = await withOrgReadQuery<{ id: string; slug: string; object_slug: string; visibility: string }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, slug, object_slug, visibility
+       FROM public.crm_views
+       WHERE org_id = $1 AND slug = $2
+       LIMIT 1`,
+      [ctx.orgId, viewSlug],
+    );
+    return res.rows[0] ?? null;
+  }
+
   async updateViewColumnsConfig(
     ctx: ActorContext,
     viewSlug: string,
@@ -1483,6 +1531,30 @@ export class CrmV24Repository {
       ],
     );
     const r = res.rows[0]!;
+    return {
+      id: String(r.id),
+      slug: String(r.slug),
+      name: String(r.name),
+      description: r.description ? String(r.description) : null,
+      digest_schedule: (r.digest_schedule as ReportDashboardRow['digest_schedule']) ?? 'off',
+      digest_channel: (r.digest_channel as ReportDashboardRow['digest_channel']) ?? 'slack',
+      digest_target: r.digest_target ? String(r.digest_target) : null,
+      last_digest_at: r.last_digest_at ? new Date(String(r.last_digest_at)).toISOString() : null,
+      display_order: Number(r.display_order ?? 0),
+      created_by: String(r.created_by),
+      updated_at: new Date(String(r.updated_at)).toISOString(),
+    };
+  }
+
+  async getReportDashboard(ctx: ActorContext, slug: string): Promise<ReportDashboardRow | null> {
+    const res = await withOrgReadQuery<Record<string, unknown>>(
+      this.pool,
+      ctx.orgId,
+      `SELECT * FROM public.crm_report_dashboards WHERE org_id = $1 AND slug = $2 LIMIT 1`,
+      [ctx.orgId, slug],
+    );
+    const r = res.rows[0];
+    if (!r) return null;
     return {
       id: String(r.id),
       slug: String(r.slug),
@@ -1605,6 +1677,16 @@ export class CrmV24Repository {
     });
   }
 
+  async getMailboxOwner(ctx: ActorContext, mailboxId: string): Promise<{ id: string; owner_id: string } | null> {
+    const res = await withOrgReadQuery<{ id: string; owner_id: string }>(
+      this.pool,
+      ctx.orgId,
+      `SELECT id, owner_id FROM public.crm_mailboxes WHERE org_id = $1 AND id = $2::uuid LIMIT 1`,
+      [ctx.orgId, mailboxId],
+    );
+    return res.rows[0] ?? null;
+  }
+
   async updateMailboxLimits(
     ctx: ActorContext,
     mailboxId: string,
@@ -1625,7 +1707,8 @@ export class CrmV24Repository {
            tracking_clicks_enabled = COALESCE($6, tracking_clicks_enabled),
            updated_at = now()
        WHERE org_id = $1 AND id = $2::uuid
-       RETURNING id, email_address AS account_email, email_address, provider, daily_send_limit, hourly_send_limit,
+       RETURNING id, owner_id, email_address, email_address AS account_email, provider,
+                 daily_send_limit, hourly_send_limit,
                  tracking_opens_enabled, tracking_clicks_enabled`,
       [
         ctx.orgId,

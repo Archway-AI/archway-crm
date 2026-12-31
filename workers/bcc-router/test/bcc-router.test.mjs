@@ -82,6 +82,7 @@ test('handleEmailEvent rejects non-bcc addresses and forwards valid signed BCC m
 
   let replyUrl = null;
   let replyBody = null;
+  let replyAuth = null;
   const replyRes = await handleEmailEvent(
     {
       from: 'maya@northstar.io',
@@ -94,16 +95,18 @@ test('handleEmailEvent rejects non-bcc addresses and forwards valid signed BCC m
         },
       }),
     },
-    { CRM_API_URL: 'https://api.crm.archwayai.com' },
+    { CRM_API_URL: 'https://api.crm.archwayai.com', BCC_FORWARD_BEARER_TOKEN: 'edge_secret_32_bytes_minimum_value' },
     async (url, init) => {
       replyUrl = String(url);
       replyBody = JSON.parse(String(init.body));
+      replyAuth = init.headers.authorization;
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     },
   );
   assert.equal(replyRes.forwarded, true);
   assert.equal(replyRes.route, 'reply');
   assert.equal(replyUrl, 'https://api.crm.archwayai.com/v1/mail/inbound/reply');
+  assert.equal(replyAuth, 'Bearer edge_secret_32_bytes_minimum_value');
   assert.equal(replyBody.reply_address, 'reply+org_archwayai.d.afkeirccabyaaaiaaaaaaaaaaa.abcdefg234567@inbound.crm.archwayai.com');
   assert.equal(replyBody.body_text, 'Ready to sign with PO-4411.');
 });

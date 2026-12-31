@@ -8,6 +8,8 @@ export interface ResolvedApiSecrets {
   portalSigningSecret?: string;
   commerceWebhookSecret: string;
   webhookMasterSecret?: string;
+  standaloneToken?: string;
+  bccForwardSecret?: string;
 }
 
 function assertProductionSecret(name: string, value: string | undefined, opts: { required: boolean }): string | undefined {
@@ -30,6 +32,7 @@ function assertProductionSecret(name: string, value: string | undefined, opts: {
 
 export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): ResolvedApiSecrets {
   const isProduction = env.NODE_ENV === 'production';
+  const rawBccForwardSecret = env.CRM_BCC_FORWARD_SECRET?.trim() || env.BCC_FORWARD_BEARER_TOKEN?.trim() || undefined;
 
   if (isProduction) {
     const replySigningSecret = assertProductionSecret('CRM_REPLY_SIGNING_SECRET', env.CRM_REPLY_SIGNING_SECRET, {
@@ -45,12 +48,20 @@ export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): 
     const webhookMasterSecret = assertProductionSecret('CRM_WEBHOOK_MASTER_SECRET', env.CRM_WEBHOOK_MASTER_SECRET, {
       required: false,
     });
+    const standaloneToken = assertProductionSecret('ARCHWAY_CRM_TOKEN', env.ARCHWAY_CRM_TOKEN, {
+      required: false,
+    });
+    const bccForwardSecret = assertProductionSecret('CRM_BCC_FORWARD_SECRET', rawBccForwardSecret, {
+      required: false,
+    });
 
     return {
       replySigningSecret,
       portalSigningSecret,
       commerceWebhookSecret,
       webhookMasterSecret,
+      standaloneToken,
+      bccForwardSecret,
     };
   }
 
@@ -58,11 +69,14 @@ export function resolveApiSecretsFromEnv(env: NodeJS.ProcessEnv = process.env): 
   const portalSigningSecret = env.CRM_PORTAL_SIGNING_SECRET?.trim() || undefined;
   const commerceWebhookSecret = env.CRM_COMMERCE_WEBHOOK_SECRET?.trim() || replySigningSecret;
   const webhookMasterSecret = env.CRM_WEBHOOK_MASTER_SECRET?.trim() || undefined;
+  const standaloneToken = env.ARCHWAY_CRM_TOKEN?.trim() || undefined;
 
   return {
     replySigningSecret,
     portalSigningSecret,
     commerceWebhookSecret,
     webhookMasterSecret,
+    standaloneToken,
+    bccForwardSecret: rawBccForwardSecret,
   };
 }

@@ -1,6 +1,5 @@
 import { approvalCard, slackDecision } from './slack-decision.js';
 import { unavailableTrackingLink } from './docs-html.js';
-import { createHash } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import {
   applyFieldBackfillJobSchema,
@@ -16,6 +15,7 @@ import {
   getObjectRule,
   mailboxLimitsUpdateSchema,
   matchesRowScope,
+  RbacDeniedError,
   recordLayoutUpsertSchema,
   reindexEmbeddingsRequestSchema,
   reportDashboardUpsertSchema,
@@ -29,6 +29,7 @@ import {
   viewColumnsConfigSchema,
   type EffectiveRolePolicy,
 } from '@archwayai/crm-contracts';
+import { sha256Hex } from '@archwayai/crm-contracts/server';
 import {
   CrmDomainError,
   CrmRepository,
@@ -732,9 +733,16 @@ export function registerV24Routes(
       return c.json({ ok: false, error: { code: 'SLACK_TEAM_MISMATCH', message: 'Slack workspace team_id does not match org configuration' } }, 401);
     }
 
-    const replayKey = `slack_cb:${createHash('sha256').update(`${tsHeader ?? ''}:${sigHeader ?? ''}`).digest('hex').slice(0, 32)}`;
-    const recentDeliveries = await v24.listSlackDeliveries(systemActor, 50);
-    if (recentDeliveries.some((d) => d.dedupe_key === replayKey)) {
+    const replayKey = `slack_cb:${sha256Hex(`${tsHeader ?? ''}:${sigHeader ?? ''}`).slice(0, 32)}`;
+    const claimed = await v24.claimSlackDeliveryDedupeKey(systemActor, {
+      event_kind: 'interaction_callback',
+      channel_id: parsed.channel_id ?? 'interactive',
+      message_ts: parsed.message_ts,
+      dedupe_key: replayKey,
+      payload: { interaction: parsed },
+      status: 'queued',
+    });
+    if (!claimed) {
       return c.json({ ok: true, replace_original: false, text: 'Duplicate Slack interaction ignored.' });
     }
 
@@ -746,11 +754,21 @@ export function registerV24Routes(
         actorId: parsed.slack_user_id ? `slack:${parsed.slack_user_id}` : 'slack_approver',
         actorKind: 'person',
         sourceKind: 'api',
-        role: 'admin',
+        role: 'rep',
         teamIds: [],
       };
       const existingProposal = await wave6.getAgentProposal(decActor, parsed.proposal_decision.proposal_id);
+      const decPolicy = await resolvePolicy(decActor);
+      assertObjectAccess(decPolicy, String(existingProposal.object_slug ?? 'deal'), 'update');
       if (String(existingProposal.status) !== 'pending') {
+        await v24.recordSlackDelivery(systemActor, {
+          event_kind: 'interaction_callback',
+          channel_id: parsed.channel_id ?? 'interactive',
+          message_ts: parsed.message_ts,
+          dedupe_key: replayKey,
+          payload: { interaction: parsed, decision: existingProposal },
+          status: 'acked',
+        });
         return c.json({
           ok: true,
           ...slackDecision(existingProposal, deps.appBaseUrl),
@@ -808,11 +826,26 @@ export function registerV24Routes(
   app.post('/v1/objects/:slug/enrich-batch', async (c) => {
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'run batch record enrichment');
+    const slug = c.req.param('slug');
     const parsed = enrichBatchRequestSchema.parse(await c.req.json().catch(() => ({})));
+    const policy = await resolvePolicy(actor);
+    assertObjectAccess(policy, slug, parsed.apply_fields ? 'update' : 'read');
+    if (getObjectRule(policy, slug).row_scope !== 'all') {
+      const records = await Promise.all(parsed.record_ids.map((id) => repo.getRecord(actor, slug, id)));
+      for (const { record } of records) {
+        if (!matchesRowScope(record, policy, slug, actor.actorId, actor.teamIds ?? [])) {
+          throw new CrmDomainError(
+            403,
+            'RBAC_ROW_FORBIDDEN',
+            `Role policy restricts enriching '${slug}' record '${String(record.id)}'`,
+          );
+        }
+      }
+    }
     const out = await runBatchEnrichment(
       { ...workerDeps, v24 },
       actor,
-      c.req.param('slug'),
+      slug,
       parsed.record_ids,
       { applyFields: parsed.apply_fields, overwrite: parsed.overwrite },
     );
@@ -891,10 +924,29 @@ export function registerV24Routes(
   app.put('/v1/views/:slug/columns', async (c) => {
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'update view column layout');
+    const slug = c.req.param('slug');
+    const [view, policy] = await Promise.all([v24.getViewMeta(actor, slug), resolvePolicy(actor)]);
+    if (!view) throw new CrmDomainError(404, 'VIEW_NOT_FOUND', `View '${slug}' not found`);
+    assertObjectAccess(policy, view.object_slug, 'read');
+    if (view.visibility === 'workspace') {
+      assertHumanAdmin(actor, 'update workspace-wide view column layouts');
+    }
     const parsed = viewColumnsConfigSchema.parse(await c.req.json().catch(() => ({})));
-    const updated = await v24.updateViewColumnsConfig(actor, c.req.param('slug'), parsed);
-    if (!updated) throw new CrmDomainError(404, 'VIEW_NOT_FOUND', `View '${c.req.param('slug')}' not found`);
-    return c.json({ ok: true, slug: c.req.param('slug'), columns_config: parsed });
+    const hidden = new Set(getObjectRule(policy, view.object_slug).hidden_fields);
+    if (hidden.size > 0) {
+      const blocked = parsed.columns.map((col) => col.key).filter((k) => hidden.has(k));
+      if (blocked.length > 0) {
+        throw new RbacDeniedError(
+          'RBAC_FIELD_FORBIDDEN',
+          `Role policy hides columns: ${Array.from(new Set(blocked)).join(', ')}`,
+          Array.from(new Set(blocked)),
+        );
+      }
+    }
+    const updated = await v24.updateViewColumnsConfig(actor, slug, parsed);
+    if (!updated) throw new CrmDomainError(404, 'VIEW_NOT_FOUND', `View '${slug}' not found`);
+    repo.invalidateOrgCache(actor.orgId);
+    return c.json({ ok: true, slug, columns_config: parsed });
   });
 
   app.get('/v1/layouts/:objectSlug', async (c) => {
@@ -905,7 +957,7 @@ export function registerV24Routes(
 
   app.put('/v1/layouts/:objectSlug', async (c) => {
     const actor = c.get('actor');
-    assertNotReadOnly(actor, 'customize Record 360 layouts');
+    assertHumanAdmin(actor, 'customize org-wide Record 360 layouts');
     const parsed = recordLayoutUpsertSchema.parse(await c.req.json().catch(() => ({})));
     const saved = await v24.upsertRecordLayout(actor, c.req.param('objectSlug'), parsed);
     return c.json({ ok: true, ...saved });
@@ -925,6 +977,10 @@ export function registerV24Routes(
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'manage report dashboards');
     const parsed = reportDashboardUpsertSchema.parse(await c.req.json().catch(() => ({})));
+    const existing = await v24.getReportDashboard(actor, parsed.slug);
+    if (existing && (actor.role !== 'admin' || actor.agentPrincipal) && existing.created_by !== actor.actorId) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins or the dashboard creator can update this dashboard');
+    }
     const dashboard = await v24.upsertReportDashboard(actor, parsed);
     return c.json({ ok: true, dashboard }, 201);
   });
@@ -932,7 +988,12 @@ export function registerV24Routes(
   app.delete('/v1/reports/dashboards/:slug', async (c) => {
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'delete report dashboards');
-    const deleted = await v24.deleteReportDashboard(actor, c.req.param('slug'));
+    const slug = c.req.param('slug');
+    const existing = await v24.getReportDashboard(actor, slug);
+    if (existing && (actor.role !== 'admin' || actor.agentPrincipal) && existing.created_by !== actor.actorId) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins or the dashboard creator can delete this dashboard');
+    }
+    const deleted = await v24.deleteReportDashboard(actor, slug);
     return c.json({ ok: true, deleted });
   });
 
@@ -1005,8 +1066,14 @@ export function registerV24Routes(
   app.patch('/v1/mailboxes/:id/limits', async (c) => {
     const actor = c.get('actor');
     assertNotReadOnly(actor, 'update mailbox send limits and tracking settings');
+    const mailboxId = c.req.param('id');
+    const ownerRow = await v24.getMailboxOwner(actor, mailboxId);
+    if (!ownerRow) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', 'Mailbox not found');
+    if ((actor.role !== 'admin' || actor.agentPrincipal) && ownerRow.owner_id !== actor.actorId) {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Only admins or the mailbox owner can update mailbox limits');
+    }
     const parsed = mailboxLimitsUpdateSchema.parse(await c.req.json().catch(() => ({})));
-    const mailbox = await v24.updateMailboxLimits(actor, c.req.param('id'), parsed);
+    const mailbox = await v24.updateMailboxLimits(actor, mailboxId, parsed);
     if (!mailbox) throw new CrmDomainError(404, 'MAILBOX_NOT_FOUND', 'Mailbox not found');
     return c.json({ ok: true, mailbox });
   });

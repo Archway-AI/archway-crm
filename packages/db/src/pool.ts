@@ -169,8 +169,32 @@ function isClientTxUncertain(client: PoolClient): boolean {
   return status !== null && status !== 'I';
 }
 
-function releaseClientSafely(client: PoolClient, destroy: boolean): void {
-  if (destroy || isClientTxUncertain(client)) {
+function isConnectionError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { code?: unknown }).code;
+  if (typeof code === 'string') {
+    if (
+      code === 'ECONNRESET' ||
+      code === 'ECONNREFUSED' ||
+      code === 'EPIPE' ||
+      code === 'ETIMEDOUT' ||
+      code.startsWith('08') ||
+      code === '57P01' ||
+      code === '57P02' ||
+      code === '57P03'
+    ) {
+      return true;
+    }
+  }
+  return /connection terminated|terminating connection|server closed the connection|broken pipe|socket hang up/i.test(
+    err.message,
+  );
+}
+
+function releaseClientSafely(client: PoolClient, destroy: boolean | Error): void {
+  if (destroy instanceof Error) {
+    client.release(destroy);
+  } else if (destroy || isClientTxUncertain(client)) {
     client.release(true);
   } else {
     client.release();
@@ -314,7 +338,7 @@ export async function withOrgTx<T>(
   const txState: TxScopeState = { nextSavepoint: 0, poisoned: false, closed: false };
   let beginStarted = false;
   let txOpen = false;
-  let destroyClient = false;
+  let destroyClient: boolean | Error = false;
 
   try {
     beginStarted = true;
@@ -349,25 +373,27 @@ export async function withOrgTx<T>(
     if (!txOpen && beginStarted) {
       // Scope establishment failed; attempt best-effort cleanup and never return this client to the pool.
       await client.query('ROLLBACK').catch(() => {});
-      destroyClient = true;
-    } else if (txOpen || txState.poisoned || isClientTxUncertain(client)) {
-      if (getClientTxStatus(client) === 'I' && !txState.poisoned) {
+      destroyClient = err instanceof Error ? err : true;
+    } else if (txOpen || txState.poisoned || isClientTxUncertain(client) || isConnectionError(err)) {
+      if (isConnectionError(err)) {
+        destroyClient = err instanceof Error ? err : true;
+      } else if (getClientTxStatus(client) === 'I' && !txState.poisoned) {
         txOpen = false;
       } else {
         try {
           await client.query('ROLLBACK');
           txOpen = false;
-        } catch {
-          destroyClient = true;
+        } catch (rollbackErr) {
+          destroyClient = rollbackErr instanceof Error ? rollbackErr : true;
         }
       }
-      if (txState.poisoned || isClientTxUncertain(client)) {
-        destroyClient = true;
+      if (!destroyClient && (txState.poisoned || isClientTxUncertain(client))) {
+        destroyClient = err instanceof Error ? err : true;
       }
     }
     throw err;
   } finally {
-    if (txOpen || txState.poisoned) {
+    if (!destroyClient && (txOpen || txState.poisoned)) {
       destroyClient = true;
     }
     releaseClientSafely(client, destroyClient);
@@ -440,7 +466,7 @@ export async function withOrgReadQuery<R extends QueryResultRow = Record<string,
 
   const timeoutClause = hasTimeout ? `; SET LOCAL statement_timeout = ${opts.statementTimeoutMs}` : '';
   const client = await pool.connect();
-  let destroyClient = false;
+  let destroyClient: boolean | Error = false;
   try {
     const pBegin = client.query(
       `BEGIN READ ONLY; SELECT set_config('app.org_id', '${orgId}', true)${timeoutClause}`,
@@ -450,32 +476,36 @@ export async function withOrgReadQuery<R extends QueryResultRow = Record<string,
     const [rBegin, rQuery, rCommit] = await Promise.allSettled([pBegin, pQuery, pCommit]);
     if (rBegin.status === 'rejected') {
       await client.query('ROLLBACK').catch(() => {});
-      destroyClient = true;
+      destroyClient = rBegin.reason instanceof Error ? rBegin.reason : true;
       throw rBegin.reason;
     }
     if (rQuery.status === 'rejected') {
-      if (rCommit.status === 'rejected' || isClientTxUncertain(client)) {
+      if (isConnectionError(rQuery.reason)) {
+        destroyClient = rQuery.reason instanceof Error ? rQuery.reason : true;
+      } else if (rCommit.status === 'rejected' || isClientTxUncertain(client)) {
         try {
           await client.query('ROLLBACK');
-        } catch {
-          destroyClient = true;
+        } catch (rollbackErr) {
+          destroyClient = rollbackErr instanceof Error ? rollbackErr : true;
         }
-        if (rCommit.status === 'rejected' || isClientTxUncertain(client)) {
-          destroyClient = true;
+        if (!destroyClient && (rCommit.status === 'rejected' || isClientTxUncertain(client))) {
+          destroyClient = rCommit.status === 'rejected' && rCommit.reason instanceof Error ? rCommit.reason : true;
         }
       }
       throw rQuery.reason;
     }
     if (rCommit.status === 'rejected') {
-      if (getClientTxStatus(client) !== 'I') {
+      if (isConnectionError(rCommit.reason)) {
+        destroyClient = rCommit.reason instanceof Error ? rCommit.reason : true;
+      } else if (getClientTxStatus(client) !== 'I') {
         try {
           await client.query('ROLLBACK');
-        } catch {
-          destroyClient = true;
+        } catch (rollbackErr) {
+          destroyClient = rollbackErr instanceof Error ? rollbackErr : true;
         }
       }
-      if (isClientTxUncertain(client)) {
-        destroyClient = true;
+      if (!destroyClient && isClientTxUncertain(client)) {
+        destroyClient = rCommit.reason instanceof Error ? rCommit.reason : true;
       }
       throw rCommit.reason;
     }
@@ -509,7 +539,7 @@ export async function withOrgWriteQuery<R extends QueryResultRow = Record<string
   }
 
   const client = await pool.connect();
-  let destroyClient = false;
+  let destroyClient: boolean | Error = false;
   try {
     const pBegin = client.query(`BEGIN; SELECT set_config('app.org_id', '${orgId}', true)`);
     const pQuery = values !== undefined ? client.query<R>(sql, values) : client.query<R>(sql);
@@ -517,32 +547,36 @@ export async function withOrgWriteQuery<R extends QueryResultRow = Record<string
     const [rBegin, rQuery, rCommit] = await Promise.allSettled([pBegin, pQuery, pCommit]);
     if (rBegin.status === 'rejected') {
       await client.query('ROLLBACK').catch(() => {});
-      destroyClient = true;
+      destroyClient = rBegin.reason instanceof Error ? rBegin.reason : true;
       throw rBegin.reason;
     }
     if (rQuery.status === 'rejected') {
-      if (rCommit.status === 'rejected' || isClientTxUncertain(client)) {
+      if (isConnectionError(rQuery.reason)) {
+        destroyClient = rQuery.reason instanceof Error ? rQuery.reason : true;
+      } else if (rCommit.status === 'rejected' || isClientTxUncertain(client)) {
         try {
           await client.query('ROLLBACK');
-        } catch {
-          destroyClient = true;
+        } catch (rollbackErr) {
+          destroyClient = rollbackErr instanceof Error ? rollbackErr : true;
         }
-        if (rCommit.status === 'rejected' || isClientTxUncertain(client)) {
-          destroyClient = true;
+        if (!destroyClient && (rCommit.status === 'rejected' || isClientTxUncertain(client))) {
+          destroyClient = rCommit.status === 'rejected' && rCommit.reason instanceof Error ? rCommit.reason : true;
         }
       }
       throw rQuery.reason;
     }
     if (rCommit.status === 'rejected') {
-      if (getClientTxStatus(client) !== 'I') {
+      if (isConnectionError(rCommit.reason)) {
+        destroyClient = rCommit.reason instanceof Error ? rCommit.reason : true;
+      } else if (getClientTxStatus(client) !== 'I') {
         try {
           await client.query('ROLLBACK');
-        } catch {
-          destroyClient = true;
+        } catch (rollbackErr) {
+          destroyClient = rollbackErr instanceof Error ? rollbackErr : true;
         }
       }
-      if (isClientTxUncertain(client)) {
-        destroyClient = true;
+      if (!destroyClient && isClientTxUncertain(client)) {
+        destroyClient = rCommit.reason instanceof Error ? rCommit.reason : true;
       }
       throw rCommit.reason;
     }
@@ -639,7 +673,7 @@ export async function applyCrmMigrations(
 
   const client = await adminPool.connect();
   let lockHeld = false;
-  let destroyClient = false;
+  let destroyClient: boolean | Error = false;
 
   try {
     await client.query('SELECT pg_advisory_lock($1, $2)', [
@@ -734,8 +768,8 @@ export async function applyCrmMigrations(
       });
     }
   } catch (err) {
-    if (isClientTxUncertain(client)) {
-      destroyClient = true;
+    if (isClientTxUncertain(client) || isConnectionError(err)) {
+      destroyClient = err instanceof Error ? err : true;
     }
     throw err;
   } finally {
@@ -745,8 +779,8 @@ export async function applyCrmMigrations(
           CRM_MIGRATION_LOCK_KEY_1,
           CRM_MIGRATION_LOCK_KEY_2,
         ]);
-      } catch {
-        destroyClient = true;
+      } catch (unlockErr) {
+        destroyClient = unlockErr instanceof Error ? unlockErr : true;
       }
     }
     releaseClientSafely(client, destroyClient);

@@ -29,7 +29,7 @@ import {
   type PipelineRecord,
   type WorkspacePolicy,
 } from '@archwayai/crm-db';
-import type { ActionLedgerPort } from '@archwayai/crm-mcp';
+import { buildWarrantBinding, type ActionLedgerPort } from '@archwayai/crm-mcp';
 import { mutateWithRecordEvent, type RecordEventEmitter } from './record-events.js';
 
 type ApiVariables = {
@@ -219,6 +219,13 @@ export function registerV25PipelineRoutes(
       action: spec.expectedAction,
     };
 
+    const binding = buildWarrantBinding({
+      action: spec.expectedAction,
+      target: spec.target,
+      subject: `org:${actor.orgId}`,
+      input: spec.input,
+    });
+
     if (spec.warrantToken) {
       if (!ledger) {
         throw new CrmDomainError(
@@ -228,7 +235,11 @@ export function registerV25PipelineRoutes(
           { ...baseDetails, ledger_configured: false },
         );
       }
-      const verified = await ledger.verifyWarrant(spec.warrantToken, spec.expectedAction);
+      const verified = await ledger.verifyWarrant(spec.warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
+      });
       if (!verified.valid || !verified.actionId) {
         throw new CrmDomainError(
           403,
@@ -253,12 +264,12 @@ export function registerV25PipelineRoutes(
     }
 
     const proposal = await ledger.propose({
-      action: spec.expectedAction,
-      target: spec.target,
-      subject: actor.actorId,
-      input: spec.input,
+      action: binding.action,
+      target: binding.target,
+      subject: binding.subject,
+      input: binding.input,
       risk: 'high',
-      idempotencyKey: buildIdempotencyKey(actor.orgId, spec.expectedAction, spec.target, spec.input),
+      idempotencyKey: buildIdempotencyKey(actor.orgId, binding.action, binding.target, binding.input),
     });
 
     if (proposal.status === 'denied') {
@@ -835,6 +846,18 @@ export function registerV25PipelineRoutes(
     let hasApprovalWarrant = false;
     let verifiedWarrant: VerifiedWarrant | null = null;
 
+    const transferBinding = buildWarrantBinding({
+      action: 'crm.transfer_deal_pipeline',
+      target: `deal:${dealId}`,
+      subject: `org:${actor.orgId}`,
+      input: {
+        deal_id: dealId,
+        pipeline_slug: input.pipeline_slug,
+        stage_slug: input.stage_slug,
+        notes: input.notes ?? null,
+      },
+    });
+
     if (isAgentActor(actor)) {
       const targetPip = await pipelines.getPipeline(actor, input.pipeline_slug);
       if (targetPip.archived_at) {
@@ -852,18 +875,13 @@ export function registerV25PipelineRoutes(
       if (needsApproval) {
         const gate = await enforceAgentWarrant(c, actor, {
           expectedAction: 'crm.transfer_deal_pipeline',
-          target: `deal:${dealId}`,
+          target: transferBinding.target,
           warrantToken,
           codeWhenMissing: 'APPROVAL_REQUIRED',
           codeWhenInvalid: 'INVALID_WARRANT',
           codeWhenNoLedger: 'LEDGER_REQUIRED',
           message: `Transferring deal '${dealId}' into '${input.pipeline_slug}/${input.stage_slug}' requires a verified Action Ledger approval warrant`,
-          input: {
-            deal_id: dealId,
-            pipeline_slug: input.pipeline_slug,
-            stage_slug: input.stage_slug,
-            notes: input.notes ?? null,
-          },
+          input: transferBinding.input,
           details: {
             deal_id: dealId,
             pipeline_slug: input.pipeline_slug,
@@ -884,7 +902,11 @@ export function registerV25PipelineRoutes(
           { action: 'crm.transfer_deal_pipeline', deal_id: dealId },
         );
       }
-      const verified = await ledger.verifyWarrant(warrantToken, 'crm.transfer_deal_pipeline');
+      const verified = await ledger.verifyWarrant(warrantToken, transferBinding.action, {
+        target: transferBinding.target,
+        subject: transferBinding.subject,
+        inputDigest: transferBinding.inputDigest,
+      });
       if (!verified.valid || !verified.actionId) {
         throw new CrmDomainError(
           403,

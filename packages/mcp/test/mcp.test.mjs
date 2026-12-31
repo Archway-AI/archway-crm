@@ -2,7 +2,15 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { CrmDomainError } from '@archwayai/crm-db';
 import { SandboxMailTransport } from '@archwayai/crm-mail';
-import { CRM_MCP_PROMPTS, CRM_MCP_RESOURCES, CRM_MCP_TOOLS, handleCrmMcpRequest } from '../dist/index.js';
+import {
+  computeCanonicalInputDigest,
+  CRM_MCP_PROMPTS,
+  CRM_MCP_RESOURCES,
+  CRM_MCP_TOOLS,
+  handleCrmMcpRequest,
+  HttpActionLedgerClient,
+  isMcpToolReadOnly,
+} from '../dist/index.js';
 
 describe('@archwayai/crm-mcp', () => {
   const baseCtx = {
@@ -482,5 +490,300 @@ describe('@archwayai/crm-mcp', () => {
     assert.ok(events.some((e) => e.eventName === 'crm_approval_requested'));
     assert.ok(events.some((e) => e.eventName === 'crm_deal_stage_changed'));
     assert.ok(events.some((e) => e.eventName === 'crm_record_merged'));
+  });
+
+  it('enforces declarative read_only gating from annotations.readOnlyHint across all tools including crm_sync_mailbox and v24/v25 reads', async () => {
+    const readOnlyCtx = { ...baseCtx, role: 'read_only' };
+    let syncedMailbox = false;
+    const runtime = {
+      repo: {},
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890',
+      syncMailbox: async () => {
+        syncedMailbox = true;
+        return { synced: 1 };
+      },
+      getRevenueReport: async () => ({ revenue: { openDealsCount: 2 }, forecast: {}, attribution: [] }),
+      askV2: async (_ctx, input) => ({ answer_markdown: `Answered: ${input.question}` }),
+      searchSemantic: async (_ctx, input) => ({ query: input.query, hits: [] }),
+      listPipelines: async () => [{ slug: 'sales', name: 'Sales', stages: [] }],
+    };
+
+    assert.equal(isMcpToolReadOnly('crm_sync_mailbox'), false);
+    assert.equal(isMcpToolReadOnly('crm_ask_v2'), true);
+    assert.equal(isMcpToolReadOnly('crm_search_semantic'), true);
+    assert.equal(isMcpToolReadOnly('crm_list_pipelines'), true);
+    assert.equal(isMcpToolReadOnly('crm_get_revenue_report'), true);
+
+    // Mutating crm_sync_mailbox must be blocked for read_only
+    const syncBlocked = await handleCrmMcpRequest(runtime, readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 3001,
+      method: 'tools/call',
+      params: { name: 'crm_sync_mailbox', arguments: { mailbox_id: 'mb_1' } },
+    });
+    assert.equal(syncBlocked.result.isError, true);
+    assert.equal(JSON.parse(syncBlocked.result.content[0].text).code, 'FORBIDDEN');
+    assert.equal(syncedMailbox, false);
+
+    // Strictly read-only tools positioned later in the dispatcher & v24/v25 must succeed for read_only
+    const revRes = await handleCrmMcpRequest(runtime, readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 3002,
+      method: 'tools/call',
+      params: { name: 'crm_get_revenue_report', arguments: {} },
+    });
+    assert.equal(revRes.result.isError, undefined);
+    assert.equal(revRes.result.structuredContent.revenue.openDealsCount, 2);
+
+    const askRes = await handleCrmMcpRequest(runtime, readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 3003,
+      method: 'tools/call',
+      params: { name: 'crm_ask_v2', arguments: { question: 'Pipeline status?' } },
+    });
+    assert.equal(askRes.result.isError, undefined);
+    assert.equal(askRes.result.structuredContent.answer_markdown, 'Answered: Pipeline status?');
+
+    const semRes = await handleCrmMcpRequest(runtime, readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 3004,
+      method: 'tools/call',
+      params: { name: 'crm_search_semantic', arguments: { query: 'discount' } },
+    });
+    assert.equal(semRes.result.isError, undefined);
+    assert.deepEqual(semRes.result.structuredContent.hits, []);
+
+    const pipeRes = await handleCrmMcpRequest(runtime, readOnlyCtx, {
+      jsonrpc: '2.0',
+      id: 3005,
+      method: 'tools/call',
+      params: { name: 'crm_list_pipelines', arguments: {} },
+    });
+    assert.equal(pipeRes.result.isError, undefined);
+    assert.equal(pipeRes.result.structuredContent.pipelines[0].slug, 'sales');
+  });
+
+  it('binds Action Ledger warrant verification to target, subject, and canonical SHA-256 inputDigest', async () => {
+    const digestA = computeCanonicalInputDigest({ b: 2, a: 1 });
+    const digestB = computeCanonicalInputDigest({ a: 1, b: 2 });
+    assert.equal(digestA, digestB);
+    assert.match(digestA, /^[0-9a-f]{64}$/);
+
+    const sentPayloads = [];
+    let ledgerResponse = {};
+    const client = new HttpActionLedgerClient({
+      url: 'https://ledger.example',
+      apiKey: 'key_test',
+      fetch: async (_url, init) => {
+        sentPayloads.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify(ledgerResponse), { status: 200 });
+      },
+    });
+
+    // Matching target + digest succeeds and sends expected_* fields
+    ledgerResponse = {
+      valid: true,
+      actionId: 'act_1',
+      action: 'crm.issue_quote',
+      target: 'quote:q_1',
+      subject: 'deal:d_1',
+      inputDigest: digestA,
+    };
+    const ok = await client.verifyWarrant('war_v1.ok', 'crm.issue_quote', {
+      target: 'quote:q_1',
+      subject: 'deal:d_1',
+      inputDigest: digestA,
+    });
+    assert.equal(ok.valid, true);
+    assert.equal(sentPayloads[0].expected_target, 'quote:q_1');
+    assert.equal(sentPayloads[0].expected_subject, 'deal:d_1');
+    assert.equal(sentPayloads[0].expected_input_digest, digestA);
+
+    // Replaying Target A's warrant against Target B fails closed
+    const wrongTarget = await client.verifyWarrant('war_v1.ok', 'crm.issue_quote', {
+      target: 'quote:q_2',
+      subject: 'deal:d_1',
+      inputDigest: digestA,
+    });
+    assert.equal(wrongTarget.valid, false);
+    assert.match(wrongTarget.reason ?? '', /target mismatch/i);
+
+    // Replaying with altered input digest fails closed
+    const wrongDigest = await client.verifyWarrant('war_v1.ok', 'crm.issue_quote', {
+      target: 'quote:q_1',
+      subject: 'deal:d_1',
+      inputDigest: computeCanonicalInputDigest({ a: 999 }),
+    });
+    assert.equal(wrongDigest.valid, false);
+    assert.match(wrongDigest.reason ?? '', /input digest mismatch/i);
+
+    // Backward-compatible ledger response omitting target/digest still verifies
+    ledgerResponse = { valid: true, actionId: 'act_legacy', action: 'crm.issue_quote' };
+    const legacyOk = await client.verifyWarrant('war_v1.legacy', 'crm.issue_quote', {
+      target: 'quote:q_1',
+      inputDigest: digestA,
+    });
+    assert.equal(legacyOk.valid, true);
+    assert.equal(legacyOk.actionId, 'act_legacy');
+  });
+
+  it('round-trips crm_issue_quote, crm_advance_deal_stage, and crm_propose_merge through a strict binding ledger', async () => {
+    let seq = 0;
+    const warrants = new Map();
+    const tokenByAction = new Map();
+    const strictLedger = {
+      async propose(req) {
+        seq += 1;
+        const actionId = `act_mcp_${seq}`;
+        const warrantToken = `war_v1.mcp_${seq}`;
+        warrants.set(warrantToken, {
+          actionId,
+          action: req.action,
+          target: req.target,
+          subject: req.subject,
+          inputDigest: computeCanonicalInputDigest(req.input),
+        });
+        tokenByAction.set(actionId, warrantToken);
+        return { status: 'pending_approval', actionId, approvalUrl: `https://ledger.example/${actionId}` };
+      },
+      async verifyWarrant(token, expectedAction, binding) {
+        const entry = warrants.get(token);
+        if (
+          !entry ||
+          entry.action !== expectedAction ||
+          entry.target !== binding?.target ||
+          entry.subject !== binding?.subject ||
+          entry.inputDigest !== binding?.inputDigest
+        ) {
+          return { valid: false, actionId: entry?.actionId ?? '', warrantToken: token, reason: 'binding mismatch' };
+        }
+        return { valid: true, actionId: entry.actionId, warrantToken: token };
+      },
+      async complete(actionId, _token, outcome) {
+        return { receiptId: `rcpt_${actionId}`, status: outcome };
+      },
+    };
+    const runtime = {
+      repo: {
+        getQuote: async (_ctx, id) => ({
+          id,
+          deal_id: 'd_1',
+          version_num: 2,
+          title: 'Q2',
+          total_cents: 120000,
+          currency: 'USD',
+        }),
+        markQuotePendingApproval: async (_ctx, id) => ({ id, status: 'pending_approval' }),
+        markQuoteIssued: async (_ctx, id) => ({ id, status: 'sent' }),
+        getRecord: async (_ctx, _slug, id) => ({
+          record: { id, stage_slug: 'proposal', amount_cents: 120000, currency: 'USD' },
+        }),
+        updateRecord: async (_ctx, _slug, id, patch, opts) => {
+          if (!opts?.hasApprovalWarrant && patch.stage_slug === 'closed_won') {
+            throw new CrmDomainError(403, 'APPROVAL_REQUIRED', 'Approval needed');
+          }
+          return { id, ...patch, amount_cents: 120000, currency: 'USD' };
+        },
+        mergeRecords: async (_ctx, _slug, winnerId, loserId) => ({ winnerId, loserId, redirectRecorded: true }),
+      },
+      mail: new SandboxMailTransport(),
+      mailFrom: 'quotes@archway.example',
+      replyToDomain: 'inbound.archway.example',
+      replySigningSecret: 'secret_1234567890_secret_1234567890',
+      ledger: strictLedger,
+    };
+
+    // Quote round-trip + tampered recipient rejection
+    const qPending = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4001,
+      method: 'tools/call',
+      params: { name: 'crm_issue_quote', arguments: { quote_id: 'q_1', recipient_email: 'buyer@northstar.io' } },
+    });
+    const qWarrant = tokenByAction.get(qPending.result.structuredContent.actionId);
+    const qTampered = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4002,
+      method: 'tools/call',
+      params: {
+        name: 'crm_issue_quote',
+        arguments: { quote_id: 'q_1', recipient_email: 'attacker@evil.io', warrant_token: qWarrant },
+      },
+    });
+    assert.equal(qTampered.result.isError, true);
+    const qOk = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4003,
+      method: 'tools/call',
+      params: {
+        name: 'crm_issue_quote',
+        arguments: { quote_id: 'q_1', recipient_email: 'buyer@northstar.io', warrant_token: qWarrant },
+      },
+    });
+    assert.equal(qOk.result.isError, undefined);
+    assert.equal(qOk.result.structuredContent.status, 'sent');
+
+    // Deal stage advance round-trip + tampered deal rejection
+    const dPending = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4004,
+      method: 'tools/call',
+      params: { name: 'crm_advance_deal_stage', arguments: { deal_id: 'd_1', stage_slug: 'closed_won' } },
+    });
+    const dWarrant = tokenByAction.get(dPending.result.structuredContent.actionId);
+    const dWrongTarget = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4005,
+      method: 'tools/call',
+      params: {
+        name: 'crm_advance_deal_stage',
+        arguments: { deal_id: 'd_2', stage_slug: 'closed_won', warrant_token: dWarrant },
+      },
+    });
+    assert.equal(dWrongTarget.result.isError, true);
+    const dOk = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4006,
+      method: 'tools/call',
+      params: {
+        name: 'crm_advance_deal_stage',
+        arguments: { deal_id: 'd_1', stage_slug: 'closed_won', warrant_token: dWarrant },
+      },
+    });
+    assert.equal(dOk.result.isError, undefined);
+    assert.equal(dOk.result.structuredContent.record.stage_slug, 'closed_won');
+
+    // Merge round-trip + cross-target rejection
+    const mPending = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4007,
+      method: 'tools/call',
+      params: { name: 'crm_propose_merge', arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_1' } },
+    });
+    const mWarrant = tokenByAction.get(mPending.result.structuredContent.actionId);
+    const mWrongTarget = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4008,
+      method: 'tools/call',
+      params: {
+        name: 'crm_propose_merge',
+        arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_2', warrant_token: mWarrant },
+      },
+    });
+    assert.equal(mWrongTarget.result.isError, true);
+    const mOk = await handleCrmMcpRequest(runtime, baseCtx, {
+      jsonrpc: '2.0',
+      id: 4009,
+      method: 'tools/call',
+      params: {
+        name: 'crm_propose_merge',
+        arguments: { object: 'company', winner_id: 'w_1', loser_id: 'l_1', warrant_token: mWarrant },
+      },
+    });
+    assert.equal(mOk.result.isError, undefined);
+    assert.equal(mOk.result.structuredContent.redirectRecorded, true);
   });
 });

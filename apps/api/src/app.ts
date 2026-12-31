@@ -1,8 +1,9 @@
 import { proposalReview } from './proposal-review.js';
 import { approvalCard } from './slack-decision.js';
 import { applicationMessage, bookingMessage, quoteMessage } from './buyer-messages.js';
-import { createHash } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
+import { bodyLimit } from 'hono/body-limit';
 import { compress } from 'hono/compress';
 import {
   acceptPublicQuoteSchema,
@@ -14,6 +15,7 @@ import {
   chunkedCsvIngestRequestSchema,
   claimAgentLeaseSchema,
   classifyReplyRequestSchema,
+  collectFilterFields,
   composeRecordEmailSchema,
   compositeRequestSchema,
   createAccountMemorySchema,
@@ -184,9 +186,14 @@ import {
   type TransactionalMailTransport,
 } from '@archwayai/crm-mail';
 import {
+  buildQuoteIssueWarrantBinding,
+  buildRecordUpdateWarrantBinding,
+  buildWarrantBinding,
+  computeCanonicalInputDigest,
   CRM_MCP_TOOLS,
   executeGovernedQuoteSend,
   handleCrmMcpRequest,
+  isMcpToolReadOnly,
   type ActionLedgerPort,
   type JsonRpcRequest,
 } from '@archwayai/crm-mcp';
@@ -265,6 +272,11 @@ import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
 import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import {
+  assertMergeAllowed,
+  assertRecordWritableAndValidate,
+  createRbacEnforcedRepo,
+} from './mcp-rbac.js';
+import {
   buildAgentCard,
   buildErrorRemediation,
   buildLlmsFullTxt,
@@ -325,8 +337,11 @@ export interface CrmApiConfig {
   commerceWebhookSecret?: string;
   stripeWebhookSecret?: string;
   resendWebhookSecret?: string;
+  bccForwardSecret?: string;
   webhookFetch?: typeof fetch;
   enrichmentFetch?: typeof fetch;
+  connectorFetch?: typeof fetch;
+  publicRateLimitRpm?: number;
   allowPrivateWebhookUrls?: boolean;
   shadow?: CrmShadowConfig;
   shadowFetch?: typeof fetch;
@@ -349,10 +364,45 @@ export interface CrmApiConfig {
   checkReady?: () => Promise<boolean>;
   auth: {
     standaloneToken?: string;
+    allowStandaloneFallback?: boolean;
     defaultOrgId?: string;
     consoleAuth?: CrmConsoleAuthConfig;
     verifyToken?: (token: string, headers: Headers) => Promise<ActorContext | null>;
   };
+}
+
+const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+const LARGE_BODY_LIMIT_BYTES = 5 * 1024 * 1024;
+const LARGE_BODY_ROUTE_RE =
+  /^\/v1\/(?:objects\/[^/]+\/records\/[^/]+\/documents(?:\/upload)?|public\/quotes\/[^/]+\/documents|bulk\/(?:csv(?:\/chunked)?|jobs)|import\/migrate)$/;
+const MCP_READ_ONLY_RPC_METHODS = new Set([
+  'initialize',
+  'notifications/initialized',
+  'ping',
+  'tools/list',
+  'resources/list',
+  'resources/read',
+  'prompts/list',
+  'prompts/get',
+]);
+const ALLOWED_MCP_ENV_PREFIX = 'CRM_MCP_';
+const ENV_VAR_NAME_RE = /^[A-Z][A-Z0-9_]{0,127}$/;
+
+function timingSafeTokenEqual(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const ha = createHash('sha256').update(a).digest();
+  const hb = createHash('sha256').update(b).digest();
+  return timingSafeEqual(ha, hb);
+}
+
+function extractClientIp(c: Context): string {
+  const cfIp = c.req.header('cf-connecting-ip')?.trim();
+  if (cfIp) return cfIp;
+  const xff = c.req.header('x-forwarded-for')?.split(',')[0]?.trim();
+  if (xff) return xff;
+  const realIp = c.req.header('x-real-ip')?.trim();
+  if (realIp) return realIp;
+  return 'unknown';
 }
 
 type ApiVariables = {
@@ -362,6 +412,19 @@ type ApiVariables = {
 
 export function createCrmApp(cfg: CrmApiConfig) {
   const app = new Hono<{ Variables: ApiVariables }>();
+  const bodyTooLarge = (c: Context) =>
+    c.json(
+      {
+        ok: false,
+        error: { code: 'PAYLOAD_TOO_LARGE', message: 'Request body exceeds maximum allowed size' },
+      },
+      413,
+    );
+  const defaultBodyLimit = bodyLimit({ maxSize: DEFAULT_BODY_LIMIT_BYTES, onError: bodyTooLarge });
+  const largeBodyLimit = bodyLimit({ maxSize: LARGE_BODY_LIMIT_BYTES, onError: bodyTooLarge });
+  app.use('*', (c, next) =>
+    LARGE_BODY_ROUTE_RE.test(c.req.path) ? largeBodyLimit(c, next) : defaultBodyLimit(c, next),
+  );
   const compressMiddleware = compress();
   app.use('*', async (c, next) => {
     const path = c.req.path;
@@ -516,11 +579,24 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const AGENT_HOUR_MS = 3_600_000;
   const IDEMPOTENCY_TTL_MS = 15 * 60_000;
   const MAX_IDEMPOTENCY_ENTRIES = 2_000;
+  const MAX_IDEMPOTENCY_RESPONSE_BYTES = 512 * 1024;
+  const publicRateLimitRpm = Math.max(
+    1,
+    cfg.publicRateLimitRpm ?? (Number(process.env.CRM_PUBLIC_IP_RPM) || 120),
+  );
   const orgRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
+  const publicIpRateBuckets = new Map<string, { windowStart: number; count: number; prevCount: number }>();
   const agentMutationBuckets = new Map<string, { windowStart: number; count: number }>();
   const idempotencyCache = new Map<
     string,
     { bodyHash: string; status: number; contentType: string; responseText: string; expiresAt: number }
+  >();
+  const idempotencyInFlight = new Map<
+    string,
+    {
+      bodyHash: string;
+      promise: Promise<{ status: number; contentType: string; responseText: string } | null>;
+    }
   >();
   const emitter: EventEmitterPort = cfg.events ?? new ConnectionsEventEmitter();
   if (emitter instanceof ConnectionsEventEmitter && shadow?.enabled) {
@@ -852,8 +928,45 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const ledgerDryRun: LedgerDryRunFn | undefined = cfg.ledger?.dryRun
     ? (input) => cfg.ledger!.dryRun!(input)
     : undefined;
-  const mcpRuntime = {
+  const rbacDeps = {
     repo: cfg.repo,
+    phase4,
+    v23,
+    workspace,
+    resolveActorPolicy,
+  };
+  const mcpRepo = createRbacEnforcedRepo(rbacDeps);
+  const assertMcpRecordScope = async (
+    ctx: ActorContext,
+    objectSlug: string,
+    recordId: string,
+    action: 'read' | 'update' = 'read',
+  ) => {
+    const policy = await resolveActorPolicy(ctx);
+    assertObjectAccess(policy, objectSlug, action);
+    if (getObjectRule(policy, objectSlug).row_scope !== 'all') {
+      const { record } = await cfg.repo.getRecord(ctx, objectSlug, recordId);
+      if (!matchesRowScope(record, policy, objectSlug, ctx.actorId, ctx.teamIds ?? [])) {
+        throw new CrmDomainError(
+          403,
+          'RBAC_ROW_FORBIDDEN',
+          `Role policy restricts access to '${objectSlug}' record '${recordId}'`,
+        );
+      }
+    }
+    return policy;
+  };
+  const filterSemanticForPolicy = (
+    policy: EffectiveRolePolicy,
+    hits: Awaited<ReturnType<CrmV24Repository['searchSemanticEmbeddings']>>,
+  ) =>
+    hits.filter((h) => {
+      if (h.object_slug === 'workspace_file') return true;
+      const rule = getObjectRule(policy, h.object_slug);
+      return rule.object_access.read && rule.row_scope === 'all' && rule.hidden_fields.length === 0;
+    });
+  const mcpRuntime = {
+    repo: mcpRepo,
     phase2,
     mail: mailTransport,
     mailFrom: cfg.mailFrom,
@@ -862,26 +975,62 @@ export function createCrmApp(cfg: CrmApiConfig) {
     portalSigningSecret: portalSecret,
     portalsBaseUrl,
     ledger: cfg.ledger,
-    assembleBrief: (ctx: ActorContext, objectSlug: string, recordId: string) =>
-      assembleMeetingBrief(workerDeps, ctx, objectSlug, recordId),
-    hybridSearch: (ctx: ActorContext, input: Parameters<CrmWave6Repository['hybridSearch']>[1]) =>
-      wave6.hybridSearch(ctx, input),
+    assembleBrief: async (ctx: ActorContext, objectSlug: string, recordId: string) => {
+      await assertMcpRecordScope(ctx, objectSlug, recordId, 'read');
+      return assembleMeetingBrief({ ...workerDeps, repo: mcpRepo }, ctx, objectSlug, recordId);
+    },
+    hybridSearch: async (ctx: ActorContext, input: Parameters<CrmWave6Repository['hybridSearch']>[1]) => {
+      const [result, policy] = await Promise.all([
+        wave6.hybridSearch(ctx, input),
+        resolveActorPolicy(ctx),
+      ]);
+      return {
+        ...result,
+        hits: filterAndMaskHybridSearchHits(result.hits, policy, ctx.actorId, ctx.teamIds ?? []),
+      };
+    },
     simulateAction: (ctx: ActorContext, input: Parameters<typeof simulateCrmAction>[2]) =>
       simulateCrmAction(cfg.repo.pool, ctx, input, { ledgerDryRun }),
     classifyReplyIntent: (ctx: ActorContext, input: Parameters<typeof processInboundReplyIntent>[2]) =>
       processInboundReplyIntent(workerDeps, ctx, input),
-    getForecast: (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) =>
-      revenue.getQuarterlyForecast(ctx, opts),
-    listMemories: (ctx: ActorContext, opts?: { objectSlug?: string; recordId?: string; category?: string }) =>
-      workspace.listAccountMemories(ctx, opts),
-    addMemory: (ctx: ActorContext, input: Parameters<CrmWorkspaceRepository['createAccountMemory']>[1]) =>
-      workspace.createAccountMemory(ctx, input),
-    enrichRecord: (
+    getForecast: async (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) => {
+      const policy = await resolveActorPolicy(ctx);
+      if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+        throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide quarterly forecast');
+      }
+      const forecast = await revenue.getQuarterlyForecast(ctx, opts);
+      return filterAndMaskRevenueReport(forecast as unknown as Record<string, unknown>, policy);
+    },
+    listMemories: async (ctx: ActorContext, opts?: { objectSlug?: string; recordId?: string; category?: string }) => {
+      const policy = await resolveActorPolicy(ctx);
+      if (opts?.objectSlug && opts?.recordId) {
+        await assertMcpRecordScope(ctx, opts.objectSlug, opts.recordId, 'read');
+      } else if (opts?.objectSlug) {
+        assertObjectAccess(policy, opts.objectSlug, 'read');
+      }
+      const rows = await workspace.listAccountMemories(ctx, opts);
+      return rows.filter((m) => {
+        const slug = String(m.object_slug ?? '');
+        if (!slug) return true;
+        const rule = getObjectRule(policy, slug);
+        if (!rule.object_access.read) return false;
+        if (rule.row_scope !== 'all' && !(opts?.objectSlug && opts?.recordId)) return false;
+        return true;
+      });
+    },
+    addMemory: async (ctx: ActorContext, input: Parameters<CrmWorkspaceRepository['createAccountMemory']>[1]) => {
+      await assertMcpRecordScope(ctx, input.object_slug, input.record_id, 'update');
+      return workspace.createAccountMemory(ctx, input);
+    },
+    enrichRecord: async (
       ctx: ActorContext,
       objectSlug: string,
       recordId: string,
       input: { domain?: string; email?: string; apply_fields: boolean; overwrite?: boolean },
-    ) => enrichRecordWithOrgPolicy({ ...workerDeps, v24, fetchImpl: cfg.enrichmentFetch }, ctx, objectSlug, recordId, input),
+    ) => {
+      await assertMcpRecordScope(ctx, objectSlug, recordId, input.apply_fields ? 'update' : 'read');
+      return enrichRecordWithOrgPolicy({ ...workerDeps, v24, fetchImpl: cfg.enrichmentFetch }, ctx, objectSlug, recordId, input);
+    },
     listAgentPrincipals: (ctx: ActorContext) => enterprise.listAgentPrincipals(ctx),
     priceQuotePreview: (
       ctx: ActorContext,
@@ -915,14 +1064,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ctx: ActorContext,
       input: Parameters<typeof enrollRepCadence>[2],
     ) => enrollRepCadence(workerDeps, ctx, input),
-    listDealDocuments: (ctx: ActorContext, objectSlug: string, recordId: string) =>
-      workspace.listDealDocuments(ctx, objectSlug, recordId),
-    createDealDocument: (
+    listDealDocuments: async (ctx: ActorContext, objectSlug: string, recordId: string) => {
+      await assertMcpRecordScope(ctx, objectSlug, recordId, 'read');
+      return workspace.listDealDocuments(ctx, objectSlug, recordId);
+    },
+    createDealDocument: async (
       ctx: ActorContext,
       objectSlug: string,
       recordId: string,
       input: Parameters<CrmWorkspaceRepository['createDealDocument']>[3],
-    ) => workspace.createDealDocument(ctx, objectSlug, recordId, input),
+    ) => {
+      await assertMcpRecordScope(ctx, objectSlug, recordId, 'update');
+      return workspace.createDealDocument(ctx, objectSlug, recordId, input);
+    },
     getCatalogAndCalendars: async (ctx: ActorContext) => {
       const [products, price_books, fx_rates, calendars] = await Promise.all([
         revenue.listProducts(ctx),
@@ -936,7 +1090,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     syncMailbox: (ctx: ActorContext, mailboxId: string) => runMailboxSyncForActor(ctx, mailboxId),
     listViews: (ctx: ActorContext, objectSlug?: string) => cfg.repo.listViews(ctx, objectSlug),
     scanDuplicates: (ctx: ActorContext, objectSlug: string, opts?: { minScoreBps?: number; limit?: number }) =>
-      cfg.repo.findDuplicateCandidates(ctx, objectSlug, opts),
+      mcpRepo.findDuplicateCandidates(ctx, objectSlug, opts),
     listInboxThreads: async (
       ctx: ActorContext,
       opts?: { limit?: number; status?: string; assignee?: string },
@@ -970,15 +1124,19 @@ export function createCrmApp(cfg: CrmApiConfig) {
     ) => workspace.upsertEmailTemplate(ctx, input),
     deleteEmailTemplate: (ctx: ActorContext, slug: string) => workspace.deleteEmailTemplate(ctx, slug),
     getRevenueReport: async (ctx: ActorContext, opts?: { quarter?: string; currency?: string }) => {
+      const policy = await resolveActorPolicy(ctx);
+      if (getObjectRule(policy, 'deal').row_scope !== 'all') {
+        throw new RbacDeniedError('RBAC_OBJECT_FORBIDDEN', 'Role policy restricts access to org-wide revenue analytics');
+      }
       const [revenueSummary, forecast, attribution] = await Promise.all([
         phase2.getRevenueAnalytics(ctx),
         revenue.getQuarterlyForecast(ctx, opts),
         revenue.getMultiTouchAttribution(ctx, { currency: opts?.currency }),
       ]);
       return {
-        revenue: revenueSummary,
-        forecast,
-        attribution,
+        revenue: filterAndMaskRevenueReport(revenueSummary as unknown as Record<string, unknown>, policy),
+        forecast: filterAndMaskRevenueReport(forecast as unknown as Record<string, unknown>, policy),
+        attribution: (filterAndMaskRevenueReport({ attribution }, policy) as { attribution: unknown }).attribution,
       };
     },
     runCustomAnalytics: (ctx: ActorContext, input: Record<string, unknown>) =>
@@ -997,6 +1155,9 @@ export function createCrmApp(cfg: CrmApiConfig) {
       const action = String(input.action ?? 'list_milestones');
       const dealId = String(input.deal_id ?? '');
       const quoteId = String(input.quote_id ?? '');
+      if (dealId) {
+        await assertMcpRecordScope(ctx, 'deal', dealId, action === 'list_milestones' ? 'read' : 'update');
+      }
       if (action === 'list_milestones') return { milestones: await dealRoom.listMilestones(ctx.orgId, dealId) };
       if (action === 'upsert_milestone') {
         return { milestone: await dealRoom.upsertMilestone(ctx, dealId, input.milestone as Parameters<CrmDealRoomRepository['upsertMilestone']>[2]) };
@@ -1012,6 +1173,10 @@ export function createCrmApp(cfg: CrmApiConfig) {
         };
       }
       if (action === 'set_signers') {
+        if (quoteId) {
+          const quote = await mcpRepo.getQuote(ctx, quoteId);
+          if (quote.deal_id) await assertMcpRecordScope(ctx, 'deal', String(quote.deal_id), 'update');
+        }
         return {
           signers: await dealRoom.setQuoteSigners(
             ctx,
@@ -1025,13 +1190,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     runDealDeskAutopilot: async (ctx: ActorContext, input: Record<string, unknown>) => {
       const recipe = String(input.recipe ?? 'pricing_objection');
       const dealId = String(input.deal_id ?? '');
+      await assertMcpRecordScope(ctx, 'deal', dealId, 'read');
+      if (typeof input.person_id === 'string' && input.person_id.trim()) {
+        await assertMcpRecordScope(ctx, 'person', input.person_id.trim(), 'read');
+      }
       const memories = (await workspace.listAccountMemories(ctx, { objectSlug: 'deal', recordId: dealId }).catch(() => []))
         .map((m) => ({ category: String(m.category ?? 'enrichment'), summary: String(m.summary ?? '') }));
       if (recipe === 'stale_deal_rescue') {
-        const { record: deal } = await cfg.repo.getRecord(ctx, 'deal', dealId);
+        const { record: deal } = await mcpRepo.getRecord(ctx, 'deal', dealId);
         let primaryContact: { id?: string; name?: string; email?: string; consentState?: string } | null = null;
         if (deal.primary_person_id) {
-          const p = await cfg.repo.getRecord(ctx, 'person', String(deal.primary_person_id)).catch(() => null);
+          const p = await mcpRepo.getRecord(ctx, 'person', String(deal.primary_person_id)).catch(() => null);
           if (p) {
             primaryContact = {
               id: String(p.record.id),
@@ -1385,7 +1554,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (input.action === 'list' || !input.object_slug || !input.record_id) {
         return { rules, fields };
       }
-      const ctx360 = await cfg.repo.getRecordContext(ctx, input.object_slug, input.record_id);
+      const ctx360 = await mcpRepo.getRecordContext(ctx, input.object_slug, input.record_id);
       const related = {
         people: (ctx360.related?.people ?? []) as Array<Record<string, unknown>>,
         deals: (ctx360.related?.deals ?? []) as Array<Record<string, unknown>>,
@@ -1693,7 +1862,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
   Object.assign(mcpRuntime, {
     askV2: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['askV2']>>[1]) => {
       const startedAt = performance.now();
-      const [snapshot, existing] = await Promise.all([
+      const [snapshot, existing, policy] = await Promise.all([
         buildAskSnapshotForActor(ctx, {
           question: input.question,
           route_context: input.route_context,
@@ -1701,17 +1870,37 @@ export function createCrmApp(cfg: CrmApiConfig) {
           record_id: input.record_id,
         }),
         input.thread_id ? v24.getAskThreadWithTurns(ctx, input.thread_id) : Promise.resolve(null),
+        resolveActorPolicy(ctx),
       ]);
-      const result = await runAskV24({ pool: cfg.repo.pool, aiClient: cfg.ai }, ctx, {
-        question: input.question,
-        thread_id: input.thread_id,
-        route_context: input.route_context ?? '/ask',
-        record_object_slug: input.record_object_slug,
-        record_id: input.record_id,
-        snapshot,
-        priorTurns: (existing?.turns ?? []).map((t) => ({ question: t.question, answer_markdown: t.answer_markdown })),
-        enableTools: input.enable_tools,
-      });
+      const allowedCompanyIds = new Set(snapshot.companies.map((r) => String(r.id)));
+      const allowedPersonIds = new Set(snapshot.people.map((r) => String(r.id)));
+      const result = await runAskV24(
+        {
+          pool: cfg.repo.pool,
+          aiClient: cfg.ai,
+          filterSemanticHits: (hits) => filterSemanticForPolicy(policy, hits),
+          filterRelationships: (scores) =>
+            scores.filter((s) => {
+              const rule = getObjectRule(policy, s.object_slug);
+              if (!rule.object_access.read) return false;
+              if (rule.row_scope === 'all') return true;
+              return s.object_slug === 'company'
+                ? allowedCompanyIds.has(s.record_id)
+                : allowedPersonIds.has(s.record_id);
+            }),
+        },
+        ctx,
+        {
+          question: input.question,
+          thread_id: input.thread_id,
+          route_context: input.route_context ?? '/ask',
+          record_object_slug: input.record_object_slug,
+          record_id: input.record_id,
+          snapshot,
+          priorTurns: (existing?.turns ?? []).map((t) => ({ question: t.question, answer_markdown: t.answer_markdown })),
+          enableTools: input.enable_tools,
+        },
+      );
       const saved = await v24.createOrAppendAskTurn(ctx, {
         thread_id: input.thread_id,
         question: input.question,
@@ -1790,20 +1979,82 @@ export function createCrmApp(cfg: CrmApiConfig) {
       }
       return { object_slug: input.object_slug, field_slug: input.field_slug, applied, backfill_job };
     },
-    runFieldBackfill: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['runFieldBackfill']>>[1]) => ({
-      job: await runFieldBackfillJob({ pool: cfg.repo.pool, repo: cfg.repo, v24, aiClient: cfg.ai }, ctx, input),
-    }),
-    applyFieldBackfill: async (ctx: ActorContext, jobId: string, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['applyFieldBackfill']>>[2]) => ({
-      job: await applyFieldBackfillProposals({ repo: cfg.repo, v24 }, ctx, jobId, input),
-    }),
+    runFieldBackfill: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['runFieldBackfill']>>[1]) => {
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, input.object_slug, input.mode === 'apply' ? 'update' : 'read');
+      assertFieldWriteAllowed({ [input.field_slug]: '' }, policy, input.object_slug);
+      const hidden = new Set(getObjectRule(policy, input.object_slug).hidden_fields);
+      const blockedFilter = collectFilterFields(
+        input.filter_ast as Parameters<typeof collectFilterFields>[0],
+      ).filter((f) => hidden.has(f));
+      if (blockedFilter.length > 0) {
+        throw new RbacDeniedError(
+          'RBAC_FIELD_FORBIDDEN',
+          `Role policy hides filter fields: ${blockedFilter.join(', ')}`,
+          blockedFilter,
+        );
+      }
+      return {
+        job: await runFieldBackfillJob(
+          {
+            pool: cfg.repo.pool,
+            repo: cfg.repo,
+            v24,
+            aiClient: cfg.ai,
+            filterRecord: (record) => {
+              if (!matchesRowScope(record, policy, input.object_slug, ctx.actorId, ctx.teamIds ?? [])) return null;
+              return applyReadFieldMask(record, policy, input.object_slug);
+            },
+          },
+          ctx,
+          input,
+        ),
+      };
+    },
+    applyFieldBackfill: async (ctx: ActorContext, jobId: string, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['applyFieldBackfill']>>[2]) => {
+      const [existingJob, policy] = await Promise.all([
+        v24.getFieldBackfillJob(ctx, jobId),
+        resolveActorPolicy(ctx),
+      ]);
+      const isHumanAdmin = ctx.role === 'admin' && !ctx.agentPrincipal;
+      if (!existingJob || (!isHumanAdmin && existingJob.created_by !== ctx.actorId)) {
+        throw new CrmDomainError(404, 'BACKFILL_JOB_NOT_FOUND', 'Field backfill job not found');
+      }
+      assertObjectAccess(policy, existingJob.object_slug, 'update');
+      assertFieldWriteAllowed({ [existingJob.field_slug]: '' }, policy, existingJob.object_slug);
+      return {
+        job: await applyFieldBackfillProposals(
+          {
+            repo: cfg.repo,
+            v24,
+            assertRecordWritable: (record) => {
+              if (!matchesRowScope(record, policy, existingJob.object_slug, ctx.actorId, ctx.teamIds ?? [])) {
+                throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', 'Role policy restricts updating this record');
+              }
+            },
+          },
+          ctx,
+          jobId,
+          input,
+        ),
+      };
+    },
     searchSemantic: async (ctx: ActorContext, input: { query: string; source_kinds?: string[]; object_slug?: string; limit?: number }) => {
-      const emb = await embedTexts([input.query]);
-      const hits = await v24.searchSemanticEmbeddings(ctx, emb.vectors[0]!, {
+      const [emb, policy] = await Promise.all([embedTexts([input.query]), resolveActorPolicy(ctx)]);
+      if (input.object_slug) {
+        assertObjectAccess(policy, input.object_slug, 'read');
+      }
+      const rawHits = await v24.searchSemanticEmbeddings(ctx, emb.vectors[0]!, {
         sourceKinds: input.source_kinds,
         objectSlug: input.object_slug,
         limit: input.limit ?? 15,
       });
-      return { query: input.query, model: emb.model, dimensions: emb.dimensions, hits };
+      return {
+        query: input.query,
+        model: emb.model,
+        dimensions: emb.dimensions,
+        hits: filterSemanticForPolicy(policy, rawHits),
+      };
     },
     reindexEmbeddings: async (ctx: ActorContext, input: { source_kinds?: string[]; limit: number }) =>
       indexOrgSemanticCorpus(cfg.repo.pool, ctx, { sourceKinds: input.source_kinds, limit: input.limit }),
@@ -1863,20 +2114,82 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (input.action === 'get') return { policy: await v24.getEnrichmentPolicy(ctx) };
       return { policy: await v24.upsertEnrichmentPolicy(ctx, input.policy) };
     },
-    enrichBatch: async (ctx: ActorContext, objectSlug: string, input: { record_ids: string[]; apply_fields: boolean }) =>
-      runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, { applyFields: input.apply_fields }),
+    enrichBatch: async (ctx: ActorContext, objectSlug: string, input: { record_ids: string[]; apply_fields: boolean }) => {
+      const policy = await resolveActorPolicy(ctx);
+      assertObjectAccess(policy, objectSlug, input.apply_fields ? 'update' : 'read');
+      if (getObjectRule(policy, objectSlug).row_scope !== 'all') {
+        const records = await Promise.all(input.record_ids.map((id) => cfg.repo.getRecord(ctx, objectSlug, id)));
+        for (const { record } of records) {
+          if (!matchesRowScope(record, policy, objectSlug, ctx.actorId, ctx.teamIds ?? [])) {
+            throw new CrmDomainError(
+              403,
+              'RBAC_ROW_FORBIDDEN',
+              `Role policy restricts enriching '${objectSlug}' record '${String(record.id)}'`,
+            );
+          }
+        }
+      }
+      return runBatchEnrichment({ ...workerDeps, v24 }, ctx, objectSlug, input.record_ids, { applyFields: input.apply_fields });
+    },
     getRelationships: async (ctx: ActorContext, input: { object_slug?: 'company' | 'person'; record_id?: string; limit?: number }) => {
+      const policy = await resolveActorPolicy(ctx);
+      if (input.object_slug) {
+        assertObjectAccess(policy, input.object_slug, 'read');
+      }
       if (input.object_slug && input.record_id) {
+        await assertMcpRecordScope(ctx, input.object_slug, input.record_id, 'read');
         return { relationship: await v24.getRelationshipScore(ctx, input.object_slug, input.record_id) };
       }
-      return { scores: await v24.listRelationshipScores(ctx, { object_slug: input.object_slug, limit: input.limit ?? 100 }) };
+      const rawScores = await v24.listRelationshipScores(ctx, { object_slug: input.object_slug, limit: input.limit ?? 100 });
+      const needCompanyScope = getObjectRule(policy, 'company').row_scope !== 'all';
+      const needPersonScope = getObjectRule(policy, 'person').row_scope !== 'all';
+      const [compRows, personRows] = await Promise.all([
+        needCompanyScope
+          ? cfg.repo.queryRecords(ctx, 'company', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] }))
+          : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+        needPersonScope
+          ? cfg.repo.queryRecords(ctx, 'person', { limit: 200 }).catch(() => ({ rows: [] as Record<string, unknown>[] }))
+          : Promise.resolve({ rows: [] as Record<string, unknown>[] }),
+      ]);
+      const allowedCompanies = new Set(
+        compRows.rows
+          .filter((r) => matchesRowScope(r, policy, 'company', ctx.actorId, ctx.teamIds ?? []))
+          .map((r) => String(r.id)),
+      );
+      const allowedPeople = new Set(
+        personRows.rows
+          .filter((r) => matchesRowScope(r, policy, 'person', ctx.actorId, ctx.teamIds ?? []))
+          .map((r) => String(r.id)),
+      );
+      const scores = rawScores.filter((s) => {
+        const rule = getObjectRule(policy, s.object_slug);
+        if (!rule.object_access.read) return false;
+        if (rule.row_scope === 'all') return true;
+        return s.object_slug === 'company' ? allowedCompanies.has(s.record_id) : allowedPeople.has(s.record_id);
+      });
+      return { scores };
     },
     recomputeRelationships: async (ctx: ActorContext) => recomputeOrgRelationshipScores(cfg.repo.pool, v24, ctx),
-    clipUpsert: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['clipUpsert']>>[1]) => ({
-      ...(await storeClip(cfg.repo, ctx, input)),
-      // Enrichment can call paid providers, so it stays with its own tool.
-      enrichment: { ran: false, message: 'Enrichment did not run. Use crm_enrich_record to enrich a record.' },
-    }),
+    clipUpsert: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['clipUpsert']>>[1]) => {
+      const policy = await resolveActorPolicy(ctx);
+      if (input.company) {
+        assertObjectAccess(policy, 'company', 'create');
+        assertObjectAccess(policy, 'company', 'update');
+        assertFieldWriteAllowed(input.company as unknown as Record<string, unknown>, policy, 'company');
+      }
+      if (input.person) {
+        assertObjectAccess(policy, 'person', 'create');
+        assertObjectAccess(policy, 'person', 'update');
+        assertFieldWriteAllowed(input.person as unknown as Record<string, unknown>, policy, 'person');
+      }
+      const res = await storeClip(mcpRepo, ctx, input);
+      return {
+        ...res,
+        company: res.company ? applyReadFieldMask(res.company, policy, 'company') : res.company,
+        person: res.person ? applyReadFieldMask(res.person, policy, 'person') : res.person,
+        enrichment: { ran: false, message: 'Enrichment did not run. Use crm_enrich_record to enrich a record.' },
+      };
+    },
     manageTerritories: async (ctx: ActorContext, input: Parameters<NonNullable<import('@archwayai/crm-mcp').CrmMcpV24Runtime['manageTerritories']>>[1]) => {
       if (input.action === 'list') return { rules: await v24.listTerritoryRules(ctx, input.object_slug) };
       if (input.action === 'upsert') return { rule: await v24.upsertTerritoryRule(ctx, input.rule) };
@@ -2123,10 +2436,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
     return { restored: true, exclusion: restored };
   };
 
+  const resolveConnectorBearerToken = async (
+    ctx: ActorContext,
+    conn: { slug: string; auth_mode: string; credential_ref: string | null },
+  ): Promise<string | undefined> => {
+    const ref = conn.credential_ref?.trim();
+    if (conn.auth_mode === 'none' || !ref) return undefined;
+    let token: string | undefined;
+    if (ref.startsWith('env:')) {
+      const varName = ref.slice(4).trim();
+      if (!ENV_VAR_NAME_RE.test(varName) || !varName.startsWith(ALLOWED_MCP_ENV_PREFIX)) {
+        throw new CrmDomainError(
+          422,
+          'DISALLOWED_SECRET_REF',
+          `Connector env references must start with env:${ALLOWED_MCP_ENV_PREFIX}`,
+        );
+      }
+      token = process.env[varName]?.trim() || undefined;
+    } else if (ref.startsWith('connect:') || ref.startsWith('vault:')) {
+      token = await oauthBroker.resolveAccessToken(ctx.orgId, ref);
+    } else {
+      throw new CrmDomainError(
+        422,
+        'DISALLOWED_SECRET_REF',
+        `Unsupported connector credential_ref scheme on '${conn.slug}'`,
+      );
+    }
+    if (!token) {
+      throw new CrmDomainError(
+        502,
+        'CONNECTOR_CREDENTIAL_UNRESOLVED',
+        `Could not resolve credential_ref for MCP connector '${conn.slug}'`,
+      );
+    }
+    return token;
+  };
+
   const discoverConnectorForActor = async (ctx: ActorContext, slug: string) => {
     const conn = await v23.getMcpConnector(ctx, slug);
     if (!conn) throw new CrmDomainError(404, 'CONNECTOR_NOT_FOUND', `MCP connector '${slug}' not found`);
-    const tools = await discoverExternalMcpTools(conn.endpoint_url, { timeoutMs: 8000 });
+    const bearerToken = await resolveConnectorBearerToken(ctx, conn);
+    const tools = await discoverExternalMcpTools(conn.endpoint_url, {
+      timeoutMs: 8000,
+      bearerToken,
+      fetchImpl: cfg.connectorFetch,
+    });
     const updated = await v23.updateConnectorDiscoveredTools(ctx, slug, tools, 'active');
     return { connector: updated, tools, discovered_count: tools.length };
   };
@@ -2143,15 +2497,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
     const cachedTool = (Array.isArray(conn.discovered_tools_json) ? conn.discovered_tools_json : []).find(
       (t) => t.name === toolName,
     );
-    const readOnly = cachedTool ? cachedTool.readOnlyHint !== false : true;
+    const readOnly = cachedTool ? cachedTool.readOnlyHint === true : false;
+    const bearerToken = await resolveConnectorBearerToken(ctx, conn);
     const res = await invokeExternalMcpTool(conn.endpoint_url, toolName, args, {
+      bearerToken,
+      fetchImpl: cfg.connectorFetch,
       allowWrites: conn.allow_writes,
       readOnlyHint: readOnly,
       warrantToken,
       verifyWarrant:
         !readOnly && cfg.ledger
           ? async (tok, expectedAction) => {
-              const v = await cfg.ledger!.verifyWarrant(tok, expectedAction);
+              const v = await cfg.ledger!.verifyWarrant(tok, expectedAction, {
+                target: `connector:${slug}:${toolName}`,
+                subject: `org:${ctx.orgId}`,
+                inputDigest: computeCanonicalInputDigest({ connector: slug, tool: toolName, arguments: args }),
+              });
               return { valid: v.valid, actionId: v.actionId ?? '', reason: v.reason };
             }
           : undefined,
@@ -2675,6 +3036,51 @@ export function createCrmApp(cfg: CrmApiConfig) {
   // Fail-closed authentication middleware for all /v1/* mutations and reads
   // Public signed-token routes (/v1/public/* and /v1/mail/inbound/bcc) verify HMAC signatures before any DB access.
   app.use('/v1/*', async (c, next) => {
+    const isUnauthPublicOrWebhook =
+      c.req.path === '/v1/mail/inbound/bcc' ||
+      c.req.path === '/v1/mail/inbound/reply' ||
+      c.req.path === '/v1/mail/webhooks/resend' ||
+      c.req.path === '/v1/commerce/payments/webhook' ||
+      c.req.path === '/v1/oauth/google/callback' ||
+      c.req.path === '/v1/oauth/microsoft/callback' ||
+      c.req.path.startsWith('/v1/public/');
+
+    if (isUnauthPublicOrWebhook) {
+      const nowMs = Date.now();
+      const windowStart = Math.floor(nowMs / RATE_WINDOW_MS) * RATE_WINDOW_MS;
+      const ipKey = extractClientIp(c);
+      let ipBucket = publicIpRateBuckets.get(ipKey);
+      if (!ipBucket) {
+        if (publicIpRateBuckets.size >= MAX_RATE_BUCKET_ORGS) {
+          const oldest = publicIpRateBuckets.keys().next().value;
+          if (oldest !== undefined) publicIpRateBuckets.delete(oldest);
+        }
+        ipBucket = { windowStart, count: 0, prevCount: 0 };
+        publicIpRateBuckets.set(ipKey, ipBucket);
+      } else if (ipBucket.windowStart !== windowStart) {
+        ipBucket.prevCount = ipBucket.windowStart === windowStart - RATE_WINDOW_MS ? ipBucket.count : 0;
+        ipBucket.windowStart = windowStart;
+        ipBucket.count = 0;
+      }
+      const elapsedFraction = (nowMs - windowStart) / RATE_WINDOW_MS;
+      const effectiveCount = ipBucket.prevCount * (1 - elapsedFraction) + ipBucket.count;
+      if (effectiveCount >= publicRateLimitRpm) {
+        c.header('Retry-After', '60');
+        return c.json(
+          {
+            ok: false,
+            error: {
+              code: 'PUBLIC_RATE_LIMIT_EXCEEDED',
+              message: `Public endpoint rate limit exceeded (${publicRateLimitRpm} requests/min)`,
+            },
+          },
+          429,
+        );
+      }
+      ipBucket.count += 1;
+      return next();
+    }
+
     if (
       c.req.path === '/v1/openapi.json' ||
       c.req.path === '/v1/agent-card.json' ||
@@ -2682,14 +3088,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/llms-full.txt' ||
       c.req.path === '/v1/docs' ||
       c.req.path === '/v1/extensions/manifest' ||
-      c.req.path === '/v1/extensions/templates' ||
-      c.req.path === '/v1/mail/inbound/bcc' ||
-      c.req.path === '/v1/mail/inbound/reply' ||
-      c.req.path === '/v1/mail/webhooks/resend' ||
-      c.req.path === '/v1/commerce/payments/webhook' ||
-      c.req.path === '/v1/oauth/google/callback' ||
-      c.req.path === '/v1/oauth/microsoft/callback' ||
-      c.req.path.startsWith('/v1/public/')
+      c.req.path === '/v1/extensions/templates'
     ) {
       return next();
     }
@@ -2741,7 +3140,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
         };
       }
     }
-    if (!actor && cfg.auth.standaloneToken && token === cfg.auth.standaloneToken) {
+    const allowStandaloneFallback =
+      !cfg.auth.consoleAuth ||
+      cfg.auth.allowStandaloneFallback === true ||
+      process.env.ARCHWAY_CRM_ALLOW_STANDALONE_FALLBACK === '1';
+    if (
+      !actor &&
+      allowStandaloneFallback &&
+      cfg.auth.standaloneToken &&
+      timingSafeTokenEqual(token, cfg.auth.standaloneToken)
+    ) {
       const orgId = c.req.header('x-archway-org-id') ?? cfg.auth.defaultOrgId ?? 'org_demo';
       const roleHeader = c.req.header('x-archway-role');
       const role: ActorContext['role'] =
@@ -2830,6 +3238,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
         );
       }
 
+      let chargesMutationBudget = isMutationMethod && !isReadOnlyPost;
+      if (c.req.method === 'POST' && p === '/v1/mcp') {
+        const rpcBody = (await c.req.raw.clone().json().catch(() => null)) as
+          | { method?: unknown; params?: { name?: unknown } }
+          | null;
+        const rpcMethod = typeof rpcBody?.method === 'string' ? rpcBody.method : '';
+        if (MCP_READ_ONLY_RPC_METHODS.has(rpcMethod)) {
+          chargesMutationBudget = false;
+        } else if (rpcMethod === 'tools/call') {
+          const toolName = typeof rpcBody?.params?.name === 'string' ? rpcBody.params.name : '';
+          chargesMutationBudget = !isMcpToolReadOnly(toolName);
+        } else {
+          chargesMutationBudget = true;
+        }
+      }
+
       // Per-agent hourly mutation budget guard + live observability headers
       const hourStart = Math.floor(Date.now() / AGENT_HOUR_MS) * AGENT_HOUR_MS;
       const bucketKey = `${actor.orgId}:${actor.agentPrincipal.id}`;
@@ -2842,7 +3266,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         ab = { windowStart: hourStart, count: 0 };
         agentMutationBuckets.set(bucketKey, ab);
       }
-      if (isMutationMethod) {
+      if (chargesMutationBudget) {
         if (ab.count >= actor.agentPrincipal.maxMutationsPerHour) {
           c.header('X-Agent-Slug', actor.agentPrincipal.slug);
           c.header('X-Agent-Autonomy-Rung', actor.agentPrincipal.autonomyRung);
@@ -2945,21 +3369,67 @@ export function createCrmApp(cfg: CrmApiConfig) {
         });
       }
 
-      await next();
-      if (c.res.status >= 200 && c.res.status < 300) {
-        const resText = await c.res.clone().text().catch(() => '');
-        if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
-          const oldest = idempotencyCache.keys().next().value;
-          if (oldest !== undefined) idempotencyCache.delete(oldest);
+      const inflight = idempotencyInFlight.get(cacheKey);
+      if (inflight) {
+        if (inflight.bodyHash !== bodyHash) {
+          return c.json(
+            {
+              ok: false,
+              error: {
+                code: 'IDEMPOTENCY_KEY_REUSED',
+                message: 'Idempotency-Key was already used with a different request payload.',
+                remediation: buildErrorRemediation('IDEMPOTENCY_KEY_REUSED'),
+              },
+            },
+            409,
+          );
         }
-        idempotencyCache.set(cacheKey, {
-          bodyHash,
-          status: c.res.status,
-          contentType: c.res.headers.get('content-type') ?? 'application/json; charset=utf-8',
-          responseText: resText,
-          expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
-        });
-        c.header('X-Idempotency-Key', idemKey);
+        const settled = await inflight.promise;
+        if (settled) {
+          return new Response(settled.responseText, {
+            status: settled.status,
+            headers: {
+              'content-type': settled.contentType,
+              'x-idempotent-replayed': 'true',
+              'x-idempotency-key': idemKey,
+            },
+          });
+        }
+      }
+
+      let resolveInFlight!: (val: { status: number; contentType: string; responseText: string } | null) => void;
+      const inFlightPromise = new Promise<{ status: number; contentType: string; responseText: string } | null>(
+        (resolve) => {
+          resolveInFlight = resolve;
+        },
+      );
+      idempotencyInFlight.set(cacheKey, { bodyHash, promise: inFlightPromise });
+
+      let settledValue: { status: number; contentType: string; responseText: string } | null = null;
+      try {
+        await next();
+        if (c.res.status >= 200 && c.res.status < 300) {
+          const resText = await c.res.clone().text().catch(() => '');
+          const contentType = c.res.headers.get('content-type') ?? 'application/json; charset=utf-8';
+          if (Buffer.byteLength(resText, 'utf8') <= MAX_IDEMPOTENCY_RESPONSE_BYTES) {
+            settledValue = { status: c.res.status, contentType, responseText: resText };
+            if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+              const oldest = idempotencyCache.keys().next().value;
+              if (oldest !== undefined) idempotencyCache.delete(oldest);
+            }
+            idempotencyCache.set(cacheKey, {
+              bodyHash,
+              status: c.res.status,
+              contentType,
+              responseText: resText,
+              expiresAt: nowMs + IDEMPOTENCY_TTL_MS,
+            });
+          }
+          c.header('X-Idempotency-Key', idemKey);
+        }
+      } finally {
+        idempotencyInFlight.delete(cacheKey);
+        resolveInFlight(settledValue);
       }
       return;
     }
@@ -3318,68 +3788,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot update records');
     const slug = c.req.param('slug');
     const id = c.req.param('id');
-    const [policy, allSlugRules] = await Promise.all([
-      resolveActorPolicy(actor),
-      cfg.repo.pool ? v23.listValidationRules(actor, slug).catch(() => []) : Promise.resolve([]),
-    ]);
-    assertObjectAccess(policy, slug, 'update');
     const body = (await c.req.json()) as Record<string, unknown>;
-    assertFieldWriteAllowed(body, policy, slug);
-
-    const activeRules = allSlugRules.filter((r) => r.enabled);
-    const needsDocs = activeRules.some((r) => {
-      const req = (r.requirements_json ?? {}) as Record<string, unknown>;
-      const linked = Array.isArray(req.linked_field_checks) ? req.linked_field_checks : [];
-      return (
-        typeof req.min_documents === 'number' ||
-        linked.some((ch) => typeof ch === 'object' && ch !== null && (ch as Record<string, unknown>).collection === 'documents')
-      );
-    });
-    const needsExisting = policy.policy_slugs.length > 0 || slug === 'deal';
-
-    let existing: Record<string, unknown> | null = null;
-    if (activeRules.length > 0) {
-      const [ctx360, docs] = await Promise.all([
-        cfg.repo.getRecordContext(actor, slug, id).catch(() => null),
-        needsDocs ? workspace.listDealDocuments(actor, slug, id).catch(() => []) : Promise.resolve([]),
-      ]);
-      existing = (ctx360?.record as Record<string, unknown> | undefined) ?? (needsExisting ? (await cfg.repo.getRecord(actor, slug, id)).record : null);
-      if (existing && !matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
-        throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
-      }
-      const mergedRecord = { ...(existing ?? {}), ...body };
-      const ruleEval = evaluateValidationRules(
-        activeRules.map((r) => ({
-          id: r.id,
-          slug: r.slug,
-          name: r.name,
-          object_slug: r.object_slug,
-          enabled: r.enabled,
-          conditions: (r.conditions_json ?? {}) as ValidationRuleDefinition['conditions'],
-          requirements: (r.requirements_json ?? {}) as ValidationRuleDefinition['requirements'],
-        })),
-        mergedRecord,
-        {
-          people: (ctx360?.related?.people ?? []) as Array<Record<string, unknown>>,
-          deals: (ctx360?.related?.deals ?? []) as Array<Record<string, unknown>>,
-          quotes: (ctx360?.related?.quotes ?? []) as Array<Record<string, unknown>>,
-          documents: docs as Array<Record<string, unknown>>,
-        },
-      );
-      if (!ruleEval.valid) {
-        throw new CrmDomainError(
-          422,
-          'VALIDATION_RULE_FAILED',
-          `Validation rules failed for ${slug}: ${ruleEval.violations.map((v) => v.message).join('; ')}`,
-          { violations: ruleEval.violations },
-        );
-      }
-    } else if (needsExisting) {
-      existing = (await cfg.repo.getRecord(actor, slug, id)).record;
-      if (!matchesRowScope(existing, policy, slug, actor.actorId, actor.teamIds)) {
-        throw new CrmDomainError(403, 'RBAC_ROW_FORBIDDEN', `Role policy restricts updating '${slug}' record '${id}'`);
-      }
-    }
+    const { policy, existing } = await assertRecordWritableAndValidate(rbacDeps, actor, slug, id, body);
     const before = slug === 'deal' ? existing : null;
 
     // Optional Action Ledger warrant header for approval-gated stage moves
@@ -3387,7 +3797,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     let hasApprovalWarrant = false;
     let ledgerActionId: string | null = null;
     if (warrantToken && cfg.ledger) {
-      const verified = await cfg.ledger.verifyWarrant(warrantToken, `crm.update.${slug}`);
+      const binding = buildRecordUpdateWarrantBinding({
+        objectSlug: slug,
+        recordId: existing?.id ? String(existing.id) : id,
+        subject: `org:${actor.orgId}`,
+        patch: body,
+      });
+      const verified = await cfg.ledger.verifyWarrant(warrantToken, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
+      });
       if (!verified.valid) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
       }
@@ -3485,21 +3905,22 @@ export function createCrmApp(cfg: CrmApiConfig) {
       );
     }
 
+    const patch = { ...(body.patch ?? {}), stage_slug: targetStage };
+    const binding = buildRecordUpdateWarrantBinding({
+      objectSlug: 'deal',
+      recordId: String(deal.id),
+      subject: `org:${actor.orgId}`,
+      patch,
+    });
     const proposal = await cfg.ledger.propose({
-      action: 'crm.update.deal',
-      target: `deal:${String(deal.id)}`,
-      subject: actor.actorId,
-      input: {
-        deal_id: String(deal.id),
-        deal_title: String(deal.title ?? ''),
-        from_stage: String(deal.stage_slug ?? ''),
-        to_stage: targetStage,
-        patch: body.patch ?? {},
-      },
+      action: binding.action,
+      target: binding.target,
+      subject: binding.subject,
+      input: binding.input,
       risk: 'high',
       amountCents: Number(deal.amount_cents ?? 0),
       currency: String(deal.currency ?? 'USD'),
-      idempotencyKey: `crm_stage_req_${actor.orgId}_${String(deal.id)}_${targetStage}`,
+      idempotencyKey: `crm_stage_req_${actor.orgId}_${String(deal.id)}_${targetStage}_${binding.inputDigest.slice(0, 16)}`,
     });
 
     if (proposal.status === 'denied') {
@@ -3538,7 +3959,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       actor,
       'deal',
       dealId,
-      { ...(body.patch ?? {}), stage_slug: targetStage },
+      patch,
       { hasApprovalWarrant: true },
     );
     const receipt = await cfg.ledger.complete(
@@ -3592,6 +4013,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot merge');
     const slug = c.req.param('slug');
     const parsed = mergeRecordsRequestSchema.parse(await c.req.json());
+    await assertMergeAllowed(rbacDeps, actor, slug, parsed.winner_id, parsed.loser_id, parsed.winning_fields);
     const out = await cfg.repo.mergeRecords(
       actor,
       slug,
@@ -3758,18 +4180,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
         return c.json({ ok: true, status: 'sent', ...out });
       }
 
+      const binding = buildQuoteIssueWarrantBinding(quote, recipient);
       const proposal = await cfg.ledger.propose({
-        action: 'crm.issue_quote',
-        target: `quote:${String(quote.id)}`,
-        subject: actor.actorId,
-        input: {
-          quote_id: String(quote.id),
-          deal_id: String(quote.deal_id),
-          version_num: Number(quote.version_num),
-          recipient_email: recipient,
-          total_cents: Number(quote.total_cents),
-          currency: String(quote.currency),
-        },
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
         amountCents: Number(quote.total_cents),
         currency: String(quote.currency),
@@ -4445,8 +4861,29 @@ export function createCrmApp(cfg: CrmApiConfig) {
     });
   });
 
+  const verifyBccForwardSecret = (c: Context): Response | null => {
+    const expected =
+      cfg.bccForwardSecret?.trim() ||
+      process.env.CRM_BCC_FORWARD_SECRET?.trim() ||
+      process.env.BCC_FORWARD_BEARER_TOKEN?.trim() ||
+      '';
+    if (!expected) return null;
+    const authHeader = c.req.header('authorization') ?? '';
+    const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const supplied = bearer || c.req.header('x-archway-bcc-secret')?.trim() || '';
+    if (!timingSafeTokenEqual(supplied, expected)) {
+      return c.json(
+        { ok: false, error: { code: 'UNAUTHORIZED', message: 'Invalid or missing BCC forward secret' } },
+        401,
+      );
+    }
+    return null;
+  };
+
   // Zero-OAuth Cloudflare Email Routing Signed BCC webhook
   app.post('/v1/mail/inbound/bcc', async (c) => {
+    const secretErr = verifyBccForwardSecret(c);
+    if (secretErr) return secretErr;
     const parsed = inboundBccWebhookSchema.parse(await c.req.json());
     const verified = verifySignedBccAddress(parsed.bcc_address, cfg.replySigningSecret);
     if (!verified.ok) {
@@ -4504,6 +4941,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
   });
 
   app.post('/v1/mail/inbound/reply', async (c) => {
+    const secretErr = verifyBccForwardSecret(c);
+    if (secretErr) return secretErr;
     const parsed = inboundReplyWebhookSchema.parse(await c.req.json());
     const verified = verifySignedRecordReplyTo(parsed.reply_address, cfg.replySigningSecret);
     if (!verified.ok) {
@@ -8547,12 +8986,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     if (actor.role === 'read_only') throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot advance cadences');
     const warrantToken = c.req.header('x-archway-warrant') ?? undefined;
     let hasApprovalWarrant = false;
+    const cadenceId = c.req.param('id');
     if (warrantToken && cfg.ledger) {
-      const verified = await cfg.ledger.verifyWarrant(warrantToken, 'crm.send.cadence_email');
+      const verified = await cfg.ledger.verifyWarrant(warrantToken, 'crm.send.cadence_email', {
+        target: `cadence:${cadenceId}`,
+        subject: actor.actorId,
+        inputDigest: computeCanonicalInputDigest({ cadence_id: cadenceId }),
+      });
       if (!verified.valid) throw new CrmDomainError(403, 'INVALID_WARRANT', verified.reason ?? 'Invalid warrant');
       hasApprovalWarrant = true;
     }
-    const out = await advanceRepCadenceStep(workerDeps, actor, c.req.param('id'), { hasApprovalWarrant });
+    const out = await advanceRepCadenceStep(workerDeps, actor, cadenceId, { hasApprovalWarrant });
     return c.json({ ok: true, ...out });
   });
 
@@ -8979,17 +9423,23 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (!cfg.ledger) {
         throw new CrmDomainError(403, 'LEDGER_REQUIRED', 'Action Ledger is required to approve this proposal.');
       }
-      const { input, idempotencyKey } = proposalReview({
+      const review = proposalReview({
         orgId: actor.orgId, proposalId, kind: String(proposal.kind), intent: String(proposal.intent),
         ...(approval.kind === 'reply' ? { reply: { ...approval, sender: cfg.mailFrom } } : {}),
       });
-      const ledgerRes = await cfg.ledger.propose({
+      const binding = buildWarrantBinding({
         action: 'crm.agent_proposal.execute',
         target: `proposal:${proposalId}`,
-        subject: actor.actorId,
-        input,
+        subject: `org:${actor.orgId}`,
+        input: review.input,
+      });
+      const ledgerRes = await cfg.ledger.propose({
+        action: binding.action,
+        target: binding.target,
+        subject: binding.subject,
+        input: binding.input,
         risk: 'high',
-        idempotencyKey,
+        idempotencyKey: review.idempotencyKey,
       });
       if (ledgerRes.status === 'denied') {
         throw new CrmDomainError(403, 'ACTION_DENIED', ledgerRes.reason);
@@ -9010,7 +9460,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (!warrant?.trim() || !ledgerRes.actionId?.trim()) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', 'Missing approval warrant or action.');
       }
-      const verified = await cfg.ledger.verifyWarrant(warrant, 'crm.agent_proposal.execute');
+      const verified = await cfg.ledger.verifyWarrant(warrant, binding.action, {
+        target: binding.target,
+        subject: binding.subject,
+        inputDigest: binding.inputDigest,
+      });
       if (verified.valid !== true || verified.actionId !== ledgerRes.actionId || verified.warrantToken !== warrant) {
         throw new CrmDomainError(403, 'INVALID_WARRANT', 'This warrant does not authorize the current proposal.');
       }

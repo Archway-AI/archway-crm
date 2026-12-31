@@ -44,11 +44,20 @@ test('Phase 4 Live Postgres 18 FORCE RLS E2E: SFDC/Folk Importers, Transcript/Br
     replySigningSecret: 'p4_secret_2026',
     portalSigningSecret: 'p4_portal_secret_2026',
     verifyTurnstile: async (tok) => tok === 'valid_turnstile_tok',
+    ledger: {
+      propose: async () => ({ status: 'approved', actionId: 'act_p4_won', warrantToken: 'war_v1.p4_won' }),
+      verifyWarrant: async (token) => ({
+        valid: token === 'war_v1.p4_won',
+        actionId: 'act_p4_won',
+        warrantToken: token,
+      }),
+      complete: async () => ({ receiptId: 'rcpt_p4_won', status: 'succeeded' }),
+    },
     auth: { standaloneToken: 'phase4_token', defaultOrgId: 'org_p4_a' },
   });
 
-  const api = async (method, path, body, { orgId = 'org_p4_a', unauth = false } = {}) => {
-    const headers = {};
+  const api = async (method, path, body, { orgId = 'org_p4_a', unauth = false, headers: extraHeaders = {} } = {}) => {
+    const headers = { ...extraHeaders };
     if (!unauth) {
       headers.authorization = 'Bearer phase4_token';
       headers['x-archway-org-id'] = orgId;
@@ -112,9 +121,27 @@ test('Phase 4 Live Postgres 18 FORCE RLS E2E: SFDC/Folk Importers, Transcript/Br
     assert.equal(snap1.status, 201);
     assert.equal(snap1.json.capturedDeals, 2);
 
-    // Mutate pipeline between snapshots: expand Northstar by +$10k, mark Cascade won (note: stage_slug='closed_won' requires Action Ledger warrant), add a new $20k deal
+    // Mutate pipeline between snapshots: expand Northstar by +$10k, mark Cascade won (governed with champion + Action Ledger warrant), add a new $20k deal
+    const peopleQuery = await api('POST', '/v1/objects/person/query', { limit: 10 });
+    const championId = peopleQuery.json.rows[0].id;
+    assert.equal(
+      (await api('POST', '/v1/records/links', {
+        relation_slug: 'deal_buying_committee',
+        source_object_slug: 'deal',
+        source_record_id: cascadeDeal.id,
+        target_object_slug: 'person',
+        target_record_id: championId,
+        role: 'champion',
+      })).status,
+      201,
+    );
     assert.equal((await api('PATCH', `/v1/objects/deal/records/${northstarDeal.id}`, { amount_cents: 6_000_000 })).status, 200);
-    assert.equal((await api('PATCH', `/v1/objects/deal/records/${cascadeDeal.id}`, { status: 'won' })).status, 200);
+    assert.equal(
+      (await api('PATCH', `/v1/objects/deal/records/${cascadeDeal.id}`, { status: 'won' }, {
+        headers: { 'x-archway-warrant': 'war_v1.p4_won' },
+      })).status,
+      200,
+    );
     assert.equal((await api('POST', '/v1/objects/deal/records', {
       title: 'Harborline New Deal',
       pipeline_slug: 'wholesale',

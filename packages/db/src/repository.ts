@@ -553,6 +553,8 @@ async function enforceValidationAndStageGate(
     pipelineSlug?: string;
     targetStageSlug?: string;
     stageChanged?: boolean;
+    creatingDeal?: boolean;
+    statusBecomingWon?: boolean;
     hasApprovalWarrant?: boolean;
     isAgent?: boolean;
   } = {},
@@ -560,59 +562,89 @@ async function enforceValidationAndStageGate(
   const reqFields = [...meta.customFieldsBySlug.values()]
     .filter((f) => f.isRequired)
     .map((f) => f.slug);
-  const needsStageGate = Boolean(
-    meta.slug === 'deal' && opts.stageChanged && opts.pipelineSlug && opts.targetStageSlug,
+  const needsStageLookup = Boolean(
+    meta.slug === 'deal' &&
+      opts.pipelineSlug &&
+      opts.targetStageSlug &&
+      (opts.stageChanged || opts.creatingDeal || opts.statusBecomingWon),
   );
   const needsObjectValidation = reqFields.length > 0 || meta.validationRules.length > 0;
 
-  // Fast path: skip both crm_record_links query and WASM invocation when nothing needs validation
-  if (!needsObjectValidation && !needsStageGate) {
+  if (!needsObjectValidation && !needsStageLookup) {
     return { requiresApproval: false };
   }
 
-  let stageGate: StageGateSpec | null = null;
-  let stageCategory: string | null = null;
-  if (needsStageGate) {
+  const stageGates: StageGateSpec[] = [];
+  let targetStageCategory: string | null = null;
+  let effectiveWonTransition = Boolean(opts.statusBecomingWon);
+
+  if (needsStageLookup) {
     const pipRes = await client.query<{
       archived_at: string | null;
+      stage_slug: string | null;
       stage_gate_json: StageGateSpec | null;
       stage_category: string | null;
     }>(
-      `SELECT p.archived_at, s.stage_gate_json, s.stage_category
+      `SELECT p.archived_at, s.slug AS stage_slug, s.stage_gate_json, s.stage_category
        FROM public.crm_pipelines p
        LEFT JOIN public.crm_pipeline_stages s
-         ON s.org_id = p.org_id AND s.pipeline_id = p.id AND s.slug = $2
+         ON s.org_id = p.org_id
+        AND s.pipeline_id = p.id
+        AND (s.slug = $2 OR ($3::boolean AND s.stage_category = 'won'))
        WHERE p.slug = $1
-       LIMIT 1`,
-      [opts.pipelineSlug, opts.targetStageSlug],
+       ORDER BY s.position ASC`,
+      [opts.pipelineSlug, opts.targetStageSlug, Boolean(opts.statusBecomingWon)],
     );
-    const pipRow = pipRes.rows[0];
-    if (pipRow) {
-      if (pipRow.archived_at) {
-        throw new CrmDomainError(
-          409,
-          'PIPELINE_ARCHIVED',
-          `Cannot move deal into archived pipeline '${opts.pipelineSlug}'`,
-        );
+    const firstRow = pipRes.rows[0];
+    if (firstRow?.archived_at) {
+      throw new CrmDomainError(
+        409,
+        'PIPELINE_ARCHIVED',
+        `Cannot move deal into archived pipeline '${opts.pipelineSlug}'`,
+      );
+    }
+
+    const targetRow = pipRes.rows.find((r) => r.stage_slug === opts.targetStageSlug);
+    const wonRow = pipRes.rows.find((r) => r.stage_category === 'won');
+    targetStageCategory = targetRow?.stage_category ?? null;
+    if (targetStageCategory === 'won') effectiveWonTransition = true;
+
+    const pushGate = (gate: StageGateSpec | null | undefined) => {
+      if (gate && Object.keys(gate).length > 0) stageGates.push(gate);
+    };
+
+    if (opts.stageChanged) {
+      pushGate(targetRow?.stage_gate_json);
+      if (opts.statusBecomingWon && targetStageCategory !== 'won') {
+        pushGate(wonRow?.stage_gate_json);
       }
-      stageCategory = pipRow.stage_category;
-      const gate = pipRow.stage_gate_json;
-      if (gate && Object.keys(gate).length > 0) {
-        stageGate = gate;
+    } else if (opts.creatingDeal) {
+      const targetRequiresApproval = Boolean(targetRow?.stage_gate_json?.requires_approval);
+      const isDirectGatedOrWon =
+        targetRequiresApproval || targetStageCategory === 'won' || Boolean(opts.statusBecomingWon);
+      if (isDirectGatedOrWon) {
+        pushGate(targetRow?.stage_gate_json);
+        if (opts.statusBecomingWon && targetStageCategory !== 'won') {
+          pushGate(wonRow?.stage_gate_json);
+        }
       }
+    } else if (opts.statusBecomingWon) {
+      const wonGateRow = targetStageCategory === 'won' ? targetRow : wonRow;
+      pushGate(wonGateRow?.stage_gate_json);
     }
   }
 
-  if (!needsObjectValidation && !stageGate && !(opts.isAgent && stageCategory === 'won')) {
+  const agentWonRequiresApproval = Boolean(opts.isAgent && effectiveWonTransition);
+  if (!needsObjectValidation && stageGates.length === 0 && !agentWonRequiresApproval) {
     return { requiresApproval: false };
   }
 
   const kernel = await initKernel();
   const linkRoles: string[] = [];
   const rulesNeedLinks =
-    (stageGate?.required_link_roles?.length ?? 0) > 0 ||
-    (stageGate?.rules ?? []).some((r) => r.expr.includes('link')) ||
-    meta.validationRules.some((r) => r.expr.includes('link'));
+    stageGates.some(
+      (g) => (g.required_link_roles?.length ?? 0) > 0 || (g.rules ?? []).some((r) => r.expr.includes('link')),
+    ) || meta.validationRules.some((r) => r.expr.includes('link'));
 
   if (opts.recordId && rulesNeedLinks) {
     const lr = await client.query<{ role: string }>(
@@ -626,7 +658,6 @@ async function enforceValidationAndStageGate(
   const allViolations: GateViolation[] = [];
   let requiresApproval = false;
 
-  // 1. Object-level required custom fields & validation rules
   if (needsObjectValidation) {
     const res = kernel.evaluateStageGate(
       {
@@ -641,13 +672,12 @@ async function enforceValidationAndStageGate(
     allViolations.push(...res.violations);
   }
 
-  // 2. Stage-Gate Blueprint check on deal stage transitions
-  if (stageGate) {
-    const gateRes = kernel.evaluateStageGate(stageGate, candidateRecord, linkRoles);
+  for (const gate of stageGates) {
+    const gateRes = kernel.evaluateStageGate(gate, candidateRecord, linkRoles);
     allViolations.push(...gateRes.violations);
-    requiresApproval = gateRes.requires_approval;
+    if (gateRes.requires_approval) requiresApproval = true;
   }
-  if (opts.isAgent && stageCategory === 'won') {
+  if (agentWonRequiresApproval) {
     requiresApproval = true;
   }
 
@@ -1242,11 +1272,10 @@ export class CrmRepository {
       beforeCommit?: BeforeRecordCommit;
     } = {},
   ): Promise<Record<string, unknown>> {
-    // 1-RTT writable CTE fast path when schema metadata is cached and the standard object
-    // has no custom required fields or validation rules: executes BEGIN + set_config +
-    // INSERT record + INSERT crm_audit_events + COMMIT in ONE pipelined TCP round-trip.
+    // Deals always run through createRecordTx so pipeline/stage-gate and won-approval checks run atomically.
     const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
     const canFastInsert =
+      objectSlug !== 'deal' &&
       !opts.resolveOwner &&
       !opts.beforeCommit &&
       cachedMeta &&
@@ -1466,12 +1495,20 @@ export class CrmRepository {
     if (objectSlug === 'deal') {
       const pipelineSlug = String(data.pipeline_slug ?? 'sales');
       const stageSlug = String(data.stage_slug ?? 'qualification');
-      await enforceValidationAndStageGate(client, meta, data, {
-        pipelineSlug,
-        targetStageSlug: stageSlug,
-        stageChanged: false,
-        hasApprovalWarrant: opts.hasApprovalWarrant,
-      });
+      const status = String(data.status ?? 'open');
+      await enforceValidationAndStageGate(
+        client,
+        meta,
+        { ...data, pipeline_slug: pipelineSlug, stage_slug: stageSlug, status },
+        {
+          pipelineSlug,
+          targetStageSlug: stageSlug,
+          creatingDeal: true,
+          statusBecomingWon: status === 'won',
+          hasApprovalWarrant: opts.hasApprovalWarrant,
+          isAgent: ctx.actorKind === 'agent' || Boolean(ctx.agentPrincipal),
+        },
+      );
       const res = await client.query<Record<string, unknown>>(
         `INSERT INTO public.crm_deals
           (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, team_id, visibility_scope, store_id, custom_fields)
@@ -1541,203 +1578,9 @@ export class CrmRepository {
     patch: Record<string, unknown>,
     opts: { hasApprovalWarrant?: boolean; preloadedExisting?: Record<string, unknown>; beforeCommit?: BeforeRecordCommit } = {},
   ): Promise<Record<string, unknown>> {
-    // 1-RTT writable CTE fast path when the caller already verified & loaded the existing
-    // record (e.g. PATCH /v1/objects/:slug/records/:id), metadata is cached, and no object
-    // validation or stage-gate lookup is needed.
-    const existing = opts.preloadedExisting && hydrateNumericCols(opts.preloadedExisting);
-    const cachedMeta = getCachedObjectMeta(ctx.orgId, objectSlug);
-    const stageChanged =
-      objectSlug === 'deal' &&
-      existing !== undefined &&
-      ((patch.stage_slug !== undefined && patch.stage_slug !== existing.stage_slug) ||
-        (patch.pipeline_slug !== undefined && patch.pipeline_slug !== existing.pipeline_slug));
-    const hasCustomFieldsPatch = patch.custom_fields !== undefined;
-    // Any update modifying custom_fields must acquire a FOR NO KEY UPDATE row lock inside
-    // updateRecordTx so attribution history and counters merge monotonically from the locked row.
-    const canFastUpdate =
-      !opts.beforeCommit &&
-      existing &&
-      !hasCustomFieldsPatch &&
-      cachedMeta &&
-      cachedMeta.kind === 'standard' &&
-      cachedMeta.validationRules.length === 0 &&
-      ![...cachedMeta.customFieldsBySlug.values()].some((f) => f.isRequired) &&
-      !stageChanged;
-
-    if (canFastUpdate) {
-      // A transfer after preload invalidates both the merged owner and the audit diff.
-      // If the owner changed, skip the write and re-read under lock in updateRecordTx.
-      const id = String(existing.id);
-      if (objectSlug === 'deal') {
-        const merged: Record<string, unknown> = hydrateNumericCols({
-          ...existing,
-          ...patch,
-          custom_fields: existing.custom_fields,
-        });
-        const diff = computeFieldDiff(existing, merged);
-        const res = await withOrgWriteQuery<Record<string, unknown>>(
-          this.pool,
-          ctx.orgId,
-          `WITH upd AS (
-             UPDATE public.crm_deals SET
-               title = $2, pipeline_slug = $3, stage_slug = $4, status = $5,
-               amount_cents = $6, currency = $7, probability_bps = $8, close_date = $9,
-               loss_reason_code = $10, company_id = $11, primary_person_id = $12,
-               owner_id = $13, team_id = $14, visibility_scope = $15,
-               custom_fields = ${buildImmutableCustomFieldsUpdateSql('$16')}, updated_at = now()
-             WHERE id = $1 AND archived_at IS NULL AND pipeline_slug = $3 AND stage_slug = $4
-               AND owner_id IS NOT DISTINCT FROM $23
-             RETURNING *
-           ),
-           aud AS (
-             INSERT INTO public.crm_audit_events
-               (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
-             SELECT $17, 'deal', upd.id, 'record.updated', $18, $19, $20, $21, $22::jsonb
-             FROM upd
-           )
-           SELECT * FROM upd`,
-          [
-            id,
-            String(merged.title),
-            String(merged.pipeline_slug),
-            String(merged.stage_slug),
-            String(merged.status),
-            exactCents(merged.amount_cents),
-            String(merged.currency),
-            Number(merged.probability_bps),
-            merged.close_date ?? null,
-            merged.loss_reason_code ?? null,
-            merged.company_id ?? null,
-            merged.primary_person_id ?? null,
-            merged.owner_id ?? null,
-            merged.team_id ?? null,
-            String(merged.visibility_scope ?? 'org'),
-            null,
-            ctx.orgId,
-            ctx.sourceKind,
-            ctx.actorKind,
-            ctx.actorId,
-            ctx.ledgerReceiptId ?? null,
-            JSON.stringify(diff),
-            existing.owner_id ?? null,
-          ],
-        );
-        if (res.rows[0]) return res.rows[0];
-      }
-
-      if (objectSlug === 'company') {
-        const domainNorm =
-          patch.domain_norm !== undefined || patch.domain !== undefined
-            ? normalizeDomain(patch.domain_norm ?? patch.domain)
-            : existing.domain_norm;
-        const merged = hydrateNumericCols({
-          ...existing,
-          ...patch,
-          domain_norm: domainNorm,
-          custom_fields: existing.custom_fields,
-        });
-        const diff = computeFieldDiff(existing, merged);
-        const res = await withOrgWriteQuery<Record<string, unknown>>(
-          this.pool,
-          ctx.orgId,
-          `WITH upd AS (
-             UPDATE public.crm_companies SET
-               name = $2, domain_norm = $3, industry = $4, arr_cents = $5,
-               owner_id = $6, team_id = $7, visibility_scope = $8, lifecycle_stage = $9,
-               custom_fields = ${buildImmutableCustomFieldsUpdateSql('$10')}, currency = $11, updated_at = now()
-             WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $18
-             RETURNING *
-           ),
-           aud AS (
-             INSERT INTO public.crm_audit_events
-               (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
-             SELECT $12, 'company', upd.id, 'record.updated', $13, $14, $15, $16, $17::jsonb
-             FROM upd
-           )
-           SELECT * FROM upd`,
-          [
-            id,
-            String(merged.name),
-            domainNorm ?? null,
-            merged.industry ?? null,
-            merged.arr_cents ?? null,
-            merged.owner_id ?? null,
-            merged.team_id ?? null,
-            String(merged.visibility_scope ?? 'org'),
-            String(merged.lifecycle_stage ?? 'prospect'),
-            null,
-            String(merged.currency ?? 'USD'),
-            ctx.orgId,
-            ctx.sourceKind,
-            ctx.actorKind,
-            ctx.actorId,
-            ctx.ledgerReceiptId ?? null,
-            JSON.stringify(diff),
-            existing.owner_id ?? null,
-          ],
-        );
-        if (res.rows[0]) return res.rows[0];
-      }
-
-      if (objectSlug === 'person') {
-        const emailNorm =
-          patch.primary_email_norm !== undefined || patch.email !== undefined
-            ? normalizeEmail(patch.primary_email_norm ?? patch.email)
-            : existing.primary_email_norm;
-        const merged: Record<string, unknown> = {
-          ...existing,
-          ...patch,
-          primary_email_norm: emailNorm,
-          custom_fields: existing.custom_fields,
-        };
-        const diff = computeFieldDiff(existing, merged);
-        const res = await withOrgWriteQuery<Record<string, unknown>>(
-          this.pool,
-          ctx.orgId,
-          `WITH upd AS (
-             UPDATE public.crm_people SET
-               first_name = $2, last_name = $3, primary_email_norm = $4, title = $5,
-               company_id = $6, owner_id = $7, team_id = $8, visibility_scope = $9,
-               relationship_score = $10, custom_fields = ${buildImmutableCustomFieldsUpdateSql('$11')}, consent_state = $12, updated_at = now()
-             WHERE id = $1 AND owner_id IS NOT DISTINCT FROM $19 AND consent_state = $20
-             RETURNING *
-           ),
-           aud AS (
-             INSERT INTO public.crm_audit_events
-               (org_id, object_slug, record_id, action, source_kind, actor_kind, actor_id, ledger_receipt_id, field_changes_json)
-             SELECT $13, 'person', upd.id, 'record.updated', $14, $15, $16, $17, $18::jsonb
-             FROM upd
-           )
-           SELECT * FROM upd`,
-          [
-            id,
-            merged.first_name ?? null,
-            merged.last_name ?? null,
-            emailNorm ?? null,
-            merged.title ?? null,
-            merged.company_id ?? null,
-            merged.owner_id ?? null,
-            merged.team_id ?? null,
-            String(merged.visibility_scope ?? 'org'),
-            Number(merged.relationship_score ?? 0),
-            null,
-            String(merged.consent_state ?? 'unknown'),
-            ctx.orgId,
-            ctx.sourceKind,
-            ctx.actorKind,
-            ctx.actorId,
-            ctx.ledgerReceiptId ?? null,
-            JSON.stringify(diff),
-            existing.owner_id ?? null,
-            existing.consent_state,
-          ],
-        );
-        if (res.rows[0]) return res.rows[0];
-      }
-    }
-
+    // Always acquire a FOR NO KEY UPDATE row lock inside withOrgTx so concurrent PATCHes
+    // to disjoint fields merge against the committed row instead of clobbering each other.
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      // Never trust an unlocked preloadedExisting inside updateRecordTx; let it acquire FOR NO KEY UPDATE.
       return this.updateRecordTx(client, ctx, objectSlug, recordId, patch, {
         hasApprovalWarrant: opts.hasApprovalWarrant,
         beforeCommit: opts.beforeCommit,
@@ -1823,11 +1666,14 @@ export class CrmRepository {
           }
         }
       }
+      const statusBecomingWon =
+        String(merged.status ?? '') === 'won' && String(existing.status ?? '') !== 'won';
       await enforceValidationAndStageGate(client, meta, merged, {
         recordId: id,
         pipelineSlug: String(merged.pipeline_slug),
         targetStageSlug: String(merged.stage_slug),
         stageChanged,
+        statusBecomingWon,
         hasApprovalWarrant: opts.hasApprovalWarrant,
         isAgent: ctx.actorKind === 'agent' || Boolean(ctx.agentPrincipal),
       });
@@ -2047,9 +1893,21 @@ export class CrmRepository {
     rawValue: string,
     data: Record<string, unknown>,
     revise?: ReviseUpdate,
+    opts?: {
+      beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void;
+    },
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
-      return this.upsertByUniqueFieldTx(client, ctx, objectSlug, uniqueField, rawValue, data, revise);
+      return this.upsertByUniqueFieldTx(
+        client,
+        ctx,
+        objectSlug,
+        uniqueField,
+        rawValue,
+        data,
+        revise,
+        opts?.beforeUpdateMatch,
+      );
     });
   }
 
@@ -2061,6 +1919,7 @@ export class CrmRepository {
     rawValue: string,
     data: Record<string, unknown>,
     revise?: ReviseUpdate,
+    beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void,
   ): Promise<{ action: 'created' | 'updated'; record: Record<string, unknown> }> {
     const meta = await loadObjectMeta(client, objectSlug, ctx.orgId);
     if (!meta) throw new CrmDomainError(404, 'OBJECT_NOT_FOUND', `Unknown object '${objectSlug}'`);
@@ -2069,11 +1928,19 @@ export class CrmRepository {
       const norm = normalizeDomain(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid domain '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR NO KEY UPDATE' : ''}`,
+        `SELECT id FROM public.crm_companies WHERE domain_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateMatchTx(client, ctx, 'company', found.rows[0].id, { ...data, domain_norm: norm }, revise);
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          'company',
+          found.rows[0].id,
+          { ...data, domain_norm: norm },
+          revise,
+          beforeUpdateMatch,
+        );
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'company', { ...data, domain_norm: norm });
@@ -2084,11 +1951,19 @@ export class CrmRepository {
       const norm = normalizeEmail(rawValue);
       if (!norm) throw new CrmDomainError(422, 'INVALID_UNIQUE_VALUE', `Invalid email '${rawValue}'`);
       const found = await client.query<{ id: string }>(
-        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise ? ' FOR NO KEY UPDATE' : ''}`,
+        `SELECT id FROM public.crm_people WHERE primary_email_norm = $1 AND archived_at IS NULL LIMIT 1${revise || beforeUpdateMatch ? ' FOR NO KEY UPDATE' : ''}`,
         [norm],
       );
       if (found.rows[0]) {
-        const record = await this.updateMatchTx(client, ctx, 'person', found.rows[0].id, { ...data, primary_email_norm: norm }, revise);
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          'person',
+          found.rows[0].id,
+          { ...data, primary_email_norm: norm },
+          revise,
+          beforeUpdateMatch,
+        );
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, 'person', { ...data, primary_email_norm: norm });
@@ -2107,7 +1982,15 @@ export class CrmRepository {
       );
       const mergedData = { ...data, [uniqueField]: rawValue };
       if (found.rows[0]) {
-        const record = await this.updateMatchTx(client, ctx, objectSlug, found.rows[0].record_id, mergedData, revise);
+        const record = await this.updateMatchTx(
+          client,
+          ctx,
+          objectSlug,
+          found.rows[0].record_id,
+          mergedData,
+          revise,
+          beforeUpdateMatch,
+        );
         return { action: 'updated', record };
       }
       const record = await this.createRecordTx(client, ctx, objectSlug, mergedData);
@@ -2124,12 +2007,21 @@ export class CrmRepository {
     recordId: string,
     patch: Record<string, unknown>,
     revise?: ReviseUpdate,
+    beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void,
   ): Promise<Record<string, unknown>> {
-    if (!revise) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
+    if (!revise && !beforeUpdateMatch) return this.updateRecordTx(client, ctx, objectSlug, recordId, patch);
     const { record: stored } = await this.getRecordTx(client, ctx, objectSlug, recordId, undefined, {
       forNoKeyUpdate: true,
     });
-    return this.updateRecordTx(client, ctx, objectSlug, recordId, revise(stored, patch), { lockedExisting: stored });
+    beforeUpdateMatch?.(objectSlug, stored, patch);
+    return this.updateRecordTx(
+      client,
+      ctx,
+      objectSlug,
+      recordId,
+      revise ? revise(stored, patch) : patch,
+      { lockedExisting: stored },
+    );
   }
 
   /**
@@ -2615,6 +2507,9 @@ export class CrmRepository {
   async executeComposite(
     ctx: ActorContext,
     req: CompositeRequest,
+    opts?: {
+      beforeUpdateMatch?: (objectSlug: string, stored: Record<string, unknown>, patch: Record<string, unknown>) => void;
+    },
   ): Promise<{ results: Record<string, Record<string, unknown>> }> {
     const resolveRefs = (
       val: unknown,
@@ -2660,6 +2555,8 @@ export class CrmRepository {
             op.uniqueField,
             rawVal,
             resolvedData,
+            undefined,
+            opts?.beforeUpdateMatch,
           );
           results[op.refId] = upserted.record;
         } else if (op.op === 'update') {
@@ -2667,7 +2564,15 @@ export class CrmRepository {
             throw new CrmDomainError(422, 'MISSING_UPDATE_TARGET', `Op '${op.refId}' requires object and recordId`);
           }
           const resolvedId = String(resolveRefs(op.recordId, results));
-          results[op.refId] = await this.updateRecordTx(client, ctx, op.object, resolvedId, resolvedData);
+          results[op.refId] = await this.updateMatchTx(
+            client,
+            ctx,
+            op.object,
+            resolvedId,
+            resolvedData,
+            undefined,
+            opts?.beforeUpdateMatch,
+          );
         } else if (op.op === 'link') {
           results[op.refId] = await this.createLinkTx(client, ctx, {
             relation_slug: String(resolvedData.relation_slug),
@@ -3596,7 +3501,8 @@ export class CrmRepository {
                jsonb_build_object(
                  'id', v.id, 'slug', v.slug, 'name', v.name, 'object_slug', v.object_slug,
                  'view_type', v.view_type, 'filter_ast_json', v.filter_ast_json,
-                 'sort_json', v.sort_json, 'visibility', v.visibility
+                 'sort_json', v.sort_json, 'columns_config_json', v.columns_config_json,
+                 'visibility', v.visibility
                ) ORDER BY v.object_slug ASC, v.slug ASC
              )
              FROM public.crm_views v

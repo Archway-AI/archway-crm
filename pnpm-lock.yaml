@@ -283,6 +283,8 @@ importers:
         specifier: ^5.8.0
         version: 5.9.3
 
+  workers/bcc-router: {}
+
 packages:
 
   '@alloc/quick-lru@5.3.0':

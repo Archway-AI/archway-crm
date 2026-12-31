@@ -562,6 +562,7 @@ impl<'a> Compiler<'a> {
                 if !validate_uuid_like(field_id) {
                     return Err(QueryError::InvalidIdentifier(field_id.clone()));
                 }
+                let _ = self.object_id_for_custom()?;
                 let alias = self.next_alias();
                 let col = field.field_type.index_column();
                 let idx_cast = if cast == "date" { "timestamptz" } else { cast };
@@ -622,6 +623,7 @@ impl<'a> Compiler<'a> {
                 if !validate_uuid_like(field_id) {
                     return Err(QueryError::InvalidIdentifier(field_id.clone()));
                 }
+                let _ = self.object_id_for_custom()?;
                 let alias = self.next_alias();
                 let p_fid = self.push_param(Value::String(field_id.clone()));
                 Ok(format!(
@@ -653,6 +655,7 @@ impl<'a> Compiler<'a> {
                 if !validate_uuid_like(field_id) {
                     return Err(QueryError::InvalidIdentifier(field_id.clone()));
                 }
+                let _ = self.object_id_for_custom()?;
                 let alias = self.next_alias();
                 let col = field.field_type.index_column();
                 let p_fid = self.push_param(Value::String(field_id.clone()));
@@ -737,118 +740,133 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
         alias_counter: 0,
     };
 
+    let default_sort_field = FieldSchema {
+        slug: "created_at".to_string(),
+        field_type: FieldType::Timestamptz,
+        storage: FieldStorage::CoreColumn {
+            column: "created_at".to_string(),
+        },
+    };
     let mut where_clauses: Vec<String> = Vec::new();
-    let (storage_table, select_from, order_by, sort_expr_for_cursor, sort_cast) = match &req
-        .schema
-        .kind
-    {
-        ObjectKind::Standard { table } => {
-            let safe_table = ALLOWED_STANDARD_TABLES
-                .iter()
-                .copied()
-                .find(|t| *t == table.as_str())
-                .ok_or_else(|| QueryError::UnsupportedTable(table.clone()))?;
+    let (storage_table, select_from, order_by, sort_expr_for_cursor, sort_cast, sort_field) =
+        match &req.schema.kind {
+            ObjectKind::Standard { table } => {
+                let safe_table = ALLOWED_STANDARD_TABLES
+                    .iter()
+                    .copied()
+                    .find(|t| *t == table.as_str())
+                    .ok_or_else(|| QueryError::UnsupportedTable(table.clone()))?;
 
-            where_clauses.push("r.org_id = current_setting('app.org_id', true)".to_string());
-            if matches!(safe_table, "crm_companies" | "crm_people" | "crm_deals") {
-                where_clauses.push("r.archived_at IS NULL".to_string());
+                where_clauses.push("r.org_id = current_setting('app.org_id', true)".to_string());
+                if matches!(safe_table, "crm_companies" | "crm_people" | "crm_deals") {
+                    where_clauses.push("r.archived_at IS NULL".to_string());
+                }
+
+                let (sort_expr, dir_sql, cast, sort_field) = if let Some(sort) = &req.sort {
+                    let f = compiler.lookup_field(&sort.field)?;
+                    let col = match &f.storage {
+                        FieldStorage::CoreColumn { column } => compiler.check_core_col(column)?,
+                        _ => return Err(QueryError::UnindexedSortField(f.slug.clone())),
+                    };
+                    let d = match sort.dir {
+                        SortDir::Asc => "ASC",
+                        SortDir::Desc => "DESC",
+                    };
+                    (format!("r.{col}"), d, f.field_type.pg_cast(), f)
+                } else {
+                    (
+                        "r.created_at".to_string(),
+                        "DESC",
+                        "timestamptz",
+                        &default_sort_field,
+                    )
+                };
+
+                (
+                    safe_table,
+                    format!("SELECT r.* FROM public.{safe_table} r"),
+                    format!("ORDER BY {sort_expr} {dir_sql}, r.id {dir_sql}"),
+                    (sort_expr, dir_sql),
+                    cast,
+                    sort_field,
+                )
             }
+            ObjectKind::Custom { object_id } => {
+                if !validate_uuid_like(object_id) {
+                    return Err(QueryError::InvalidIdentifier(object_id.clone()));
+                }
+                let p_obj = compiler.push_param(Value::String(object_id.clone()));
 
-            let (sort_expr, dir_sql, cast) = if let Some(sort) = &req.sort {
-                let f = compiler.lookup_field(&sort.field)?;
-                let col = match &f.storage {
-                    FieldStorage::CoreColumn { column } => compiler.check_core_col(column)?,
-                    _ => return Err(QueryError::UnindexedSortField(f.slug.clone())),
-                };
-                let d = match sort.dir {
-                    SortDir::Asc => "ASC",
-                    SortDir::Desc => "DESC",
-                };
-                (format!("r.{col}"), d, f.field_type.pg_cast())
-            } else {
-                ("r.created_at".to_string(), "DESC", "timestamptz")
-            };
-
-            (
-                safe_table,
-                format!("SELECT r.* FROM public.{safe_table} r"),
-                format!("ORDER BY {sort_expr} {dir_sql}, r.id {dir_sql}"),
-                (sort_expr, dir_sql),
-                cast,
-            )
-        }
-        ObjectKind::Custom { object_id } => {
-            if !validate_uuid_like(object_id) {
-                return Err(QueryError::InvalidIdentifier(object_id.clone()));
-            }
-            let p_obj = compiler.push_param(Value::String(object_id.clone()));
-
-            if let Some(sort) = &req.sort {
-                let f = compiler.lookup_field(&sort.field)?;
-                let d = match sort.dir {
-                    SortDir::Asc => "ASC",
-                    SortDir::Desc => "DESC",
-                };
-                match &f.storage {
-                    FieldStorage::IndexedCustom { field_id } => {
-                        if !validate_uuid_like(field_id) {
-                            return Err(QueryError::InvalidIdentifier(field_id.clone()));
+                if let Some(sort) = &req.sort {
+                    let f = compiler.lookup_field(&sort.field)?;
+                    let d = match sort.dir {
+                        SortDir::Asc => "ASC",
+                        SortDir::Desc => "DESC",
+                    };
+                    match &f.storage {
+                        FieldStorage::IndexedCustom { field_id } => {
+                            if !validate_uuid_like(field_id) {
+                                return Err(QueryError::InvalidIdentifier(field_id.clone()));
+                            }
+                            let col = f.field_type.index_column();
+                            let p_sfid = compiler.push_param(Value::String(field_id.clone()));
+                            where_clauses.push(
+                                "fi_sort.org_id = current_setting('app.org_id', true)".to_string(),
+                            );
+                            where_clauses.push(format!("fi_sort.object_id = ${p_obj}::uuid"));
+                            where_clauses.push(format!("fi_sort.field_id = ${p_sfid}::uuid"));
+                            where_clauses.push(format!("fi_sort.{col} IS NOT NULL"));
+                            where_clauses.push("r.archived_at IS NULL".to_string());
+                            (
+                                "crm_custom_records",
+                                format!(
+                                    "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json, fi_sort.{col} AS _sort_val FROM public.crm_field_index fi_sort JOIN public.crm_custom_records r ON r.org_id = fi_sort.org_id AND r.object_id = fi_sort.object_id AND r.id = fi_sort.record_id"
+                                ),
+                                format!("ORDER BY fi_sort.{col} {d}, fi_sort.record_id {d}"),
+                                (format!("fi_sort.{col}"), d),
+                                if f.field_type.pg_cast() == "date" {
+                                    "timestamptz"
+                                } else {
+                                    f.field_type.pg_cast()
+                                },
+                                f,
+                            )
                         }
-                        let col = f.field_type.index_column();
-                        let p_sfid = compiler.push_param(Value::String(field_id.clone()));
-                        where_clauses.push(
-                            "fi_sort.org_id = current_setting('app.org_id', true)".to_string(),
-                        );
-                        where_clauses.push(format!("fi_sort.object_id = ${p_obj}::uuid"));
-                        where_clauses.push(format!("fi_sort.field_id = ${p_sfid}::uuid"));
-                        where_clauses.push(format!("fi_sort.{col} IS NOT NULL"));
-                        where_clauses.push("r.archived_at IS NULL".to_string());
-                        (
-                            "crm_custom_records",
-                            format!(
-                                "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json, fi_sort.{col} AS _sort_val FROM public.crm_field_index fi_sort JOIN public.crm_custom_records r ON r.org_id = fi_sort.org_id AND r.object_id = fi_sort.object_id AND r.id = fi_sort.record_id"
-                            ),
-                            format!("ORDER BY fi_sort.{col} {d}, fi_sort.record_id {d}"),
-                            (format!("fi_sort.{col}"), d),
-                            if f.field_type.pg_cast() == "date" {
-                                "timestamptz"
-                            } else {
-                                f.field_type.pg_cast()
-                            },
-                        )
-                    }
-                    FieldStorage::CoreColumn { column } => {
-                        let safe_col = compiler.check_core_col(column)?;
-                        where_clauses
-                            .push("r.org_id = current_setting('app.org_id', true)".to_string());
-                        where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
-                        where_clauses.push("r.archived_at IS NULL".to_string());
-                        (
+                        FieldStorage::CoreColumn { column } => {
+                            let safe_col = compiler.check_core_col(column)?;
+                            where_clauses
+                                .push("r.org_id = current_setting('app.org_id', true)".to_string());
+                            where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
+                            where_clauses.push("r.archived_at IS NULL".to_string());
+                            (
                                 "crm_custom_records",
                                 "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json FROM public.crm_custom_records r".to_string(),
                                 format!("ORDER BY r.{safe_col} {d}, r.id {d}"),
                                 (format!("r.{safe_col}"), d),
                                 f.field_type.pg_cast(),
+                                f,
                             )
+                        }
+                        FieldStorage::JsonbCustom => {
+                            return Err(QueryError::UnindexedSortField(f.slug.clone()));
+                        }
                     }
-                    FieldStorage::JsonbCustom => {
-                        return Err(QueryError::UnindexedSortField(f.slug.clone()));
-                    }
-                }
-            } else {
-                where_clauses.push("r.org_id = current_setting('app.org_id', true)".to_string());
-                where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
-                where_clauses.push("r.archived_at IS NULL".to_string());
-                (
+                } else {
+                    where_clauses
+                        .push("r.org_id = current_setting('app.org_id', true)".to_string());
+                    where_clauses.push(format!("r.object_id = ${p_obj}::uuid"));
+                    where_clauses.push("r.archived_at IS NULL".to_string());
+                    (
                         "crm_custom_records",
                         "SELECT r.id, r.display_name, r.owner_id, r.team_id, r.visibility_scope, r.values_json FROM public.crm_custom_records r".to_string(),
                         "ORDER BY r.created_at DESC, r.id DESC".to_string(),
                         ("r.created_at".to_string(), "DESC"),
                         "timestamptz",
+                        &default_sort_field,
                     )
+                }
             }
-        }
-    };
+        };
 
     if let Some(vis) = &req.visibility
         && let Some(vis_sql) = compiler.compile_visibility(vis, storage_table)?
@@ -867,6 +885,7 @@ pub fn compile_view_query(req: &ViewQueryRequest) -> Result<CompiledQuery, Query
                 "record_id must be UUID".to_string(),
             ));
         }
+        check_value_type(sort_field, &cursor.sort_value)?;
         let cmp = if sort_expr_for_cursor.1 == "DESC" {
             "<"
         } else {

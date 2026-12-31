@@ -128,22 +128,30 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, FormulaError> {
                 }
             }
             b'\'' | b'"' => {
-                let quote = b;
+                let quote = b as char;
                 i += 1;
                 let mut s = String::new();
-                while i < bytes.len() && bytes[i] != quote {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        s.push(bytes[i] as char);
-                    } else {
-                        s.push(bytes[i] as char);
+                let mut closed = false;
+                let mut chars = input[i..].char_indices();
+                while let Some((off, ch)) = chars.next() {
+                    if ch == quote {
+                        i += off + ch.len_utf8();
+                        closed = true;
+                        break;
                     }
-                    i += 1;
+                    if ch == '\\' {
+                        if let Some((_, esc)) = chars.next() {
+                            s.push(esc);
+                        } else {
+                            return Err(FormulaError::Parse("unterminated string".to_string()));
+                        }
+                    } else {
+                        s.push(ch);
+                    }
                 }
-                if i >= bytes.len() {
+                if !closed {
                     return Err(FormulaError::Parse("unterminated string".to_string()));
                 }
-                i += 1;
                 toks.push(Tok::Str(s));
             }
             b'0'..=b'9' => {
@@ -175,10 +183,8 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, FormulaError> {
                 }
             }
             _ => {
-                return Err(FormulaError::Parse(format!(
-                    "unexpected char '{}'",
-                    b as char
-                )));
+                let ch = input[i..].chars().next().unwrap_or(b as char);
+                return Err(FormulaError::Parse(format!("unexpected char '{ch}'")));
             }
         }
     }
@@ -230,18 +236,239 @@ impl FVal {
     }
 }
 
-struct Parser<'a> {
-    toks: Vec<Tok>,
-    pos: usize,
-    ctx: &'a Map<String, Value>,
-    link_roles: &'a [String],
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnaryOp {
+    Neg,
+    Not,
 }
 
-impl<'a> Parser<'a> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BinaryOp {
+    Or,
+    And,
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+    Null,
+    Path(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    pos: usize,
+}
+
+impl Parser {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
     }
 
+    fn parse_or(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
+        }
+        let mut left = self.parse_and(depth + 1)?;
+        while matches!(self.peek(), Some(Tok::Or)) {
+            self.pos += 1;
+            let right = self.parse_and(depth + 1)?;
+            left = Expr::Binary {
+                op: BinaryOp::Or,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        let mut left = self.parse_cmp(depth + 1)?;
+        while matches!(self.peek(), Some(Tok::And)) {
+            self.pos += 1;
+            let right = self.parse_cmp(depth + 1)?;
+            left = Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_cmp(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
+        }
+        let left = self.parse_add(depth + 1)?;
+        let Some(op) = self.peek().cloned() else {
+            return Ok(left);
+        };
+        let bin_op = match op {
+            Tok::Eq => Some(BinaryOp::Eq),
+            Tok::Neq => Some(BinaryOp::Neq),
+            Tok::Gt => Some(BinaryOp::Gt),
+            Tok::Gte => Some(BinaryOp::Gte),
+            Tok::Lt => Some(BinaryOp::Lt),
+            Tok::Lte => Some(BinaryOp::Lte),
+            _ => None,
+        };
+        if let Some(bin_op) = bin_op {
+            self.pos += 1;
+            let right = self.parse_add(depth + 1)?;
+            Ok(Expr::Binary {
+                op: bin_op,
+                left: Box::new(left),
+                right: Box::new(right),
+            })
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_add(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        let mut left = self.parse_mul(depth + 1)?;
+        while let Some(op @ (Tok::Plus | Tok::Minus)) = self.peek().cloned() {
+            self.pos += 1;
+            let right = self.parse_mul(depth + 1)?;
+            left = Expr::Binary {
+                op: if op == Tok::Plus {
+                    BinaryOp::Add
+                } else {
+                    BinaryOp::Sub
+                },
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        let mut left = self.parse_unary(depth + 1)?;
+        while let Some(op @ (Tok::Star | Tok::Slash)) = self.peek().cloned() {
+            self.pos += 1;
+            let right = self.parse_unary(depth + 1)?;
+            left = Expr::Binary {
+                op: if op == Tok::Star {
+                    BinaryOp::Mul
+                } else {
+                    BinaryOp::Div
+                },
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
+        }
+        match self.peek() {
+            Some(Tok::Minus) => {
+                self.pos += 1;
+                let expr = self.parse_unary(depth + 1)?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(expr),
+                })
+            }
+            Some(Tok::Not) => {
+                self.pos += 1;
+                let expr = self.parse_unary(depth + 1)?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::Not,
+                    expr: Box::new(expr),
+                })
+            }
+            _ => self.parse_primary(depth + 1),
+        }
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Result<Expr, FormulaError> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
+        }
+        let Some(tok) = self.peek().cloned() else {
+            return Err(FormulaError::Parse(
+                "unexpected end of expression".to_string(),
+            ));
+        };
+        self.pos += 1;
+        match tok {
+            Tok::Num(n) => Ok(Expr::Num(n)),
+            Tok::Str(s) => Ok(Expr::Str(s)),
+            Tok::Bool(b) => Ok(Expr::Bool(b)),
+            Tok::Null => Ok(Expr::Null),
+            Tok::LParen => {
+                let expr = self.parse_or(depth + 1)?;
+                if self.peek() != Some(&Tok::RParen) {
+                    return Err(FormulaError::Parse("expected ')'".to_string()));
+                }
+                self.pos += 1;
+                Ok(expr)
+            }
+            Tok::Ident(name) => {
+                if self.peek() == Some(&Tok::LParen) {
+                    self.pos += 1;
+                    let mut args = Vec::new();
+                    if self.peek() != Some(&Tok::RParen) {
+                        loop {
+                            args.push(self.parse_or(depth + 1)?);
+                            if self.peek() == Some(&Tok::Comma) {
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if self.peek() != Some(&Tok::RParen) {
+                        return Err(FormulaError::Parse("expected ')' after args".to_string()));
+                    }
+                    self.pos += 1;
+                    Ok(Expr::Call { name, args })
+                } else {
+                    Ok(Expr::Path(name))
+                }
+            }
+            _ => Err(FormulaError::Parse(format!("unexpected token {tok:?}"))),
+        }
+    }
+}
+
+struct Evaluator<'a> {
+    ctx: &'a Map<String, Value>,
+    link_roles: &'a [String],
+}
+
+impl<'a> Evaluator<'a> {
     fn resolve_path(&self, path: &str) -> Result<FVal, FormulaError> {
         let mut cur: Option<&Value> = None;
         for (idx, seg) in path.split('.').enumerate() {
@@ -267,177 +494,104 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_or(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        if depth > MAX_EXPR_DEPTH {
-            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
-        }
-        let mut left = self.parse_and(depth + 1)?;
-        while matches!(self.peek(), Some(Tok::Or)) {
-            self.pos += 1;
-            let right = self.parse_and(depth + 1)?;
-            left = FVal::Bool(left.as_bool()? || right.as_bool()?);
-        }
-        Ok(left)
-    }
-
-    fn parse_and(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        let mut left = self.parse_cmp(depth + 1)?;
-        while matches!(self.peek(), Some(Tok::And)) {
-            self.pos += 1;
-            let right = self.parse_cmp(depth + 1)?;
-            left = FVal::Bool(left.as_bool()? && right.as_bool()?);
-        }
-        Ok(left)
-    }
-
-    fn parse_cmp(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        if depth > MAX_EXPR_DEPTH {
-            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
-        }
-        let left = self.parse_add(depth + 1)?;
-        let Some(op) = self.peek().cloned() else {
-            return Ok(left);
-        };
-        match op {
-            Tok::Eq | Tok::Neq | Tok::Gt | Tok::Gte | Tok::Lt | Tok::Lte => {
-                self.pos += 1;
-                let right = self.parse_add(depth + 1)?;
-                let res = match (&left, &right, op) {
-                    (FVal::Num(a), FVal::Num(b), Tok::Eq) => (a - b).abs() < 1e-9,
-                    (FVal::Num(a), FVal::Num(b), Tok::Neq) => (a - b).abs() >= 1e-9,
-                    (FVal::Num(a), FVal::Num(b), Tok::Gt) => a > b,
-                    (FVal::Num(a), FVal::Num(b), Tok::Gte) => a >= b,
-                    (FVal::Num(a), FVal::Num(b), Tok::Lt) => a < b,
-                    (FVal::Num(a), FVal::Num(b), Tok::Lte) => a <= b,
-                    (FVal::Str(a), FVal::Str(b), Tok::Eq) => a == b,
-                    (FVal::Str(a), FVal::Str(b), Tok::Neq) => a != b,
-                    (FVal::Bool(a), FVal::Bool(b), Tok::Eq) => a == b,
-                    (FVal::Bool(a), FVal::Bool(b), Tok::Neq) => a != b,
-                    (FVal::Null, FVal::Null, Tok::Eq) => true,
-                    (FVal::Null, _, Tok::Eq) | (_, FVal::Null, Tok::Eq) => false,
-                    (FVal::Null, FVal::Null, Tok::Neq) => false,
-                    (FVal::Null, _, Tok::Neq) | (_, FVal::Null, Tok::Neq) => true,
-                    _ => {
-                        return Err(FormulaError::TypeError(
-                            "incompatible comparison".to_string(),
-                        ));
+    fn eval(&self, expr: &Expr) -> Result<FVal, FormulaError> {
+        match expr {
+            Expr::Num(n) => Ok(FVal::Num(*n)),
+            Expr::Str(s) => Ok(FVal::Str(s.clone())),
+            Expr::Bool(b) => Ok(FVal::Bool(*b)),
+            Expr::Null => Ok(FVal::Null),
+            Expr::Path(path) => self.resolve_path(path),
+            Expr::Unary { op, expr } => match op {
+                UnaryOp::Neg => Ok(FVal::Num(-self.eval(expr)?.as_num()?)),
+                UnaryOp::Not => Ok(FVal::Bool(!self.eval(expr)?.as_bool()?)),
+            },
+            Expr::Binary { op, left, right } => match op {
+                BinaryOp::Or => {
+                    if self.eval(left)?.as_bool()? {
+                        return Ok(FVal::Bool(true));
                     }
-                };
-                Ok(FVal::Bool(res))
-            }
-            _ => Ok(left),
-        }
-    }
-
-    fn parse_add(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        let mut val = self.parse_mul(depth + 1)?;
-        while let Some(op @ (Tok::Plus | Tok::Minus)) = self.peek().cloned() {
-            self.pos += 1;
-            let rhs = self.parse_mul(depth + 1)?;
-            let a = val.as_num()?;
-            let b = rhs.as_num()?;
-            val = FVal::Num(if op == Tok::Plus { a + b } else { a - b });
-        }
-        Ok(val)
-    }
-
-    fn parse_mul(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        let mut val = self.parse_unary(depth + 1)?;
-        while let Some(op @ (Tok::Star | Tok::Slash)) = self.peek().cloned() {
-            self.pos += 1;
-            let rhs = self.parse_unary(depth + 1)?;
-            let a = val.as_num()?;
-            let b = rhs.as_num()?;
-            if op == Tok::Slash {
-                if b == 0.0 {
-                    return Err(FormulaError::DivisionByZero);
+                    Ok(FVal::Bool(self.eval(right)?.as_bool()?))
                 }
-                val = FVal::Num(a / b);
-            } else {
-                val = FVal::Num(a * b);
-            }
-        }
-        Ok(val)
-    }
-
-    fn parse_unary(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        match self.peek() {
-            Some(Tok::Minus) => {
-                self.pos += 1;
-                let v = self.parse_unary(depth + 1)?.as_num()?;
-                Ok(FVal::Num(-v))
-            }
-            Some(Tok::Not) => {
-                self.pos += 1;
-                let v = self.parse_unary(depth + 1)?.as_bool()?;
-                Ok(FVal::Bool(!v))
-            }
-            _ => self.parse_primary(depth + 1),
-        }
-    }
-
-    fn parse_primary(&mut self, depth: usize) -> Result<FVal, FormulaError> {
-        if depth > MAX_EXPR_DEPTH {
-            return Err(FormulaError::Complexity("max depth exceeded".to_string()));
-        }
-        let Some(tok) = self.peek().cloned() else {
-            return Err(FormulaError::Parse(
-                "unexpected end of expression".to_string(),
-            ));
-        };
-        self.pos += 1;
-        match tok {
-            Tok::Num(n) => Ok(FVal::Num(n)),
-            Tok::Str(s) => Ok(FVal::Str(s)),
-            Tok::Bool(b) => Ok(FVal::Bool(b)),
-            Tok::Null => Ok(FVal::Null),
-            Tok::LParen => {
-                let v = self.parse_or(depth + 1)?;
-                if self.peek() != Some(&Tok::RParen) {
-                    return Err(FormulaError::Parse("expected ')'".to_string()));
+                BinaryOp::And => {
+                    if !self.eval(left)?.as_bool()? {
+                        return Ok(FVal::Bool(false));
+                    }
+                    Ok(FVal::Bool(self.eval(right)?.as_bool()?))
                 }
-                self.pos += 1;
-                Ok(v)
-            }
-            Tok::Ident(name) => {
-                if self.peek() == Some(&Tok::LParen) {
-                    self.pos += 1;
-                    let mut args = Vec::new();
-                    if self.peek() != Some(&Tok::RParen) {
-                        loop {
-                            args.push(self.parse_or(depth + 1)?);
-                            if self.peek() == Some(&Tok::Comma) {
-                                self.pos += 1;
-                            } else {
-                                break;
-                            }
+                BinaryOp::Eq
+                | BinaryOp::Neq
+                | BinaryOp::Gt
+                | BinaryOp::Gte
+                | BinaryOp::Lt
+                | BinaryOp::Lte => {
+                    let lval = self.eval(left)?;
+                    let rval = self.eval(right)?;
+                    let res = match (&lval, &rval, op) {
+                        (FVal::Num(a), FVal::Num(b), BinaryOp::Eq) => (a - b).abs() < 1e-9,
+                        (FVal::Num(a), FVal::Num(b), BinaryOp::Neq) => (a - b).abs() >= 1e-9,
+                        (FVal::Num(a), FVal::Num(b), BinaryOp::Gt) => a > b,
+                        (FVal::Num(a), FVal::Num(b), BinaryOp::Gte) => a >= b,
+                        (FVal::Num(a), FVal::Num(b), BinaryOp::Lt) => a < b,
+                        (FVal::Num(a), FVal::Num(b), BinaryOp::Lte) => a <= b,
+                        (FVal::Str(a), FVal::Str(b), BinaryOp::Eq) => a == b,
+                        (FVal::Str(a), FVal::Str(b), BinaryOp::Neq) => a != b,
+                        (FVal::Bool(a), FVal::Bool(b), BinaryOp::Eq) => a == b,
+                        (FVal::Bool(a), FVal::Bool(b), BinaryOp::Neq) => a != b,
+                        (FVal::Null, FVal::Null, BinaryOp::Eq) => true,
+                        (FVal::Null, _, BinaryOp::Eq) | (_, FVal::Null, BinaryOp::Eq) => false,
+                        (FVal::Null, FVal::Null, BinaryOp::Neq) => false,
+                        (FVal::Null, _, BinaryOp::Neq) | (_, FVal::Null, BinaryOp::Neq) => true,
+                        _ => {
+                            return Err(FormulaError::TypeError(
+                                "incompatible comparison".to_string(),
+                            ));
                         }
-                    }
-                    if self.peek() != Some(&Tok::RParen) {
-                        return Err(FormulaError::Parse("expected ')' after args".to_string()));
-                    }
-                    self.pos += 1;
-                    self.eval_fn(&name, args)
-                } else {
-                    self.resolve_path(&name)
+                    };
+                    Ok(FVal::Bool(res))
                 }
-            }
-            _ => Err(FormulaError::Parse(format!("unexpected token {tok:?}"))),
+                BinaryOp::Add => Ok(FVal::Num(
+                    self.eval(left)?.as_num()? + self.eval(right)?.as_num()?,
+                )),
+                BinaryOp::Sub => Ok(FVal::Num(
+                    self.eval(left)?.as_num()? - self.eval(right)?.as_num()?,
+                )),
+                BinaryOp::Mul => Ok(FVal::Num(
+                    self.eval(left)?.as_num()? * self.eval(right)?.as_num()?,
+                )),
+                BinaryOp::Div => {
+                    let a = self.eval(left)?.as_num()?;
+                    let b = self.eval(right)?.as_num()?;
+                    if b == 0.0 {
+                        return Err(FormulaError::DivisionByZero);
+                    }
+                    Ok(FVal::Num(a / b))
+                }
+            },
+            Expr::Call { name, args } => self.eval_call(name, args),
         }
+    }
+
+    fn eval_call(&self, name: &str, args: &[Expr]) -> Result<FVal, FormulaError> {
+        if name == "if" {
+            if args.len() != 3 {
+                return Err(FormulaError::InvalidArity("if".to_string()));
+            }
+            return if self.eval(&args[0])?.as_bool()? {
+                self.eval(&args[1])
+            } else {
+                self.eval(&args[2])
+            };
+        }
+
+        let mut evaluated = Vec::with_capacity(args.len());
+        for arg in args {
+            evaluated.push(self.eval(arg)?);
+        }
+        self.eval_fn(name, evaluated)
     }
 
     fn eval_fn(&self, name: &str, args: Vec<FVal>) -> Result<FVal, FormulaError> {
         match name {
-            "if" => {
-                if args.len() != 3 {
-                    return Err(FormulaError::InvalidArity("if".to_string()));
-                }
-                Ok(if args[0].as_bool()? {
-                    args[1].clone()
-                } else {
-                    args[2].clone()
-                })
-            }
             "coalesce" => {
                 if args.is_empty() {
                     return Err(FormulaError::InvalidArity("coalesce".to_string()));
@@ -515,17 +669,13 @@ pub fn eval_formula_with_links(
     link_roles: &[String],
 ) -> Result<Value, FormulaError> {
     let toks = tokenize(expr)?;
-    let mut parser = Parser {
-        toks,
-        pos: 0,
-        ctx,
-        link_roles,
-    };
-    let out = parser.parse_or(0)?;
+    let mut parser = Parser { toks, pos: 0 };
+    let ast = parser.parse_or(0)?;
     if parser.pos != parser.toks.len() {
         return Err(FormulaError::Parse("trailing tokens".to_string()));
     }
-    Ok(out.into_json())
+    let evaluator = Evaluator { ctx, link_roles };
+    Ok(evaluator.eval(&ast)?.into_json())
 }
 
 // ============================================================================

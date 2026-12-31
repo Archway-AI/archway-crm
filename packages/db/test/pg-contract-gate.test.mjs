@@ -96,10 +96,12 @@ describe('Pool scoper contract: strict scope-await, safe rollback, and client de
       /simulated scope failure/,
     );
     assert.equal(callbackInvoked, false, 'user callback must never run when scope setup rejects');
-    assert.deepEqual(failReleases, [[true]]);
+    assert.equal(failReleases.length, 1);
+    assert.ok(failReleases[0][0] instanceof Error);
+    assert.match(failReleases[0][0].message, /simulated scope failure/);
   });
 
-  it('destroys the pooled client when ROLLBACK fails or transaction status remains non-idle', async () => {
+  it('destroys the pooled client with the Error when ROLLBACK fails, connection errors occur, or tx status remains non-idle', async () => {
     const rollbackFailReleases = [];
     const rollbackFailPool = {
       connect: async () => ({
@@ -121,7 +123,30 @@ describe('Pool scoper contract: strict scope-await, safe rollback, and client de
       }),
       /application error/,
     );
-    assert.deepEqual(rollbackFailReleases, [[true]]);
+    assert.equal(rollbackFailReleases.length, 1);
+    assert.ok(rollbackFailReleases[0][0] instanceof Error);
+    assert.match(rollbackFailReleases[0][0].message, /connection broken during rollback/);
+
+    // Connection error evicts client with err even if getTransactionStatus() reports idle
+    const connErrReleases = [];
+    const connErrPool = {
+      connect: async () => ({
+        query: async () => ({ rows: [] }),
+        getTransactionStatus: () => 'I',
+        release: (...args) => {
+          connErrReleases.push(args);
+        },
+      }),
+    };
+    const connErr = Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' });
+    await assert.rejects(
+      withOrgScope(connErrPool, 'org_conn_err', async () => {
+        throw connErr;
+      }),
+      /Connection terminated unexpectedly/,
+    );
+    assert.equal(connErrReleases.length, 1);
+    assert.equal(connErrReleases[0][0], connErr);
 
     // Even if ROLLBACK does not throw, a non-idle getTransactionStatus() must destroy the client.
     const stuckTxReleases = [];
@@ -141,9 +166,10 @@ describe('Pool scoper contract: strict scope-await, safe rollback, and client de
       }),
       /inner error/,
     );
-    assert.deepEqual(stuckTxReleases, [[true]]);
+    assert.equal(stuckTxReleases.length, 1);
+    assert.ok(stuckTxReleases[0][0] instanceof Error || stuckTxReleases[0][0] === true);
 
-    // Single-statement helpers also destroy the client if scope setup fails.
+    // Single-statement helpers also destroy the client with err if scope setup fails.
     const readFailReleases = [];
     const readFailPool = {
       connect: async () => ({
@@ -157,7 +183,8 @@ describe('Pool scoper contract: strict scope-await, safe rollback, and client de
       }),
     };
     await assert.rejects(withOrgReadQuery(readFailPool, 'org_rq_fail', 'SELECT 1'), /begin read failed/);
-    assert.deepEqual(readFailReleases, [[true]]);
+    assert.equal(readFailReleases.length, 1);
+    assert.ok(readFailReleases[0][0] instanceof Error);
 
     const writeFailReleases = [];
     const writeFailPool = {
@@ -172,7 +199,8 @@ describe('Pool scoper contract: strict scope-await, safe rollback, and client de
       }),
     };
     await assert.rejects(withOrgWriteQuery(writeFailPool, 'org_wq_fail', 'SELECT 1'), /begin write failed/);
-    assert.deepEqual(writeFailReleases, [[true]]);
+    assert.equal(writeFailReleases.length, 1);
+    assert.ok(writeFailReleases[0][0] instanceof Error);
   });
 
   it('rejects malformed org_id values before checking out a pool connection', async () => {

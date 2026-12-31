@@ -1,6 +1,36 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { initKernel, KernelError } from '../dist/index.js';
+import { initKernel, KernelError, loadKernel, MAX_WASM_INPUT_BYTES } from '../dist/index.js';
+
+function buildTrappingWasmBytes() {
+  const encStr = (s) => {
+    const b = Array.from(new TextEncoder().encode(s));
+    return [b.length, ...b];
+  };
+  const section = (id, body) => [id, body.length, ...body];
+  const types = section(1, [
+    3,
+    0x60, 1, 0x7f, 1, 0x7f,
+    0x60, 2, 0x7f, 0x7f, 0,
+    0x60, 2, 0x7f, 0x7f, 1, 0x7e,
+  ]);
+  const funcs = section(3, [3, 0, 1, 2]);
+  const mem = section(5, [1, 0, 1]);
+  const exports = section(7, [
+    4,
+    ...encStr('memory'), 0x02, 0,
+    ...encStr('alloc'), 0x00, 0,
+    ...encStr('dealloc'), 0x00, 1,
+    ...encStr('eval_formula_json'), 0x00, 2,
+  ]);
+  const code = section(10, [
+    3,
+    4, 0, 0x41, 0x10, 0x0b,
+    2, 0, 0x0b,
+    3, 0, 0x00, 0x0b,
+  ]);
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...types, ...funcs, ...mem, ...exports, ...code]);
+}
 
 const SAMPLE_SCHEMA = {
   slug: 'wholesale_contract',
@@ -118,5 +148,48 @@ describe('@archwayai/crm-kernel-wasm parity & security', () => {
     });
     assert.equal(findings.length, 1);
     assert.equal(findings[0]?.pattern, 'resend_api_key');
+  });
+
+  it('evaluates UTF-8 string literals and short-circuit boolean/if formulas in WASM', async () => {
+    const k = await initKernel();
+    assert.equal(k.evalFormula('"café"', {}), 'café');
+    assert.equal(k.evalFormula("city == 'café' && tag == '🚀'", { city: 'café', tag: '🚀' }), true);
+    assert.equal(k.evalFormula('if(d != 0, n / d, 0)', { d: 0, n: 100 }), 0);
+    assert.equal(k.evalFormula('amount != null && amount > 100', { amount: null }), false);
+    assert.equal(k.evalFormula('amount == null || amount > 100', { amount: null }), true);
+  });
+
+  it('rejects multi-byte UTF-8 payloads exceeding MAX_WASM_INPUT_BYTES even when UTF-16 length is smaller', async () => {
+    const k = await initKernel();
+    // Each '€' is 1 UTF-16 code unit but 3 UTF-8 bytes: 6M chars => 18 MiB UTF-8 > 16 MiB
+    const multiByteStr = '€'.repeat(Math.floor(MAX_WASM_INPUT_BYTES / 3) + 100_000);
+    assert.ok(multiByteStr.length < MAX_WASM_INPUT_BYTES);
+    assert.throws(
+      () => k.evalFormula('x', { x: multiByteStr }),
+      (err) => err instanceof KernelError && err.code === 'INPUT_TOO_LARGE',
+    );
+  });
+
+  it('invokes onTrap and discards a poisoned singleton on WASM RuntimeError so initKernel re-instantiates cleanly', async () => {
+    const trappingBytes = buildTrappingWasmBytes();
+    let trappedCount = 0;
+    const direct = await loadKernel(trappingBytes, () => {
+      trappedCount += 1;
+    });
+    assert.throws(
+      () => direct.evalFormula('1 + 1', {}),
+      (err) => err instanceof KernelError && err.code === 'KERNEL_TRAPPED',
+    );
+    assert.equal(trappedCount, 1);
+
+    // Fresh ESM instance to test initKernel singleton reset cleanly
+    const mod = await import('../dist/index.js?trap_recovery=1');
+    const badSingleton = await mod.initKernel(trappingBytes);
+    assert.throws(
+      () => badSingleton.evalFormula('1 + 1', {}),
+      (err) => err instanceof mod.KernelError && err.code === 'KERNEL_TRAPPED',
+    );
+    const recovered = await mod.initKernel();
+    assert.equal(recovered.evalFormula('2 + 3', {}), 5);
   });
 });

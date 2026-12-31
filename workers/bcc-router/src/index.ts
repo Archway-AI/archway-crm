@@ -1,5 +1,7 @@
 export interface Env {
   CRM_API_URL: string;
+  BCC_FORWARD_BEARER_TOKEN?: string;
+  CRM_BCC_FORWARD_SECRET?: string;
 }
 
 export interface EmailMessageLike {
@@ -153,11 +155,13 @@ export async function handleEmailEvent(
         rawText,
       });
 
+  const forwardSecret = env.BCC_FORWARD_BEARER_TOKEN?.trim() || env.CRM_BCC_FORWARD_SECRET?.trim();
   const resp = await fetchImpl(`${apiUrl}${endpoint}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
       'user-agent': 'Archway-CRM-CF-Inbound-Router/1.2.1',
+      ...(forwardSecret ? { authorization: `Bearer ${forwardSecret}` } : {}),
     },
     body: JSON.stringify(payload),
   });

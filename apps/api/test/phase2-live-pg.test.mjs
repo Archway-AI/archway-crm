@@ -69,6 +69,7 @@ test('Phase 2 Live Postgres 18 FORCE RLS E2E: Lane 1 Mailboxes, Privacy Tiers, C
     events,
     auth: {
       standaloneToken: 'phase2_token',
+      allowStandaloneFallback: true,
       defaultOrgId: 'org_p2_a',
       consoleAuth: {
         issuerUrl: 'https://console.archwayai.com',

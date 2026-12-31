@@ -239,7 +239,7 @@ test('Phase 3 Live Postgres 18 FORCE RLS E2E: Idempotent Rotting Sweep, Stop-on-
     const needApproval = await api('POST', `/v1/cadences/${cad3.json.run.id}/advance`, {});
     assert.equal(needApproval.json.outcome, 'awaiting_approval');
 
-    await api('PATCH', `/v1/objects/deal/records/${deal2Id}`, { status: 'won' });
+    await api('PATCH', `/v1/objects/deal/records/${deal2Id}`, { status: 'lost', stage_slug: 'closed_lost' });
     const closedStop = await api('POST', `/v1/cadences/${cad3.json.run.id}/advance`, {});
     assert.equal(closedStop.json.outcome, 'stopped_deal_closed');
 
