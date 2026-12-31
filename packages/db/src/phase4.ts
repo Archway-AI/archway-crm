@@ -1,5 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
 import {
+  normalizeDomain,
+  normalizeEmail,
   parseIncumbentCrmExport,
   type MigrationSource,
 } from '@archwayai/crm-contracts';
@@ -342,17 +344,57 @@ export class CrmPhase4Repository {
       const auditRecIds: string[] = [];
       const auditActions: string[] = [];
       const auditChanges: string[] = [];
+      const extRefKey = `${input.source}_id`;
 
-      // 1. Bulk upsert companies with domains + bulk insert companies without domains
+      const mergeObj = (a: unknown, b: unknown): Record<string, unknown> => ({
+        ...(a && typeof a === 'object' && !Array.isArray(a) ? (a as Record<string, unknown>) : {}),
+        ...(b && typeof b === 'object' && !Array.isArray(b) ? (b as Record<string, unknown>) : {}),
+      });
+
+      const withExternalRefsInCustomFields = (
+        customFieldsRaw: unknown,
+        externalRefsRaw: unknown,
+      ): Record<string, unknown> => {
+        const cf = mergeObj(customFieldsRaw, undefined);
+        const refs = mergeObj(externalRefsRaw, undefined);
+        if (Object.keys(refs).length > 0) {
+          cf.external_refs = mergeObj(cf.external_refs, refs);
+        }
+        return cf;
+      };
+
       const domainCoMap = new Map<string, Record<string, unknown>>();
-      const noDomainCompanies: Record<string, unknown>[] = [];
+      const noDomainCoMap = new Map<string, Record<string, unknown>>();
       for (const c of bundle.companies) {
-        if (typeof c.domain_norm === 'string' && c.domain_norm.includes('.')) {
-          const dom = c.domain_norm.trim().toLowerCase();
-          const prev = domainCoMap.get(dom);
-          domainCoMap.set(dom, prev ? { ...prev, ...c, domain_norm: dom } : { ...c, domain_norm: dom });
+        const normDom = normalizeDomain(c.domain_norm);
+        if (normDom) {
+          const prev = domainCoMap.get(normDom);
+          domainCoMap.set(
+            normDom,
+            prev
+              ? {
+                  ...prev,
+                  ...c,
+                  domain_norm: normDom,
+                  external_refs: mergeObj(prev.external_refs, c.external_refs),
+                  custom_fields: mergeObj(prev.custom_fields, c.custom_fields),
+                }
+              : { ...c, domain_norm: normDom },
+          );
         } else {
-          noDomainCompanies.push(c);
+          const key = String(c.name ?? 'Untitled Company').trim().toLowerCase();
+          const prev = noDomainCoMap.get(key);
+          noDomainCoMap.set(
+            key,
+            prev
+              ? {
+                  ...prev,
+                  ...c,
+                  external_refs: mergeObj(prev.external_refs, c.external_refs),
+                  custom_fields: mergeObj(prev.custom_fields, c.custom_fields),
+                }
+              : c,
+          );
         }
       }
 
@@ -360,17 +402,18 @@ export class CrmPhase4Repository {
       if (domainCos.length > 0) {
         const res = await client.query<{ id: string; name: string; domain_norm: string; inserted: boolean }>(
           `INSERT INTO public.crm_companies
-            (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, custom_fields)
-           SELECT $1, u.name, u.domain_norm, u.industry, u.arr_cents, u.currency, u.owner_id, 'org', u.lifecycle_stage, u.custom_fields
+            (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, external_refs, custom_fields)
+           SELECT $1, u.name, u.domain_norm, u.industry, u.arr_cents, u.currency, u.owner_id, 'org', u.lifecycle_stage, u.external_refs, u.custom_fields
            FROM unnest(
-             $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::jsonb[]
-           ) AS u(name, domain_norm, industry, arr_cents, currency, owner_id, lifecycle_stage, custom_fields)
+             $2::text[], $3::text[], $4::text[], $5::bigint[], $6::text[], $7::text[], $8::text[], $9::jsonb[], $10::jsonb[]
+           ) AS u(name, domain_norm, industry, arr_cents, currency, owner_id, lifecycle_stage, external_refs, custom_fields)
            ON CONFLICT (org_id, domain_norm) WHERE domain_norm IS NOT NULL AND archived_at IS NULL
            DO UPDATE SET
              name = COALESCE(NULLIF(EXCLUDED.name, ''), public.crm_companies.name),
              industry = COALESCE(EXCLUDED.industry, public.crm_companies.industry),
              arr_cents = COALESCE(EXCLUDED.arr_cents, public.crm_companies.arr_cents),
              lifecycle_stage = COALESCE(EXCLUDED.lifecycle_stage, public.crm_companies.lifecycle_stage),
+             external_refs = public.crm_companies.external_refs || EXCLUDED.external_refs,
              custom_fields = public.crm_companies.custom_fields || EXCLUDED.custom_fields,
              updated_at = now()
            RETURNING id, name, domain_norm, (xmax = 0) AS inserted`,
@@ -383,7 +426,8 @@ export class CrmPhase4Repository {
             domainCos.map((c) => String(c.currency ?? 'USD')),
             domainCos.map((c) => String(c.owner_id ?? migCtx.actorId)),
             domainCos.map((c) => String(c.lifecycle_stage ?? 'prospect')),
-            domainCos.map((c) => JSON.stringify(c.custom_fields ?? {})),
+            domainCos.map((c) => JSON.stringify(mergeObj(c.external_refs, undefined))),
+            domainCos.map((c) => JSON.stringify(mergeObj(c.custom_fields, undefined))),
           ],
         );
         for (const r of res.rows) {
@@ -396,47 +440,190 @@ export class CrmPhase4Repository {
         }
       }
 
+      const noDomainCompanies = [...noDomainCoMap.values()];
       if (noDomainCompanies.length > 0) {
-        const res = await client.query<{ id: string; name: string }>(
-          `INSERT INTO public.crm_companies
-            (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, custom_fields)
-           SELECT $1, u.name, NULL, u.industry, u.arr_cents, u.currency, u.owner_id, 'org', u.lifecycle_stage, u.custom_fields
-           FROM unnest(
-             $2::text[], $3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::jsonb[]
-           ) AS u(name, industry, arr_cents, currency, owner_id, lifecycle_stage, custom_fields)
-           RETURNING id, name`,
-          [
-            ctx.orgId,
-            noDomainCompanies.map((c) => String(c.name ?? 'Untitled Company')),
-            noDomainCompanies.map((c) => (c.industry ? String(c.industry) : null)),
-            noDomainCompanies.map((c) => (c.arr_cents !== undefined && c.arr_cents !== null ? Number(c.arr_cents) : null)),
-            noDomainCompanies.map((c) => String(c.currency ?? 'USD')),
-            noDomainCompanies.map((c) => String(c.owner_id ?? migCtx.actorId)),
-            noDomainCompanies.map((c) => String(c.lifecycle_stage ?? 'prospect')),
-            noDomainCompanies.map((c) => JSON.stringify(c.custom_fields ?? {})),
-          ],
+        const lookupNames = [...new Set(noDomainCompanies.map((c) => String(c.name ?? '').trim().toLowerCase()).filter(Boolean))];
+        const lookupExtIds = [
+          ...new Set(
+            noDomainCompanies
+              .map((c) => {
+                const refs = mergeObj(c.external_refs, undefined);
+                return typeof refs[extRefKey] === 'string' ? refs[extRefKey].trim() : '';
+              })
+              .filter(Boolean),
+          ),
+        ];
+        const existingNoDom = await client.query<{ id: string; name: string; ext_id: string | null }>(
+          `SELECT id, name, external_refs->>$1 AS ext_id
+           FROM public.crm_companies
+           WHERE archived_at IS NULL
+             AND (
+               (cardinality($2::text[]) > 0 AND lower(name) = ANY($2::text[]))
+               OR (cardinality($3::text[]) > 0 AND external_refs->>$1 = ANY($3::text[]))
+             )
+           ORDER BY created_at ASC`,
+          [extRefKey, lookupNames, lookupExtIds],
         );
-        for (const r of res.rows) {
-          companyIdByName.set(r.name.toLowerCase(), r.id);
-          auditObjSlugs.push('company');
-          auditRecIds.push(r.id);
-          auditActions.push('record.created');
-          auditChanges.push(JSON.stringify({ name: r.name, migration_source: input.source }));
+        const existingByExtId = new Map<string, string>();
+        const existingByLowerName = new Map<string, string>();
+        for (const row of existingNoDom.rows) {
+          if (row.ext_id && !existingByExtId.has(row.ext_id)) existingByExtId.set(row.ext_id, row.id);
+          const lower = row.name.toLowerCase();
+          if (!existingByLowerName.has(lower)) existingByLowerName.set(lower, row.id);
+        }
+
+        const noDomToUpdate: Array<{ id: string; company: Record<string, unknown> }> = [];
+        const noDomToInsert: Record<string, unknown>[] = [];
+        for (const c of noDomainCompanies) {
+          const refs = mergeObj(c.external_refs, undefined);
+          const extId = typeof refs[extRefKey] === 'string' ? refs[extRefKey].trim() : '';
+          const lower = String(c.name ?? 'Untitled Company').trim().toLowerCase();
+          const matchedId = (extId ? existingByExtId.get(extId) : undefined) ?? existingByLowerName.get(lower);
+          if (matchedId) noDomToUpdate.push({ id: matchedId, company: c });
+          else noDomToInsert.push(c);
+        }
+
+        if (noDomToUpdate.length > 0) {
+          const res = await client.query<{ id: string; name: string }>(
+            `UPDATE public.crm_companies AS co
+             SET name = COALESCE(NULLIF(u.name, ''), co.name),
+                 industry = COALESCE(u.industry, co.industry),
+                 arr_cents = COALESCE(u.arr_cents, co.arr_cents),
+                 lifecycle_stage = COALESCE(u.lifecycle_stage, co.lifecycle_stage),
+                 external_refs = co.external_refs || u.external_refs,
+                 custom_fields = co.custom_fields || u.custom_fields,
+                 updated_at = now()
+             FROM unnest(
+               $1::uuid[], $2::text[], $3::text[], $4::bigint[], $5::text[], $6::jsonb[], $7::jsonb[]
+             ) AS u(id, name, industry, arr_cents, lifecycle_stage, external_refs, custom_fields)
+             WHERE co.id = u.id
+             RETURNING co.id, co.name`,
+            [
+              noDomToUpdate.map((x) => x.id),
+              noDomToUpdate.map((x) => String(x.company.name ?? 'Untitled Company')),
+              noDomToUpdate.map((x) => (x.company.industry ? String(x.company.industry) : null)),
+              noDomToUpdate.map((x) =>
+                x.company.arr_cents !== undefined && x.company.arr_cents !== null ? Number(x.company.arr_cents) : null,
+              ),
+              noDomToUpdate.map((x) => String(x.company.lifecycle_stage ?? 'prospect')),
+              noDomToUpdate.map((x) => JSON.stringify(mergeObj(x.company.external_refs, undefined))),
+              noDomToUpdate.map((x) => JSON.stringify(mergeObj(x.company.custom_fields, undefined))),
+            ],
+          );
+          for (const r of res.rows) {
+            companyIdByName.set(r.name.toLowerCase(), r.id);
+            auditObjSlugs.push('company');
+            auditRecIds.push(r.id);
+            auditActions.push('record.updated');
+            auditChanges.push(JSON.stringify({ name: r.name, migration_source: input.source }));
+          }
+        }
+
+        if (noDomToInsert.length > 0) {
+          const res = await client.query<{ id: string; name: string }>(
+            `INSERT INTO public.crm_companies
+              (org_id, name, domain_norm, industry, arr_cents, currency, owner_id, visibility_scope, lifecycle_stage, external_refs, custom_fields)
+             SELECT $1, u.name, NULL, u.industry, u.arr_cents, u.currency, u.owner_id, 'org', u.lifecycle_stage, u.external_refs, u.custom_fields
+             FROM unnest(
+               $2::text[], $3::text[], $4::bigint[], $5::text[], $6::text[], $7::text[], $8::jsonb[], $9::jsonb[]
+             ) AS u(name, industry, arr_cents, currency, owner_id, lifecycle_stage, external_refs, custom_fields)
+             RETURNING id, name`,
+            [
+              ctx.orgId,
+              noDomToInsert.map((c) => String(c.name ?? 'Untitled Company')),
+              noDomToInsert.map((c) => (c.industry ? String(c.industry) : null)),
+              noDomToInsert.map((c) => (c.arr_cents !== undefined && c.arr_cents !== null ? Number(c.arr_cents) : null)),
+              noDomToInsert.map((c) => String(c.currency ?? 'USD')),
+              noDomToInsert.map((c) => String(c.owner_id ?? migCtx.actorId)),
+              noDomToInsert.map((c) => String(c.lifecycle_stage ?? 'prospect')),
+              noDomToInsert.map((c) => JSON.stringify(mergeObj(c.external_refs, undefined))),
+              noDomToInsert.map((c) => JSON.stringify(mergeObj(c.custom_fields, undefined))),
+            ],
+          );
+          for (const r of res.rows) {
+            companyIdByName.set(r.name.toLowerCase(), r.id);
+            auditObjSlugs.push('company');
+            auditRecIds.push(r.id);
+            auditActions.push('record.created');
+            auditChanges.push(JSON.stringify({ name: r.name, migration_source: input.source }));
+          }
+        }
+      }
+
+      const missingCompanyDomains = new Set<string>();
+      const missingCompanyNames = new Set<string>();
+      for (const p of bundle.people) {
+        const dom = normalizeDomain(p.company_domain);
+        if (dom && !companyIdByDomain.has(dom)) missingCompanyDomains.add(dom);
+        const email = normalizeEmail(p.primary_email_norm);
+        const emailDom = email ? normalizeDomain(email.split('@')[1]) : null;
+        if (emailDom && !companyIdByDomain.has(emailDom)) missingCompanyDomains.add(emailDom);
+        if (typeof p.company_name === 'string' && p.company_name.trim()) {
+          const lower = p.company_name.trim().toLowerCase();
+          if (!companyIdByName.has(lower)) missingCompanyNames.add(lower);
+        }
+      }
+      for (const d of bundle.deals) {
+        const dom = normalizeDomain(d.company_domain);
+        if (dom && !companyIdByDomain.has(dom)) missingCompanyDomains.add(dom);
+        if (typeof d.company_name === 'string' && d.company_name.trim()) {
+          const lower = d.company_name.trim().toLowerCase();
+          if (!companyIdByName.has(lower)) missingCompanyNames.add(lower);
+        }
+      }
+      if (missingCompanyDomains.size > 0 || missingCompanyNames.size > 0) {
+        const existingCos = await client.query<{ id: string; name: string; domain_norm: string | null }>(
+          `SELECT id, name, domain_norm
+           FROM public.crm_companies
+           WHERE archived_at IS NULL
+             AND (
+               (cardinality($1::text[]) > 0 AND domain_norm = ANY($1::text[]))
+               OR (cardinality($2::text[]) > 0 AND lower(name) = ANY($2::text[]))
+             )
+           ORDER BY created_at ASC`,
+          [[...missingCompanyDomains], [...missingCompanyNames]],
+        );
+        for (const r of existingCos.rows) {
+          if (r.domain_norm) {
+            const dom = r.domain_norm.toLowerCase();
+            if (!companyIdByDomain.has(dom)) companyIdByDomain.set(dom, r.id);
+          }
+          const lower = r.name.toLowerCase();
+          if (!companyIdByName.has(lower)) companyIdByName.set(lower, r.id);
         }
       }
 
       // 2. Bulk upsert people
       const peopleByEmail = new Map<string, Record<string, unknown> & { resolvedCompanyId: string | null }>();
       for (const p of bundle.people) {
-        const email = String(p.primary_email_norm).trim().toLowerCase();
-        const emailDom = email.split('@')[1] ?? '';
+        const email = normalizeEmail(p.primary_email_norm);
+        if (!email) continue;
+        const emailDom = normalizeDomain(email.split('@')[1]);
+        const compDom = normalizeDomain(p.company_domain);
         const companyId =
-          (typeof p.company_domain === 'string' ? companyIdByDomain.get(p.company_domain.toLowerCase()) : undefined) ??
-          (typeof p.company_name === 'string' ? companyIdByName.get(p.company_name.toLowerCase()) : undefined) ??
-          companyIdByDomain.get(emailDom) ??
+          (compDom ? companyIdByDomain.get(compDom) : undefined) ??
+          (typeof p.company_name === 'string' ? companyIdByName.get(p.company_name.trim().toLowerCase()) : undefined) ??
+          (emailDom ? companyIdByDomain.get(emailDom) : undefined) ??
           null;
+        const customFields = withExternalRefsInCustomFields(p.custom_fields, p.external_refs);
         const prev = peopleByEmail.get(email);
-        peopleByEmail.set(email, prev ? { ...prev, ...p, primary_email_norm: email, resolvedCompanyId: companyId ?? prev.resolvedCompanyId } : { ...p, primary_email_norm: email, resolvedCompanyId: companyId });
+        peopleByEmail.set(
+          email,
+          prev
+            ? {
+                ...prev,
+                ...p,
+                primary_email_norm: email,
+                resolvedCompanyId: companyId ?? prev.resolvedCompanyId,
+                custom_fields: {
+                  ...mergeObj(prev.custom_fields, customFields),
+                  ...(prev.custom_fields && customFields.external_refs
+                    ? { external_refs: mergeObj((prev.custom_fields as Record<string, unknown>).external_refs, customFields.external_refs) }
+                    : {}),
+                },
+              }
+            : { ...p, primary_email_norm: email, resolvedCompanyId: companyId, custom_fields: customFields },
+        );
       }
       const peopleRows = [...peopleByEmail.values()];
       if (peopleRows.length > 0) {
@@ -453,7 +640,16 @@ export class CrmPhase4Repository {
              last_name = COALESCE(EXCLUDED.last_name, public.crm_people.last_name),
              title = COALESCE(EXCLUDED.title, public.crm_people.title),
              company_id = COALESCE(EXCLUDED.company_id, public.crm_people.company_id),
-             custom_fields = public.crm_people.custom_fields || EXCLUDED.custom_fields,
+             custom_fields = CASE
+               WHEN EXCLUDED.custom_fields ? 'external_refs' THEN
+                 (public.crm_people.custom_fields || EXCLUDED.custom_fields) ||
+                 jsonb_build_object(
+                   'external_refs',
+                   COALESCE(public.crm_people.custom_fields->'external_refs', '{}'::jsonb) ||
+                   COALESCE(EXCLUDED.custom_fields->'external_refs', '{}'::jsonb)
+                 )
+               ELSE public.crm_people.custom_fields || EXCLUDED.custom_fields
+             END,
              updated_at = now()
            RETURNING id, primary_email_norm, (xmax = 0) AS inserted`,
           [
@@ -464,7 +660,7 @@ export class CrmPhase4Repository {
             peopleRows.map((p) => (p.title ? String(p.title) : null)),
             peopleRows.map((p) => p.resolvedCompanyId),
             peopleRows.map((p) => String(p.owner_id ?? migCtx.actorId)),
-            peopleRows.map((p) => JSON.stringify(p.custom_fields ?? {})),
+            peopleRows.map((p) => JSON.stringify(mergeObj(p.custom_fields, undefined))),
           ],
         );
         for (const r of res.rows) {
@@ -476,41 +672,204 @@ export class CrmPhase4Repository {
         }
       }
 
-      // 3. Bulk insert deals
-      if (bundle.deals.length > 0) {
-        const res = await client.query<{ id: string; title: string }>(
-          `INSERT INTO public.crm_deals
-            (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
-           SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status, u.amount_cents, 'USD', 2500, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', '{}'::jsonb
-           FROM unnest(
-             $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::date[], $8::uuid[], $9::uuid[], $10::text[]
-           ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, close_date, company_id, person_id, owner_id)
-           RETURNING id, title`,
-          [
-            ctx.orgId,
-            bundle.deals.map((d) => String(d.title ?? 'Untitled Deal')),
-            bundle.deals.map((d) => String(d.pipeline_slug ?? 'sales')),
-            bundle.deals.map((d) => String(d.stage_slug ?? 'qualification')),
-            bundle.deals.map((d) => String(d.status ?? 'open')),
-            bundle.deals.map((d) => Number(d.amount_cents ?? 0)),
-            bundle.deals.map((d) => (d.close_date ? String(d.close_date) : null)),
-            bundle.deals.map((d) =>
-              (typeof d.company_domain === 'string' ? companyIdByDomain.get(d.company_domain.toLowerCase()) : undefined) ??
-              (typeof d.company_name === 'string' ? companyIdByName.get(d.company_name.toLowerCase()) : undefined) ??
-              null,
-            ),
-            bundle.deals.map((d) =>
-              typeof d.contact_email === 'string' ? personIdByEmail.get(d.contact_email.toLowerCase()) ?? null : null,
-            ),
-            bundle.deals.map(() => migCtx.actorId),
-          ],
+      const missingPersonEmails = new Set<string>();
+      for (const d of bundle.deals) {
+        const email = normalizeEmail(d.contact_email);
+        if (email && !personIdByEmail.has(email)) missingPersonEmails.add(email);
+      }
+      if (missingPersonEmails.size > 0) {
+        const existingPeople = await client.query<{ id: string; primary_email_norm: string }>(
+          `SELECT id, primary_email_norm
+           FROM public.crm_people
+           WHERE archived_at IS NULL
+             AND primary_email_norm = ANY($1::text[])`,
+          [[...missingPersonEmails]],
         );
-        for (const r of res.rows) {
-          auditObjSlugs.push('deal');
-          auditRecIds.push(r.id);
-          auditActions.push('record.created');
-          auditChanges.push(JSON.stringify({ title: r.title, migration_source: input.source }));
+        for (const r of existingPeople.rows) {
+          const email = r.primary_email_norm.toLowerCase();
+          if (!personIdByEmail.has(email)) personIdByEmail.set(email, r.id);
         }
+      }
+
+      let dealsProcessed = 0;
+      if (bundle.deals.length > 0) {
+        interface PreparedDeal {
+          title: string;
+          pipeline_slug: string;
+          stage_slug: string;
+          status: string;
+          amount_cents: number;
+          currency: string;
+          close_date: string | null;
+          company_id: string | null;
+          person_id: string | null;
+          ext_id: string | null;
+          custom_fields: Record<string, unknown>;
+        }
+        const dedupedDeals = new Map<string, PreparedDeal>();
+        for (const d of bundle.deals) {
+          const title = String(d.title ?? 'Untitled Deal').trim() || 'Untitled Deal';
+          const compDom = normalizeDomain(d.company_domain);
+          const companyId =
+            (compDom ? companyIdByDomain.get(compDom) : undefined) ??
+            (typeof d.company_name === 'string' ? companyIdByName.get(d.company_name.trim().toLowerCase()) : undefined) ??
+            null;
+          const contactEmail = normalizeEmail(d.contact_email);
+          const personId = contactEmail ? personIdByEmail.get(contactEmail) ?? null : null;
+          const refs = mergeObj(d.external_refs, undefined);
+          const extId = typeof refs[extRefKey] === 'string' && refs[extRefKey].trim() ? refs[extRefKey].trim() : null;
+          const customFields = withExternalRefsInCustomFields(d.custom_fields, d.external_refs);
+          const dedupeKey = extId ? `ext:${extId}` : `ct:${companyId ?? ''}:${title.toLowerCase()}`;
+          const prev = dedupedDeals.get(dedupeKey);
+          const currencyRaw = typeof d.currency === 'string' ? d.currency.trim().toUpperCase() : 'USD';
+          const currency = /^[A-Z]{3}$/.test(currencyRaw) ? currencyRaw : 'USD';
+          dedupedDeals.set(dedupeKey, {
+            title,
+            pipeline_slug: String(d.pipeline_slug ?? 'sales'),
+            stage_slug: String(d.stage_slug ?? 'qualification'),
+            status: String(d.status ?? 'open'),
+            amount_cents: Number(d.amount_cents ?? 0),
+            currency,
+            close_date: d.close_date ? String(d.close_date) : prev?.close_date ?? null,
+            company_id: companyId ?? prev?.company_id ?? null,
+            person_id: personId ?? prev?.person_id ?? null,
+            ext_id: extId ?? prev?.ext_id ?? null,
+            custom_fields: prev
+              ? {
+                  ...mergeObj(prev.custom_fields, customFields),
+                  ...(prev.custom_fields.external_refs || customFields.external_refs
+                    ? { external_refs: mergeObj(prev.custom_fields.external_refs, customFields.external_refs) }
+                    : {}),
+                }
+              : customFields,
+          });
+        }
+
+        const preparedDeals = [...dedupedDeals.values()];
+        const lookupDealExtIds = [...new Set(preparedDeals.map((d) => d.ext_id).filter((v): v is string => Boolean(v)))];
+        const lookupDealTitles = [...new Set(preparedDeals.map((d) => d.title.toLowerCase()))];
+
+        const existingDealsRes = await client.query<{
+          id: string;
+          title: string;
+          company_id: string | null;
+          ext_id: string | null;
+        }>(
+          `SELECT id, title, company_id, custom_fields->'external_refs'->>$1 AS ext_id
+           FROM public.crm_deals
+           WHERE archived_at IS NULL
+             AND (
+               (cardinality($2::text[]) > 0 AND custom_fields->'external_refs'->>$1 = ANY($2::text[]))
+               OR (cardinality($3::text[]) > 0 AND lower(title) = ANY($3::text[]))
+             )
+           ORDER BY created_at ASC`,
+          [extRefKey, lookupDealExtIds, lookupDealTitles],
+        );
+
+        const existingDealByExtId = new Map<string, string>();
+        const existingDealByCompanyTitle = new Map<string, string>();
+        for (const row of existingDealsRes.rows) {
+          if (row.ext_id && !existingDealByExtId.has(row.ext_id)) {
+            existingDealByExtId.set(row.ext_id, row.id);
+          }
+          const ctKey = `${row.company_id ?? ''}::${row.title.toLowerCase()}`;
+          if (!existingDealByCompanyTitle.has(ctKey)) {
+            existingDealByCompanyTitle.set(ctKey, row.id);
+          }
+        }
+
+        const dealsToUpdate: Array<{ id: string; deal: PreparedDeal }> = [];
+        const dealsToInsert: PreparedDeal[] = [];
+        for (const deal of preparedDeals) {
+          const matchedId =
+            (deal.ext_id ? existingDealByExtId.get(deal.ext_id) : undefined) ??
+            existingDealByCompanyTitle.get(`${deal.company_id ?? ''}::${deal.title.toLowerCase()}`);
+          if (matchedId) dealsToUpdate.push({ id: matchedId, deal });
+          else dealsToInsert.push(deal);
+        }
+
+        if (dealsToUpdate.length > 0) {
+          const res = await client.query<{ id: string; title: string }>(
+            `UPDATE public.crm_deals AS d
+             SET title = u.title,
+                 pipeline_slug = u.pipeline_slug,
+                 stage_slug = u.stage_slug,
+                 status = u.status,
+                 amount_cents = u.amount_cents,
+                 currency = u.currency,
+                 close_date = COALESCE(u.close_date, d.close_date),
+                 company_id = COALESCE(u.company_id, d.company_id),
+                 primary_person_id = COALESCE(u.person_id, d.primary_person_id),
+                 custom_fields = CASE
+                   WHEN u.custom_fields ? 'external_refs' THEN
+                     (d.custom_fields || u.custom_fields) ||
+                     jsonb_build_object(
+                       'external_refs',
+                       COALESCE(d.custom_fields->'external_refs', '{}'::jsonb) ||
+                       COALESCE(u.custom_fields->'external_refs', '{}'::jsonb)
+                     )
+                   ELSE d.custom_fields || u.custom_fields
+                 END,
+                 updated_at = now()
+             FROM unnest(
+               $1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::date[], $9::uuid[], $10::uuid[], $11::jsonb[]
+             ) AS u(id, title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, company_id, person_id, custom_fields)
+             WHERE d.id = u.id
+             RETURNING d.id, d.title`,
+            [
+              dealsToUpdate.map((x) => x.id),
+              dealsToUpdate.map((x) => x.deal.title),
+              dealsToUpdate.map((x) => x.deal.pipeline_slug),
+              dealsToUpdate.map((x) => x.deal.stage_slug),
+              dealsToUpdate.map((x) => x.deal.status),
+              dealsToUpdate.map((x) => x.deal.amount_cents),
+              dealsToUpdate.map((x) => x.deal.currency),
+              dealsToUpdate.map((x) => x.deal.close_date),
+              dealsToUpdate.map((x) => x.deal.company_id),
+              dealsToUpdate.map((x) => x.deal.person_id),
+              dealsToUpdate.map((x) => JSON.stringify(x.deal.custom_fields)),
+            ],
+          );
+          for (const r of res.rows) {
+            auditObjSlugs.push('deal');
+            auditRecIds.push(r.id);
+            auditActions.push('record.updated');
+            auditChanges.push(JSON.stringify({ title: r.title, migration_source: input.source }));
+          }
+        }
+
+        if (dealsToInsert.length > 0) {
+          const res = await client.query<{ id: string; title: string }>(
+            `INSERT INTO public.crm_deals
+              (org_id, title, pipeline_slug, stage_slug, status, amount_cents, currency, probability_bps, close_date, company_id, primary_person_id, owner_id, visibility_scope, custom_fields)
+             SELECT $1, u.title, u.pipeline_slug, u.stage_slug, u.status, u.amount_cents, u.currency, 2500, u.close_date, u.company_id, u.person_id, u.owner_id, 'org', u.custom_fields
+             FROM unnest(
+               $2::text[], $3::text[], $4::text[], $5::text[], $6::bigint[], $7::text[], $8::date[], $9::uuid[], $10::uuid[], $11::text[], $12::jsonb[]
+             ) AS u(title, pipeline_slug, stage_slug, status, amount_cents, currency, close_date, company_id, person_id, owner_id, custom_fields)
+             RETURNING id, title`,
+            [
+              ctx.orgId,
+              dealsToInsert.map((d) => d.title),
+              dealsToInsert.map((d) => d.pipeline_slug),
+              dealsToInsert.map((d) => d.stage_slug),
+              dealsToInsert.map((d) => d.status),
+              dealsToInsert.map((d) => d.amount_cents),
+              dealsToInsert.map((d) => d.currency),
+              dealsToInsert.map((d) => d.close_date),
+              dealsToInsert.map((d) => d.company_id),
+              dealsToInsert.map((d) => d.person_id),
+              dealsToInsert.map(() => migCtx.actorId),
+              dealsToInsert.map((d) => JSON.stringify(d.custom_fields)),
+            ],
+          );
+          for (const r of res.rows) {
+            auditObjSlugs.push('deal');
+            auditRecIds.push(r.id);
+            auditActions.push('record.created');
+            auditChanges.push(JSON.stringify({ title: r.title, migration_source: input.source }));
+          }
+        }
+        dealsProcessed = preparedDeals.length;
       }
 
       // 4. Bulk upsert Folk CRM lists & entries
@@ -584,7 +943,7 @@ export class CrmPhase4Repository {
       return {
         companies: domainCos.length + noDomainCompanies.length,
         people: peopleRows.length,
-        deals: bundle.deals.length,
+        deals: dealsProcessed,
         lists: uniqueLists.size,
         listEntries,
       };

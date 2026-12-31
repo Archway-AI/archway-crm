@@ -710,7 +710,7 @@ export const transcriptIngestRequestSchema = z.object({
 }).strict();
 
 export const migrationImportRequestSchema = z.object({
-  source: z.enum(['salesforce', 'hubspot', 'folk']),
+  source: z.enum(['salesforce', 'hubspot', 'folk', 'attio']),
   default_pipeline_slug: slugSchema.optional(),
   companies_csv: z.string().max(5_000_000).optional(),
   people_csv: z.string().max(5_000_000).optional(),

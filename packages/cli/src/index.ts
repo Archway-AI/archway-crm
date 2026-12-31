@@ -440,8 +440,8 @@ export async function runCli(argv: string[]): Promise<number> {
   if (command === 'import') {
     const source = typeof flags.source === 'string' ? flags.source : '';
     const dbUrl = typeof flags['database-url'] === 'string' ? flags['database-url'] : process.env.DATABASE_URL;
-    if (!['salesforce', 'hubspot', 'folk'].includes(source) || !dbUrl) {
-      console.error('Usage: archway-crm import --source salesforce|hubspot|folk --database-url <appUrl> [--companies f.csv] [--people f.csv] [--deals f.csv]');
+    if (!['salesforce', 'hubspot', 'folk', 'attio'].includes(source) || !dbUrl) {
+      console.error('Usage: archway-crm import --source salesforce|hubspot|folk|attio --database-url <appUrl> [--companies f.csv] [--people f.csv] [--deals f.csv]');
       return 2;
     }
     const orgId = typeof flags.org === 'string' ? flags.org : (process.env.ARCHWAY_CRM_ORG_ID ?? 'org_demo');
@@ -452,7 +452,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const out = await phase4.executeIncumbentMigration(
         { orgId, actorId: 'cli_importer', actorKind: 'person', sourceKind: 'cli', role: 'admin' },
         {
-          source: source as 'salesforce' | 'hubspot' | 'folk',
+          source: source as 'salesforce' | 'hubspot' | 'folk' | 'attio',
           companiesCsv: typeof flags.companies === 'string' ? readFileSync(flags.companies, 'utf8') : undefined,
           peopleCsv: typeof flags.people === 'string' ? readFileSync(flags.people, 'utf8') : undefined,
           dealsCsv: typeof flags.deals === 'string' ? readFileSync(flags.deals, 'utf8') : undefined,

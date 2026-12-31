@@ -7,15 +7,21 @@ export const GET: APIRoute = async ({ params }) => {
   const token = params.token ?? '';
   const apiUrl = getCrmApiUrl();
   if (apiUrl && token !== 'demo') {
-    const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/pdf`);
-    if (!res.ok) return new Response('Quote PDF unavailable', { status: res.status });
-    return new Response(await res.arrayBuffer(), {
-      status: 200,
-      headers: {
-        'content-type': 'application/pdf',
-        'content-disposition': res.headers.get('content-disposition') ?? 'inline; filename="quote.pdf"',
-      },
-    });
+    try {
+      const res = await fetch(`${apiUrl}/v1/public/quotes/${encodeURIComponent(token)}/pdf`, {
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!res.ok) return new Response('Quote PDF unavailable', { status: res.status });
+      return new Response(await res.arrayBuffer(), {
+        status: 200,
+        headers: {
+          'content-type': 'application/pdf',
+          'content-disposition': res.headers.get('content-disposition') ?? 'inline; filename="quote.pdf"',
+        },
+      });
+    } catch {
+      return new Response('Quote PDF unavailable', { status: 502 });
+    }
   }
 
   const loaded = await fetchPublicQuote(token);

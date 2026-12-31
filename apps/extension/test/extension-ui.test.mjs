@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import * as extractors from '../src/extractors.js';
+import * as domSnapshot from '../src/dom-snapshot.js';
 import * as apiClient from '../src/api-client.js';
 import { runExtensionScriptInContext } from './_mv3-vm-loader.mjs';
 
@@ -99,13 +100,17 @@ function crm(hits, calls, hold) {
 }
 
 /** Runs one extension page script against its own markup and a stubbed `chrome`. */
-async function open(page, { url, title = '', hits = () => [], hold = () => {}, baseUrl = 'https://crm.example.com' }) {
+async function open(
+  page,
+  { url, title = '', hits = () => [], hold = () => {}, baseUrl = 'https://crm.example.com', executeScript = undefined },
+) {
   const elements = new Map(
     [...PAGE_HTML[page].matchAll(/<[a-z][a-z0-9]*\b[^>]*\sid="([^"]+)"[^>]*>/g)].map(([tag, id]) => [id, element(tag)]),
   );
   const $ = (id) => elements.get(id) ?? null;
   const calls = [];
-  const browser = { tab: url ? { url, title, windowId: 1 } : undefined, onMessage: () => {} };
+  const scriptCalls = [];
+  const browser = { tab: url ? { id: 101, url, title, windowId: 1 } : undefined, onMessage: () => {} };
   const fetch = crm(hits, calls, hold);
   class Client extends apiClient.ArchwayCrmExtensionClient {
     constructor(options) {
@@ -113,10 +118,19 @@ async function open(page, { url, title = '', hits = () => [], hold = () => {}, b
     }
   }
   const config = { baseUrl, bearerToken: 'fake_test_key' };
+  const scripting = executeScript
+    ? {
+        executeScript: async (details) => {
+          scriptCalls.push(details);
+          return executeScript(details);
+        },
+      }
+    : undefined;
   runExtensionScriptInContext(
     PAGE_SCRIPT_URL[page],
     {
       ...extractors,
+      ...domSnapshot,
       ...apiClient,
       ArchwayCrmExtensionClient: Client,
       URL,
@@ -126,6 +140,7 @@ async function open(page, { url, title = '', hits = () => [], hold = () => {}, b
       chrome: {
         storage: { local: { get: async () => ({ archwayCrmConfig: config }), set: async () => {} } },
         tabs: { query: async () => (browser.tab ? [browser.tab] : []) },
+        ...(scripting ? { scripting } : {}),
         runtime: {
           onMessage: { addListener: (fn) => (browser.onMessage = fn) },
           sendMessage: async () => {},
@@ -141,11 +156,11 @@ async function open(page, { url, title = '', hits = () => [], hold = () => {}, b
     await settle();
   };
   const goTo = async (next, nextTitle = '') => {
-    browser.tab = { url: next, title: nextTitle, windowId: 1 };
+    browser.tab = { id: 101, url: next, title: nextTitle, windowId: 1 };
     browser.onMessage({ type: 'ARCHWAY_TAB_CHANGED' });
     await settle();
   };
-  return { $, calls, saves, click, goTo, browser, shown: (id) => !$(id).classList.contains('hidden') };
+  return { $, calls, scriptCalls, saves, click, goTo, browser, shown: (id) => !$(id).classList.contains('hidden') };
 }
 
 /** Delays the reply for `key` until the test lets it go or fails it. */
@@ -579,5 +594,148 @@ describe('sidebar save of a plain web page', () => {
     await sidebar.click('sp-quick-clip-btn');
     assert.equal(sidebar.$('sp-record-name').textContent, 'Record saved-company');
     assert.doesNotMatch(sidebar.$('sp-note-target').textContent, /possible/);
+  });
+});
+
+describe('MV3 scripting DOM extraction in popup, sidepanel, and background', () => {
+  it('popup executes chrome.scripting.executeScript and populates LinkedIn DOM fields', async () => {
+    const url = 'https://www.linkedin.com/in/maya-patel/';
+    const popup = await open('popup', {
+      url,
+      title: 'LinkedIn',
+      executeScript: async () => [
+        {
+          result: {
+            title: 'Maya Patel | LinkedIn',
+            url,
+            selectors: {
+              'h1.text-heading-xlarge': { text: 'Maya Patel', attrs: {} },
+              '.text-body-medium.break-words': { text: 'VP Engineering at Acme Robotics', attrs: {} },
+              'button[aria-label^="Current company:"]': {
+                text: '',
+                attrs: { 'aria-label': 'Current company: Acme Robotics' },
+              },
+              'a[href*="/company/"]': {
+                text: 'Acme Robotics',
+                attrs: { href: '/company/acme-robotics/' },
+              },
+              '.pv-about-section': { text: 'Building warehouse robots.', attrs: {} },
+            },
+            multiSelectors: {
+              'a[href^="mailto:"]': [{ text: 'maya@acmerobotics.io', attrs: { href: 'mailto:maya@acmerobotics.io' } }],
+            },
+          },
+        },
+      ],
+    });
+
+    assert.equal(popup.scriptCalls.length, 1);
+    assert.equal(popup.scriptCalls[0].target.tabId, 101);
+    assert.equal(popup.$('person-first-name').value, 'Maya');
+    assert.equal(popup.$('person-last-name').value, 'Patel');
+    assert.equal(popup.$('person-email').value, 'maya@acmerobotics.io');
+    assert.equal(popup.$('person-title').value, 'VP Engineering at Acme Robotics');
+    assert.equal(popup.$('company-name').value, 'Acme Robotics');
+    assert.equal(popup.$('company-domain').value, 'acmerobotics.io');
+    assert.match(popup.$('clip-note').value, /warehouse robots/);
+  });
+
+  it('popup leaves source address empty on chrome:// tabs and disables save while in-flight', async () => {
+    const restricted = await open('popup', { url: 'chrome://extensions/', title: 'Extensions' });
+    assert.equal(restricted.$('source-address').value, '');
+
+    const inFlight = gate('save');
+    const popup = await open('popup', { ...ALPHA, hold: inFlight.hold });
+    popup.$('person-first-name').value = 'Maya';
+    const saving = popup.$('clipper-form').dispatch('submit');
+    assert.equal(popup.$('save-clip-btn').disabled, true);
+    inFlight.release();
+    await saving;
+    assert.equal(popup.$('save-clip-btn').disabled, false);
+  });
+
+  it('sidepanel extracts Gmail sender email via chrome.scripting.executeScript for lookup', async () => {
+    const url = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzThread1';
+    const sidebar = await open('sidepanel', {
+      url,
+      title: 'Renewal - Gmail',
+      executeScript: async () => [
+        {
+          result: {
+            title: 'Renewal - Gmail',
+            url,
+            selectors: {
+              'h2.hP': { text: 'Q4 Contract Terms', attrs: {} },
+              '.a3s.aiL': { text: 'Please send updated quote.', attrs: {} },
+            },
+            multiSelectors: {
+              'span.gD[email]': [
+                { text: 'Elena Vasquez', attrs: { email: 'elena@helix-bio.com', name: 'Elena Vasquez' } },
+              ],
+            },
+          },
+        },
+      ],
+    });
+
+    assert.equal(sidebar.scriptCalls.length, 1);
+    assert.equal(sidebar.$('sp-lookup-input').value, 'elena@helix-bio.com');
+    assert.equal(sidebar.calls[0].args.query, 'elena@helix-bio.com');
+  });
+
+  it('background service worker handles ARCHWAY_GET_ACTIVE_CONTEXT with scripting snapshot', async () => {
+    let listener;
+    const bgScriptCalls = [];
+    const url = 'https://www.linkedin.com/company/northstar-ai/';
+    runExtensionScriptInContext(
+      new URL('../background.js', import.meta.url),
+      {
+        ...extractors,
+        ...domSnapshot,
+        ...apiClient,
+        URL,
+        chrome: {
+          storage: { local: { get: async () => ({}), set: async () => {} } },
+          tabs: {
+            query: async () => [{ id: 55, windowId: 2, title: 'Northstar AI | LinkedIn', url }],
+          },
+          scripting: {
+            executeScript: async (details) => {
+              bgScriptCalls.push(details);
+              return [
+                {
+                  result: {
+                    title: 'Northstar AI | LinkedIn',
+                    url,
+                    selectors: {
+                      'h1.org-top-card-summary__title': { text: 'Northstar AI', attrs: {} },
+                      '[data-test-id="about-us__industry"]': { text: 'Logistics', attrs: {} },
+                    },
+                    multiSelectors: {
+                      'a[data-test-id="about-us__website"]': [
+                        { text: 'northstar.ai', attrs: { href: 'https://www.northstar.ai' } },
+                      ],
+                    },
+                  },
+                },
+              ];
+            },
+          },
+          runtime: {
+            onMessage: { addListener: (fn) => (listener = fn) },
+          },
+        },
+      },
+      { stripImports: true },
+    );
+
+    const response = await new Promise((resolve) => {
+      listener({ type: 'ARCHWAY_GET_ACTIVE_CONTEXT' }, {}, resolve);
+    });
+    assert.equal(bgScriptCalls.length, 1);
+    assert.equal(response.ok, true);
+    assert.equal(response.context.source_kind, 'linkedin_company');
+    assert.equal(response.context.company.domain, 'northstar.ai');
+    assert.equal(response.context.company.industry, 'Logistics');
   });
 });

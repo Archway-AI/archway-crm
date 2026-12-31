@@ -130,7 +130,14 @@ let submitted: {
 let missingChoice = false;
 let errorMsg: string | null = null;
 
-const form = Astro.request.method === 'POST' && !readIssue ? await Astro.request.formData() : null;
+let form: FormData | null = null;
+if (Astro.request.method === 'POST' && !readIssue) {
+  try {
+    form = await Astro.request.formData();
+  } catch {
+    errorMsg = 'Could not read your estimate submission. Please try again.';
+  }
+}
 const draftValue = (name: string) => errorMsg ? String(form?.get(name) ?? '') : '';
 
 if (form) {
@@ -175,16 +182,19 @@ if (form) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         quote_room_url?: string | null;
         booking_handoff_url?: string | null;
         quote_total_cents?: number;
         assigned_owner_id?: string;
         error?: { message?: string };
-      };
-      if (!res.ok || !json.ok) {
+      } | null;
+      if (!json) {
+        errorMsg = 'The proposal may already exist. Check with the team before requesting another one.';
+      } else if (!res.ok || !json.ok) {
         errorMsg = buyerError(json.error?.message) ?? 'Could not generate your proposal room.';
       } else {
         submitted = {

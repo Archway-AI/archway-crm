@@ -176,9 +176,18 @@ describe('v2.4 enterprise admin: territories, SCIM 2.0, SSO, and connector catal
     );
   });
 
-  it('exposes all 6 native/MCP/webhook connector catalog templates', () => {
+  it('exposes all 6 native/MCP/webhook connector catalog templates with honest integration modes', () => {
     const slugs = CRM_CONNECTOR_CATALOG.map((c) => c.slug);
     assert.deepEqual(slugs, ['stripe', 'linear', 'slack', 'segment', 'intercom', 'snowflake']);
+    const modes = Object.fromEntries(CRM_CONNECTOR_CATALOG.map((c) => [c.slug, c.integration_mode]));
+    assert.deepEqual(modes, {
+      stripe: 'native',
+      linear: 'mcp',
+      slack: 'native',
+      segment: 'webhook_recipe',
+      intercom: 'webhook_recipe',
+      snowflake: 'export_recipe',
+    });
     for (const item of CRM_CONNECTOR_CATALOG) {
       assert.ok(item.setup_steps.length >= 2);
       assert.ok(item.sample_events.length >= 2);

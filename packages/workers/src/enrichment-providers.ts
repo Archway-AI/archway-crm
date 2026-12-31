@@ -232,6 +232,13 @@ function validateEnrichmentWebhookUrl(rawUrl: string): URL {
 }
 
 const ALLOWED_ENRICH_ENV_PREFIX = 'CRM_ENRICH_';
+const APOLLO_PEOPLE_SEARCH_URL = 'https://api.apollo.io/api/v1/mixed_people/search';
+
+export interface EnrichmentCredentialResolverOptions {
+  env?: Record<string, string | undefined>;
+  resolveConnectToken?: (bindingRef: string, orgId?: string) => Promise<string | undefined>;
+  orgId?: string;
+}
 
 function resolveEnvCredentialRef(
   ref: string | null | undefined,
@@ -243,6 +250,24 @@ function resolveEnvCredentialRef(
   if (!varName.startsWith(ALLOWED_ENRICH_ENV_PREFIX)) return undefined;
   const value = env[varName]?.trim();
   return value || undefined;
+}
+
+export async function resolveEnrichmentCredentialRef(
+  ref: string | null | undefined,
+  opts: EnrichmentCredentialResolverOptions = {},
+): Promise<string | undefined> {
+  if (!ref || typeof ref !== 'string') return undefined;
+  const trimmed = ref.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('env:')) {
+    return resolveEnvCredentialRef(trimmed, opts.env ?? process.env);
+  }
+  if ((trimmed.startsWith('connect:') || trimmed.startsWith('vault:')) && opts.resolveConnectToken) {
+    const resolved = await opts.resolveConnectToken(trimmed, opts.orgId).catch(() => undefined);
+    const cleaned = typeof resolved === 'string' ? resolved.trim() : '';
+    return cleaned || undefined;
+  }
+  return undefined;
 }
 
 export function createApolloAdapter(opts: {
@@ -569,6 +594,273 @@ export function createCustomWebhookEnrichmentAdapter(opts: {
   };
 }
 
+export interface ApolloProspectSearchQuery {
+  q_keywords?: string;
+  person_titles?: string[];
+  person_locations?: string[];
+  person_seniorities?: string[];
+  q_organization_domains?: string[];
+  organization_locations?: string[];
+  organization_num_employees_ranges?: string[];
+  page?: number;
+  per_page?: number;
+}
+
+export interface ApolloProspectItem {
+  apollo_id: string | null;
+  first_name: string | null;
+  last_name: string | null;
+  full_name: string | null;
+  title: string | null;
+  email: string | null;
+  email_status: string | null;
+  linkedin_url: string | null;
+  hq_region: string | null;
+  phone: string | null;
+  company: {
+    name: string | null;
+    domain: string | null;
+    industry: string | null;
+    employee_count: number | null;
+    employee_band: string | null;
+    linkedin_url: string | null;
+    logo_url: string | null;
+  } | null;
+}
+
+export interface ApolloProspectSearchResult {
+  prospects: ApolloProspectItem[];
+  pagination: {
+    page: number;
+    per_page: number;
+    total_entries: number;
+    total_pages: number;
+  };
+}
+
+export async function searchApolloProspects(opts: {
+  apiKey: string;
+  query: ApolloProspectSearchQuery;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<ApolloProspectSearchResult> {
+  const apiKey = opts.apiKey.trim();
+  if (!apiKey) {
+    throw new CrmDomainError(422, 'APOLLO_NOT_CONFIGURED', 'Apollo API key is required for prospect search');
+  }
+  const targetUrl = validateEnrichmentWebhookUrl(APOLLO_PEOPLE_SEARCH_URL);
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  if (!opts.fetchImpl) {
+    await assertSafeWebhookUrlResolved(targetUrl.href, { skipDnsCheck: false });
+  }
+
+  const page = Math.max(1, Math.min(100, Math.round(opts.query.page ?? 1)));
+  const perPage = Math.max(1, Math.min(50, Math.round(opts.query.per_page ?? 20)));
+  const body: Record<string, unknown> = { page, per_page: perPage };
+  if (opts.query.q_keywords?.trim()) body.q_keywords = opts.query.q_keywords.trim();
+  if (opts.query.person_titles?.length) body.person_titles = opts.query.person_titles;
+  if (opts.query.person_locations?.length) body.person_locations = opts.query.person_locations;
+  if (opts.query.person_seniorities?.length) body.person_seniorities = opts.query.person_seniorities;
+  if (opts.query.q_organization_domains?.length) {
+    body.q_organization_domains = opts.query.q_organization_domains.join('\n');
+  }
+  if (opts.query.organization_locations?.length) body.organization_locations = opts.query.organization_locations;
+  if (opts.query.organization_num_employees_ranges?.length) {
+    body.organization_num_employees_ranges = opts.query.organization_num_employees_ranges;
+  }
+
+  const limit = clampTimeoutMs(opts.timeoutMs);
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new CrmDomainError(504, 'APOLLO_SEARCH_TIMEOUT', `Apollo search timed out after ${limit}ms`));
+    }, limit);
+  });
+
+  let payload: JsonRecord;
+  try {
+    const res = await Promise.race([
+      fetchImpl(targetUrl.href, {
+        method: 'POST',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          'x-api-key': apiKey,
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'cache-control': 'no-cache',
+        },
+        body: JSON.stringify(body),
+      }),
+      deadline,
+    ]);
+    if (res.status === 401 || res.status === 403) {
+      await res.body?.cancel().catch(() => {});
+      throw new CrmDomainError(502, 'APOLLO_AUTH_FAILED', `Apollo API rejected credentials (HTTP ${res.status})`);
+    }
+    if (res.status === 429) {
+      await res.body?.cancel().catch(() => {});
+      throw new CrmDomainError(429, 'APOLLO_RATE_LIMITED', 'Apollo API rate limit reached; retry later');
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
+      throw new CrmDomainError(502, 'APOLLO_SEARCH_FAILED', `Apollo search failed with HTTP ${res.status}`);
+    }
+    const raw: unknown = await Promise.race([res.json(), deadline]);
+    if (!isRecord(raw)) {
+      throw new CrmDomainError(502, 'APOLLO_SEARCH_FAILED', 'Apollo search returned a non-object payload');
+    }
+    payload = raw;
+  } catch (err) {
+    if (err instanceof CrmDomainError) throw err;
+    throw new CrmDomainError(
+      502,
+      'APOLLO_SEARCH_FAILED',
+      err instanceof Error ? err.message : 'Apollo prospect search request failed',
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+    controller.abort();
+  }
+
+  const rawPeople = [
+    ...(Array.isArray(payload.people) ? payload.people : []),
+    ...(Array.isArray(payload.contacts) ? payload.contacts : []),
+  ];
+
+  const prospects: ApolloProspectItem[] = [];
+  for (const entry of rawPeople) {
+    if (!isRecord(entry)) continue;
+    const org = isRecord(entry.organization) ? entry.organization : undefined;
+    const firstName = cleanText(entry.first_name, 120) ?? null;
+    const lastName = cleanText(entry.last_name, 120) ?? null;
+    const fullName =
+      cleanText(entry.name, 240) ??
+      ([firstName, lastName].filter(Boolean).join(' ') || null);
+    const phones = Array.isArray(entry.phone_numbers) ? entry.phone_numbers : [];
+    const phone =
+      phones
+        .map((p) => (isRecord(p) ? cleanText(p.sanitized_number ?? p.raw_number, 64) : undefined))
+        .find(Boolean) ??
+      cleanText(entry.sanitized_phone ?? entry.phone, 64) ??
+      null;
+    const orgDomain = extractBusinessDomain(
+      cleanText(org?.primary_domain ?? org?.website_url ?? entry.organization_website_url, 240),
+      cleanText(entry.email, 240),
+    );
+    const orgName = cleanText(org?.name ?? entry.organization_name, 200) ?? null;
+    const employeeCount = cleanPositiveInt(org?.estimated_num_employees ?? org?.employee_count) ?? null;
+    const employeeBand = cleanText(org?.employee_band, 64) ?? deriveEmployeeBand(employeeCount ?? undefined) ?? null;
+
+    prospects.push({
+      apollo_id: cleanText(entry.id, 120) ?? null,
+      first_name: firstName,
+      last_name: lastName,
+      full_name: fullName,
+      title: cleanText(entry.title ?? entry.headline, 160) ?? null,
+      email: cleanText(entry.email, 240)?.toLowerCase() ?? null,
+      email_status: cleanText(entry.email_status, 64) ?? null,
+      linkedin_url: cleanUrl(entry.linkedin_url) ?? null,
+      hq_region: joinRegion(entry.city, entry.state, entry.country) ?? joinRegion(org?.city, org?.state, org?.country) ?? null,
+      phone,
+      company: orgName || orgDomain
+        ? {
+            name: orgName,
+            domain: orgDomain,
+            industry: cleanText(org?.industry, 120) ?? null,
+            employee_count: employeeCount,
+            employee_band: employeeBand,
+            linkedin_url: cleanUrl(org?.linkedin_url) ?? null,
+            logo_url: cleanUrl(org?.logo_url) ?? null,
+          }
+        : null,
+    });
+  }
+
+  const pag = isRecord(payload.pagination) ? payload.pagination : {};
+  const totalEntries = cleanPositiveInt(pag.total_entries) ?? prospects.length;
+  const totalPages = cleanPositiveInt(pag.total_pages) ?? (totalEntries > 0 ? Math.ceil(totalEntries / perPage) : 0);
+
+  return {
+    prospects,
+    pagination: {
+      page: cleanPositiveInt(pag.page) ?? page,
+      per_page: cleanPositiveInt(pag.per_page) ?? perPage,
+      total_entries: totalEntries,
+      total_pages: totalPages,
+    },
+  };
+}
+
+export async function resolveApolloApiKeyFromPolicy(
+  policy: EnrichmentPolicyRow,
+  opts: EnrichmentCredentialResolverOptions = {},
+): Promise<string | undefined> {
+  const configs = isRecord(policy.providers_config) ? policy.providers_config : {};
+  const apolloCfg = configs.apollo;
+  if (apolloCfg && apolloCfg.enabled === false) {
+    return undefined;
+  }
+  if (apolloCfg?.credential_ref) {
+    return resolveEnrichmentCredentialRef(apolloCfg.credential_ref, opts);
+  }
+  const env = opts.env ?? process.env;
+  const fallback = env.CRM_ENRICH_APOLLO_KEY?.trim();
+  return fallback || undefined;
+}
+
+export async function resolveEnrichmentProvidersFromPolicyAsync(
+  policy: EnrichmentPolicyRow,
+  opts: EnrichmentCredentialResolverOptions & { fetchImpl?: typeof fetch } = {},
+): Promise<CommercialEnrichmentProvider[]> {
+  const order = Array.isArray(policy.provider_order) ? policy.provider_order : [];
+  const configs = isRecord(policy.providers_config) ? policy.providers_config : {};
+  const providers: CommercialEnrichmentProvider[] = [];
+  const seen = new Set<string>();
+
+  for (const rawSlug of order) {
+    const slug = String(rawSlug).trim().toLowerCase();
+    if (!slug || seen.has(slug)) continue;
+    seen.add(slug);
+
+    if (slug === 'live_domain' || slug === 'deterministic') continue;
+    const cfg = configs[slug];
+    if (!cfg || !cfg.enabled) continue;
+
+    const apiKey = await resolveEnrichmentCredentialRef(cfg.credential_ref, opts);
+    if (slug === 'apollo') {
+      if (!apiKey) continue;
+      providers.push(createApolloAdapter({ apiKey, fetchImpl: opts.fetchImpl }));
+    } else if (slug === 'pdl') {
+      if (!apiKey) continue;
+      providers.push(createPeopleDataLabsAdapter({ apiKey, fetchImpl: opts.fetchImpl }));
+    } else if (slug === 'clearbit') {
+      if (!apiKey) continue;
+      providers.push(createClearbitBreezeAdapter({ apiKey, fetchImpl: opts.fetchImpl }));
+    } else if (slug === 'webhook') {
+      if (cfg.credential_ref && !apiKey) continue;
+      const endpointUrl = cleanText(cfg.endpoint_url, 400);
+      if (!endpointUrl) continue;
+      try {
+        providers.push(
+          createCustomWebhookEnrichmentAdapter({
+            endpointUrl,
+            apiKey,
+            fieldMap: cfg.field_map,
+            fetchImpl: opts.fetchImpl,
+          }),
+        );
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  return providers;
+}
+
 export function resolveEnrichmentProvidersFromPolicy(
   policy: EnrichmentPolicyRow,
   opts: { env?: Record<string, string | undefined>; fetchImpl?: typeof fetch } = {},
@@ -667,6 +959,61 @@ function createWaterfallEnrichmentProvider(
   return { provider, matchedNames: () => [...matched] };
 }
 
+export async function enrichRecordWithOrgPolicy(
+  deps: CrmWorkerDeps &
+    LiveDomainEnrichmentDeps & {
+      v24: CrmV24Repository;
+      env?: Record<string, string | undefined>;
+      fetchImpl?: typeof fetch;
+    },
+  ctx: ActorContext,
+  objectSlug: string,
+  recordId: string,
+  input: { domain?: string; email?: string; apply_fields?: boolean; overwrite?: boolean } = {},
+) {
+  const policy = await deps.v24.getEnrichmentPolicy(ctx);
+  const providers = await resolveEnrichmentProvidersFromPolicyAsync(policy, {
+    env: deps.env,
+    fetchImpl: deps.fetchImpl,
+    resolveConnectToken: deps.resolveConnectToken,
+    orgId: ctx.orgId,
+  });
+
+  const liveDomainInPolicy =
+    policy.provider_order.includes('live_domain') &&
+    policy.providers_config?.live_domain?.enabled !== false;
+  const effectiveLiveDomainFetch =
+    deps.liveDomainFetch ?? (process.env.CRM_LIVE_DOMAIN_ENRICH !== '0' && liveDomainInPolicy);
+
+  const waterfall = providers.length > 0 ? createWaterfallEnrichmentProvider(providers) : null;
+  const enriched = await enrichRecordWaterfall(
+    {
+      ...deps,
+      liveDomainFetch: effectiveLiveDomainFetch,
+      ...(waterfall ? { enrichmentProvider: waterfall.provider } : {}),
+    },
+    ctx,
+    objectSlug,
+    recordId,
+    input,
+  );
+
+  const matched = waterfall ? waterfall.matchedNames() : [];
+  const combinedName = waterfall ? waterfall.provider.name : null;
+  const normalizedSources = [
+    ...new Set(
+      enriched.sources_used.flatMap((src) =>
+        combinedName && src === combinedName && matched.length > 0 ? matched : [src],
+      ),
+    ),
+  ];
+
+  return {
+    ...enriched,
+    sources_used: normalizedSources,
+  };
+}
+
 export async function runBatchEnrichment(
   deps: CrmWorkerDeps &
     LiveDomainEnrichmentDeps & {
@@ -677,7 +1024,7 @@ export async function runBatchEnrichment(
   ctx: ActorContext,
   objectSlug: string,
   recordIds: string[],
-  opts: { applyFields?: boolean } = {},
+  opts: { applyFields?: boolean; overwrite?: boolean } = {},
 ): Promise<{
   processed: number;
   succeeded: number;
@@ -685,15 +1032,18 @@ export async function runBatchEnrichment(
   results: Array<{ record_id: string; ok: boolean; sources_used?: string[]; error?: string }>;
 }> {
   const policy = await deps.v24.getEnrichmentPolicy(ctx);
-  const providers = resolveEnrichmentProvidersFromPolicy(policy, {
+  const providers = await resolveEnrichmentProvidersFromPolicyAsync(policy, {
     env: deps.env,
     fetchImpl: deps.fetchImpl,
+    resolveConnectToken: deps.resolveConnectToken,
+    orgId: ctx.orgId,
   });
 
   const liveDomainInPolicy =
     policy.provider_order.includes('live_domain') &&
     policy.providers_config?.live_domain?.enabled !== false;
-  const effectiveLiveDomainFetch = deps.liveDomainFetch ?? liveDomainInPolicy;
+  const effectiveLiveDomainFetch =
+    deps.liveDomainFetch ?? (process.env.CRM_LIVE_DOMAIN_ENRICH !== '0' && liveDomainInPolicy);
 
   let succeeded = 0;
   let failed = 0;
@@ -711,7 +1061,7 @@ export async function runBatchEnrichment(
         ctx,
         objectSlug,
         recordId,
-        { apply_fields: opts.applyFields ?? true },
+        { apply_fields: opts.applyFields ?? true, overwrite: opts.overwrite ?? false },
       );
 
       const matched = waterfall ? waterfall.matchedNames() : [];

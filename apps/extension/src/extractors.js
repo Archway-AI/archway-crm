@@ -407,8 +407,11 @@ export function sanitizeCompany(raw) {
  * Normalizes any candidate clipper payload into a strict object matching
  * `clipperUpsertRequestSchema` (`packages/contracts/src/v24.ts`).
  */
-export function buildClipperPayload(input) {
-  const source_url = normalizeUrl(input?.source_url, 1000) ?? 'https://app.crm.archwayai.com/';
+export function buildClipperPayload(input, opts = {}) {
+  const source_url =
+    normalizeUrl(input?.source_url, 1000) ??
+    normalizeUrl(opts?.fallbackSourceUrl, 1000) ??
+    '';
   const source_kind = VALID_SOURCE_KINDS.has(input?.source_kind) ? input.source_kind : 'webpage';
   const rawBucket = typeof input?.origin_bucket === 'string' ? input.origin_bucket.trim().toLowerCase() : '';
   const origin_bucket = VALID_ORIGIN_BUCKETS.has(rawBucket) ? rawBucket : undefined;

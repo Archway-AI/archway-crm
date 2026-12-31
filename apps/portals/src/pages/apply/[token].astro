@@ -23,6 +23,7 @@ interface PublicFormConfig {
   notes_placeholder: string;
   redirect_url: string | null;
   turnstile_required: boolean;
+  turnstile_site_key: string | null;
 }
 
 const DEFAULT_DEMO_FORM: PublicFormConfig = {
@@ -44,6 +45,7 @@ const DEFAULT_DEMO_FORM: PublicFormConfig = {
   notes_placeholder: 'Store locations, preferred delivery cadence, or Net-30 terms...',
   redirect_url: null,
   turnstile_required: false,
+  turnstile_site_key: null,
 };
 
 const token = Astro.params.token ?? '';
@@ -89,7 +91,14 @@ if (apiUrl && token && token !== 'demo') {
 let submitted: { assignedOwner: string; routingReason: string; message?: string; bookingUrl?: string | null } | null = null;
 let errorMsg: string | null = null;
 
-const form = Astro.request.method === 'POST' && !readIssue ? await Astro.request.formData() : null;
+let form: FormData | null = null;
+if (Astro.request.method === 'POST' && !readIssue) {
+  try {
+    form = await Astro.request.formData();
+  } catch {
+    errorMsg = 'Could not read your form submission. Please try again.';
+  }
+}
 const draftValue = (name: string) => errorMsg ? String(form?.get(name) ?? '') : '';
 
 if (form) {
@@ -124,8 +133,9 @@ if (form) {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(15_000),
       });
-      const json = (await res.json()) as {
+      const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
         assigned_owner_id?: string;
         routing_reason?: string;
@@ -133,8 +143,13 @@ if (form) {
         redirect_url?: string;
         booking_handoff_url?: string;
         error?: { message?: string };
-      };
-      if (!res.ok || !json.ok) {
+      } | null;
+      if (!json) {
+        errorMsg =
+          res.status >= 500
+            ? 'The application may already have been received. Check with the recipient before sending again.'
+            : 'Form submission failed.';
+      } else if (!res.ok || !json.ok) {
         errorMsg = buyerError(json.error?.message) ?? 'Form submission failed.';
       } else if (json.redirect_url && json.redirect_url.startsWith('https://')) {
         return Astro.redirect(json.redirect_url, 303);
@@ -316,12 +331,16 @@ const emailError = errorMsg?.startsWith('Enter a valid work email');
           </label>
         )}
 
-        {formConfig.turnstile_required && <div class="turnstile-slot" data-turnstile-slot>
-          <span>Verification required</span>
-          <span class="mono" style="font-size: 0.75rem; color: var(--dim);">
-            Cloudflare Turnstile
-          </span>
-        </div>}
+        {formConfig.turnstile_required && formConfig.turnstile_site_key ? (
+          <div class="turnstile-slot" data-turnstile-slot>
+            <script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+            <div class="cf-turnstile" data-sitekey={formConfig.turnstile_site_key}></div>
+          </div>
+        ) : formConfig.turnstile_required ? (
+          <div class="turnstile-slot" data-turnstile-slot role="status">
+            <span>Human verification is required, but Turnstile is not configured for this form.</span>
+          </div>
+        ) : null}
 
         <div class="form-actions">
           <span class="trust-note">{token === 'demo' ? 'Sample only. No details will be sent.' : 'We use these details to answer you.'}</span>

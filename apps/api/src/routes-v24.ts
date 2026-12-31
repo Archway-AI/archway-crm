@@ -47,7 +47,7 @@ import {
   deriveOrgSlackSigningSecret,
   dispatchSlackMessage,
   embedTexts,
-  enrichRecordWaterfall,
+  enrichRecordWithOrgPolicy,
   evaluateTerritoryRules,
   formatScimGroupResource,
   formatScimListResponse,
@@ -55,7 +55,6 @@ import {
   indexOrgSemanticCorpus,
   parseSlackInteractionPayload,
   recomputeOrgRelationshipScores,
-  resolveEnrichmentProvidersFromPolicy,
   resolveSlackSecretRef,
   runAskV24,
   runBatchEnrichment,
@@ -815,7 +814,7 @@ export function registerV24Routes(
       actor,
       c.req.param('slug'),
       parsed.record_ids,
-      { applyFields: parsed.apply_fields },
+      { applyFields: parsed.apply_fields, overwrite: parsed.overwrite },
     );
     return c.json({ ok: true, ...out });
   });
@@ -1163,16 +1162,14 @@ export function registerV24Routes(
     } = await storeClip(repo, actor, parsed);
     let enrichment: Record<string, unknown> | null = null;
     if (parsed.auto_enrich) {
-      const policy = await v24.getEnrichmentPolicy(actor).catch(() => null);
-      const providers = policy ? resolveEnrichmentProvidersFromPolicy(policy) : [];
       const enrichTarget = companyRecord
         ? { slug: 'company', id: String(companyRecord.id) }
         : personRecord
           ? { slug: 'person', id: String(personRecord.id) }
           : null;
       if (enrichTarget) {
-        enrichment = (await enrichRecordWaterfall(
-          { ...workerDeps, enrichmentProviders: providers },
+        enrichment = (await enrichRecordWithOrgPolicy(
+          { ...workerDeps, v24 },
           actor,
           enrichTarget.slug,
           enrichTarget.id,

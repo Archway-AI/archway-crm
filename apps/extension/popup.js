@@ -5,13 +5,13 @@
 import {
   buildClipperPayload,
   defaultOriginBucketForSourceKind,
-  detectPageContext,
   domainToCompanyName,
   normalizeDomain,
   normalizeEmail,
   pageHost,
   splitPersonName,
 } from './src/extractors.js';
+import { extractTabPageContext } from './src/dom-snapshot.js';
 import { ArchwayApiError, ArchwayCrmExtensionClient, DEFAULT_BASE_URL, describeClipResult } from './src/api-client.js';
 
 const STORAGE_KEY = 'archwayCrmConfig';
@@ -190,21 +190,14 @@ async function detectActiveTab() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     state.activeWindowId = tab?.windowId;
     if (tab?.url && /^https?:\/\//i.test(tab.url)) {
-      const virtualDoc = {
-        title: tab.title ?? '',
-        URL: tab.url,
-        location: { href: tab.url },
-        querySelector: () => null,
-        querySelectorAll: () => [],
-      };
-      detected = detectPageContext(virtualDoc, tab.url);
+      detected = await extractTabPageContext(tab, chrome.scripting);
     }
   }
   offerHost(pageHost(detected));
 
   if (!detected) {
     detected = buildClipperPayload({
-      source_url: 'https://app.crm.archwayai.com/',
+      source_url: '',
       source_kind: 'webpage',
     });
   }

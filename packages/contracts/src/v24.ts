@@ -161,6 +161,20 @@ export const enrichmentPolicyUpsertSchema = z.object({
 export const enrichBatchRequestSchema = z.object({
   record_ids: z.array(z.string().uuid()).min(1).max(50),
   apply_fields: z.boolean().default(true),
+  overwrite: z.boolean().default(false),
+}).strict();
+
+export const apolloProspectSearchRequestSchema = z.object({
+  q_keywords: z.string().min(1).max(200).optional(),
+  person_titles: z.array(z.string().min(1).max(120)).max(25).optional(),
+  person_locations: z.array(z.string().min(1).max(120)).max(25).optional(),
+  person_seniorities: z.array(z.string().min(1).max(64)).max(15).optional(),
+  q_organization_domains: z.array(z.string().min(1).max(200)).max(50).optional(),
+  organization_locations: z.array(z.string().min(1).max(120)).max(25).optional(),
+  organization_num_employees_ranges: z.array(z.string().min(1).max(40)).max(20).optional(),
+  page: z.number().int().min(1).max(100).default(1),
+  per_page: z.number().int().min(1).max(50).default(20),
+  import_to_crm: z.boolean().default(false),
 }).strict();
 
 export const relationshipTierSchema = z.enum(['very_strong', 'strong', 'warm', 'weak', 'cold']);
@@ -420,6 +434,7 @@ export type SlackConnectionUpsert = z.infer<typeof slackConnectionUpsertSchema>;
 export type SlackNotifyRequest = z.infer<typeof slackNotifyRequestSchema>;
 export type EnrichmentProviderSlug = z.infer<typeof enrichmentProviderSlugSchema>;
 export type EnrichmentPolicyUpsert = z.infer<typeof enrichmentPolicyUpsertSchema>;
+export type ApolloProspectSearchRequest = z.infer<typeof apolloProspectSearchRequestSchema>;
 export type RelationshipTier = z.infer<typeof relationshipTierSchema>;
 export type ViewColumnsConfig = z.infer<typeof viewColumnsConfigSchema>;
 export type RecordLayoutUpsert = z.infer<typeof recordLayoutUpsertSchema>;

@@ -225,6 +225,31 @@ describe('v2.4 dense semantic embeddings', () => {
     assert.ok(chunks[1].includes(tailOfFirst.slice(-12)), 'expected adjacent chunks to share overlap');
   });
 
+  it('supports NEON_AI_GATEWAY_TOKEN fallback alongside NEON_AI_GATEWAY_API_KEY', async () => {
+    let seenUrl = '';
+    let seenAuth = '';
+    const res = await embedTexts(['hello neon gateway'], {
+      env: {
+        NEON_AI_GATEWAY_TOKEN: 'neon_tok_123',
+        NEON_AI_GATEWAY_BASE_URL: 'https://gateway.neon.example/v1',
+      },
+      fetchImpl: async (url, init) => {
+        seenUrl = String(url);
+        seenAuth = init.headers.authorization;
+        return new Response(
+          JSON.stringify({
+            data: [{ index: 0, embedding: Array.from({ length: 16 }, (_, i) => i / 16) }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    assert.equal(res.usedApi, true);
+    assert.equal(res.dimensions, 16);
+    assert.equal(seenUrl, 'https://gateway.neon.example/v1/embeddings');
+    assert.equal(seenAuth, 'Bearer neon_tok_123');
+  });
+
   it('calls OpenAI-compatible /v1/embeddings when configured', async () => {
     let seenUrl = '';
     let seenAuth = '';

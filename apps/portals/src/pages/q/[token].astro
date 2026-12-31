@@ -42,11 +42,16 @@ let commentDraft = { name: '', email: '', body: '' };
 let docDraft = { title: '', doc_kind: 'order_form', url: '', name: '', email: '' };
 
 if (Astro.request.method === 'POST') {
-  const form = await Astro.request.formData();
-  const intent = String(form.get('intent') ?? 'accept');
+  let form: FormData | null = null;
+  try {
+    form = await Astro.request.formData();
+  } catch {
+    submitError = 'Could not read your submission. Please try again.';
+  }
+  const intent = form ? String(form.get('intent') ?? 'accept') : '';
   const apiUrl = getCrmApiUrl();
 
-  if (intent === 'comment') {
+  if (form && intent === 'comment') {
     commentDraft = {
       name: String(form.get('author_name') ?? '').trim(),
       email: String(form.get('author_email') ?? '').trim(),
@@ -75,7 +80,7 @@ if (Astro.request.method === 'POST') {
         commentDraft = { name: commentDraft.name, email: commentDraft.email, body: '' };
       }
     }
-  } else if (intent === 'milestone_toggle') {
+  } else if (form && intent === 'milestone_toggle') {
     const milestoneId = String(form.get('milestone_id') ?? '');
     const status = form.get('status') === 'completed' ? 'completed' : 'pending';
     if (!/^[0-9a-f-]{36}$/i.test(milestoneId)) {
@@ -95,7 +100,7 @@ if (Astro.request.method === 'POST') {
       }
       if (!milestoneError) toggledMilestone = { id: milestoneId, status };
     }
-  } else if (intent === 'share_document') {
+  } else if (form && intent === 'share_document') {
     docDraft = {
       title: String(form.get('doc_title') ?? '').trim(),
       doc_kind: String(form.get('doc_kind') ?? 'other').trim() || 'other',
@@ -135,7 +140,7 @@ if (Astro.request.method === 'POST') {
         docDraft = { title: '', doc_kind: validKind, url: '', name: docDraft.name, email: docDraft.email };
       }
     }
-  } else if (intent === 'checkout') {
+  } else if (form && intent === 'checkout') {
     submitErrorTitle = 'Unable to record payment';
     const payerEmail = String(form.get('payer_email') ?? '').trim();
     const paymentMethod = String(form.get('payment_method') ?? 'ach').trim();
@@ -151,16 +156,17 @@ if (Astro.request.method === 'POST') {
             payment_method: paymentMethod,
             po_number: poNumber || undefined,
           }),
+          signal: AbortSignal.timeout(15_000),
         });
-        const json = (await res.json()) as {
+        const json = (await res.json().catch(() => null)) as {
           ok?: boolean;
           paymentStatus?: string;
           paymentReference?: string;
           alreadyProcessed?: boolean;
           quote?: PublicQuoteData['quote'];
           error?: { code?: string; message?: string };
-        };
-        if (res.status >= 500 || (res.ok && (!json.ok || !json.paymentStatus))) {
+        } | null;
+        if (res.status >= 500 || !json || (res.ok && (!json.ok || !json.paymentStatus))) {
           paymentUnconfirmed = true;
         } else if (!res.ok || !json.ok || !json.paymentStatus) {
           submitError = json.error?.code === 'INVALID_REQUEST'
@@ -186,7 +192,7 @@ if (Astro.request.method === 'POST') {
     } else {
       submitError = 'Payer email is required to confirm settlement.';
     }
-  } else {
+  } else if (form) {
     const signerName = String(form.get('signer_name') ?? '').trim();
     const signerEmail = String(form.get('signer_email') ?? '').trim();
     const signerTitle = String(form.get('signer_title') ?? '').trim();
@@ -206,9 +212,16 @@ if (Astro.request.method === 'POST') {
             signer_title: signerTitle || undefined,
             po_number: poNumber || undefined,
           }),
+          signal: AbortSignal.timeout(15_000),
         });
-        const json = (await res.json()) as { ok?: boolean; allSigned?: boolean; error?: { code?: string; message?: string } };
-        if (!res.ok || !json.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          allSigned?: boolean;
+          error?: { code?: string; message?: string };
+        } | null;
+        if (!json) {
+          submitError = 'We could not confirm your signature. Check the quote before signing again.';
+        } else if (!res.ok || !json.ok) {
           signingBlocked = json.error?.code === 'SIGNER_OUT_OF_ORDER';
           if (!signingBlocked) submitError = buyerError(json.error?.message) ?? 'Could not record quote acceptance.';
         } else if (json.allSigned === false) {
@@ -316,6 +329,8 @@ const safeBookingHref =
   rawBookingUrl && (rawBookingUrl.startsWith('https://') || rawBookingUrl.startsWith('/book/'))
     ? rawBookingUrl
     : null;
+const rawCheckoutUrl = paymentQuote?.payment_checkout_url ?? null;
+const safeCheckoutHref = rawCheckoutUrl && /^https:\/\//i.test(rawCheckoutUrl) ? rawCheckoutUrl : null;
 ---
 <PortalLayout
   title={result.ok ? result.data.quote.title : 'Quote Room'}
@@ -543,7 +558,18 @@ const safeBookingHref =
               {safeBookingHref && <a class="btn btn-secondary btn-sm" href={safeBookingHref} target={safeBookingHref.startsWith('https://') ? '_blank' : undefined} rel="noopener noreferrer">Book a call</a>}
             </nav>
           )}
-          {paymentStatus === 'pending' && <p>Payment stays pending until we receive confirmation.</p>}
+          {paymentStatus === 'pending' && (
+            <div>
+              <p>Payment stays pending until we receive confirmation.</p>
+              {safeCheckoutHref && (
+                <div style="margin-top: 0.75rem;">
+                  <a class="btn" href={safeCheckoutHref} target="_blank" rel="noopener noreferrer">
+                    Pay via Checkout
+                  </a>
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
       {checkoutOpen && pending.offline && (
@@ -560,6 +586,13 @@ const safeBookingHref =
               Amount due {quoteAmount(result.data.quote.total_cents)}{currencyLabel}
               {paymentReference ? ` Current reference: ${paymentReference}.` : ''}
             </p>
+            {safeCheckoutHref && (
+              <div style="margin-top: 0.75rem;">
+                <a class="btn" href={safeCheckoutHref} target="_blank" rel="noopener noreferrer">
+                  Pay via Checkout
+                </a>
+              </div>
+            )}
           </div>
           <form method="post" class="portal-form">
             <input type="hidden" name="intent" value="checkout" />

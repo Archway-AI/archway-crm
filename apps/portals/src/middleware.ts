@@ -6,13 +6,17 @@ const PUBLIC_CACHEABLE_PATHS = new Set([
   '/q/demo',
   '/apply/demo',
   '/book/demo',
+  '/estimate/demo',
 ]);
 
 export const onRequest = defineMiddleware(async (context, next) => {
   const response = await next();
   const pathname = context.url.pathname;
   const isEmbedPortal =
-    (pathname.startsWith('/apply/') || pathname.startsWith('/book/') || pathname.startsWith('/q/')) &&
+    (pathname.startsWith('/apply/') ||
+      pathname.startsWith('/book/') ||
+      pathname.startsWith('/q/') ||
+      pathname.startsWith('/estimate/')) &&
     context.url.searchParams.get('embed') === '1';
 
   response.headers.set('X-Content-Type-Options', 'nosniff');

@@ -151,6 +151,7 @@ export const enrichRecordRequestSchema = z.object({
   domain: z.string().max(255).optional(),
   email: z.string().email().optional(),
   apply_fields: z.boolean().default(true),
+  overwrite: z.boolean().default(false),
 }).strict();
 
 export const upsertCalendarConnectionSchema = z.object({

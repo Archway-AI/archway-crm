@@ -15,6 +15,11 @@ import {
   pageHost,
 } from '../src/extractors.js';
 import {
+  capturePageSnapshot,
+  createSnapshotDocument,
+  extractTabPageContext,
+} from '../src/dom-snapshot.js';
+import {
   ArchwayApiError,
   ArchwayCrmExtensionClient,
   DEFAULT_BASE_URL,
@@ -701,9 +706,17 @@ describe('ArchwayCrmExtensionClient lookup, ask, and notes', () => {
     });
   });
 
-  it('keeps HTTP errors, network errors, and missing relationship scores apart', async () => {
+  it('keeps HTTP errors, network errors, and relationship endpoint path accurate', async () => {
+    const requestedUrls = [];
     const answering = (reply) =>
-      new ArchwayCrmExtensionClient({ baseUrl: DEFAULT_BASE_URL, bearerToken: 'fake_test_key', fetch: async () => reply() });
+      new ArchwayCrmExtensionClient({
+        baseUrl: DEFAULT_BASE_URL,
+        bearerToken: 'fake_test_key',
+        fetch: async (url) => {
+          requestedUrls.push(String(url));
+          return reply();
+        },
+      });
     const error = (status, code) => mockResponse({ status, json: { ok: false, error: { code, message: code } } });
 
     await assert.rejects(
@@ -715,6 +728,95 @@ describe('ArchwayCrmExtensionClient lookup, ask, and notes', () => {
       { code: 'NETWORK_ERROR', status: 0 },
     );
     assert.equal(await answering(() => error(404, 'NOT_FOUND')).getRelationshipScore('person', ID.person), null);
+    const score = await answering(() =>
+      mockResponse({ json: { ok: true, relationship: { score: 82, tier: 'very_strong' } } }),
+    ).getRelationshipScore('person', ID.person);
+    assert.deepEqual(score, { score: 82, tier: 'very_strong' });
+    assert.equal(
+      requestedUrls.at(-1),
+      `${DEFAULT_BASE_URL}/v1/objects/person/records/${ID.person}/relationship`,
+    );
+  });
+
+  it('uses configured baseUrl origin instead of hardcoded hosted URL when source_url is absent', async () => {
+    const empty = buildClipperPayload({ source_kind: 'webpage' });
+    assert.equal(empty.source_url, '');
+
+    const { client, calls } = mcpClient(
+      { crm_clip_upsert: storedClip },
+      { baseUrl: 'https://crm.selfhosted.example/api' },
+    );
+    await client.upsertClip({
+      source_url: '',
+      source_kind: 'webpage',
+      person: { full_name: 'Maya Patel', email: 'maya@acmerobotics.io' },
+    });
+    assert.equal(calls[0].args.source_url, 'https://crm.selfhosted.example/');
+  });
+
+  it('extractTabPageContext runs self-contained capturePageSnapshot via chrome.scripting.executeScript', async () => {
+    const vm = await import('node:vm');
+    const url = 'https://mail.google.com/mail/u/0/#inbox/FMfcgzQXK999';
+    const pageDoc = makeFakeDoc({
+      title: 'Renewal Quote - rep@acme.io - Gmail',
+      url,
+      selectors: {
+        'h2.hP': makeFakeElement({ text: 'Annual Renewal Pricing' }),
+        'span.gD[email]': makeFakeElement({
+          text: 'Elena Vasquez',
+          attrs: { email: 'elena@helix-bio.com', name: 'Elena Vasquez' },
+        }),
+        '.a3s.aiL': makeFakeElement({ text: 'Ready to sign 120 seats on Friday.' }),
+      },
+    });
+
+    const scriptCalls = [];
+    const scriptingApi = {
+      async executeScript(details) {
+        scriptCalls.push(details);
+        // Execute serialized function in a fresh VM realm to prove it has zero module closures.
+        const fnSource = `(${details.func.toString()})()`;
+        const result = vm.runInNewContext(fnSource, {
+          document: pageDoc,
+          location: { href: url },
+        });
+        return [{ result }];
+      },
+    };
+
+    const ctx = await extractTabPageContext(
+      { id: 42, url, title: 'Renewal Quote - rep@acme.io - Gmail' },
+      scriptingApi,
+    );
+    assert.equal(scriptCalls.length, 1);
+    assert.deepEqual(scriptCalls[0].target, { tabId: 42 });
+    assert.equal(scriptCalls[0].func, capturePageSnapshot);
+    assertMatchesClipperSchema(ctx);
+    assert.equal(ctx.source_kind, 'gmail_thread');
+    assert.equal(ctx.person.email, 'elena@helix-bio.com');
+    assert.equal(ctx.company.domain, 'helix-bio.com');
+    assert.match(ctx.note, /Annual Renewal Pricing/);
+    assert.match(ctx.note, /120 seats on Friday/);
+
+    const restricted = await extractTabPageContext({ id: 7, url: 'chrome://extensions/', title: 'Extensions' }, scriptingApi);
+    assert.equal(restricted, null);
+    assert.equal(scriptCalls.length, 1);
+
+    const fallback = await extractTabPageContext(
+      { id: 99, url: 'https://www.linkedin.com/in/liam-chen/', title: 'Liam Chen - CTO - Orbit Cloud | LinkedIn' },
+      {
+        async executeScript() {
+          throw new Error('Cannot access contents of url');
+        },
+      },
+    );
+    assert.equal(fallback.source_kind, 'linkedin_person');
+    assert.equal(fallback.person.first_name, 'Liam');
+    assert.equal(fallback.company.name, 'Orbit Cloud');
+
+    const rebuilt = createSnapshotDocument({ title: 'Test', url: 'https://example.com/' });
+    assert.equal(rebuilt.title, 'Test');
+    assert.equal(rebuilt.querySelector('h1'), null);
   });
 
   it('supports 4-audience LinkedIn origin_bucket selection and captureToRouter() (Wave Q)', async () => {
@@ -796,15 +898,37 @@ describe('dist/manifest.json bundle integrity', () => {
     const manifest = validation.manifest;
     assert.equal(manifest.manifest_version, 3);
     assert.equal(manifest.version, '2.5.0');
-    assert.deepEqual(manifest.permissions, ['activeTab', 'storage', 'sidePanel']);
+    assert.deepEqual(manifest.permissions, ['activeTab', 'scripting', 'storage', 'sidePanel']);
     assert.deepEqual(manifest.host_permissions, ['https://api.crm.archwayai.com/*']);
-    assert.deepEqual(manifest.optional_host_permissions, ['https://*/*', 'http://localhost/*']);
+    assert.deepEqual(manifest.optional_host_permissions, [
+      'https://*/*',
+      'http://localhost/*',
+      'http://127.0.0.1/*',
+    ]);
     assert.equal(manifest.action.default_popup, 'popup.html');
     assert.equal(manifest.side_panel.default_path, 'sidepanel.html');
     assert.equal(manifest.background.service_worker, 'background.js');
     assert.equal(manifest.background.type, 'module');
 
-    for (const rel of ['manifest.json', 'popup.html', 'popup.js', 'sidepanel.html', 'sidepanel.js', 'background.js', 'styles.css', 'src/extractors.js', 'src/api-client.js']) {
+    for (const size of ['16', '32', '48', '128']) {
+      assert.equal(manifest.icons[size], `icons/icon-${size}.png`);
+      assert.equal(manifest.action.default_icon[size], `icons/icon-${size}.png`);
+      const pngBytes = readFileSync(path.join(DIST_DIR, `icons/icon-${size}.png`));
+      assert.deepEqual([...pngBytes.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    }
+
+    for (const rel of [
+      'manifest.json',
+      'popup.html',
+      'popup.js',
+      'sidepanel.html',
+      'sidepanel.js',
+      'background.js',
+      'styles.css',
+      'src/extractors.js',
+      'src/dom-snapshot.js',
+      'src/api-client.js',
+    ]) {
       assert.equal(existsSync(path.join(DIST_DIR, rel)), true, `Missing dist file: ${rel}`);
     }
 

@@ -14,7 +14,6 @@ import {
   chunkedCsvIngestRequestSchema,
   claimAgentLeaseSchema,
   classifyReplyRequestSchema,
-  commercePaymentWebhookSchema,
   composeRecordEmailSchema,
   compositeRequestSchema,
   createAccountMemorySchema,
@@ -130,7 +129,6 @@ import {
   extractUserPreferenceCandidates,
   normalizeThreadKey,
   simulateCrmAction,
-  verifySignedWebhookSignature,
   type ActorContext,
   type CaptureMode,
   type CrmRepository,
@@ -230,6 +228,7 @@ import {
   processProviderTranscript,
   processTranscriptToCrm,
   recomputeOrgRelationshipScores,
+  enrichRecordWithOrgPolicy,
   resolveEnrichmentProvidersFromPolicy,
   resolveTranscriptTargetDeal,
   resumeRepCadenceRun,
@@ -263,6 +262,7 @@ import { mutateWithRecordEvent } from './record-events.js';
 import { storeClip } from './clipper.js';
 import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
+import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
@@ -322,7 +322,9 @@ export interface CrmApiConfig {
   portalSigningSecret?: string;
   webhookMasterSecret?: string;
   commerceWebhookSecret?: string;
+  stripeWebhookSecret?: string;
   webhookFetch?: typeof fetch;
+  enrichmentFetch?: typeof fetch;
   allowPrivateWebhookUrls?: boolean;
   shadow?: CrmShadowConfig;
   shadowFetch?: typeof fetch;
@@ -336,6 +338,7 @@ export interface CrmApiConfig {
   calendarAdapters?: Partial<Record<ExternalCalendarProvider, ExternalCalendarAdapter>>;
   oauthFetch?: typeof fetch;
   turnstileSecretKey?: string;
+  turnstileSiteKey?: string;
   verifyTurnstile?: (token: string) => Promise<boolean>;
   mailboxAdapters?: Partial<Record<RepMailboxProvider, RepMailboxAdapter>>;
   ledger?: ActionLedgerPort;
@@ -466,6 +469,11 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
+  const stripeWebhookSecret =
+    cfg.stripeWebhookSecret ??
+    process.env.STRIPE_WEBHOOK_SECRET ??
+    process.env.CRM_STRIPE_WEBHOOK_SECRET ??
+    commerceWebhookSecret;
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
   const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
   const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
@@ -864,8 +872,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
       ctx: ActorContext,
       objectSlug: string,
       recordId: string,
-      input: { domain?: string; email?: string; apply_fields: boolean },
-    ) => enrichRecordWaterfall(workerDeps, ctx, objectSlug, recordId, input),
+      input: { domain?: string; email?: string; apply_fields: boolean; overwrite?: boolean },
+    ) => enrichRecordWithOrgPolicy({ ...workerDeps, v24, fetchImpl: cfg.enrichmentFetch }, ctx, objectSlug, recordId, input),
     listAgentPrincipals: (ctx: ActorContext) => enterprise.listAgentPrincipals(ctx),
     priceQuotePreview: (
       ctx: ActorContext,
@@ -5656,41 +5664,16 @@ export function createCrmApp(cfg: CrmApiConfig) {
    * Authenticates strictly via HMAC-SHA256 `x-archway-signature: t=<sec>,v1=<hex>`
    * with a 5-minute replay window before executing under Postgres 18 FORCE RLS.
    */
-  app.post('/v1/commerce/payments/webhook', async (c) => {
-    const rawBody = await c.req.text();
-    const sigCheck = verifySignedWebhookSignature(
-      rawBody,
-      c.req.header('x-archway-signature'),
+  app.post('/v1/commerce/payments/webhook', (c) =>
+    handleCommercePaymentWebhook(c, {
+      revenue,
+      emitEvent: async (orgId, eventType, payload) => {
+        await events.emit(orgId, eventType, payload);
+      },
       commerceWebhookSecret,
-    );
-    if (!sigCheck.ok) {
-      return c.json(
-        { ok: false, error: { code: 'INVALID_WEBHOOK_SIGNATURE', message: sigCheck.reason } },
-        401,
-      );
-    }
-    let bodyJson: unknown;
-    try {
-      bodyJson = JSON.parse(rawBody);
-    } catch {
-      return c.json({ ok: false, error: { code: 'INVALID_JSON', message: 'Malformed JSON body' } }, 400);
-    }
-    const parsed = commercePaymentWebhookSchema.parse(bodyJson);
-    const out = await revenue.confirmQuotePaymentSettlement(parsed.org_id, parsed);
-    if (!out.alreadySettled && out.paymentStatus === 'paid') {
-      await events.emit(parsed.org_id, 'crm_quote_paid', {
-        quote_id: String(out.quote.id),
-        deal_id: out.dealId,
-        provider: parsed.provider,
-        payment_status: out.paymentStatus,
-        payment_reference: out.paymentReference,
-        amount_cents: Number(out.quote.total_cents),
-        currency: String(out.quote.currency),
-        occurred_at: new Date().toISOString(),
-      });
-    }
-    return c.json({ ok: true, ...out });
-  });
+      stripeWebhookSecret,
+    }),
+  );
 
   const sanitizePublicHttpsUrl = (raw: unknown): string | null => {
     if (typeof raw !== 'string') return null;
@@ -5788,6 +5771,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
         redirect_url: safeRedirect,
         booking_url: safeBookingUrl,
         turnstile_required: Boolean(cfg.turnstileSecretKey || cfg.verifyTurnstile),
+        turnstile_site_key: cfg.turnstileSiteKey ?? process.env.CLOUDFLARE_TURNSTILE_SITE_KEY ?? null,
       },
     });
   });
@@ -9526,8 +9510,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     }
     const raw = await c.req.json().catch(() => ({}));
     const parsed = enrichRecordRequestSchema.parse(raw);
-    const enrichment = await enrichRecordWaterfall(
-      workerDeps,
+    const enrichment = await enrichRecordWithOrgPolicy(
+      { ...workerDeps, v24, fetchImpl: cfg.enrichmentFetch },
       actor,
       c.req.param('slug'),
       c.req.param('id'),
@@ -11296,6 +11280,13 @@ export function createCrmApp(cfg: CrmApiConfig) {
     events,
     ledger: cfg.ledger,
     resolveActorPolicy,
+  });
+
+  registerGtmCompatRoutes(app, {
+    v24,
+    phase4,
+    workerDeps,
+    enrichmentFetch: cfg.enrichmentFetch,
   });
 
   // =========================================================================

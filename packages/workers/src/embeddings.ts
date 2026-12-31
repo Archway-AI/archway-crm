@@ -307,7 +307,11 @@ export async function embedTexts(texts: string[], opts: EmbedTextsOptions = {}):
     : DEFAULT_TIMEOUT_MS;
 
   if (mode !== 'deterministic' && mode !== 'off' && mode !== 'none') {
-    const openAiKey = env.CRM_EMBEDDING_API_KEY || env.OPENAI_API_KEY || env.NEON_AI_GATEWAY_API_KEY;
+    const openAiKey =
+      env.CRM_EMBEDDING_API_KEY ||
+      env.OPENAI_API_KEY ||
+      env.NEON_AI_GATEWAY_API_KEY ||
+      env.NEON_AI_GATEWAY_TOKEN;
     if (openAiKey && (mode === 'auto' || mode === 'openai' || mode === 'openai_compatible')) {
       const baseUrl = env.CRM_EMBEDDING_API_KEY
         ? (env.CRM_EMBEDDING_BASE_URL ?? 'https://api.openai.com/v1')
