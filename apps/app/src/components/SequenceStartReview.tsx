@@ -15,7 +15,7 @@ export function SequenceStartReview({ sender, recipient, sequence, busy, unconfi
   const [confirmed, setConfirmed] = useState(false);
   if (unconfirmed) {
     return (
-      <div role="alert" style={{ gridColumn: '1 / -1', overflowWrap: 'anywhere' }}>
+      <div role="note" style={{ gridColumn: '1 / -1', overflowWrap: 'anywhere' }}>
         Enrollment in {sequence?.name} was not confirmed. Automatic emails may already be scheduled.{' '}
         <Link href="/inbox?tab=sequences">Check Sequences</Link> before starting again.
       </div>

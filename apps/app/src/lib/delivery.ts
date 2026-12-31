@@ -40,7 +40,7 @@ export function enrollmentOutcome(status: number, reply: {
     return { kind: 'confirmed' } as const;
   }
   const message = reply?.error?.message;
-  if ([400, 401, 403, 404, 409, 422].includes(status) && !reply?.ok && !id &&
+  if ([400, 401, 403, 404, 409, 422, 429].includes(status) && !reply?.ok && !id &&
       typeof message === 'string' && message.trim()) {
     return { kind: 'rejected', message } as const;
   }

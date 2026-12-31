@@ -22,13 +22,13 @@ test('advance does not grant approval for a held email', () => {
 test('only a confirmed run or clear rejection settles automatic enrollment', () => {
   assert.equal(enrollmentOutcome(201, { ok: true, run: { id: 'run' } }).kind, 'confirmed');
   const error = { message: 'Sending is locked.' };
-  for (const status of [400, 401, 403, 404, 409, 422]) {
+  for (const status of [400, 401, 403, 404, 409, 422, 429]) {
     assert.deepEqual(enrollmentOutcome(status, { error }), { kind: 'rejected', message: error.message });
   }
   for (const [status, reply] of [
     [200, null], [201, { ok: true }], [201, { ok: true, run: { id: '  ' } }],
     [201, { ok: true, run: { id: 3 } }], [403, { error: { message: {} } }],
-    [409, { error, run: { id: 'run' } }], [408, { error }], [500, { error }],
+    [409, { error, run: { id: 'run' } }], [408, { error }], [429, null], [500, { error }],
   ]) {
     assert.equal(enrollmentOutcome(status, reply).kind, 'uncertain');
   }
