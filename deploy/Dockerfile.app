@@ -36,6 +36,6 @@ COPY --from=builder --chown=node:node /app/apps/app ./apps/app
 USER node
 WORKDIR /app/apps/app
 EXPOSE 3020
-HEALTHCHECK --interval=15s --timeout=3s --start-period=20s --start-interval=2s --retries=5 \
+HEALTHCHECK --interval=5s --timeout=3s --start-period=20s --retries=5 \
   CMD ["node", "-e", "const p=process.env.PORT||'3020';fetch('http://127.0.0.1:'+p+'/api/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 CMD ["sh", "-c", "exec ./node_modules/.bin/next start -H 0.0.0.0 -p ${PORT:-3020}"]
