@@ -203,6 +203,21 @@ test('scheduled cadence work must respect a newer stop, step or due time',
       };
     }
 
+    await t.test('an escalation committed during mailbox preparation prevents the dispatch claim', async () => {
+      const { deps, run, person, send, read, advance } = await fixture();
+      deps.resolveConnectToken = async () => {
+        const result = await deps.phase2.syncHelpdeskTicket(ctx, {
+          contact_email: person.primary_email_norm, ticket_id: 'ACME: 17',
+          subject: 'Order update', priority: 'urgent', status: 'escalated',
+        });
+        assert.equal(result.personId, person.id);
+      };
+      assert.equal(await advance(), 'paused_support_escalation');
+      assert.equal((await read()).status, 'paused');
+      assert.deepEqual(await claims(run), []);
+      assert.equal(send.mock.callCount(), 0);
+    });
+
     await t.test('a rolled back claim never reaches transport and leaves the step eligible', async () => {
       const { deps, run, send, advance } = await fixture();
       deps.pool = failAfter('INSERT INTO public.crm_cadence_dispatch_claims');

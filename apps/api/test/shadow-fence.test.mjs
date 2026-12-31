@@ -275,9 +275,8 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
           const text = String(sql);
           if (text.includes('FROM public.crm_cadence_runs')) return { rows: [cadenceRun], rowCount: 1 };
           if (text.includes('FROM public.crm_people')) {
-            return { rows: [{ primary_email_norm: 'prospect@example.com', consent_state: 'granted' }], rowCount: 1 };
+            return { rows: [{ id: cadenceRun.person_id, primary_email_norm: 'prospect@example.com', consent_state: 'granted' }], rowCount: 1 };
           }
-          if (text.includes('FROM public.crm_activities')) return { rows: [], rowCount: 0 };
           return { rows: [], rowCount: 1 };
         },
         release: () => {},
@@ -289,6 +288,9 @@ describe('Archway CRM shadow safety fence (API + Webhooks + Workers + Calendar)'
         pool: fakeCadencePool,
         repo: {},
         phase2: {
+          async getCommercialEligibilityFlags() {
+            return { [cadenceRun.person_id]: { is_existing_customer: false, has_open_critical_support: false } };
+          },
           async getRecipientConsentAndDailyCount() {
             return {
               dailySentCount: 0,

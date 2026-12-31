@@ -151,6 +151,12 @@ BEGIN
     failures := failures || ARRAY['snapshot recapture column'];
   END IF;
 
+  IF NOT EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.crm_activities')
+    AND attname = 'helpdesk_ticket_json' AND atttypid = 'jsonb'::regtype
+    AND NOT attisdropped AND NOT attnotnull AND NOT atthasdef AND attgenerated = '') THEN
+    failures := failures || ARRAY['Helpdesk ticket metadata column'];
+  END IF;
+
   IF cardinality(failures) > 0 THEN
     RAISE EXCEPTION 'CRM_RESTORE_NOT_READY: %', array_to_string(failures, ', ');
   END IF;
