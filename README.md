@@ -8,6 +8,8 @@
 
 Archway CRM is an Apache-2.0, self-hosted B2B AI CRM built on Rust and WebAssembly (`crates/crm-kernel`), TypeScript and Hono, PostgreSQL 18 with `FORCE ROW LEVEL SECURITY` across 91 tenant tables, Next.js 16, Astro 5, and optional Temporal. Every query compiles through the Rust/WASM kernel with zero raw SQL interpolation, every tenant table fails closed under the least-privilege `crm_app` role, and every high-risk AI action requires an explicit approval warrant. Analytical snapshots and semantic rollup queries export in DuckDB-compatible NDJSON and SQL formats.
 
+[![Archway CRM interactive buyer quote portal](docs/assets/crm-deal-room-portal.png)](https://portals.crm.archwayai.com/q/demo)
+
 ## Quickstart
 
 Install Docker and OpenSSL, then clone the repository and boot the full self-hosted stack with a seeded B2B workspace (`org_demo`). See [database bootstrap timing](docs/database.md#database-bootstrap-timing) for measured install times and full-stack timing instructions.
