@@ -150,3 +150,56 @@ test('quote headings use semibold Instrument Sans and the middle dot has its own
     assert.ok(pdf.split('\n').some(line => line.includes('/F2 ') && line.includes('(' + text + ') Tj')));
   }
 });
+
+test('quote PDF chunks ToUnicode beginbfchar blocks to at most 100 entries per ISO 32000-1', () => {
+  const asciiPrintable = Array.from({ length: 0x7e - 0x21 + 1 }, (_, i) => String.fromCharCode(0x21 + i)).join('');
+  const extendedWinAnsi =
+    '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ¡¢£¤¥¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ';
+  const pdf = new TextDecoder().decode(
+    renderQuotePdfBuffer({
+      brandName: 'Unicode Check',
+      quoteTitle: 'ISO 32000-1 CMap Test',
+      versionNum: 1,
+      status: 'sent',
+      companyName: 'Global Trading GmbH',
+      currency: 'EUR',
+      totalCents: 100_000,
+      notes: `${asciiPrintable} ${extendedWinAnsi}`,
+      lineItems: [{ name: 'Platform Seat', quantity: 1, unit_price_cents: 100_000, line_total_cents: 100_000 }],
+    }),
+  );
+
+  const cmapStreams = [...pdf.matchAll(/begincmap[\s\S]*?endcmap/g)].map((m) => m[0]);
+  assert.ok(cmapStreams.length >= 1, 'expected embedded Type3 ToUnicode CMap streams');
+
+  let sawMultiBlockCmap = false;
+  for (const cmap of cmapStreams) {
+    const blocks = [...cmap.matchAll(/(\d+)\s+beginbfchar\n([\s\S]*?)\nendbfchar/g)];
+    assert.ok(blocks.length >= 1, 'each CMap stream must contain at least one beginbfchar block');
+    let totalEntries = 0;
+    for (const [, countRaw, body] of blocks) {
+      const count = Number(countRaw);
+      const lines = body.split('\n').filter((line) => line.trim().length > 0);
+      assert.ok(count >= 1 && count <= 100, `beginbfchar count ${count} exceeds ISO 32000-1 limit of 100`);
+      assert.equal(lines.length, count, `beginbfchar declared ${count} entries but emitted ${lines.length}`);
+      totalEntries += count;
+    }
+    if (totalEntries > 100) {
+      sawMultiBlockCmap = true;
+      assert.ok(blocks.length >= 2, `expected >= 2 bfchar blocks for ${totalEntries} mappings`);
+    }
+  }
+  assert.equal(sawMultiBlockCmap, true, 'expected regular face CMap to exceed 100 glyphs and split across blocks');
+});
+
+test('parseIncumbentCrmExport supports apollo source and maps apollo_id to external_refs', () => {
+  const apollo = parseIncumbentCrmExport('apollo', {
+    companiesCsv: 'name,domain,industry\nFjord Cold,fjordcold.example,Logistics',
+    peopleCsv: 'apollo_id,first_name,last_name,email,title,company_name,company_domain\nap_1,Soren,Kjeldsen,soren@fjordcold.example,Head of Ops,Fjord Cold,fjordcold.example',
+  });
+  assert.equal(apollo.source, 'apollo');
+  assert.equal(apollo.companies.length, 1);
+  assert.equal(apollo.people.length, 1);
+  assert.deepEqual(apollo.people[0].external_refs, { apollo_id: 'ap_1' });
+  assert.equal(apollo.people[0].custom_fields.apollo_id, undefined);
+});

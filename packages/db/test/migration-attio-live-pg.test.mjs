@@ -134,5 +134,39 @@ describe('Attio/HubSpot/Folk importer live PG18 linking, idempotency, external_r
     assert.equal(alpineDeal.stage_slug, 'proposal');
     assert.equal(Number(alpineDeal.amount_cents), 5_200_000);
     assert.equal(alpineDeal.custom_fields.deal_source, 'Inbound');
+
+    // Batch 4: duplicate rows in one CSV matching the SAME existing no-domain company and SAME existing deal
+    // (one by external_ref, one by name/title) must deduplicate by matchedId before batched UPDATE ... FROM unnest(...)
+    const batch4 = await phase4.executeIncumbentMigration(ctx, {
+      source: 'attio',
+      defaultPipelineSlug: 'sales',
+      companiesCsv: [
+        'Record ID,Name,Domains,Categories,Estimated ARR,HQ City',
+        ',Alpine Goods,,Specialty Retail,96000,Zurich',
+        'att_co_2,Alpine Goods AG,,Specialty Retail,98000,Basel',
+      ].join('\n'),
+      dealsCsv: [
+        'Record ID,Name,Stage,Value,Currency,Close Date,Associated company,Associated people,Deal Source,Region',
+        'att_de_1,Nordic Annual License,Negotiation,96000,EUR,2027-03-15,Nordic Grid,astrid@nordicgrid.eu,Outbound,EMEA',
+        ',Nordic Annual License,Closed Won,99000,EUR,2027-03-20,Nordic Grid,astrid@nordicgrid.eu,Partner,Nordics',
+      ].join('\n'),
+    });
+    assert.equal(batch4.imported.companies, 1, 'duplicate CSV rows matching one no-domain company must collapse to 1 update');
+    assert.equal(batch4.imported.deals, 1, 'duplicate CSV rows matching one deal must collapse to 1 update');
+
+    const companiesAfter = (await repo.queryRecords(ctx, 'company', { limit: 50 })).rows;
+    assert.equal(companiesAfter.length, 2);
+    const alpineAfter = companiesAfter.find((c) => c.id === alpine.id);
+    assert.equal(alpineAfter.name, 'Alpine Goods AG');
+    assert.equal(Number(alpineAfter.arr_cents), 9_800_000);
+    assert.equal(alpineAfter.custom_fields.hq_city, 'Basel');
+
+    const dealsAfter = (await repo.queryRecords(ctx, 'deal', { limit: 50 })).rows;
+    assert.equal(dealsAfter.length, 2);
+    const nordicDealAfter = dealsAfter.find((d) => d.id === nordicDeal.id);
+    assert.equal(nordicDealAfter.stage_slug, 'closed_won');
+    assert.equal(Number(nordicDealAfter.amount_cents), 9_900_000);
+    assert.equal(nordicDealAfter.custom_fields.deal_source, 'Partner');
+    assert.equal(nordicDealAfter.custom_fields.region, 'Nordics');
   });
 });

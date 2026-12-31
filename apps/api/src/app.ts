@@ -469,11 +469,12 @@ export function createCrmApp(cfg: CrmApiConfig) {
   const portalSecret = cfg.portalSigningSecret ?? cfg.replySigningSecret;
   const webhookMasterSecret = cfg.webhookMasterSecret ?? cfg.replySigningSecret;
   const commerceWebhookSecret = cfg.commerceWebhookSecret ?? webhookMasterSecret;
-  const stripeWebhookSecret =
+  const stripeWebhookSecret = (
     cfg.stripeWebhookSecret ??
     process.env.STRIPE_WEBHOOK_SECRET ??
     process.env.CRM_STRIPE_WEBHOOK_SECRET ??
-    commerceWebhookSecret;
+    ''
+  ).trim();
   const portalsBaseUrl = (cfg.portalsBaseUrl ?? 'https://portals.crm.archwayai.com').replace(/\/+$/, '');
   const publicBaseUrl = (cfg.publicBaseUrl ?? 'https://api.crm.archwayai.com').replace(/\/+$/, '');
   const appBaseUrl = (cfg.appBaseUrl ?? 'https://crm.archwayai.com').replace(/\/+$/, '');
@@ -11286,6 +11287,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
     v24,
     phase4,
     workerDeps,
+    resolveActorPolicy,
     enrichmentFetch: cfg.enrichmentFetch,
   });
 

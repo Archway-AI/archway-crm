@@ -232,7 +232,24 @@ function validateEnrichmentWebhookUrl(rawUrl: string): URL {
 }
 
 const ALLOWED_ENRICH_ENV_PREFIX = 'CRM_ENRICH_';
-const APOLLO_PEOPLE_SEARCH_URL = 'https://api.apollo.io/api/v1/mixed_people/search';
+const APOLLO_PEOPLE_SEARCH_URL = 'https://api.apollo.io/api/v1/mixed_people/api_search';
+
+function cleanApolloEmail(rawEmail: unknown, emailStatus: string | null): string | null {
+  if (emailStatus && emailStatus.toLowerCase() === 'unavailable') {
+    return null;
+  }
+  const cleaned = cleanText(rawEmail, 240)?.toLowerCase();
+  if (!cleaned) return null;
+  const atIdx = cleaned.indexOf('@');
+  if (atIdx <= 0 || atIdx === cleaned.length - 1) return null;
+  const localPart = cleaned.slice(0, atIdx);
+  const domainPart = cleaned.slice(atIdx + 1);
+  if (!domainPart.includes('.')) return null;
+  if (localPart.startsWith('email_not_unlocked')) {
+    return null;
+  }
+  return cleaned;
+}
 
 export interface EnrichmentCredentialResolverOptions {
   env?: Record<string, string | undefined>;
@@ -662,7 +679,10 @@ export async function searchApolloProspects(opts: {
   if (opts.query.person_locations?.length) body.person_locations = opts.query.person_locations;
   if (opts.query.person_seniorities?.length) body.person_seniorities = opts.query.person_seniorities;
   if (opts.query.q_organization_domains?.length) {
-    body.q_organization_domains = opts.query.q_organization_domains.join('\n');
+    const domains = opts.query.q_organization_domains.map((d) => d.trim()).filter(Boolean);
+    if (domains.length > 0) {
+      body.q_organization_domains_list = domains;
+    }
   }
   if (opts.query.organization_locations?.length) body.organization_locations = opts.query.organization_locations;
   if (opts.query.organization_num_employees_ranges?.length) {
@@ -746,9 +766,11 @@ export async function searchApolloProspects(opts: {
         .find(Boolean) ??
       cleanText(entry.sanitized_phone ?? entry.phone, 64) ??
       null;
+    const emailStatus = cleanText(entry.email_status, 64) ?? null;
+    const email = cleanApolloEmail(entry.email, emailStatus);
     const orgDomain = extractBusinessDomain(
       cleanText(org?.primary_domain ?? org?.website_url ?? entry.organization_website_url, 240),
-      cleanText(entry.email, 240),
+      email,
     );
     const orgName = cleanText(org?.name ?? entry.organization_name, 200) ?? null;
     const employeeCount = cleanPositiveInt(org?.estimated_num_employees ?? org?.employee_count) ?? null;
@@ -760,8 +782,8 @@ export async function searchApolloProspects(opts: {
       last_name: lastName,
       full_name: fullName,
       title: cleanText(entry.title ?? entry.headline, 160) ?? null,
-      email: cleanText(entry.email, 240)?.toLowerCase() ?? null,
-      email_status: cleanText(entry.email_status, 64) ?? null,
+      email,
+      email_status: emailStatus,
       linkedin_url: cleanUrl(entry.linkedin_url) ?? null,
       hq_region: joinRegion(entry.city, entry.state, entry.country) ?? joinRegion(org?.city, org?.state, org?.country) ?? null,
       phone,
@@ -780,8 +802,9 @@ export async function searchApolloProspects(opts: {
   }
 
   const pag = isRecord(payload.pagination) ? payload.pagination : {};
-  const totalEntries = cleanPositiveInt(pag.total_entries) ?? prospects.length;
-  const totalPages = cleanPositiveInt(pag.total_pages) ?? (totalEntries > 0 ? Math.ceil(totalEntries / perPage) : 0);
+  const totalEntries = cleanPositiveInt(pag.total_entries ?? payload.total_entries) ?? prospects.length;
+  const totalPages =
+    cleanPositiveInt(pag.total_pages ?? payload.total_pages) ?? (totalEntries > 0 ? Math.ceil(totalEntries / perPage) : 0);
 
   return {
     prospects,
@@ -800,15 +823,10 @@ export async function resolveApolloApiKeyFromPolicy(
 ): Promise<string | undefined> {
   const configs = isRecord(policy.providers_config) ? policy.providers_config : {};
   const apolloCfg = configs.apollo;
-  if (apolloCfg && apolloCfg.enabled === false) {
+  if (!apolloCfg || apolloCfg.enabled !== true || !apolloCfg.credential_ref) {
     return undefined;
   }
-  if (apolloCfg?.credential_ref) {
-    return resolveEnrichmentCredentialRef(apolloCfg.credential_ref, opts);
-  }
-  const env = opts.env ?? process.env;
-  const fallback = env.CRM_ENRICH_APOLLO_KEY?.trim();
-  return fallback || undefined;
+  return resolveEnrichmentCredentialRef(apolloCfg.credential_ref, opts);
 }
 
 export async function resolveEnrichmentProvidersFromPolicyAsync(

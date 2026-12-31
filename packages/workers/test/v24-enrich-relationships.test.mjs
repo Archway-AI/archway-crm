@@ -6,6 +6,7 @@ import {
   createCustomWebhookEnrichmentAdapter,
   createPeopleDataLabsAdapter,
   enrichRecordWithOrgPolicy,
+  resolveApolloApiKeyFromPolicy,
   resolveEnrichmentProvidersFromPolicy,
   resolveEnrichmentProvidersFromPolicyAsync,
   runBatchEnrichment,
@@ -666,14 +667,14 @@ describe('Commercial enrichment providers', () => {
     assert.equal(personUpdates[1].title, 'VP of Supply Chain');
   });
 
-  it('searchApolloProspects calls mixed_people/search and parses structured prospects & pagination', async () => {
+  it('searchApolloProspects calls mixed_people/api_search with q_organization_domains_list array and strips locked placeholder emails', async () => {
     const calls = [];
     const out = await searchApolloProspects({
       apiKey: 'apollo-byo-key',
       query: {
         q_keywords: 'cold chain',
         person_titles: ['VP Operations', 'Head of Supply Chain'],
-        q_organization_domains: ['northstarroasters.com'],
+        q_organization_domains: ['northstarroasters.com', 'fjordcold.example'],
         page: 1,
         per_page: 10,
       },
@@ -703,6 +704,31 @@ describe('Commercial enrichment providers', () => {
                 logo_url: 'https://cdn.northstar.example/logo.png',
               },
             },
+            {
+              id: 'ap_person_locked_1',
+              first_name: 'Locked',
+              last_name: 'Buyer',
+              name: 'Locked Buyer',
+              title: 'Director of Supply',
+              email: 'email_not_unlocked@domain.com',
+              email_status: 'verified',
+              organization: {
+                name: 'Mystery Co',
+              },
+            },
+            {
+              id: 'ap_person_locked_2',
+              first_name: 'Unavailable',
+              last_name: 'Lead',
+              name: 'Unavailable Lead',
+              title: 'COO',
+              email: 'hidden@fjordcold.example',
+              email_status: 'unavailable',
+              organization: {
+                name: 'Fjord Cold',
+                primary_domain: 'fjordcold.example',
+              },
+            },
           ],
           pagination: { page: 1, per_page: 10, total_entries: 42, total_pages: 5 },
         });
@@ -710,15 +736,25 @@ describe('Commercial enrichment providers', () => {
     });
 
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, 'https://api.apollo.io/api/v1/mixed_people/search');
+    assert.equal(calls[0].url, 'https://api.apollo.io/api/v1/mixed_people/api_search');
     assert.equal(calls[0].method, 'POST');
     assert.equal(calls[0].headers['x-api-key'], 'apollo-byo-key');
     assert.deepEqual(calls[0].body.person_titles, ['VP Operations', 'Head of Supply Chain']);
+    assert.deepEqual(calls[0].body.q_organization_domains_list, ['northstarroasters.com', 'fjordcold.example']);
+    assert.equal(calls[0].body.q_organization_domains, undefined);
     assert.equal(out.pagination.total_entries, 42);
-    assert.equal(out.prospects.length, 1);
+    assert.equal(out.prospects.length, 3);
     assert.equal(out.prospects[0].email, 'elena@northstarroasters.com');
     assert.equal(out.prospects[0].company.employee_band, '51-200');
     assert.equal(out.prospects[0].phone, '+15125550177');
+    assert.equal(out.prospects[1].email, null, 'email_not_unlocked@domain.com must be stripped to null');
+    assert.equal(
+      out.prospects[1].company?.domain,
+      null,
+      'email_not_unlocked@domain.com must not pollute company.domain with domain.com',
+    );
+    assert.equal(out.prospects[2].email, null, 'email_status=unavailable must strip email to null');
+    assert.equal(out.prospects[2].company?.domain, 'fjordcold.example');
 
     await assert.rejects(
       () =>
@@ -728,6 +764,57 @@ describe('Commercial enrichment providers', () => {
           fetchImpl: async () => new Response('unauthorized', { status: 401 }),
         }),
       (err) => err?.code === 'APOLLO_AUTH_FAILED',
+    );
+  });
+
+  it('resolveApolloApiKeyFromPolicy requires org enablement and credential_ref with no global env fallback', async () => {
+    const basePolicy = {
+      org_id: 'org_isolated',
+      auto_enrich_on_capture: true,
+      refresh_after_days: 30,
+      provider_order: ['live_domain', 'deterministic'],
+      providers_config: {},
+      updated_at: new Date().toISOString(),
+    };
+    const envWithGlobalKey = { CRM_ENRICH_APOLLO_KEY: 'global-secret-must-not-leak' };
+
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(basePolicy, { env: envWithGlobalKey }),
+      undefined,
+      'unconfigured org must not inherit global CRM_ENRICH_APOLLO_KEY',
+    );
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(
+        {
+          ...basePolicy,
+          providers_config: { apollo: { enabled: false, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' } },
+        },
+        { env: envWithGlobalKey },
+      ),
+      undefined,
+      'disabled Apollo provider must return undefined',
+    );
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(
+        {
+          ...basePolicy,
+          providers_config: { apollo: { enabled: true } },
+        },
+        { env: envWithGlobalKey },
+      ),
+      undefined,
+      'enabled Apollo without credential_ref must not fall back to global env key',
+    );
+    assert.equal(
+      await resolveApolloApiKeyFromPolicy(
+        {
+          ...basePolicy,
+          providers_config: { apollo: { enabled: true, credential_ref: 'env:CRM_ENRICH_APOLLO_KEY' } },
+        },
+        { env: envWithGlobalKey },
+      ),
+      'global-secret-must-not-leak',
+      'enabled Apollo with explicit credential_ref resolves cleanly',
     );
   });
 });

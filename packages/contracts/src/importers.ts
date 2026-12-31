@@ -1,7 +1,7 @@
 import { parseCsvRecords } from './csv.js';
 import { normalizeDomain, normalizeEmail, slugify } from './normalize.js';
 
-export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio';
+export type MigrationSource = 'salesforce' | 'hubspot' | 'folk' | 'attio' | 'apollo';
 
 export interface NormalizedMigrationBundle {
   source: MigrationSource;
@@ -102,7 +102,7 @@ export function parseIncumbentCrmExport(
       'domains', 'primary_domain', 'domain', 'domain_norm', 'website', 'company_domain_name',
       'urls', 'web_url', 'company_website', 'industry', 'categories', 'category', 'sector',
       'annualrevenue', 'annual_revenue', 'arr', 'estimated_arr', 'estimated_arr_usd',
-      'id', 'account_id', 'company_id', 'record_id', 'attio_id', 'object_record_id', 'external_id__c',
+      'id', 'account_id', 'company_id', 'record_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c',
       'lifecycle_stage', 'type', 'status', 'customer_status',
     ]);
     for (const r of parsed.rows) {
@@ -115,7 +115,7 @@ export function parseIncumbentCrmExport(
         warnings.push(`${source}: skipped empty company row`);
         continue;
       }
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'account_id', 'company_id', 'attio_id', 'object_record_id', 'external_id__c']);
+      const extId = firstNonEmpty(r, ['id', 'record_id', 'account_id', 'company_id', 'attio_id', 'apollo_id', 'object_record_id', 'external_id__c']);
       const arr = parseMoneyCents(
         r.annualrevenue ?? r.annual_revenue ?? r.arr ?? r.estimated_arr ?? r.estimated_arr_usd ?? 0,
       );
@@ -147,7 +147,7 @@ export function parseIncumbentCrmExport(
       'company_domain', 'company_domains', 'associated_company_domain', 'primary_company_domain', 'company_website', 'website',
       'account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization',
       'groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections',
-      'id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'object_record_id',
+      'id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id',
     ]);
     for (const r of parsed.rows) {
       const email = extractFirstEmail(
@@ -173,7 +173,7 @@ export function parseIncumbentCrmExport(
       const companyName =
         firstNonEmpty(r, ['account_name', 'associated_company', 'primary_company', 'company', 'company_name', 'organization']) ||
         undefined;
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'object_record_id']);
+      const extId = firstNonEmpty(r, ['id', 'record_id', 'contact_id', 'person_id', 'attio_id', 'apollo_id', 'object_record_id']);
 
       // Folk groups & Attio/HubSpot lists -> Archway CRM curated lists
       const groupsRaw = firstNonEmpty(r, ['groups', 'folk_groups', 'lists', 'list', 'list_name', 'attio_lists', 'collections']);
@@ -216,7 +216,7 @@ export function parseIncumbentCrmExport(
       'company_domain', 'account_domain', 'associated_company_domain', 'associated_company_domains', 'domains',
       'account_name', 'associated_company', 'associated_company_name', 'company', 'company_name',
       'contact_email', 'primary_contact_email', 'associated_people', 'associated_person_email', 'associated_contacts', 'people_emails', 'email',
-      'id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'object_record_id',
+      'id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id',
     ]);
     for (const r of parsed.rows) {
       const title = firstNonEmpty(r, ['name', 'opportunity_name', 'deal_name', 'title', 'record_name']);
@@ -244,7 +244,7 @@ export function parseIncumbentCrmExport(
           'associated_contacts', 'people_emails', 'email',
         ]),
       );
-      const extId = firstNonEmpty(r, ['id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'object_record_id']);
+      const extId = firstNonEmpty(r, ['id', 'record_id', 'deal_id', 'opportunity_id', 'attio_id', 'apollo_id', 'object_record_id']);
 
       const customFields: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(r)) {

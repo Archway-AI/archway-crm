@@ -441,6 +441,7 @@ export class CrmPhase4Repository {
       }
 
       const noDomainCompanies = [...noDomainCoMap.values()];
+      let noDomainProcessed = 0;
       if (noDomainCompanies.length > 0) {
         const lookupNames = [...new Set(noDomainCompanies.map((c) => String(c.name ?? '').trim().toLowerCase()).filter(Boolean))];
         const lookupExtIds = [
@@ -472,16 +473,40 @@ export class CrmPhase4Repository {
           if (!existingByLowerName.has(lower)) existingByLowerName.set(lower, row.id);
         }
 
-        const noDomToUpdate: Array<{ id: string; company: Record<string, unknown> }> = [];
+        const noDomToUpdateById = new Map<string, { id: string; company: Record<string, unknown> }>();
         const noDomToInsert: Record<string, unknown>[] = [];
         for (const c of noDomainCompanies) {
           const refs = mergeObj(c.external_refs, undefined);
           const extId = typeof refs[extRefKey] === 'string' ? refs[extRefKey].trim() : '';
           const lower = String(c.name ?? 'Untitled Company').trim().toLowerCase();
           const matchedId = (extId ? existingByExtId.get(extId) : undefined) ?? existingByLowerName.get(lower);
-          if (matchedId) noDomToUpdate.push({ id: matchedId, company: c });
-          else noDomToInsert.push(c);
+          if (matchedId) {
+            companyIdByName.set(lower, matchedId);
+            const prev = noDomToUpdateById.get(matchedId);
+            noDomToUpdateById.set(
+              matchedId,
+              prev
+                ? {
+                    id: matchedId,
+                    company: {
+                      ...prev.company,
+                      ...c,
+                      name: c.name || prev.company.name,
+                      industry: c.industry ?? prev.company.industry,
+                      arr_cents: c.arr_cents ?? prev.company.arr_cents,
+                      lifecycle_stage: c.lifecycle_stage ?? prev.company.lifecycle_stage,
+                      external_refs: mergeObj(prev.company.external_refs, c.external_refs),
+                      custom_fields: mergeObj(prev.company.custom_fields, c.custom_fields),
+                    },
+                  }
+                : { id: matchedId, company: c },
+            );
+          } else {
+            noDomToInsert.push(c);
+          }
         }
+        const noDomToUpdate = [...noDomToUpdateById.values()];
+        noDomainProcessed = noDomToUpdate.length + noDomToInsert.length;
 
         if (noDomToUpdate.length > 0) {
           const res = await client.query<{ id: string; name: string }>(
@@ -778,15 +803,46 @@ export class CrmPhase4Repository {
           }
         }
 
-        const dealsToUpdate: Array<{ id: string; deal: PreparedDeal }> = [];
+        const dealsToUpdateById = new Map<string, { id: string; deal: PreparedDeal }>();
         const dealsToInsert: PreparedDeal[] = [];
         for (const deal of preparedDeals) {
           const matchedId =
             (deal.ext_id ? existingDealByExtId.get(deal.ext_id) : undefined) ??
             existingDealByCompanyTitle.get(`${deal.company_id ?? ''}::${deal.title.toLowerCase()}`);
-          if (matchedId) dealsToUpdate.push({ id: matchedId, deal });
-          else dealsToInsert.push(deal);
+          if (matchedId) {
+            const prev = dealsToUpdateById.get(matchedId);
+            dealsToUpdateById.set(
+              matchedId,
+              prev
+                ? {
+                    id: matchedId,
+                    deal: {
+                      ...prev.deal,
+                      ...deal,
+                      close_date: deal.close_date ?? prev.deal.close_date,
+                      company_id: deal.company_id ?? prev.deal.company_id,
+                      person_id: deal.person_id ?? prev.deal.person_id,
+                      ext_id: deal.ext_id ?? prev.deal.ext_id,
+                      custom_fields: {
+                        ...mergeObj(prev.deal.custom_fields, deal.custom_fields),
+                        ...(prev.deal.custom_fields.external_refs || deal.custom_fields.external_refs
+                          ? {
+                              external_refs: mergeObj(
+                                prev.deal.custom_fields.external_refs,
+                                deal.custom_fields.external_refs,
+                              ),
+                            }
+                          : {}),
+                      },
+                    },
+                  }
+                : { id: matchedId, deal },
+            );
+          } else {
+            dealsToInsert.push(deal);
+          }
         }
+        const dealsToUpdate = [...dealsToUpdateById.values()];
 
         if (dealsToUpdate.length > 0) {
           const res = await client.query<{ id: string; title: string }>(
@@ -869,7 +925,7 @@ export class CrmPhase4Repository {
             auditChanges.push(JSON.stringify({ title: r.title, migration_source: input.source }));
           }
         }
-        dealsProcessed = preparedDeals.length;
+        dealsProcessed = dealsToUpdate.length + dealsToInsert.length;
       }
 
       // 4. Bulk upsert Folk CRM lists & entries
@@ -941,7 +997,7 @@ export class CrmPhase4Repository {
       }
 
       return {
-        companies: domainCos.length + noDomainCompanies.length,
+        companies: domainCos.length + noDomainProcessed,
         people: peopleRows.length,
         deals: dealsProcessed,
         lists: uniqueLists.size,

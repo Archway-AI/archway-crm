@@ -13,8 +13,14 @@ import {
 const ADMIN_URL = process.env.CRM_TEST_DATABASE_URL;
 const REQUIRE_PG = process.env.CRM_REQUIRE_PG === '1';
 const ORG = 'org_gtm_compat';
+const ORG_NO_APOLLO = 'org_gtm_no_apollo';
 const TOKEN = 'gtm_compat_operator_token';
+const READ_ONLY_TOKEN = 'gtm_compat_readonly_token';
+const AGENT_TOKEN = 'gtm_compat_agent_token';
+const REP_RESTRICTED_TOKEN = 'gtm_compat_rep_restricted_token';
+const ORG_NO_APOLLO_TOKEN = 'gtm_compat_org_no_apollo_token';
 const STRIPE_SECRET = 'whsec_test_stripe_signing_secret_32bytes_min';
+const COMMERCE_SECRET = 'archway_commerce_secret_32_bytes_minimum';
 
 function signStripe(rawBody, secret, nowSec = Math.floor(Date.now() / 1000), extraV1) {
   const sig = createHmac('sha256', secret).update(`${nowSec}.${rawBody}`).digest('hex');
@@ -109,13 +115,13 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
   const apolloRequests = [];
   const prevApolloEnv = process.env.CRM_ENRICH_APOLLO_KEY;
 
-  const api = async (method, path, body, headers = {}) => {
+  const api = async (method, path, body, headers = {}, bearer = TOKEN) => {
     const res = await app.fetch(
       new Request(`http://local${path}`, {
         method,
         headers: {
-          authorization: `Bearer ${TOKEN}`,
-          'x-archway-org-id': ORG,
+          authorization: `Bearer ${bearer}`,
+          'x-archway-org-id': headers['x-archway-org-id'] ?? ORG,
           'content-type': 'application/json',
           ...headers,
         },
@@ -168,7 +174,7 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
           },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
-      if (u.includes('/mixed_people/search')) {
+      if (u.includes('/mixed_people/api_search')) {
         return new Response(JSON.stringify({
           people: [
             {
@@ -190,8 +196,21 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
                 estimated_num_employees: 90,
               },
             },
+            {
+              id: 'ap_search_locked',
+              first_name: 'Locked',
+              last_name: 'Prospect',
+              name: 'Locked Prospect',
+              title: 'VP Logistics',
+              email: 'email_not_unlocked@domain.com',
+              email_status: 'unavailable',
+              organization: {
+                name: 'Fjord Cold',
+                primary_domain: 'fjordcold.example',
+              },
+            },
           ],
-          pagination: { page: 1, per_page: 20, total_entries: 1, total_pages: 1 },
+          pagination: { page: 1, per_page: 20, total_entries: 2, total_pages: 1 },
         }), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       return new Response('not found', { status: 404 });
@@ -203,12 +222,31 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
       mailFrom: 'quotes@archway.example',
       replyToDomain: 'inbound.archway.example',
       replySigningSecret: 'gtm_compat_reply_secret_32_bytes_min',
+      commerceWebhookSecret: COMMERCE_SECRET,
       stripeWebhookSecret: STRIPE_SECRET,
       turnstileSecretKey: '0x4_test_secret_key',
       turnstileSiteKey: '0x4_test_site_key',
       enrichmentFetch,
       portalsBaseUrl: 'https://portals.archway.example',
-      auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      auth: {
+        standaloneToken: TOKEN,
+        defaultOrgId: ORG,
+        verifyToken: async (token) => {
+          if (token === READ_ONLY_TOKEN) {
+            return { orgId: ORG, actorId: 'viewer_1', actorKind: 'person', sourceKind: 'human', role: 'read_only', teamIds: [] };
+          }
+          if (token === AGENT_TOKEN) {
+            return { orgId: ORG, actorId: 'agent_direct', actorKind: 'agent', sourceKind: 'agent', role: 'admin', teamIds: [] };
+          }
+          if (token === REP_RESTRICTED_TOKEN) {
+            return { orgId: ORG, actorId: 'rep_restricted', actorKind: 'person', sourceKind: 'human', role: 'rep', teamIds: [] };
+          }
+          if (token === ORG_NO_APOLLO_TOKEN) {
+            return { orgId: ORG_NO_APOLLO, actorId: 'org_b_admin', actorKind: 'person', sourceKind: 'human', role: 'admin', teamIds: [] };
+          }
+          return null;
+        },
+      },
     }).app;
 
     const pack = JSON.parse(
@@ -356,16 +394,210 @@ describe('GTM compat end-to-end (Live PG18 + FORCE RLS)', { skip: !ADMIN_URL && 
     assert.equal(loadedPerson.json.record.custom_fields.phone, '+12065550144');
     assert.equal(loadedPerson.json.record.custom_fields.linkedin_url, 'https://www.linkedin.com/in/nora-berg');
 
-    // BYO Apollo Prospecting Search + Import
+    // BYO Apollo Prospecting Search + Import (verifying mixed_people/api_search, q_organization_domains_list,
+    // locked email stripping, and migration_source: "apollo" audit events)
     const searchRes = await api('POST', '/v1/enrichment/apollo/search', {
       q_keywords: 'cold chain',
       person_titles: ['Head of Ops'],
+      q_organization_domains: ['fjordcold.example'],
       import_to_crm: true,
     });
     assert.equal(searchRes.status, 200);
-    assert.equal(searchRes.json.prospects.length, 1);
+    assert.equal(searchRes.json.prospects.length, 2);
     assert.equal(searchRes.json.prospects[0].email, 'soren@fjordcold.example');
+    assert.equal(searchRes.json.prospects[1].email, null, 'locked Apollo prospect email must be null');
     assert.deepEqual(searchRes.json.imported, { companies: 1, people: 1 });
+
+    const lastApolloReq = apolloRequests.findLast((r) => r.url.includes('/mixed_people/api_search'));
+    assert.ok(lastApolloReq, 'Apollo search must hit /mixed_people/api_search');
+    const lastApolloBody = JSON.parse(lastApolloReq.body);
+    assert.deepEqual(lastApolloBody.q_organization_domains_list, ['fjordcold.example']);
+    assert.equal(lastApolloBody.q_organization_domains, undefined);
+
+    const peopleAfterApollo = await api('POST', '/v1/objects/person/query', {});
+    assert.equal(
+      peopleAfterApollo.json.rows.some((r) => r.primary_email_norm === 'email_not_unlocked@domain.com'),
+      false,
+      'email_not_unlocked@domain.com must never be imported into crm_people',
+    );
+    const soren = peopleAfterApollo.json.rows.find((r) => r.primary_email_norm === 'soren@fjordcold.example');
+    assert.ok(soren);
+    assert.equal(soren.custom_fields.external_refs.apollo_id, 'ap_search_1');
+
+    const auditRows = await adminPool.query(
+      `SELECT object_slug, field_changes_json
+       FROM public.crm_audit_events
+       WHERE org_id = $1 AND record_id = $2`,
+      [ORG, soren.id],
+    );
+    assert.ok(auditRows.rows.length >= 1, 'expected audit event for imported Apollo person');
+    assert.equal(
+      auditRows.rows.some((row) => row.field_changes_json?.migration_source === 'apollo'),
+      true,
+      'Apollo import audit log must record migration_source: "apollo"',
+    );
+    assert.equal(
+      auditRows.rows.some((row) => row.field_changes_json?.migration_source === 'attio'),
+      false,
+      'Apollo import audit log must never record migration_source: "attio"',
+    );
+  });
+
+  it('enforces cross-tenant Apollo policy isolation, read_only & agent blocks, custom RBAC policies, and dedicated Stripe secret', async () => {
+    const reqCountBefore = apolloRequests.length;
+
+    // 1. Cross-tenant isolation: ORG_NO_APOLLO has not enabled Apollo even though CRM_ENRICH_APOLLO_KEY is in env
+    const otherOrgRes = await api(
+      'POST',
+      '/v1/enrichment/apollo/search',
+      { q_keywords: 'cold chain', import_to_crm: false },
+      { 'x-archway-org-id': ORG_NO_APOLLO },
+      ORG_NO_APOLLO_TOKEN,
+    );
+    assert.equal(otherOrgRes.status, 422);
+    assert.equal(otherOrgRes.json.error.code, 'APOLLO_NOT_CONFIGURED');
+
+    // 2. read_only actor is blocked even when import_to_crm is false
+    const readOnlyRes = await api(
+      'POST',
+      '/v1/enrichment/apollo/search',
+      { q_keywords: 'cold chain', import_to_crm: false },
+      {},
+      READ_ONLY_TOKEN,
+    );
+    assert.equal(readOnlyRes.status, 403);
+    assert.equal(readOnlyRes.json.error.code, 'FORBIDDEN');
+
+    // 3. actorKind: 'agent' is blocked on import_to_crm: true
+    const agentImportRes = await api(
+      'POST',
+      '/v1/enrichment/apollo/search',
+      { q_keywords: 'cold chain', import_to_crm: true },
+      {},
+      AGENT_TOKEN,
+    );
+    assert.equal(agentImportRes.status, 403);
+    assert.equal(agentImportRes.json.error.code, 'AGENT_SCOPED_TO_MCP');
+
+    // 4. Custom crm_role_policies: rep_restricted cannot create company -> import_to_crm: true rejected with 403
+    const policyRes = await api('POST', '/v1/rbac/policies', {
+      slug: 'no_apollo_import_rep',
+      name: 'No Company Create Rep',
+      base_role: 'rep',
+      rules_json: {
+        company: {
+          object_access: { read: true, create: false, update: false, delete: false },
+          hidden_fields: [],
+          readonly_fields: [],
+          row_scope: 'all',
+        },
+        person: {
+          object_access: { read: true, create: true, update: true, delete: false },
+          hidden_fields: [],
+          readonly_fields: [],
+          row_scope: 'all',
+        },
+      },
+      assigned_actor_ids_json: ['rep_restricted'],
+    });
+    assert.equal(policyRes.status, 201);
+
+    const rbacDeniedCo = await api(
+      'POST',
+      '/v1/enrichment/apollo/search',
+      { q_keywords: 'cold chain', import_to_crm: true },
+      {},
+      REP_RESTRICTED_TOKEN,
+    );
+    assert.equal(rbacDeniedCo.status, 403);
+    assert.equal(rbacDeniedCo.json.error.code, 'RBAC_OBJECT_FORBIDDEN');
+
+    // None of the 4 rejected requests above should have made an external Apollo API call
+    assert.equal(apolloRequests.length, reqCountBefore, 'blocked Apollo requests must fail before hitting Apollo API');
+
+    // Allow company.create but deny person.create -> still rejected on import_to_crm: true
+    const policyRes2 = await api('POST', '/v1/rbac/policies', {
+      slug: 'no_apollo_import_rep',
+      name: 'No Person Create Rep',
+      base_role: 'rep',
+      rules_json: {
+        company: {
+          object_access: { read: true, create: true, update: true, delete: false },
+          hidden_fields: [],
+          readonly_fields: [],
+          row_scope: 'all',
+        },
+        person: {
+          object_access: { read: true, create: false, update: false, delete: false },
+          hidden_fields: [],
+          readonly_fields: [],
+          row_scope: 'all',
+        },
+      },
+      assigned_actor_ids_json: ['rep_restricted'],
+    });
+    assert.equal(policyRes2.status, 201);
+
+    const rbacDeniedPerson = await api(
+      'POST',
+      '/v1/enrichment/apollo/search',
+      { q_keywords: 'cold chain', import_to_crm: true },
+      {},
+      REP_RESTRICTED_TOKEN,
+    );
+    assert.equal(rbacDeniedPerson.status, 403);
+    assert.equal(rbacDeniedPerson.json.error.code, 'RBAC_OBJECT_FORBIDDEN');
+    assert.equal(apolloRequests.length, reqCountBefore);
+
+    // Search-only (import_to_crm: false) for rep_restricted still succeeds
+    const repSearchOnly = await api(
+      'POST',
+      '/v1/enrichment/apollo/search',
+      { q_keywords: 'cold chain', import_to_crm: false },
+      {},
+      REP_RESTRICTED_TOKEN,
+    );
+    assert.equal(repSearchOnly.status, 200);
+    assert.equal(repSearchOnly.json.imported, undefined);
+
+    // 5. Stripe webhook secret isolation: an app without stripeWebhookSecret must NOT fall back to commerceWebhookSecret
+    const prevStripeEnv = process.env.STRIPE_WEBHOOK_SECRET;
+    const prevCrmStripeEnv = process.env.CRM_STRIPE_WEBHOOK_SECRET;
+    delete process.env.STRIPE_WEBHOOK_SECRET;
+    delete process.env.CRM_STRIPE_WEBHOOK_SECRET;
+    try {
+      const noStripeApp = createCrmApp({
+        repo: new CrmRepository(appPool),
+        mail: new SandboxMailTransport(),
+        mailFrom: 'quotes@archway.example',
+        replyToDomain: 'inbound.archway.example',
+        replySigningSecret: 'gtm_compat_reply_secret_32_bytes_min',
+        commerceWebhookSecret: COMMERCE_SECRET,
+        portalsBaseUrl: 'https://portals.archway.example',
+        auth: { standaloneToken: TOKEN, defaultOrgId: ORG },
+      }).app;
+      const body = JSON.stringify({
+        id: 'evt_fallback_reject',
+        type: 'payment_intent.succeeded',
+        data: { object: { id: 'pi_x', amount_received: 1000, currency: 'usd', metadata: { org_id: ORG, quote_id: '00000000-0000-4000-8000-000000000001' } } },
+      });
+      const fallbackRes = await noStripeApp.fetch(
+        new Request('http://local/v1/commerce/payments/webhook', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'stripe-signature': signStripe(body, COMMERCE_SECRET),
+          },
+          body,
+        }),
+      );
+      assert.equal(fallbackRes.status, 401, 'Stripe webhook must never accept commerceWebhookSecret fallback');
+      const fallbackJson = await fallbackRes.json();
+      assert.equal(fallbackJson.error.code, 'INVALID_WEBHOOK_SIGNATURE');
+    } finally {
+      if (prevStripeEnv !== undefined) process.env.STRIPE_WEBHOOK_SECRET = prevStripeEnv;
+      if (prevCrmStripeEnv !== undefined) process.env.CRM_STRIPE_WEBHOOK_SECRET = prevCrmStripeEnv;
+    }
   });
 
   it('imports Attio CSVs with cross-upload company/person linking, deal idempotency, external_refs, and custom_fields', async () => {

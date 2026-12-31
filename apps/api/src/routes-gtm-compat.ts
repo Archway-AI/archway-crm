@@ -2,7 +2,9 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import {
   apolloProspectSearchRequestSchema,
+  assertObjectAccess,
   commercePaymentWebhookSchema,
+  type EffectiveRolePolicy,
 } from '@archwayai/crm-contracts';
 import {
   CrmDomainError,
@@ -317,6 +319,7 @@ export interface GtmCompatRouteDeps {
   v24: CrmV24Repository;
   phase4: CrmPhase4Repository;
   workerDeps: CrmWorkerDeps;
+  resolveActorPolicy: (actor: ActorContext) => Promise<EffectiveRolePolicy>;
   enrichmentFetch?: typeof fetch;
   env?: Record<string, string | undefined>;
 }
@@ -327,9 +330,21 @@ export function registerGtmCompatRoutes(
 ): void {
   app.post('/v1/enrichment/apollo/search', async (c) => {
     const actor = c.get('actor');
+    if (actor.role === 'read_only') {
+      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot run Apollo prospect searches');
+    }
     const parsed = apolloProspectSearchRequestSchema.parse(await c.req.json().catch(() => ({})));
-    if (parsed.import_to_crm && actor.role === 'read_only') {
-      throw new CrmDomainError(403, 'FORBIDDEN', 'Read-only role cannot import Apollo prospects');
+    if (parsed.import_to_crm) {
+      if (actor.actorKind === 'agent' || actor.agentPrincipal) {
+        throw new CrmDomainError(
+          403,
+          'AGENT_SCOPED_TO_MCP',
+          'Agents cannot import Apollo prospects over REST; execute mutations through /v1/mcp',
+        );
+      }
+      const rbacPolicy = await deps.resolveActorPolicy(actor);
+      assertObjectAccess(rbacPolicy, 'company', 'create');
+      assertObjectAccess(rbacPolicy, 'person', 'create');
     }
 
     const policy = await deps.v24.getEnrichmentPolicy(actor);
@@ -342,7 +357,7 @@ export function registerGtmCompatRoutes(
       throw new CrmDomainError(
         422,
         'APOLLO_NOT_CONFIGURED',
-        'Apollo API key is not configured. Add providers_config.apollo.credential_ref (env:CRM_ENRICH_* or connect:*) in Enrichment Policy or set CRM_ENRICH_APOLLO_KEY.',
+        'Apollo is not enabled or configured for this org. Enable providers_config.apollo.enabled=true with a credential_ref (env:CRM_ENRICH_* or connect:*) in Enrichment Policy.',
       );
     }
 
@@ -357,7 +372,7 @@ export function registerGtmCompatRoutes(
       const csvs = prospectsToMigrationCsvs(result.prospects);
       if (csvs.companiesCsv || csvs.peopleCsv) {
         const mig = await deps.phase4.executeIncumbentMigration(actor, {
-          source: 'attio',
+          source: 'apollo',
           companiesCsv: csvs.companiesCsv,
           peopleCsv: csvs.peopleCsv,
         });

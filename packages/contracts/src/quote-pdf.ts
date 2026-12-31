@@ -255,14 +255,18 @@ function embedFace(objects: string[], index: number, codes: Set<number>) {
     names.push(`${code} /${glyphName}`);
     glyphs.push(`/${glyphName} ${stream(glyph.width + ' 0 d0 ' + glyph.path + ' f')}`);
   }
+  const bfcharBlocks: string[] = [];
+  for (let i = 0; i < mappings.length; i += 100) {
+    const chunk = mappings.slice(i, i + 100);
+    bfcharBlocks.push(`${chunk.length} beginbfchar\n${chunk.join('\n')}\nendbfchar`);
+  }
   const unicode = stream(`/CIDInit /ProcSet findresource begin
 12 dict begin begincmap
 /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
 /CMapName /InstrumentSans def /CMapType 2 def
 1 begincodespacerange <00> <FF> endcodespacerange
-${mappings.length} beginbfchar
-${mappings.join('\n')}
-endbfchar endcmap CMapName currentdict /CMap defineresource pop end end`);
+${bfcharBlocks.join('\n')}
+endcmap CMapName currentdict /CMap defineresource pop end end`);
   const name = index ? 'InstrumentSans-Semibold' : 'InstrumentSans-Regular';
   objects[index + 2] = `${index + 3} 0 obj
 << /Type /Font /Subtype /Type3 /Name /${name} /BaseFont /${name}
