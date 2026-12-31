@@ -43,6 +43,56 @@ describe('@archwayai/crm-sdk', () => {
     assert.equal(client.lastAgentBudget.remaining, 118);
   });
 
+  it('reports HTTP 505 without repeating a create request', async () => {
+    let requests = 0;
+    const client = createCrmClient({
+      baseUrl: 'https://crm.example.com',
+      token: 'test',
+      fetchImpl: async () => {
+        requests += 1;
+        return Response.json({}, { status: 505 });
+      },
+    });
+
+    await assert.rejects(client.createRecord('company', { name: 'Demo' }), { status: 505 });
+    assert.equal(requests, 1);
+  });
+
+  for (const status of [502, 503, 504]) {
+    it(`does not replay an MCP tool call after HTTP ${status}`, async () => {
+      const seen = [];
+      const client = createCrmClient({
+        baseUrl: 'https://crm.example.com',
+        token: 'test',
+        fetchImpl: async (_url, init) => {
+          seen.push(init.headers['idempotency-key']);
+          return Response.json({}, { status });
+        },
+      });
+
+      await assert.rejects(client.callTool('crm_create_record', { name: 'Demo' }), { status });
+      assert.deepEqual(seen, [undefined]);
+    });
+  }
+
+  it('retries a rate-limited MCP request with the original JSON-RPC ID', async () => {
+    const calls = [];
+    const client = createCrmClient({
+      baseUrl: 'https://crm.example.com',
+      token: 'test',
+      fetchImpl: async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        return calls.length === 1
+          ? Response.json({}, { status: 429 })
+          : Response.json({ jsonrpc: '2.0', id: calls[0].id, result: {} });
+      },
+    });
+
+    await client.mcp('tools/list');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], calls[0]);
+  });
+
   it('verifies Archway HMAC-SHA256 webhook signatures and rejects tampered or expired payloads', () => {
     const secret = 'whsec_test_secret_value';
     const rawBody = JSON.stringify({ event_name: 'crm_agent_handoff', to_agent: 'eve' });
