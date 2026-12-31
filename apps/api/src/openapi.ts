@@ -558,7 +558,7 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           security: bearerSecurity,
           summary: 'Generate an AI-ready Executive Pipeline Review & Weekly GTM Digest with optional Slack/Discord/webhook dispatch',
           requestBody: jsonBody('Executive digest options', { type: 'object' }),
-          responses: okResponse('Executive GTM digest'),
+          responses: okResponse('Digest with source_incomplete and incomplete_reason for renewals'),
         },
       },
       '/v1/products': {
@@ -983,7 +983,9 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
       },
       '/v1/sequence-templates': {
         get: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'List reusable multi-step sequence templates with live enrollment and reply-rate metrics', responses: okResponse('Sequence templates') },
-        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', { type: 'object', required: ['slug', 'name', 'steps'] }), responses: okResponse('Saved sequence template') },
+        post: { tags: ['Inbox & Sequences'], security: bearerSecurity, summary: 'Create or update a reusable multi-step sequence template (1 to 10 steps)', requestBody: jsonBody('Sequence template', {
+          type: 'object', required: ['slug', 'name', 'steps'], properties: { slug: { type: 'string', pattern: '^[a-z][a-z0-9_]{1,62}$' } },
+        }), responses: okResponse('Saved sequence template') },
       },
       '/v1/sequence-templates/{slug}': {
         delete: {
@@ -2014,15 +2016,31 @@ export function buildCrmOpenApiSpec(serverUrl = 'https://api.crm.archwayai.com')
           tags: ['GTM Router'],
           security: bearerSecurity,
           summary: 'Run daily GTM command sweep',
-          responses: okResponse('Command sweep'),
+          responses: okResponse('Sweep with source_incomplete and incomplete_reason for renewals'),
+        },
+      },
+      '/v1/cadences/preview-batch': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Preview assignments and obtain template_id and template_revision for enrollment',
+          responses: { ...okResponse('Batch preview'), '409': { description: 'Inactive sequence' } },
         },
       },
       '/v1/cadences/enroll-batch': {
         post: {
           tags: ['Mail'],
           security: bearerSecurity,
-          summary: 'Batch enroll contacts with multi-inbox rotation',
-          responses: okResponse('Batch enrollment'),
+          summary: 'Enroll with multi-inbox rotation using template_id and template_revision from preview-batch',
+          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
+        },
+      },
+      '/v1/cadences/enroll-reviewed': {
+        post: {
+          tags: ['Mail'],
+          security: bearerSecurity,
+          summary: 'Enroll for step approval using template_id and template_revision from preview-batch',
+          responses: { '201': { description: 'Batch enrollment' }, '409': { description: 'Preview the sequence again' } },
         },
       },
       '/v1/agent/ask/apply-pipeline': {

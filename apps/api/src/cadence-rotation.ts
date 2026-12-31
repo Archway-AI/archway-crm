@@ -6,7 +6,7 @@
  */
 
 import type { GtmDreamingProposal, ThreadingGapsReport } from './gtm-dreaming.js';
-import type { RenewalRadarSummary } from './renewal-radar.js';
+import { renewalSourceStatus, type RenewalRadarSummary, type RenewalSourceStatus } from './renewal-radar.js';
 import type { RevivalRadarSummary } from './revival-and-evidence.js';
 
 export interface RotationMailboxInput {
@@ -32,6 +32,7 @@ export interface RotationExistingRunInput {
   person_id: string;
   cadence_slug: string;
   status: string;
+  legacy_alias_ambiguous?: boolean;
 }
 
 export interface MultiInboxAssignment {
@@ -48,6 +49,7 @@ export interface MultiInboxSkippedItem {
     | 'MISSING_EMAIL'
     | 'CONSENT_WITHDRAWN'
     | 'ALREADY_ENROLLED'
+    | 'CADENCE_LEGACY_ALIAS_AMBIGUOUS'
     | 'EXISTING_CUSTOMER_SUPPRESSED'
     | 'OPEN_CRITICAL_SUPPORT_ESCALATION'
     | 'OUTBOUND_INTERLOCK_ACTIVE'
@@ -83,11 +85,12 @@ export function planMultiInboxBatchEnrollment(input: {
   const allowedMailboxSet =
     input.mailboxIds && input.mailboxIds.length > 0 ? new Set(input.mailboxIds) : null;
 
-  const activeEnrolledPeople = new Set(
-    input.existingRuns
-      .filter((r) => r.cadence_slug === input.cadenceSlug && (r.status === 'active' || r.status === 'paused'))
-      .map((r) => r.person_id),
-  );
+  const openByPerson = new Map<string, 'ALREADY_ENROLLED' | 'CADENCE_LEGACY_ALIAS_AMBIGUOUS'>();
+  for (const run of input.existingRuns) {
+    if (run.cadence_slug !== input.cadenceSlug || (run.status !== 'active' && run.status !== 'paused')) continue;
+    if (run.legacy_alias_ambiguous) openByPerson.set(run.person_id, 'CADENCE_LEGACY_ALIAS_AMBIGUOUS');
+    else if (!openByPerson.has(run.person_id)) openByPerson.set(run.person_id, 'ALREADY_ENROLLED');
+  }
 
   const pool = input.mailboxes
     .filter((m) => (m.status ?? 'active') === 'active' && (!allowedMailboxSet || allowedMailboxSet.has(m.id)))
@@ -136,8 +139,9 @@ export function planMultiInboxBatchEnrollment(input: {
       skipped.push({ person_id: person.id, reason: 'OPEN_CRITICAL_SUPPORT_ESCALATION' });
       continue;
     }
-    if (activeEnrolledPeople.has(person.id)) {
-      skipped.push({ person_id: person.id, reason: 'ALREADY_ENROLLED' });
+    const duplicate = openByPerson.get(person.id);
+    if (duplicate) {
+      skipped.push({ person_id: person.id, reason: duplicate });
       continue;
     }
 
@@ -159,7 +163,6 @@ export function planMultiInboxBatchEnrollment(input: {
 
     picked.assigned_now += 1;
     picked.remaining_after -= 1;
-    activeEnrolledPeople.add(person.id);
     assignments.push({
       person_id: person.id,
       email,
@@ -220,7 +223,7 @@ export function summarizeCadenceRunHealth(runs: readonly Record<string, unknown>
   };
 }
 
-export interface GtmCommandSweepSummary {
+export interface GtmCommandSweepSummary extends RenewalSourceStatus {
   generated_at: string;
   dry_run: boolean;
   counts: {
@@ -229,6 +232,7 @@ export interface GtmCommandSweepSummary {
     single_threaded_deals: number;
     threading_at_risk_cents: number;
     renewals_upcoming_90d: number;
+    renewals_incomplete: boolean;
     dreaming_has_drift: boolean;
     dreaming_lines_added: number;
   };
@@ -262,6 +266,7 @@ export function buildGtmCommandSweepSummary(input: {
   const revivalsTotal = input.revivalRadar?.total_revivable_deals ?? 0;
   const singleThreaded = input.threadingGaps?.single_threaded_count ?? 0;
   const threadingAtRisk = input.threadingGaps?.at_risk_pipeline_cents ?? 0;
+  const renewalStatus = renewalSourceStatus(input.renewals);
   const renewalsUpcoming = input.renewals?.counts.total_upcoming ?? 0;
   const dreamingHasDrift = Boolean(input.dreamingProposal?.changed);
   const dreamingLinesAdded = input.dreamingProposal?.lines_added ?? 0;
@@ -310,6 +315,17 @@ export function buildGtmCommandSweepSummary(input: {
     });
   }
 
+  if (renewalStatus.source_incomplete || renewalsUpcoming > 0) {
+    topActions.push({
+      code: 'REVIEW_RENEWALS',
+      label: renewalStatus.source_incomplete
+        ? 'Check renewal data'
+        : `Review ${renewalsUpcoming} upcoming ${renewalsUpcoming === 1 ? 'renewal' : 'renewals'}`,
+      detail: renewalStatus.incomplete_reason ?? 'Review renewal dates and opportunities in the next 90 days.',
+      href: '/reports?tab=renewals',
+    });
+  }
+
   if (topActions.length === 0) {
     topActions.push({
       code: 'ALL_CLEAR',
@@ -321,6 +337,7 @@ export function buildGtmCommandSweepSummary(input: {
 
   return {
     generated_at: generatedAt,
+    ...renewalStatus,
     dry_run: input.dryRun,
     counts: {
       revivals_ready_now: revivalsReady,
@@ -328,6 +345,7 @@ export function buildGtmCommandSweepSummary(input: {
       single_threaded_deals: singleThreaded,
       threading_at_risk_cents: threadingAtRisk,
       renewals_upcoming_90d: renewalsUpcoming,
+      renewals_incomplete: renewalStatus.source_incomplete,
       dreaming_has_drift: dreamingHasDrift,
       dreaming_lines_added: dreamingLinesAdded,
     },

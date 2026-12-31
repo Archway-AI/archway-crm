@@ -52,11 +52,13 @@ Two separately repeatable provisioning scripts separate migrations, runtime traf
 Migrations live under `sql/NNNN_<name>.sql` with strictly ascending, unique 4-digit prefixes enforced by `resolveOrderedMigrationFiles()` (`packages/db/src/pool.ts`), `scripts/check-invariants.mjs`, and `packages/db/test/definer-search-path.test.mjs`:
 
 - **Durable advisory-locked SHA-256 ledger (`public.crm_schema_migrations`):** `applyCrmMigrations()` acquires a PostgreSQL session advisory lock (`pg_advisory_lock`) on a dedicated migrator connection and records each applied migration's `filename`, 64-character lowercase `sha256` digest, and `applied_at` timestamp atomically with its DDL.
-  - **Immutable history:** Already-applied SQL files (`0001..0027`) are frozen. `applyCrmMigrations()` refuses to proceed if any recorded migration's SHA-256 checksum drifts on disk, if any previously recorded historical file is missing, or if a new unrecorded file is inserted out of order ahead of an already-applied migration.
+  - **Immutable history:** Already-applied SQL files (`0001..0028`) are frozen. `applyCrmMigrations()` refuses to proceed if any recorded migration's SHA-256 checksum drifts on disk, if any previously recorded historical file is missing, or if a new unrecorded file is inserted out of order ahead of an already-applied migration.
   - **Clean pre-ledger adoption:** On existing databases upgraded from pre-ledger releases (where `crm_object_definitions` already exists without `crm_schema_migrations`), `applyCrmMigrations()` probes `pg_catalog` to adopt the contiguous prefix of already-applied migrations (`0001..0023`), applies only missing/new migrations, and records their SHA-256 checksums so subsequent deploys never replay `0001_init.sql` or overwrite `public.archway_org_id()` policies.
   - **Separately repeatable role provisioning:** `sql/setup-app-role.sql` and `sql/setup-backup-role.sql` stay outside the numbered ledger and can be re-run safely whenever credentials rotate or roles are re-converged.
 - Every `public` table — all 91 tenant `crm_*` tables plus `public.crm_schema_migrations` — carries a catalog `COMMENT ON TABLE` description (migrations 0023 through 0026).
 - Migration 0027 adds a nullable `superseded_at` to daily pipeline snapshots. Reports and exports use rows where it is null. Concurrent saves serialize by organization and date under PostgreSQL's default `READ COMMITTED` isolation. See [upgrade and recovery](../deploy/DEPLOY.md#pipeline-snapshot-upgrades-and-recovery).
+- Migration 0028 adds nullable `crm_activities.helpdesk_ticket_json`. Helpdesk writes the exact ticket ID, priority and status on both person and company activities. The latest event per ticket controls the 30-day outreach hold. A critical open event wins a timestamp tie.
+- Older activities have no metadata. A recognized header and exactly one `: ` separator allow a later update for the same ticket to clear the hold. Multiple separators make the boundary between ID and subject ambiguous. Ambiguous or malformed escalations keep separate holds until they age out after 30 days. Do not infer IDs for a backfill. Resolving a hold does not resume a paused cadence.
 - **`sql/schema.sql`** is the canonical, deterministic PostgreSQL 18 schema snapshot produced by `pg_dump --schema-only --no-owner --no-privileges` (stripped of volatile version headers, `\restrict`/`\unrestrict` tokens, and cross-minor `pg_attver` lines).
 
 Regenerate or check `sql/schema.sql` locally (after building `@archwayai/crm-db`):
@@ -68,6 +70,23 @@ pnpm db:schema:dump
 # Fail if sql/schema.sql has drifted from sql/NNNN_*.sql migrations
 pnpm db:schema:check
 ```
+
+#### Saved sequence identifiers and historical enrollment
+
+The database permits hyphens in `crm_sequence_templates.slug`. The API uses the stricter `crm_cadence_runs.cadence_slug` rule for saved sequences, `^[a-z][a-z0-9_]{1,62}$`. Start with a lowercase letter and use 2 to 63 lowercase letters, digits or underscores. A legacy template such as `intro-test` returns `422 INVALID_CADENCE_SLUG` on preview or enrollment until renamed.
+
+Runs store the slug, without a template ID. For a saved template, an active or paused run for the same organization and person can match either its literal slug or its historical alias. For stored slugs, the SQL equivalent of the old client normalization is `left(rtrim(regexp_replace(slug, '-+', '_', 'g'), '_'), 62)`. Only a different, execution-compatible result contributes an alias. A unique alias such as `intro` for `intro_` prevents a second enrollment. A shared alias cannot identify a template. Archived and paused templates still count as owners.
+
+For a matching open run, single enrollment returns HTTP 409 and batch preview and enrollment skip that person. The code is `ALREADY_ENROLLED` for a literal or unique alias match and `CADENCE_LEGACY_ALIAS_AMBIGUOUS` for a shared historical alias. Without an open alias run, distinct saved slugs remain separate. No lookup rewrites a stored run.
+
+All insertion paths take a transaction advisory lock per organization, person and literal cadence slug. Saved enrollments also lock valid historical aliases. Batches acquire these locks in order before planning. A separate read at the default `READ COMMITTED` isolation level sees earlier commits. Detached requests return HTTP 409 on replay, MCP returns a tool error and playbook rules skip the duplicate. Completed and stopped runs do not block re-enrollment.
+
+Use the [audit and guarded rename SQL](../deploy/DEPLOY.md#reconcile-saved-sequences-before-cutover) before cutover. Repeat this procedure per organization with writers and senders paused.
+
+1. Find hyphenated slugs and conflicts between literal slugs and historical aliases. Establish ownership of each affected open run from enrollment records. Leave uncertain cases paused.
+2. Choose a new slug that normalizes to itself. Reject any match to another template, another alias or an existing run. A blanket replacement of `-` with `_` can assign `intro-test` to an unrelated `intro_test`.
+3. In one serializable transaction, update the template by organization, ID and old slug. Refresh `updated_at`. Move only confirmed active or paused runs by run ID and person. Preserve each run's ID, step, status and claims. Roll back on a row count mismatch or a duplicate.
+4. Rerun the audit, update references and request new template previews.
 
 ### 6. Live PostgreSQL 18 Contract Verification Gate
 The `workspace` job sets `CRM_REQUIRE_PG=1`. It checks privileges before other test files create cluster-wide logins.

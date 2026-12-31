@@ -59,9 +59,11 @@ discovery() {
 [[ "$(discovery)" == 'crm_app|on||0|2|2' ]]
 echo 'App role sees no direct rows and discovers both organizations'
 expect_failure 'snapshot recapture column' 'ALTER TABLE public.crm_pipeline_snapshots RENAME COLUMN superseded_at TO old_superseded_at'
+expect_failure 'Helpdesk ticket metadata column' 'ALTER TABLE public.crm_activities RENAME COLUMN helpdesk_ticket_json TO old_ticket_json'
 admin <<'SQL'
 CREATE ROLE test_owner NOLOGIN NOBYPASSRLS;
 GRANT USAGE ON SCHEMA public TO test_owner;
+GRANT EXECUTE ON FUNCTION public.archway_org_id() TO test_owner;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO test_owner;
 ALTER FUNCTION public.crm_discover_active_orgs(integer) OWNER TO test_owner;
 ALTER FUNCTION public.crm_connections_due_orgs(text) OWNER TO test_owner;

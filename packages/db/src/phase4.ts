@@ -119,7 +119,7 @@ export class CrmPhase4Repository {
     return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
   }
 
-  async exportSnapshotsNdjson(orgId: string, limit = 5000): Promise<string> {
+  async listSnapshotExportRows(orgId: string, limit = 5000): Promise<Record<string, unknown>[]> {
     const res = await withOrgReadQuery<Record<string, unknown>>(
       this.pool,
       orgId,
@@ -131,9 +131,7 @@ export class CrmPhase4Repository {
        LIMIT $1`,
       [Math.min(limit, 25000)],
     );
-    return res.rows
-      .map((r) => JSON.stringify({ ...r, amount_cents: Number(r.amount_cents) }))
-      .join('\n');
+    return res.rows.map((r) => ({ ...r, amount_cents: Number(r.amount_cents) }));
   }
 
   // =========================================================================

@@ -325,6 +325,10 @@ describe('Wave 12 Live Postgres 18 FORCE RLS E2E: Cadence Controls, Real-Time No
       403,
     );
     assert.equal(
+      (await app.fetch(new Request('http://local/v1/analytics/snapshots/export.ndjson', { headers: authHeaders(ORG_A, 'rep_maya', 'rep') }))).status,
+      403,
+    );
+    assert.equal(
       (
         await app.fetch(
           new Request('http://local/v1/analytics/pipeline-waterfall', {

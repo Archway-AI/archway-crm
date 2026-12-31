@@ -1,9 +1,18 @@
 # Archway CRM agent rules
 
-Only rules not enforced by `scripts/check-invariants.mjs`, `deny.toml`, or runtime startup checks live here.
+Run `pnpm run check`, `pnpm run check:test`, `pnpm run test:source-grep-ratchet`, `pnpm run test:db-loop-ratchet`, and `pnpm run test:canonical-helpers-ratchet` locally; GitHub Actions runs the same commands in `.github/workflows/ci.yml`.
 
-1. Keep the repository clean-room Apache-2.0. Never copy, fork, or adapt AGPL, GPL, or EE code from Twenty CRM or other restricted projects.
-2. Compile every user or agent query through `crates/crm-kernel` (`@archwayai/crm-kernel-wasm`). Never interpolate user or model text into SQL.
-3. Gate agent-triggered external emails, quote sends, `closed_won` moves, bulk mutations, and merges behind a pre-verified Action Ledger `war_v1` warrant keyed by `warrant.actionId`.
-4. Store third-party credentials only behind `$secretRef` (`connect:<profile>/<binding>` or `env:...`).
-5. Keep estate scope strict. Build DAG workflows in `archway-flows`, B2C CDP in `archway-connections`, bulk campaigns in `archway-campaigns`, and ticket SLA desks in `archway-helpdesk`.
+## Rule Table
+
+| Rule | Enforced by |
+| --- | --- |
+| Never edit frozen historical SQL migrations (`0001`–`0024`); use unique contiguous `NNNN_<slug>.sql` filenames, pin `SET search_path` + `REVOKE ALL ... FROM PUBLIC` on `SECURITY DEFINER`, use `timestamptz` and integer/numeric money columns, and (for `0025+`) use `(SELECT public.archway_org_id())` and `COMMENT ON TABLE` | Level 2 CI check (`scripts/check-invariants.mjs` + `sql/frozen-migrations.json`) + Level 3 PG18 ledger/schema/privilege gates (`packages/db/test/schema-snapshot.test.mjs`, `scripts/db-schema.mjs`, `scripts/db-privileges.mjs`) |
+| Keep `packages/db/schema.sql` normalization in one owner (`scripts/db-schema.mjs`); never duplicate `pg_dump` snapshot logic in tests | Level 1 architecture (`scripts/db-schema.mjs` imported by `packages/db/test/schema-snapshot.test.mjs`) + Level 3 PG18 gate (`pnpm db:schema:check`) |
+| Never add new unbatched N+1 `await *.query()` / `await withOrg*()` calls inside row loops; use set-based PostgreSQL `UNNEST`/`ANY` statements or chunked `+= BATCH_SIZE` batches (exceptions require `// db-loop-ok: <reason> (expires YYYY-MM-DD, approved-by <human>)`) | Level 2 AST ratchet (`scripts/check-db-loop-queries.mjs` + `scripts/db-loop-ratchet-baseline.json`) + Level 3 live PG18 batching tests (`packages/db/test/wave4-batching-live-pg.test.mjs`) |
+| Never re-implement `normalizeEmail`, `normalizeDomain`, `slugify*`, or `sha256Hex` locally; import from `@archwayai/crm-contracts` (or `@archwayai/crm-contracts/server` for `sha256Hex`) | Level 2 AST ratchet (`scripts/check-canonical-helpers.mjs` + `scripts/canonical-helpers-baseline.json`) |
+| Write behavioral tests instead of source-file `fs.readFileSync` regex grep assertions | Level 2 AST ratchet (`scripts/check-source-grep-tests.mjs` + `scripts/source-grep-ratchet-baseline.json`) |
+| Keep the repository clean-room Apache-2.0; never copy, fork, or adapt AGPL, GPL, or EE code from Twenty CRM or other restricted projects | Level 2 CI (`scripts/check-invariants.mjs` boolean SPDX evaluator & `[oss-only]`, `deny.toml` / `cargo-deny`) + judgment call for clean-room provenance |
+| Enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` on every `crm_*` table via `withOrgTx` / `withOrgWriteQuery` and non-privileged `crm_app`; compile every user or agent query through `crates/crm-kernel` (`@archwayai/crm-kernel-wasm`) and never interpolate user or model text into SQL | Level 2 CI (`scripts/check-invariants.mjs` `[sql-rls]`, `[sql-role]`) + Level 3 PG18 FORCE RLS & kernel parity suites (`packages/db/test/`, `packages/kernel-wasm/test/`) |
+| Store third-party credentials only behind `$secretRef` (`connect:<profile>/<binding>` or `env:...`); never persist raw provider tokens in `crm_*` tables | Level 2 CI (`scripts/check-invariants.mjs` `[no-provider-creds]`, `packages/contracts` `secretRefSchema`) + runtime startup checks |
+| Gate agent-triggered external emails, quote sends, `closed_won` moves, bulk mutations, merges, and snapshot exports behind authenticated RBAC and a pre-verified Action Ledger `war_v1` warrant keyed by `warrant.actionId` | Level 2 types (`@archwayai/crm-contracts`) + Level 3 behavioral tests (`apps/api/test/`, `packages/mcp/test/`) + judgment call on new parallel routes |
+| Keep estate scope strict: build DAG workflows in `archway-flows`, B2C CDP in `archway-connections`, bulk campaigns in `archway-campaigns`, and ticket SLA desks in `archway-helpdesk` | Level 2 estate contract verifier (`scripts/verify-estate-contracts.mjs`) + judgment call |
