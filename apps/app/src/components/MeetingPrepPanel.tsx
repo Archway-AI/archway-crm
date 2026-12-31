@@ -78,13 +78,20 @@ export function parseMeetingPrep(value: unknown): MeetingPrep {
       const label = asText(s, source.label, source.title, source.path) || href;
       return label ? [{ label, href }] : [];
     }),
-    corrections: list(row.corrections, row.corrections_json),
+    corrections: list(row.user_corrections_json, row.corrections, row.corrections_json),
     generatedAt: asText(row.generated_at, row.updated_at, row.created_at),
   };
 }
 
 function parsePreps(json: JsonObject): MeetingPrep[] {
   return list(json.preps, json.items, json.prep ? [json.prep] : undefined).map(parseMeetingPrep).filter((p) => p.id);
+}
+
+export function bookingRecord(booking: JsonObject) {
+  const deal = asId(booking.deal_id).trim();
+  if (deal) return { object_slug: 'deal', record_id: deal };
+  const person = asId(booking.person_id).trim();
+  return person ? { object_slug: 'person', record_id: person } : null;
 }
 
 const COMPACT_BOOKINGS = 3;
@@ -264,18 +271,24 @@ export function MeetingPrepPanel({ companyName, bookings = [], bookingId, object
             const slot = formatBookingSlot(asText(row.slot_start_at) || null);
             const guest = asText(row.guest_name, row.guest_email_norm) || 'Guest';
             const existing = preps.find((p) => p.bookingId === id);
+            const linked = bookingRecord(row);
+            const onOpen = existing
+              ? () => setOpenId(existing.id)
+              : linked && (() => void generate(id, { booking_id: id, ...linked }));
             return (
               <li key={id} style={{ ...ROW, ...SPREAD_ROW }}>
                 <div style={{ flex: '1 1 10rem', minWidth: 0 }}>
                   <strong style={{ fontSize: '0.875rem' }}>{[guest, asText(row.company_name)].filter(Boolean).join(' · ')}</strong>
                   {slot.day && <div className="crm-dim">{slot.day} · {slot.time} UTC</div>}
                 </div>
-                {(!bookingId || !existing) && <button
+                {!onOpen ? (
+                  <span className="crm-dim">Link a deal or person to prepare a brief.</span>
+                ) : (!bookingId || !existing) && <button
                   type="button"
                   className="crm-btn crm-btn-sm"
                   aria-label={`${existing ? 'Open' : 'Prepare'} brief for ${guest}`}
                   disabled={busy !== null}
-                  onClick={() => (existing ? setOpenId(existing.id) : void generate(id, { booking_id: id }))}
+                  onClick={onOpen}
                 >
                   {busy === id ? 'Preparing...' : existing ? 'Open brief' : 'Prepare brief'}
                 </button>}

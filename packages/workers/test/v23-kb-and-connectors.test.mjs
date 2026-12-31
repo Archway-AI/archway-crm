@@ -388,6 +388,22 @@ describe('ArchwayKbBridge', () => {
     assert.equal(packet.bytes, Buffer.byteLength(packet.markdown));
   });
 
+  it('keeps the last complete character when shortening a meeting citation', async () => {
+    for (const [body, excerpt] of [
+      ['x'.repeat(398) + '🙂', 'x'.repeat(398) + '🙂'],
+      ['x'.repeat(398) + '🙂y', 'x'.repeat(398) + '…'],
+      ['x'.repeat(397) + '🙂yz', 'x'.repeat(397) + '🙂…'],
+    ]) {
+      const bridge = new ArchwayKbBridge({
+        standaloneRead: async (_ctx, path) => ({ path, title: 'Notes', content_markdown: body }),
+        standaloneSearch: async () => [{ path: 'knowledge/workspace/notes.md', title: 'Notes' }],
+      });
+      const packet = await bridge.getContextPacket(ctx, 'notes');
+      assert.equal(packet.sources[0].excerpt, excerpt);
+      assert.ok(packet.markdown.endsWith(body));
+    }
+  });
+
   it('keeps the packet under 32 KiB without splitting a character', async () => {
     const bridge = new ArchwayKbBridge({
       standaloneRead: async (_ctx, path) => ({ path, title: path, content_markdown: '€🙂'.repeat(20_000) }),

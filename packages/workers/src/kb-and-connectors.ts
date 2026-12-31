@@ -10,7 +10,7 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
 
 const shorten = (value: unknown, max: number): string => {
   const s = typeof value === 'string' ? value.trim() : '';
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
+  return s.length > max ? `${s.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '')}…` : s;
 };
 
 const byteLength = (value: string): number => Buffer.byteLength(value);
@@ -475,7 +475,7 @@ export interface KbContextPacket {
   markdown: string;
   bytes: number;
   truncated: boolean;
-  sources: Array<{ ref: string; title: string }>;
+  sources: Array<{ ref: string; title: string; excerpt: string }>;
   /** `@skill:` names in the query that matched no file. */
   missing_skills: string[];
 }
@@ -556,7 +556,7 @@ function parseKbHit(raw: unknown): KbHit | null {
 class PacketBuilder {
   markdown = '';
   truncated = false;
-  readonly sources: Array<{ ref: string; title: string }> = [];
+  readonly sources: KbContextPacket['sources'] = [];
 
   constructor(private readonly maxBytes: number) {}
 
@@ -568,7 +568,7 @@ class PacketBuilder {
     if (text !== body.trim()) this.truncated = true;
     if (!text) return;
     this.markdown += head + text;
-    this.sources.push({ ref, title });
+    this.sources.push({ ref, title, excerpt: shorten(text, 400) });
   }
 }
 

@@ -164,6 +164,21 @@ describe('Meeting prep helpers', () => {
     assert.equal(formatPrepCorrectionCount([{}, {}]), '2 corrections');
   });
 
+  it('counts saved meeting corrections in the response and after a reload', () => {
+    const first = { section: 'timing', text: 'Launch in Q2.' };
+    const saved = { id: 'p1', user_corrections_json: [first] };
+    const reloaded = { ...saved, user_corrections_json: [first, { text: 'Bring the quote.' }] };
+    for (const [response, expected] of [
+      [saved, '1 correction'],
+      [reloaded, '2 corrections'],
+      [{ id: 'p1', corrections_json: [first] }, '1 correction'],
+    ]) {
+      const html = render(MeetingPrepBrief, { prep: parseMeetingPrep(response), busy: null, onCorrect: async () => true });
+      assert.ok(html.includes(expected), 'expected ' + expected);
+      assert.doesNotMatch(html, /No corrections yet/);
+    }
+  });
+
   it('renders a brief without trusting its HTML or links', () => {
     const prep = parseMeetingPrep({
       id: 'p1',
@@ -213,6 +228,38 @@ describe('server rendering', () => {
   it('offers a record brief only when a record is given', () => {
     assert.match(render(MeetingPrepPanel, { objectSlug: 'deal', recordId: 'd1' }), /Prepare brief/);
     assert.doesNotMatch(render(MeetingPrepPanel, { compact: true }), /Prepare brief/);
+  });
+
+  for (const [link, slug, id] of [
+    [{ deal_id: 'd1', person_id: 'p1' }, 'deal', 'd1'],
+    [{ deal_id: null, person_id: 'p1' }, 'person', 'p1'],
+  ]) {
+    it('prepares a booking against the linked ' + slug, (t) => {
+      // Static HTML drops event handlers. Keep the real element to exercise its click.
+      const jsx = t.mock.method(require('react/jsx-runtime'), 'jsx');
+      const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, prep: { id: 'prep' } }));
+      const booking = { id: 'b1', guest_name: 'Maya', ...link };
+      const html = render(MeetingPrepPanel, { bookingId: booking.id, bookings: [booking], initialPreps: [] });
+      assert.match(html, /aria-label="Prepare brief for Maya"/);
+      const button = jsx.mock.calls.map(call => call.result).find(el => el.props['aria-label'] === 'Prepare brief for Maya');
+      assert.equal(button.props.disabled, false);
+      button.props.onClick();
+      assert.equal(fetch.mock.calls.length, 1);
+      const [path, request] = fetch.mock.calls[0].arguments;
+      assert.equal(path, '/api/crm/meetings/prep');
+      assert.equal(request.method, 'POST');
+      assert.deepEqual(JSON.parse(request.body), { booking_id: 'b1', object_slug: slug, record_id: id });
+    });
+  }
+
+  it('explains an unlinked booking and keeps a saved brief accessible', () => {
+    const bookings = [{ id: 'b1', guest_name: 'Maya', deal_id: null, person_id: null }];
+    const html = render(MeetingPrepPanel, { bookingId: 'b1', bookings, initialPreps: [] });
+    assert.doesNotMatch(html, /Prepare brief/);
+    assert.match(html, /Link a deal or person to prepare a brief/);
+    const archive = render(MeetingPrepPanel, { bookings, initialPreps: [{ id: 'p1', booking_id: 'b1' }] });
+    assert.match(archive, /aria-label="Open brief for Maya"/);
+    assert.doesNotMatch(archive, /Link a deal or person/);
   });
 
   it('produces a stable initial snapshot key across fresh wrapper objects', () => {
