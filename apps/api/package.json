@@ -25,7 +25,7 @@
     "@archwayai/crm-semantic-layer": "workspace:*",
     "@archwayai/crm-workers": "workspace:*",
     "@hono/node-server": "^1.14.0",
-    "hono": "^4.7.0",
+    "hono": "^5.0.6",
     "pg": "^8.14.0"
   },
   "devDependencies": {

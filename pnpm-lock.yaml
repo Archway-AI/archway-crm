@@ -39,10 +39,10 @@ importers:
         version: link:../../packages/workers
       '@hono/node-server':
         specifier: ^1.14.0
-        version: 1.19.20(hono@4.13.27)
+        version: 1.19.20(hono@5.0.6)
       hono:
-        specifier: ^4.7.0
-        version: 4.13.27
+        specifier: ^5.0.6
+        version: 5.0.6
       pg:
         specifier: ^8.14.0
         version: 8.23.1
@@ -2412,9 +2412,9 @@ packages:
   hastscript@9.0.3:
     resolution: {integrity: sha512-1ALZXSmCGmW3h8AMz4R4+QKSKFi7sNgXLVwmwB8FYVtl1CwQ3WDkSAEY/d5tp1g/vbQgq2s1WlHgfO3jbw1TsA==}
 
-  hono@4.13.27:
-    resolution: {integrity: sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ==}
-    engines: {node: '>=16.9.0'}
+  hono@5.0.6:
+    resolution: {integrity: sha512-1mYlei4WmYX7vg/+hN1Ok4MLmC2U6quQBOG4xBfwVIuAzmfWMckdF8N7oNqRNZrsGLF7iuhMvvxt660gf/C5SQ==}
+    engines: {node: '>=22.12.0'}
 
   html-escaper@3.0.3:
     resolution: {integrity: sha512-RuMffC89BOWQoY0WKGpIhn5gX3iI54O6nRA0yC124NYVtzjmFWBIiFd8M0x+ZdX0P9R4lADg1mgP8C7PxGOWuQ==}
@@ -3655,9 +3655,9 @@ snapshots:
 
   '@floating-ui/utils@0.2.13': {}
 
-  '@hono/node-server@1.19.20(hono@4.13.27)':
+  '@hono/node-server@1.19.20(hono@5.0.6)':
     dependencies:
-      hono: 4.13.27
+      hono: 5.0.6
 
   '@img/colour@1.1.0':
     optional: true
@@ -5369,7 +5369,7 @@ snapshots:
       property-information: 7.2.0
       space-separated-tokens: 2.0.2
 
-  hono@4.13.27: {}
+  hono@5.0.6: {}
 
   html-escaper@3.0.3: {}
 
