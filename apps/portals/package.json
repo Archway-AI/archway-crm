@@ -13,7 +13,7 @@
   },
   "dependencies": {
     "@archwayai/crm-contracts": "workspace:*",
-    "@astrojs/node": "^9.2.1",
+    "@astrojs/node": "^11.2.3",
     "astro": "^5.7.10"
   },
   "devDependencies": {
