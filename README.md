@@ -37,6 +37,8 @@ curl -fsS http://127.0.0.1:4201/v1/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"crm_query_records","arguments":{"object":"company","compact":true,"limit":5}}}'
 ```
 
+To query the same companies from Python, follow the [Python SDK quickstart](packages/sdk-python/README.md#install). It also shows how to call MCP with a scoped agent key.
+
 To verify both the API and the `/today` workspace in one command, run `node --env-file=deploy/.env scripts/smoke-standalone.mjs`.
 
 Stop the local stack:
@@ -104,7 +106,7 @@ flowchart LR
 - `packages/flow-extension` ships the workflow extension manifest and 3 starter automation templates.
 - `packages/mcp` runs the 94-tool JSON-RPC 2.0 MCP server and Action Ledger v2 client.
 - `packages/sdk` exports `@archwayai/crm-sdk` (typed TypeScript client with automatic `Idempotency-Key` retries, agent budget tracking, and HMAC-SHA256 webhook signature verification).
-- `packages/sdk-python` exports the zero-dependency Python 3.10+ `archway-crm` SDK covering core, v2.4, v2.5 multi-pipeline, and GTM Command Center routes.
+- [`packages/sdk-python`](packages/sdk-python/README.md) exports the zero-dependency Python 3.9+ `archway-crm` SDK covering core, v2.4, v2.5 multi-pipeline, and GTM Command Center routes.
 - `packages/cli` provides `archway-crm` commands (`migrate`, `seed`, `import`, `validate`, `plan`, `apply`, `export`, `query`, `ask`, `fs`, `pipelines`, `gtm <export|diff|apply|capture|buckets|revivals|evidence|dream|threading|simulate|sweep>`, `eval`, `mcp-stdio`).
 - `packages/workers` runs the durable worker loop, execution-time commercial eligibility and outbound interlock checks, Temporal workflow specs, Ask v2.4, field backfills, dense embeddings, Slack connector, enrichment waterfalls, relationship intelligence, email tracking, enterprise admin, playbooks, reply-intent classification, transcript extraction, meeting prep, and AI shadow evaluations.
 - `workers/bcc-router` forwards signed BCC mail from Cloudflare Email Routing to `/v1/mail/inbound/bcc`.
