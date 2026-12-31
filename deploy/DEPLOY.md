@@ -4,7 +4,7 @@ Archway CRM runs as a standalone Apache-2.0 self-hosted stack or inside the Arch
 
 ## Option 1. Single-host self-hosted stack
 
-Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, apply migrations `0001` through `0028` (91 `FORCE ROW LEVEL SECURITY` tables) with the least-privilege `crm_app` role, and start `crm-api`, `crm-worker`, `crm-app`, `crm-portals`, and `temporal`.
+Run the bootstrap script to generate strong random secrets in `deploy/.env` (mode `0600`), start Postgres 18, run migrations `0001` through `0028` (91 `FORCE ROW LEVEL SECURITY` tables) as `crm_admin` to provision least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`), and seed as `crm_app` when `--seed` is passed. It then starts `crm-api`, `crm-worker`, `crm-app`, and `crm-portals`. Pass `--profile temporal` to Docker Compose to start the optional local Temporal dev server.
 
 ```sh
 ./deploy/single-host/up.sh --seed
@@ -27,20 +27,25 @@ Local endpoints after boot
 - Machine-readable OpenAPI 3.1 JSON at `http://127.0.0.1:4201/v1/openapi.json`
 - Control plane health at `http://127.0.0.1:4201/healthz`
 - Public buyer portals at `http://127.0.0.1:4321/`
-- Temporal UI at `http://127.0.0.1:8233/`
+- Temporal UI at `http://127.0.0.1:8233/` (optional, when started with `--profile temporal`)
 
 ### Manual Docker Compose steps
 
 If you manage `.env` externally, set `POSTGRES_ADMIN_PASSWORD`, `CRM_APP_PASSWORD`, `ARCHWAY_CRM_TOKEN`, `CRM_REPLY_SIGNING_SECRET`, and `CRM_PORTAL_SIGNING_SECRET`, then run the following commands.
 
 ```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d postgres
-docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml run --rm --no-deps crm-api \
-  node packages/cli/dist/index.js migrate \
-  --database-url "postgres://crm_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/archway_crm" \
-  --app-password "${CRM_APP_PASSWORD}"
-docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d --build
+set -a && . ./deploy/.env && set +a
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d --wait postgres
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml build crm-api
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml run --rm --no-deps \
+  -e ADMIN_DATABASE_URL="postgres://crm_admin:${POSTGRES_ADMIN_PASSWORD}@postgres:5432/archway_crm" \
+  -e CRM_APP_PASSWORD="${CRM_APP_PASSWORD}" \
+  crm-api \
+  sh -c 'node packages/cli/dist/index.js migrate --database-url "$ADMIN_DATABASE_URL" --app-password "$CRM_APP_PASSWORD"'
+docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml up -d --build --wait
 ```
+
+To stop the stack, run `docker compose --env-file deploy/.env -f deploy/docker-compose.prod.yml down`.
 
 Optional AI gateway variables in `deploy/.env` include `CRM_AI_PROVIDER`, `CRM_AI_GEMINI_MODEL`, `GEMINI_API_KEY`, `NEON_AI_GATEWAY_BASE_URL`, and `NEON_AI_GATEWAY_TOKEN`. Without an AI key, agents fall back to the deterministic engine.
 

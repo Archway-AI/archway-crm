@@ -11,7 +11,7 @@ for arg in "$@"; do
     --seed) SEED_DEMO=1 ;;
     -h|--help)
       echo "Usage: ./deploy/single-host/up.sh [--seed]"
-      echo "Generates deploy/.env if absent, migrates Postgres 18 with least-privilege crm_app, and starts the full CRM stack."
+      echo "Generates deploy/.env if absent, migrates Postgres 18 as crm_admin to provision least-privilege crm_app, and starts the CRM stack."
       exit 0
       ;;
     *)
@@ -22,6 +22,8 @@ for arg in "$@"; do
 done
 
 command -v docker >/dev/null 2>&1 || { echo "docker is required" >&2; exit 1; }
+docker compose version >/dev/null 2>&1 || { echo "docker compose v2 plugin is required" >&2; exit 1; }
+docker info >/dev/null 2>&1 || { echo "docker daemon is not reachable; start Docker and retry" >&2; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "openssl is required" >&2; exit 1; }
 
 if [[ ! -f "${ENV_FILE}" ]]; then
@@ -69,8 +71,10 @@ if [[ "${SEED_DEMO}" -eq 1 ]]; then
     sh -c 'node packages/cli/dist/index.js seed --database-url "$APP_DATABASE_URL" --org "$SEED_ORG_ID"'
 fi
 
-echo "Starting crm-api, crm-worker, crm-app, crm-portals, and temporal..."
+echo "Starting crm-api, crm-worker, crm-app, and crm-portals..."
 docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d --build --wait
+
+STOP_ENV_FILE="${CRM_ENV_FILE:-deploy/.env}"
 
 echo ""
 echo "Archway CRM standalone stack is running."
@@ -78,5 +82,6 @@ echo "  Workspace UI       http://127.0.0.1:3020/today"
 echo "  API Explorer       http://127.0.0.1:4201/v1/docs"
 echo "  OpenAPI 3.1 JSON   http://127.0.0.1:4201/v1/openapi.json"
 echo "  Public Portals     http://127.0.0.1:4321/"
-echo "  Temporal UI        http://127.0.0.1:8233/"
 echo "  Secrets file       ${ENV_FILE}"
+echo "  Stop stack         docker compose --env-file ${STOP_ENV_FILE} -f deploy/docker-compose.prod.yml down"
+echo "  Optional Temporal  docker compose --env-file ${STOP_ENV_FILE} -f deploy/docker-compose.prod.yml --profile temporal up -d temporal"

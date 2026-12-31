@@ -1,7 +1,7 @@
 # Phase 1 Verification Evidence — Calm 4-Screen Agent-First Daily Driver, Routing & CDP Bridge
 
 Date: 2026-12-22
-Repository: `/Users/archwayai/Projects/archwayai/archway-crm`
+Repository: `Archway-AI/archway-crm`
 
 ## Scope Delivered
 

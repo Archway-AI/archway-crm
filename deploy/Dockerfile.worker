@@ -11,19 +11,37 @@ WORKDIR /work
 RUN rustup target add wasm32-unknown-unknown
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
-RUN cargo build -p crm-kernel --target wasm32-unknown-unknown --release --locked
+RUN --mount=type=cache,id=archway-cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=archway-cargo-git,target=/usr/local/cargo/git \
+    --mount=type=cache,id=archway-cargo-target,target=/work/target,sharing=locked \
+    cargo build -p crm-kernel --target wasm32-unknown-unknown --release --locked \
+    && mkdir -p /out \
+    && cp /work/target/wasm32-unknown-unknown/release/crm_kernel.wasm /out/crm_kernel.wasm
 
 FROM ${NODE_IMAGE} AS node-builder
 WORKDIR /app
 ENV CI=true
 RUN corepack enable && corepack prepare pnpm@10 --activate
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml tsconfig.base.json ./
-COPY packages/ ./packages/
+COPY packages/config/package.json ./packages/config/
+COPY packages/contracts/package.json ./packages/contracts/
+COPY packages/db/package.json ./packages/db/
+COPY packages/kernel-wasm/package.json ./packages/kernel-wasm/
+COPY packages/mail/package.json ./packages/mail/
+COPY packages/workers/package.json ./packages/workers/
+RUN --mount=type=cache,id=archway-pnpm-store,target=/pnpm/store \
+    pnpm install --frozen-lockfile --ignore-scripts --store-dir /pnpm/store --filter @archwayai/crm-workers...
+COPY packages/config/ ./packages/config/
+COPY packages/contracts/ ./packages/contracts/
+COPY packages/db/ ./packages/db/
+COPY packages/kernel-wasm/ ./packages/kernel-wasm/
+COPY packages/mail/ ./packages/mail/
+COPY packages/workers/ ./packages/workers/
 COPY sql/ ./sql/
-RUN pnpm install --frozen-lockfile --ignore-scripts --filter @archwayai/crm-workers...
 RUN mkdir -p packages/kernel-wasm/dist
-COPY --from=wasm-builder /work/target/wasm32-unknown-unknown/release/crm_kernel.wasm packages/kernel-wasm/dist/crm_kernel.wasm
-RUN pnpm --filter @archwayai/crm-workers... build
+COPY --from=wasm-builder /out/crm_kernel.wasm packages/kernel-wasm/dist/crm_kernel.wasm
+RUN pnpm --filter @archwayai/crm-workers... build \
+    && rm -rf packages/*/test
 
 FROM ${NODE_IMAGE} AS runtime
 LABEL org.opencontainers.image.title="archway-crm-worker" \
@@ -32,6 +50,7 @@ LABEL org.opencontainers.image.title="archway-crm-worker" \
       org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 ENV NODE_ENV=production
+COPY --chown=node:node LICENSE NOTICE ./
 COPY --from=node-builder --chown=node:node /app/package.json /app/pnpm-workspace.yaml ./
 COPY --from=node-builder --chown=node:node /app/node_modules ./node_modules
 COPY --from=node-builder --chown=node:node /app/packages ./packages

@@ -108,3 +108,63 @@ test('enterprise directory check blocks ee/ and enterprise/', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('local workstation path guard blocks macOS home paths and file URIs while allowing SCIM routes', () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'crm-invariants-local-paths-'));
+  const macPath = '/' + 'Users/' + 'alice/Projects/archway-crm';
+  const fileUri = 'file://' + macPath + '/README.md';
+  const sqlDir = path.join(dir, 'sql');
+  const runCli = () =>
+    spawnSync(process.execPath, [CHECK_SCRIPT, '--root', dir, '--sql-dir', sqlDir, '--skip-npm', '--skip-cargo'], {
+      encoding: 'utf8',
+    });
+  try {
+    mkdirSync(path.join(dir, 'docs'), { recursive: true });
+    mkdirSync(sqlDir, { recursive: true });
+    writeFileSync(
+      path.join(sqlDir, 'setup-app-role.sql'),
+      'SELECT rolsuper, rolbypassrls FROM pg_roles; CREATE ROLE crm_app LOGIN NOSUPERUSER NOBYPASSRLS;',
+    );
+    writeFileSync(
+      path.join(sqlDir, '0001_init.sql'),
+      [
+        "CREATE TABLE public.crm_items (org_id text NOT NULL CHECK (org_id ~ '^[A-Za-z0-9_-]{1,128}$'), id uuid PRIMARY KEY);",
+        'ALTER TABLE public.crm_items ENABLE ROW LEVEL SECURITY;',
+        'ALTER TABLE public.crm_items FORCE ROW LEVEL SECURITY;',
+        'CREATE POLICY tenant_isolation ON public.crm_items USING (org_id = (SELECT public.archway_org_id()));',
+      ].join('\n'),
+    );
+    writeFileSync(
+      path.join(dir, 'docs/leaked.md'),
+      [
+        'Clean line referencing /v1/scim/v2/' + 'Users/:id and https://api.crm.archwayai.com/v1/scim/v2/' + 'Users/u-1',
+        `Repository: \`${macPath}\``,
+        `[spec](${fileUri})`,
+      ].join('\n'),
+    );
+
+    const cliRes = runCli();
+    assert.equal(cliRes.status, 1, `expected CLI failure, got status=${cliRes.status}`);
+    const localPathLines = cliRes.stderr.trim().split('\n').filter((line) => line.startsWith('[no-local-paths]'));
+    assert.equal(localPathLines.length, 2, `expected 2 violations, got: ${cliRes.stderr}`);
+    assert.match(localPathLines[0], /\[no-local-paths\] docs\/leaked\.md:2/);
+    assert.match(localPathLines[1], /\[no-local-paths\] docs\/leaked\.md:3/);
+
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    writeFileSync(path.join(dir, 'docs/untracked-scratch.md'), `Scratch: ${macPath}\n`);
+    writeFileSync(path.join(dir, 'docs/clean-scim.md'), 'Route: /v1/scim/v2/' + 'Users/:id\n');
+    execFileSync('git', ['add', 'docs/clean-scim.md'], { cwd: dir });
+    const cleanTrackedRes = runCli();
+    assert.equal(cleanTrackedRes.status, 0, `expected clean git-tracked pass, got stderr=${cleanTrackedRes.stderr}`);
+    assert.match(cleanTrackedRes.stdout, /Invariants OK:/);
+
+    execFileSync('git', ['add', 'docs/leaked.md'], { cwd: dir });
+    const leakedTrackedRes = runCli();
+    assert.equal(leakedTrackedRes.status, 1, `expected tracked leak failure, got status=${leakedTrackedRes.status}`);
+    const trackedLines = leakedTrackedRes.stderr.trim().split('\n').filter((line) => line.startsWith('[no-local-paths]'));
+    assert.equal(trackedLines.length, 2, `expected 2 tracked violations, got: ${leakedTrackedRes.stderr}`);
+    assert.ok(trackedLines.every((line) => line.includes('docs/leaked.md')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

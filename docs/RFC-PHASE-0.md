@@ -2,13 +2,13 @@
 
 > **Status:** Proposed RFC & Build Plan · **Date:** 2026-12-21 · **License Target:** Apache-2.0 (strictly permissive OSS dependency tree: MIT, Apache-2.0, BSD, ISC, PostgreSQL — zero AGPL/GPL/EE)  
 > **Target Repository:** `Archway-AI/archway-crm` — standalone Apache-2.0 repository mountable inside `Archway-AI/archway-console` as `archway.console-app.v1`.  
-> **Prior Exploration:** [crm-spike.md](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/crm-spike.md)
+> **Prior Exploration:** Initial pre-build spike notes (summarized in Section 2 below)
 
 ---
 
 ## 1. Executive Summary and Locked Design Decisions
 
-Archway CRM is Archway's Apache-2.0, **agent-driven, zero-data-entry B2B CRM** built to compete with Salesforce, HubSpot, and Folk CRM while fitting natively into the Archway Estate. Rather than chasing heavy spreadsheet/click-ops UI clones, it combines clean-room data-model and relationship-intelligence inspiration from Twenty CRM (`twentyhq/twenty`, AGPL-3.0 — zero code copied) and Folk CRM with a **Calm 4-Screen Agent-First Daily Driver UI** backed by deterministic routing and Archway's proven estate primitives: [archway-flows](file:///Users/archwayai/Projects/archwayai/archway-flows/docs/RFC-PHASE-0.md), [archway-connections](file:///Users/archwayai/Projects/archwayai/archway-connections/README.md), [archway-console](file:///Users/archwayai/Projects/archwayai/archway-console/README.md), [mcp-server](file:///Users/archwayai/Projects/archwayai/mcp-server/README.md) (Archway Connect), [archway-action-ledger](file:///Users/archwayai/Projects/archwayai/archway-action-ledger/README.md), and [semantic-layer](file:///Users/archwayai/Projects/archwayai/monorepo/packages/semantic-layer/README.md).
+Archway CRM is Archway's Apache-2.0, **agent-driven, zero-data-entry B2B CRM** built to compete with Salesforce, HubSpot, and Folk CRM while fitting natively into the Archway Estate. Rather than chasing heavy spreadsheet/click-ops UI clones, it combines clean-room data-model and relationship-intelligence inspiration from Twenty CRM (`twentyhq/twenty`, AGPL-3.0 — zero code copied) and Folk CRM with a **Calm 4-Screen Agent-First Daily Driver UI** backed by deterministic routing and Archway's proven estate primitives: `archway-flows`, `archway-connections`, `archway-console`, `mcp-server` (Archway Connect), `archway-action-ledger`, and `semantic-layer`.
 
 > [!IMPORTANT]
 > **Hard Estate Boundaries.** `archway-connections` (`@archwayai/connections-cdp`) owns high-volume behavioral event ingestion, anonymous-to-known shopper identity stitching, and `AudienceIR` segmentation. `archway-campaigns` (`JourneyEngine`) owns bulk marketing broadcasts, newsletters, quiet hours, and lifecycle drips. `archway-helpdesk` owns reactive support queues and SLAs. `archway-flows` owns durable automation graphs. **`archway-crm` owns none of those** — it owns the human-led B2B relationship and revenue system of record (Companies/Account Hierarchies, People, Buying Committees, Pipelines/Deals/Line Items, Folk-style Lists, Custom Objects, 1:1 Rep Mailbox/Calendar Sync, Relationship Intelligence, and Customer-Facing Deal Rooms/Quotes).
@@ -39,7 +39,7 @@ Before locking this RFC, **Spike S1** (Postgres 18.7 `FORCE RLS` + hybrid custom
 - **Environment:** PostgreSQL `18.7 (Debian 18.7-1.pgdg13+5)` (`shared_buffers=256MB`, `work_mem=16MB`, `effective_cache_size=512MB`), connected strictly as least-privilege role `crm_app` (`NOSUPERUSER NOBYPASSRLS`) with per-transaction `SELECT set_config('app.org_id', $1, true)`.
 - **Dataset Seeded:** **100 tenants** (`org_000` whale with **25,000** custom records; `org_001`–`org_099` with **75,000** custom records = **100,000** `crm_custom_records`), **25 custom fields** per object (10 indexed mixed-type -> **1,000,000 rows in `crm_field_index`**, 15 unindexed in `values_json`, **100,000 rows in `crm_field_unique`**), **10,000** `crm_companies`, **25,000** `crm_people`, **15,000** `crm_deals`, and **30,000** `crm_record_links` (total DB size: `543 MB`; `crm_custom_records`: `139 MB`; `crm_field_index`: `338 MB`).
 - **System Catalog Footprint:** **10 tables, 114 columns TOTAL** (strict `O(1)` constant regardless of tenant count or custom object count — compared to ~2,500+ tables and ~50,000+ `pg_attribute` rows for 100 tenants under schema-per-workspace DDL).
-- **Runnable Artifacts:** [0001_init.sql](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s1-postgres/0001_init.sql), [setup-app-role.sql](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s1-postgres/setup-app-role.sql), [seed.sql](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s1-postgres/seed.sql), [benchmark.mjs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s1-postgres/benchmark.mjs).
+- **Productionized Artifacts:** [sql/0001_init.sql](../sql/0001_init.sql) and [sql/setup-app-role.sql](../sql/setup-app-role.sql) (from the pre-build `s1-postgres` spike: `0001_init.sql`, `setup-app-role.sql`, `seed.sql`, and `benchmark.mjs`).
 
 #### Measured Latencies (60 timed iterations per read query after 10 warmups; 40 timed write transactions)
 
@@ -73,7 +73,7 @@ Before locking this RFC, **Spike S1** (Postgres 18.7 `FORCE RLS` + hybrid custom
 ### 2.2 Spike S2: Rust `crm-kernel` + `wasm32` Parity, Fuzz & Live Postgres Execution
 
 - **Build Artifacts:** `crates/crm-kernel` compiled with `rustc 1.100.1` (`opt-level = "z"`, `lto = true`, `strip = true`) to **`341.7 KiB` (`349,913` bytes)** `crm_kernel.wasm` using zero `wasm-bindgen` glue (raw linear memory ABI identical to `flows-kernel`).
-- **Runnable Artifacts:** [src/lib.rs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s2-crm-kernel/src/lib.rs), [src/query.rs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s2-crm-kernel/src/query.rs), [src/formula.rs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s2-crm-kernel/src/formula.rs), [src/dedupe.rs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s2-crm-kernel/src/dedupe.rs), [src/canonical.rs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s2-crm-kernel/src/canonical.rs), [verify-parity.mjs](file:///Users/archwayai/.gemini/antigravity-cli/brain/8ec79212-0772-4ea7-b65b-0848a53209a9/scratch/crm-spikes/s2-crm-kernel/verify-parity.mjs).
+- **Productionized Artifacts:** [crates/crm-kernel/src/lib.rs](../crates/crm-kernel/src/lib.rs), [query.rs](../crates/crm-kernel/src/query.rs), [formula.rs](../crates/crm-kernel/src/formula.rs), [dedupe.rs](../crates/crm-kernel/src/dedupe.rs), and [canonical.rs](../crates/crm-kernel/src/canonical.rs) (with WASM parity tests in `packages/kernel-wasm/test/`).
 - **Verified Results:**
   - **Native Rust Tests:** `5 passed; 0 failed` in `0.07s`.
   - **Node 24 WASM Parity:** Byte-identical results across Rust native and Node WASM on formula evaluation (`round(4800000 * 7500 / 10000) == 3600000`), Gmail dot/plus canonical dedupe (`Jane.Doe+conf@gmail.com` == `janedoe@googlemail.com` -> `10000 bps exact`), free-webmail non-merge guard, relationship scoring (`69 / warm`), and RFC 8785 SHA-256 config digest (`sha256:6d5142384e07398331fb8a43cb2a6c47ab05c62a6403af698b8b8e5325ea3f8e`).
@@ -195,7 +195,7 @@ Every tenant table enforces:
 - Composite tenant-scoped foreign keys (`FOREIGN KEY (org_id, ...)`) preventing cross-tenant reference injection
 - Fail-closed **`ENABLE ROW LEVEL SECURITY`** + **`FORCE ROW LEVEL SECURITY`** with exact policy:
   `USING (org_id = NULLIF(btrim(current_setting('app.org_id', true)), '')) WITH CHECK (org_id = NULLIF(btrim(current_setting('app.org_id', true)), ''))`
-- Runtime access strictly via `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE` role `crm_app` provisioned by `sql/setup-app-role.sql` (mirroring [archway-flows/sql/setup-app-role.sql](file:///Users/archwayai/Projects/archwayai/archway-flows/sql/setup-app-role.sql)).
+- Runtime access strictly via `NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE` role `crm_app` provisioned by `sql/setup-app-role.sql` (mirroring `archway-flows/sql/setup-app-role.sql`).
 
 | Table | Purpose & Key Columns | Mutability / Special Constraints |
 |---|---|---|
@@ -347,7 +347,7 @@ Phase 0 is only complete when this end-to-end B2B proving flow executes live wit
 ## 7. Phased Delivery Plan
 
 ### Effort Estimation Assumptions
-- Focused engineering effort across design, implementation, automated tests, and CI verification (matching [archway-flows/docs/RFC-PHASE-0.md](file:///Users/archwayai/Projects/archwayai/archway-flows/docs/RFC-PHASE-0.md#L254-L258)).
+- Focused engineering effort across design, implementation, automated tests, and CI verification (matching `archway-flows/docs/RFC-PHASE-0.md`).
 - Two staffing models: **1 engineer with coding agents** (~30–35 eng hrs/wk) or **2 engineers in parallel lanes** (Rust/Temporal + TypeScript/UI, ~60–65 eng hrs/wk).
 
 ### Phase 0: Kernel, Schema, GitOps CLI & Estate Spine

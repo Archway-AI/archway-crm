@@ -19,7 +19,8 @@ services:
       retries: 15
 
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal:1.11.0
+    profiles: ["temporal"]
     restart: unless-stopped
     command: ["server", "start-dev", "--ip", "0.0.0.0", "--port", "7233", "--ui-port", "8233"]
     ports:

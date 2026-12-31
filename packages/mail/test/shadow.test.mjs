@@ -162,9 +162,9 @@ describe('@archwayai/crm-mail shadow safety fence', () => {
     assert.equal(sink.requests.length, 0);
 
     const res = await transport.send({
-      to: ['cfo@magicstory.example'],
+      to: ['cfo@fieldwork.example'],
       from: 'quotes@crm.archwayai.com',
-      replyTo: 'reply+org_ms.q.123.abcdef1234567@inbound.crm.archwayai.com',
+      replyTo: 'reply+org_fw.q.123.abcdef1234567@inbound.crm.archwayai.com',
       subject: 'Deal Room Quote v1',
       text: 'Please review your proposal.',
       category: 'quote_proposal',
@@ -180,14 +180,14 @@ describe('@archwayai/crm-mail shadow safety fence', () => {
     assert.equal(sink.requests[0].headers['authorization'], undefined);
     assert.equal(sink.requests[0].headers['idempotency-key'], 'idem_quote_1');
     assert.equal(sink.requests[0].body.shadow, true);
-    assert.deepEqual(sink.requests[0].body.to, ['cfo@magicstory.example']);
+    assert.deepEqual(sink.requests[0].body.to, ['cfo@fieldwork.example']);
 
     // Fail-closed when sink answers 500
     sink.setStatus(500);
     await assert.rejects(
       () =>
         transport.send({
-          to: ['cfo@magicstory.example'],
+          to: ['cfo@fieldwork.example'],
           from: 'quotes@crm.archwayai.com',
           subject: 'Quote v2',
           text: 'Retry',

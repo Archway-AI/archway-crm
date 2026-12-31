@@ -1,6 +1,6 @@
-# Archway CRM v2.5.0-rc.1 Open-Source Release Checklist (Prod Preview)
+# Archway CRM Open-Source Release Checklist
 
-Status: **Prod Preview Ready (Pre-Announcement)**. All engineering, security, clean-room licensing, UI/UX, and live Postgres 18 verification gates below are verified on `main`. Public tagging, GitHub Release publication, and external announcements remain intentionally held pending operator go-ahead.
+Status: **Ready for public release tagging**. All engineering, security, licensing, UI/UX, and live Postgres 18 verification gates below are verified on `main`. Public tagging, GitHub Release publication, and external announcements remain held pending operator approval.
 
 ## Licensing & Clean-Room Hygiene
 - [x] `LICENSE` (Apache-2.0) and `NOTICE` present at repository root.
@@ -10,7 +10,7 @@ Status: **Prod Preview Ready (Pre-Announcement)**. All engineering, security, cl
 - [x] `agent-pack/archway.manifest.json` hashes verified against `AGENTS.md`, `permissions.json`, `mcp.json`, and `config.json`.
 
 ## Security, Multi-Tenancy & Commercial Eligibility Gates
-- [x] All 91 tenant tables across `sql/0001_init.sql`..`sql/0026_cadence_dispatch_claims.sql` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `public.archway_org_id()`.
+- [x] All 91 tenant tables across `sql/0001_init.sql` through `sql/0028_helpdesk_ticket_metadata.sql` enforce `ENABLE` + `FORCE ROW LEVEL SECURITY` scoped to `(SELECT public.archway_org_id())`, with SHA-256 digests pinned in `sql/frozen-migrations.json`.
 - [x] Runtime enforces least-privilege `crm_app` (`NOSUPERUSER NOBYPASSRLS`) and refuses superuser/BYPASSRLS roles on startup.
 - [x] Agent principals default to deny (exact-name `allowed_tools` allowlists; writes routed through `/v1/mcp`; `403 AGENT_SCOPED_TO_MCP` on REST writes).
 - [x] Every user/LLM filter compiles exclusively through `crm-kernel` WASM (`0` raw SQL interpolation).
@@ -22,7 +22,7 @@ Status: **Prod Preview Ready (Pre-Announcement)**. All engineering, security, cl
 
 ## Automated Verification & UX Gates
 - [x] `pnpm run verify` (build, typecheck, `scripts/check-invariants.mjs`, `scripts/verify-estate-contracts.mjs`).
-- [x] OpenAPI 3.1 contract verified at 213 paths under the `< 15,000` gzipped byte cap.
+- [x] OpenAPI 3.1 contract verified at 216 paths (271 operations) under the `< 15,000` gzipped byte cap.
 - [x] Exact 94 MCP tools verified by `packages/mcp` tests.
 - [x] Zero native `<select>`, `--ds-border`, or `crm-btn-secondary` in `apps/app/src/components/*.tsx`.
 - [x] Python SDK (`packages/sdk-python`) unittest suite green across core, v2.4, v2.5 multi-pipeline, and GTM Command Center routes.
@@ -31,7 +31,7 @@ Status: **Prod Preview Ready (Pre-Announcement)**. All engineering, security, cl
 - [x] Production preview verified live across `https://crm.archwayai.com`, `https://api.crm.archwayai.com`, and `https://portals.crm.archwayai.com`.
 
 ## Public Release & Announcement Gate (Held Pending Operator Approval)
-- [ ] Complete `GTM-05` internal dogfooding soak on live workspace with outbound interlock reviewed.
+- [ ] Complete live workspace soak with outbound interlock reviewed.
 - [ ] Cut annotated release tag: `git tag -a v2.5.0 -m "Archway CRM v2.5.0"`
 - [ ] Push tag and publish GitHub Release from `CHANGELOG.md`.
 - [ ] Publish public OSS release announcement and documentation links.

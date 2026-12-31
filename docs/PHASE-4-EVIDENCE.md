@@ -1,7 +1,7 @@
 # Phase 4 Verification Evidence — AI Intelligence, Pipeline Waterfalls, SFDC/HubSpot/Folk Importers, Quotas & Quote PDF
 
 Date: 2026-12-22
-Repository: `/Users/archwayai/Projects/archwayai/archway-crm`
+Repository: `Archway-AI/archway-crm`
 
 ## Scope Delivered
 

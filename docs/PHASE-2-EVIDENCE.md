@@ -1,7 +1,7 @@
 # Phase 2 Verification Evidence — Lane 1 Communications, Astro Public Portals & Estate Mesh
 
 Date: 2026-12-22
-Repository: `/Users/archwayai/Projects/archwayai/archway-crm`
+Repository: `Archway-AI/archway-crm`
 
 ## Scope Delivered
 

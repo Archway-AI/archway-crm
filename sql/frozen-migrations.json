@@ -22,5 +22,9 @@
   "0021_v25_pipeline_customization.sql": "a33af579591470852b5ca1dfd592c5ee8bff58a4ff39badbfae6d0e6af1f02b0",
   "0022_default_deny_agent_principals.sql": "1253ff0e85d09b07eb2c3e298eb9e194d4a593a1e96cd3c37f8c1ff2686b33ac",
   "0023_table_comments.sql": "f1fc71d787ffeb80632afed0b6f6632270c0e4ffddae90285dc30244e075a3ba",
-  "0024_rls_org_helper.sql": "cba54f9edacbaa511981b3b783ea843ccbd788a824ef4ac22240ef1e13512a3b"
+  "0024_rls_org_helper.sql": "cba54f9edacbaa511981b3b783ea843ccbd788a824ef4ac22240ef1e13512a3b",
+  "0025_connections_outbox.sql": "b309861e426a28746568627737ec54899710d3a95a85b44cb4d53e0d8e1d45f2",
+  "0026_cadence_dispatch_claims.sql": "7e8d1d2082a8181729b4311cac1c4f29dff87f8525c2374dafbec344d61431fc",
+  "0027_snapshot_recapture.sql": "fbeb6d26b4bdabc8020cbc93a9853589dbf98d56f4b110379cbad0b93d3f1251",
+  "0028_helpdesk_ticket_metadata.sql": "a6debd9fb261c6fcb8d51c3baab07e18c791bb2dbd3b34684c1e2b237f774eee"
 }

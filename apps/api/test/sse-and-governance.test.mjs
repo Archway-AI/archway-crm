@@ -409,6 +409,15 @@ describe('CRM API SSE isolation, governed decisions, and 18-tool MCP', () => {
     assert.equal(openapiRes.status, 200);
     const openapiJson = await openapiRes.json();
     assert.equal(openapiJson.info.version, '2.5.0');
+    assert.ok(
+      openapiJson.servers.some((entry) => entry.url === 'http://127.0.0.1:4201'),
+      'OpenAPI servers should advertise the local standalone API port 4201',
+    );
+    assert.equal(
+      openapiJson.servers.some((entry) => entry.url.includes(':4100')),
+      false,
+      'OpenAPI servers must not advertise the stale port 4100',
+    );
     assert.ok(openapiJson.paths['/v1/workers/status']);
     assert.ok(openapiJson.paths['/v1/cadences/{id}/pause']);
     assert.ok(openapiJson.paths['/v1/cadences/{id}/resume']);

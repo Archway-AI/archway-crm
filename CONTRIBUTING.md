@@ -11,6 +11,8 @@
 
 All contributions are licensed under [Apache License 2.0](./LICENSE). Dependencies must remain strictly permissive (`Apache-2.0`, `MIT`, `BSD`, `ISC`, `PostgreSQL`). Do not introduce AGPL/GPL/SSPL/EE code or `ee/`/`enterprise/` directories.
 
+Sign off every commit with `git commit -s` to include the Developer Certificate of Origin (`Signed-off-by`) trailer.
+
 Run before submitting changes:
 
 ```sh
