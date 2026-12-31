@@ -2193,19 +2193,26 @@ export class CrmV23Repository {
       list(input.kb_sources, 'kb_sources'),
       optionalText(input.generated_by, MAX_NAME, code, 'generated_by') ?? 'deterministic',
     ];
+    const recordConflict = () => new CrmDomainError(
+      409,
+      'MEETING_PREP_RECORD_CONFLICT',
+      'This brief belongs to a different record. Open the original record or prepare a separate brief without this booking.',
+    );
     return withOrgTx(this.pool, ctx.orgId, async (client) => {
       if (id) {
         const res = await client.query<MeetingPrepRow>(
           `UPDATE public.crm_meeting_preps
-           SET object_slug = $1, record_id = $2, title = $3, brief_markdown = $4, attendees_json = $5::jsonb,
+           SET title = $3, brief_markdown = $4, attendees_json = $5::jsonb,
                talking_points_json = $6::jsonb, risk_flags_json = $7::jsonb, kb_sources_json = $8::jsonb,
                generated_by = $9, updated_at = now()
-           WHERE id = $10
+           WHERE id = $10 AND object_slug = $1 AND record_id = $2
            RETURNING *`,
           [...values, id],
         );
-        if (!res.rows[0]) throw new CrmDomainError(404, 'MEETING_PREP_NOT_FOUND', `Meeting prep '${id}' not found`);
-        return res.rows[0];
+        if (res.rows[0]) return res.rows[0];
+        const existing = await client.query('SELECT 1 FROM public.crm_meeting_preps WHERE id = $1', [id]);
+        if (existing.rowCount) throw recordConflict();
+        throw new CrmDomainError(404, 'MEETING_PREP_NOT_FOUND', `Meeting prep '${id}' not found`);
       }
       const res = await client.query<MeetingPrepRow>(
         `INSERT INTO public.crm_meeting_preps
@@ -2213,8 +2220,6 @@ export class CrmV23Repository {
            kb_sources_json, generated_by, org_id, booking_id)
          VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7::jsonb, $8::jsonb, $9, $10, $11)
          ON CONFLICT (org_id, booking_id) WHERE booking_id IS NOT NULL DO UPDATE SET
-           object_slug = EXCLUDED.object_slug,
-           record_id = EXCLUDED.record_id,
            title = EXCLUDED.title,
            brief_markdown = EXCLUDED.brief_markdown,
            attendees_json = EXCLUDED.attendees_json,
@@ -2223,10 +2228,13 @@ export class CrmV23Repository {
            kb_sources_json = EXCLUDED.kb_sources_json,
            generated_by = EXCLUDED.generated_by,
            updated_at = now()
+         WHERE crm_meeting_preps.object_slug = EXCLUDED.object_slug
+           AND crm_meeting_preps.record_id = EXCLUDED.record_id
          RETURNING *`,
         [...values, ctx.orgId, bookingId],
       );
-      return res.rows[0]!;
+      if (!res.rows[0]) throw recordConflict();
+      return res.rows[0];
     });
   }
 
