@@ -1,6 +1,21 @@
 import type { Pool } from 'pg';
-import { CrmWorkspaceRepository, withOrgReadQuery, withOrgTx, type ActorContext } from '@archwayai/crm-db';
-import type { CrmWorkerDeps } from './index.js';
+import {
+  CrmDomainError,
+  CrmEnterpriseRepository,
+  CrmV17Repository,
+  CrmWave6Repository,
+  CrmWorkspaceRepository,
+  withOrgReadQuery,
+  withOrgTx,
+  type ActorContext,
+  type PlaybookRunRow,
+} from '@archwayai/crm-db';
+import { enrollRepCadence, type CrmWorkerDeps } from './index.js';
+import {
+  evaluateCustomPlaybookRules,
+  type PlaybookActionHandlers,
+  type PlaybookRulesOutcome,
+} from './rule-evaluator.js';
 
 export interface PlaybookTriggerEvent {
   event_id: string;
@@ -213,4 +228,290 @@ export async function listPlaybookRuns(
     [Math.min(Math.max(limit, 1), 200)],
   );
   return res.rows;
+}
+
+function buildCustomRuleActionHandlers(
+  deps: CrmWorkerDeps,
+  sysActor: ActorContext,
+  ev: PlaybookTriggerEvent,
+  opts: { webhookMasterSecret?: string; allowPrivateWebhookUrls?: boolean } = {},
+): PlaybookActionHandlers {
+  const wave6 = new CrmWave6Repository(deps.pool);
+  const workspace = new CrmWorkspaceRepository(deps.pool);
+  const enterprise = new CrmEnterpriseRepository(deps.pool, {
+    shadow: deps.shadow,
+    shadowFetch: deps.shadowFetch,
+  });
+  const objSlug = String(ev.properties.object_slug ?? (ev.properties.deal_id ? 'deal' : 'deal'));
+  const recId = String(ev.properties.record_id ?? ev.properties.deal_id ?? '');
+
+  return {
+    create_task: async (action) => {
+      const dueAt =
+        typeof action.due_in_hours === 'number'
+          ? new Date(Date.now() + action.due_in_hours * 3_600_000).toISOString()
+          : undefined;
+      await deps.repo.createTask(sysActor, {
+        title: action.title,
+        priority: action.priority,
+        assignee_id: action.assignee_id,
+        due_at: dueAt,
+        object_slug: recId ? objSlug : undefined,
+        record_id: recId || undefined,
+      });
+    },
+    queue_proposal: async (action) => {
+      if (!recId) return;
+      await wave6.createAgentProposal(sysActor, {
+        kind: action.kind,
+        intent: `rule_${ev.event_name}`,
+        confidenceBps: 9000,
+        risk: action.risk,
+        objectSlug: objSlug,
+        recordId: recId,
+        dealId: objSlug === 'deal' ? recId : undefined,
+        headline: action.headline,
+        rationale: action.rationale,
+        payload: action.payload,
+      });
+    },
+    add_memory: async (action) => {
+      if (!recId) return;
+      await workspace.createAccountMemory(sysActor, {
+        object_slug: objSlug,
+        record_id: recId,
+        category: action.category,
+        summary: action.summary,
+        details: { source_event: ev.event_name },
+        confidence_bps: action.confidence_bps,
+      });
+    },
+    emit_webhook: async (action) => {
+      if (!opts.webhookMasterSecret) return;
+      await enterprise.dispatchWebhookEvent(
+        ev.org_id,
+        {
+          event_id: `evt_rule_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`,
+          org_id: ev.org_id,
+          event_name: action.event_type,
+          occurred_at: new Date().toISOString(),
+          properties: { ...action.payload, source_event_id: ev.event_id, record_id: recId || undefined },
+        },
+        opts.webhookMasterSecret,
+        {
+          fetchImpl: deps.shadowFetch,
+          allowPrivateUrls: opts.allowPrivateWebhookUrls,
+          shadow: deps.shadow,
+        },
+      );
+    },
+    enroll_cadence: async (action) => {
+      const personId = String(ev.properties.person_id ?? '');
+      if (!personId) return;
+      const mailboxes = await deps.phase2.listMailboxes(sysActor).catch(() => []);
+      const activeMailbox = mailboxes.find(
+        (m) => String(m.status ?? 'active') === 'active' && String(m.provider ?? '').toLowerCase() !== 'bcc',
+      );
+      if (!activeMailbox?.id) return;
+      await enrollRepCadence(deps, sysActor, {
+        cadence_slug: action.cadence_slug,
+        mailbox_id: String(activeMailbox.id),
+        person_id: personId,
+        deal_id: ev.properties.deal_id ? String(ev.properties.deal_id) : undefined,
+        steps: [
+          {
+            delay_hours: 0,
+            subject: `Follow up: ${String(ev.properties.title ?? 'Next steps')}`,
+            body_text: 'Checking in on next steps from our team.',
+            requires_approval: true,
+          },
+        ],
+      }).catch((error) => {
+        if (
+          !(error instanceof CrmDomainError) ||
+          (error.code !== 'ALREADY_ENROLLED' && error.code !== 'CADENCE_LEGACY_ALIAS_AMBIGUOUS')
+        ) {
+          throw error;
+        }
+      });
+    },
+  };
+}
+
+export async function runCustomPlaybookRulesForEvent(
+  deps: CrmWorkerDeps,
+  event: PlaybookTriggerEvent,
+  opts: { webhookMasterSecret?: string; allowPrivateWebhookUrls?: boolean } = {},
+): Promise<PlaybookRulesOutcome> {
+  const sysActor: ActorContext = {
+    orgId: event.org_id,
+    actorId: 'crm-playbook-rules',
+    actorKind: 'flow',
+    sourceKind: 'flow',
+    role: 'admin',
+  };
+  const v17 = new CrmV17Repository(deps.pool);
+  const rules = await v17.listPlaybookRules(sysActor);
+  if (rules.length === 0) {
+    return { matchedRules: [], executedActions: [], errors: [] };
+  }
+  const handlers = buildCustomRuleActionHandlers(deps, sysActor, event, opts);
+  return evaluateCustomPlaybookRules(rules, event, handlers);
+}
+
+export interface DrainedPlaybookRunsSummary {
+  claimed: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+}
+
+export async function drainQueuedPlaybookRuns(
+  deps: CrmWorkerDeps,
+  orgId: string,
+  opts: { limit?: number; webhookMasterSecret?: string; allowPrivateWebhookUrls?: boolean } = {},
+): Promise<DrainedPlaybookRunsSummary> {
+  const limit = Math.max(1, Math.min(opts.limit ?? 20, 100));
+  const claimed = await withOrgTx(deps.pool, orgId, async (client) => {
+    const res = await client.query<PlaybookRunRow>(
+      `UPDATE public.crm_playbook_runs r
+       SET status = 'running',
+           error_message = NULL,
+           finished_at = NULL
+       FROM (
+         SELECT id FROM public.crm_playbook_runs
+         WHERE status = 'queued'
+         ORDER BY started_at ASC, id ASC
+         LIMIT $1
+         FOR UPDATE SKIP LOCKED
+       ) q
+       WHERE r.id = q.id
+       RETURNING r.*`,
+      [limit],
+    );
+    return res.rows;
+  });
+
+  if (claimed.length === 0) {
+    return { claimed: 0, completed: 0, skipped: 0, failed: 0, errors: [] };
+  }
+
+  const sysActor: ActorContext = {
+    orgId,
+    actorId: 'crm-playbook-engine',
+    actorKind: 'flow',
+    sourceKind: 'flow',
+    role: 'admin',
+  };
+  const customRules = await new CrmV17Repository(deps.pool).listPlaybookRules(sysActor);
+  const rulesBySlug = new Map(customRules.map((r) => [r.slug, r]));
+  const builtinSlugs = new Set(CRM_BUILTIN_PLAYBOOKS.map((pb) => pb.slug));
+
+  const updates: Array<{
+    id: string;
+    status: 'completed' | 'skipped' | 'failed';
+    actions: string[];
+    errorMessage: string | null;
+  }> = [];
+  const errors: string[] = [];
+  let completed = 0;
+  let skipped = 0;
+  let failed = 0;
+
+  for (const run of claimed) {
+    const existingActions = Array.isArray(run.actions_executed_json)
+      ? run.actions_executed_json.map((a) => String(a))
+      : [];
+    const resumeFrom = Math.max(0, Number(run.resume_from_step ?? 0));
+    const customRule = rulesBySlug.get(run.playbook_slug);
+
+    if (customRule && customRule.enabled) {
+      const remainingActions = customRule.actions_json.slice(resumeFrom);
+      if (remainingActions.length === 0) {
+        completed += 1;
+        updates.push({
+          id: run.id,
+          status: 'completed',
+          actions: [...existingActions, 'resumed_no_remaining_steps'],
+          errorMessage: null,
+        });
+        continue;
+      }
+      const replayEvent: PlaybookTriggerEvent = {
+        event_id: run.trigger_event_id,
+        org_id: orgId,
+        event_name: run.trigger_event_name,
+        occurred_at: new Date().toISOString(),
+        properties: {},
+      };
+      const handlers = buildCustomRuleActionHandlers(deps, sysActor, replayEvent, opts);
+      const outcome = await evaluateCustomPlaybookRules(
+        [{ ...customRule, filter_json: null, actions_json: remainingActions }],
+        replayEvent,
+        handlers,
+      );
+      const executedNames = outcome.executedActions.map((a) => `step_${resumeFrom + a.action_index}:${a.action_type}`);
+      if (outcome.errors.length > 0) {
+        const msg = outcome.errors.map((e) => e.message).join('; ');
+        failed += 1;
+        errors.push(`playbook(${run.playbook_slug}/${run.id}): ${msg}`);
+        updates.push({
+          id: run.id,
+          status: 'failed',
+          actions: [...existingActions, ...executedNames],
+          errorMessage: msg,
+        });
+      } else {
+        completed += 1;
+        updates.push({
+          id: run.id,
+          status: 'completed',
+          actions: [...existingActions, ...executedNames],
+          errorMessage: null,
+        });
+      }
+      continue;
+    }
+
+    if (builtinSlugs.has(run.playbook_slug)) {
+      skipped += 1;
+      updates.push({
+        id: run.id,
+        status: 'skipped',
+        actions: [...existingActions, 'resumed_without_trigger_payload'],
+        errorMessage: null,
+      });
+      continue;
+    }
+
+    skipped += 1;
+    updates.push({
+      id: run.id,
+      status: 'skipped',
+      actions: [...existingActions, 'unknown_playbook_slug'],
+      errorMessage: null,
+    });
+  }
+
+  await withOrgTx(deps.pool, orgId, async (client) => {
+    await client.query(
+      `UPDATE public.crm_playbook_runs r
+       SET status = u.status,
+           actions_executed_json = u.actions_json,
+           error_message = u.error_message,
+           finished_at = now()
+       FROM unnest($1::uuid[], $2::text[], $3::jsonb[], $4::text[])
+         AS u(id, status, actions_json, error_message)
+       WHERE r.id = u.id`,
+      [
+        updates.map((u) => u.id),
+        updates.map((u) => u.status),
+        updates.map((u) => JSON.stringify(u.actions)),
+        updates.map((u) => u.errorMessage),
+      ],
+    );
+  });
+
+  return { claimed: claimed.length, completed, skipped, failed, errors };
 }

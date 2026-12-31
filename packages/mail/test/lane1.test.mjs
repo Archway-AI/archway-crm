@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyPrivacyTier,
+  buildRfc5322Message,
   buildSignedBccAddress,
   CloudflareBccAdapter,
   enforceRepSendPolicy,
@@ -148,4 +149,249 @@ test('all 4 Lane 1 adapters (Gmail, M365, IMAP/SMTP, Cloudflare BCC) sync and se
 
   const bcc = new CloudflareBccAdapter();
   await assert.rejects(() => bcc.send(), (err) => err instanceof MailPolicyError && err.code === 'BCC_CAPTURE_ONLY');
+});
+
+test('Gmail sync fetches real /users/me/profile historyId, extracts full_content MIME body, and sends multipart HTML + safe custom headers', async () => {
+  const seenUrls = [];
+  const plainBody = 'Hello Riley,\n\nHere is the full proposal breakdown with all 200+ characters so nothing gets truncated to a 160-character snippet when privacy_tier is full_content.';
+  const htmlOnlyBody = '<div><p>Line one</p><p>Line two &amp; details</p></div>';
+  let capturedSendRaw = '';
+
+  const gmail = new GmailWorkspaceAdapter({
+    fetch: async (url, init) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.endsWith('/users/me/messages?maxResults=50')) {
+        return new Response(JSON.stringify({ messages: [{ id: 'm_plain' }, { id: 'm_html' }] }), { status: 200 });
+      }
+      if (u.endsWith('/users/me/profile')) {
+        return new Response(JSON.stringify({ emailAddress: 'rep@archway.io', historyId: '987654' }), { status: 200 });
+      }
+      if (u.includes('/users/me/messages/m_plain?format=full')) {
+        return new Response(
+          JSON.stringify({
+            id: 'm_plain',
+            threadId: 'thr_plain',
+            snippet: 'short snippet',
+            payload: {
+              headers: [
+                { name: 'From', value: 'Buyer <buyer@acme.io>' },
+                { name: 'To', value: 'rep@archway.io' },
+                { name: 'Subject', value: 'Full proposal details' },
+              ],
+              parts: [
+                {
+                  mimeType: 'text/plain',
+                  body: { data: Buffer.from(plainBody, 'utf8').toString('base64url') },
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/users/me/messages/m_html?format=full')) {
+        return new Response(
+          JSON.stringify({
+            id: 'm_html',
+            threadId: 'thr_html',
+            snippet: 'html snippet',
+            payload: {
+              headers: [
+                { name: 'From', value: 'ops@acme.io' },
+                { name: 'To', value: 'rep@archway.io' },
+                { name: 'Subject', value: 'HTML only message' },
+              ],
+              parts: [
+                {
+                  mimeType: 'text/html',
+                  body: { data: Buffer.from(htmlOnlyBody, 'utf8').toString('base64url') },
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/users/me/messages/send')) {
+        const payload = JSON.parse(String(init?.body ?? '{}'));
+        capturedSendRaw = Buffer.from(payload.raw, 'base64url').toString('utf8');
+        return new Response(JSON.stringify({ id: 'gm_multi_1', threadId: 'thr_m' }), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const syncOut = await gmail.sync({}, { accessToken: 'tok_full', privacyTier: 'full_content' });
+  assert.equal(syncOut.nextCursor.historyId, '987654');
+  assert.ok(seenUrls.some((u) => u.endsWith('/users/me/profile')));
+  assert.equal(syncOut.messages.length, 2);
+  assert.equal(syncOut.messages[0].bodyText, plainBody);
+  assert.match(syncOut.messages[1].bodyText, /Line one/);
+  assert.match(syncOut.messages[1].bodyText, /Line two & details/);
+
+  await gmail.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'buyer@acme.io',
+      subject: 'Tracked follow-up',
+      text: 'Plain body',
+      html: '<p>HTML body</p>',
+      headers: {
+        'List-Unsubscribe': '<https://api.crm.archwayai.com/v1/public/unsubscribe/tok123>',
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+      idempotencyKey: 'gm_multi_key',
+    },
+    { accessToken: 'tok_full' },
+  );
+  assert.match(capturedSendRaw, /Content-Type: multipart\/alternative; boundary=/);
+  assert.match(capturedSendRaw, /List-Unsubscribe: <https:\/\/api\.crm\.archwayai\.com\/v1\/public\/unsubscribe\/tok123>/);
+  assert.match(capturedSendRaw, /List-Unsubscribe-Post: List-Unsubscribe=One-Click/);
+  assert.match(capturedSendRaw, /Content-Type: text\/plain; charset="UTF-8"/);
+  assert.match(capturedSendRaw, /Content-Type: text\/html; charset="UTF-8"/);
+
+  // Header injection guard rejects CRLF and reserved headers on Gmail and SMTP
+  await assert.rejects(
+    () =>
+      gmail.send(
+        {
+          fromEmail: 'rep@archway.io',
+          toEmail: 'buyer@acme.io',
+          subject: 'Hi',
+          text: 'Body',
+          headers: { 'List-Unsubscribe': '<https://ok.test>\r\nBcc: evil@attacker.test' },
+          idempotencyKey: 'bad_hdr_1',
+        },
+        { accessToken: 'tok_full' },
+      ),
+    (err) => err instanceof MailPolicyError && err.code === 'CRLF_INJECTION',
+  );
+  assert.throws(
+    () =>
+      buildRfc5322Message({
+        from: 'rep@archway.io',
+        to: ['buyer@acme.io'],
+        subject: 'Hi',
+        text: 'Body',
+        headers: { Bcc: 'evil@attacker.test' },
+        idempotencyKey: 'smtp_bad_hdr',
+      }),
+    (err) => err instanceof MailPolicyError && err.code === 'RESERVED_HEADER_NAME',
+  );
+  const smtpBuilt = buildRfc5322Message({
+    from: 'rep@archway.io',
+    to: ['buyer@acme.io'],
+    subject: 'RFC 8058 test',
+    text: 'Plain',
+    html: '<p>HTML</p>',
+    headers: {
+      'List-Unsubscribe': '<https://api.crm.archwayai.com/v1/public/unsubscribe/tok999>',
+      'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+    },
+    idempotencyKey: 'smtp_ok_hdr',
+  });
+  assert.match(smtpBuilt.data, /List-Unsubscribe: <https:\/\/api\.crm\.archwayai\.com\/v1\/public\/unsubscribe\/tok999>/);
+  assert.match(smtpBuilt.data, /List-Unsubscribe-Post: List-Unsubscribe=One-Click/);
+  assert.match(smtpBuilt.data, /Content-Type: multipart\/alternative/);
+});
+
+test('M365 sync follows @odata.nextLink pagination, syncs Sent Items outbound, and sends HTML + internetMessageHeaders', async () => {
+  let capturedSendBody = null;
+  const m365 = new Microsoft365GraphAdapter({
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/sendMail')) {
+        capturedSendBody = JSON.parse(String(init?.body ?? '{}'));
+        return new Response(null, { status: 202 });
+      }
+      if (u.includes('/mailFolders/inbox/messages/delta')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.nextLink': 'https://graph.microsoft.com/v1.0/inbox-page-2',
+            value: [
+              {
+                id: 'inbox_1',
+                subject: 'Inbound page 1',
+                bodyPreview: 'Preview 1',
+                from: { emailAddress: { address: 'lead1@acme.io' } },
+                toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u === 'https://graph.microsoft.com/v1.0/inbox-page-2') {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/inbox-delta-final',
+            value: [
+              {
+                id: 'inbox_2',
+                subject: 'Inbound page 2',
+                bodyPreview: 'Preview 2',
+                from: { emailAddress: { address: 'lead2@acme.io' } },
+                toRecipients: [{ emailAddress: { address: 'rep@archway.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.includes('/mailFolders/sentitems/messages/delta')) {
+        return new Response(
+          JSON.stringify({
+            '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/sent-delta-final',
+            value: [
+              {
+                id: 'sent_1',
+                subject: 'Outbound pitch',
+                bodyPreview: 'Sent preview',
+                from: { emailAddress: { address: 'rep@archway.io' } },
+                toRecipients: [{ emailAddress: { address: 'lead1@acme.io' } }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('not found', { status: 404 });
+    },
+  });
+
+  const syncOut = await m365.sync({}, { accessToken: 'tok_ms_2' });
+  assert.equal(syncOut.messages.length, 3);
+  assert.deepEqual(
+    syncOut.messages.map((m) => ({ id: m.externalMessageId, dir: m.direction })),
+    [
+      { id: 'inbox_1', dir: 'inbound' },
+      { id: 'inbox_2', dir: 'inbound' },
+      { id: 'sent_1', dir: 'outbound' },
+    ],
+  );
+  assert.equal(syncOut.nextCursor.deltaLink, 'https://graph.microsoft.com/v1.0/inbox-delta-final');
+  assert.equal(syncOut.nextCursor.sentDeltaLink, 'https://graph.microsoft.com/v1.0/sent-delta-final');
+
+  await m365.send(
+    {
+      fromEmail: 'rep@archway.io',
+      toEmail: 'lead1@acme.io',
+      subject: 'HTML + Unsub',
+      text: 'Plain fallback',
+      html: '<p>Hello HTML</p>',
+      headers: {
+        'List-Unsubscribe': '<https://api.crm.archwayai.com/v1/public/unsubscribe/tok456>',
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+      idempotencyKey: 'ms_html_1',
+    },
+    { accessToken: 'tok_ms_2' },
+  );
+  assert.equal(capturedSendBody.message.body.contentType, 'HTML');
+  assert.equal(capturedSendBody.message.body.content, '<p>Hello HTML</p>');
+  assert.deepEqual(capturedSendBody.message.internetMessageHeaders, [
+    { name: 'List-Unsubscribe', value: '<https://api.crm.archwayai.com/v1/public/unsubscribe/tok456>' },
+    { name: 'List-Unsubscribe-Post', value: 'List-Unsubscribe=One-Click' },
+  ]);
 });

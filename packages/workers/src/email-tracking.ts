@@ -65,12 +65,26 @@ export interface AbWinnerSummary {
   lift_reply_pct: number;
 }
 
+export interface UnsubscribeTokenPayload {
+  v: 1;
+  org_id: string;
+  person_id?: string | null;
+  email: string;
+  cadence_run_id?: string | null;
+  template_slug?: string | null;
+  variant_key?: 'A' | 'B';
+  message_ref?: string | null;
+  exp: number;
+}
+
 const DEFAULT_TOKEN_TTL_DAYS = 90;
+const DEFAULT_UNSUBSCRIBE_TTL_DAYS = 365;
 const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const ANCHOR_TAG_RE = /<a\b([^>]*)>/gi;
 const HREF_ATTR_RE = /(\bhref\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i;
 const CLOSING_BODY_RE = /<\/body\s*>/gi;
+const PLAIN_URL_RE = /\bhttps?:\/\/[^\s<>"')]+/gi;
 const MIN_AB_SAMPLE_SIZE = 10;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -148,6 +162,117 @@ export function verifyTrackingToken(
   if (raw.exp <= nowSec) return null;
 
   return raw as unknown as TrackingTokenPayload;
+}
+
+export function buildUnsubscribeToken(
+  payload: Omit<UnsubscribeTokenPayload, 'v' | 'exp'>,
+  secret: string,
+  ttlDays: number = DEFAULT_UNSUBSCRIBE_TTL_DAYS,
+): string {
+  if (!secret) {
+    throw new Error('Unsubscribe token signing secret is required');
+  }
+  const email = payload.email.trim().toLowerCase();
+  if (!payload.org_id.trim() || !email.includes('@')) {
+    throw new Error('Unsubscribe token requires valid org_id and email');
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const fullPayload: UnsubscribeTokenPayload = {
+    ...payload,
+    org_id: payload.org_id.trim(),
+    email,
+    v: 1,
+    exp: nowSec + Math.round(ttlDays * 86_400),
+  };
+  const encoded = Buffer.from(JSON.stringify(fullPayload), 'utf8').toString('base64url');
+  const signature = createHmac('sha256', secret).update(`unsub:${encoded}`).digest('base64url');
+  return `${encoded}.${signature}`;
+}
+
+export function verifyUnsubscribeToken(
+  token: string,
+  secret: string,
+  nowMs: number = Date.now(),
+): UnsubscribeTokenPayload | null {
+  if (!token || !secret) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, providedSig] = parts;
+  if (!encoded || !providedSig) return null;
+  if (!BASE64URL_RE.test(encoded) || !BASE64URL_RE.test(providedSig)) return null;
+
+  const expectedSig = createHmac('sha256', secret).update(`unsub:${encoded}`).digest('base64url');
+  const providedBuf = Buffer.from(providedSig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (providedBuf.length !== expectedBuf.length || !timingSafeEqual(providedBuf, expectedBuf)) {
+    return null;
+  }
+
+  let raw: unknown;
+  try {
+    raw = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw)) return null;
+  if (raw.v !== 1) return null;
+  if (typeof raw.org_id !== 'string' || !raw.org_id.trim()) return null;
+  if (typeof raw.email !== 'string' || !raw.email.includes('@')) return null;
+  if (typeof raw.exp !== 'number' || !Number.isFinite(raw.exp)) return null;
+  if (raw.variant_key !== undefined && raw.variant_key !== 'A' && raw.variant_key !== 'B') return null;
+
+  const nowSec = Math.floor(nowMs / 1000);
+  if (raw.exp <= nowSec) return null;
+
+  return raw as unknown as UnsubscribeTokenPayload;
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function renderCadenceHtmlBody(text: string, unsubscribeUrl?: string | null): string {
+  const linkifyLine = (line: string): string => {
+    let cursor = 0;
+    let out = '';
+    PLAIN_URL_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = PLAIN_URL_RE.exec(line)) !== null) {
+      out += escapeHtmlText(line.slice(cursor, match.index));
+      let rawUrl = match[0];
+      let trailing = '';
+      while (/[.,!?;:]$/.test(rawUrl)) {
+        trailing = rawUrl.slice(-1) + trailing;
+        rawUrl = rawUrl.slice(0, -1);
+      }
+      const safeUrl = validateRedirectTargetUrl(rawUrl);
+      if (safeUrl) {
+        out += `<a href="${escapeHtmlText(safeUrl)}">${escapeHtmlText(rawUrl)}</a>${escapeHtmlText(trailing)}`;
+      } else {
+        out += escapeHtmlText(match[0]);
+      }
+      cursor = match.index + match[0].length;
+    }
+    out += escapeHtmlText(line.slice(cursor));
+    return out;
+  };
+
+  const paragraphs = text
+    .replace(/\r\n?/g, '\n')
+    .split(/\n{2,}/)
+    .map((block) => `<p>${block.split('\n').map(linkifyLine).join('<br />')}</p>`)
+    .join('');
+
+  const footer = unsubscribeUrl
+    ? `<p style="margin-top:24px;font-size:12px;color:#64748b;"><a href="${escapeHtmlText(unsubscribeUrl)}" data-no-track="1">Unsubscribe</a></p>`
+    : '';
+
+  return `<!doctype html><html><body>${paragraphs}${footer}</body></html>`;
 }
 
 export function validateRedirectTargetUrl(rawUrl: string): string | null {

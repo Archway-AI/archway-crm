@@ -263,6 +263,7 @@ import { storeClip } from './clipper.js';
 import { registerV24Routes } from './routes-v24.js';
 import { registerV25PipelineRoutes } from './routes-v25-pipelines.js';
 import { handleCommercePaymentWebhook, registerGtmCompatRoutes } from './routes-gtm-compat.js';
+import { registerMailWebhookRoutes } from './mail-webhooks.js';
 import {
   buildAgentCard,
   buildErrorRemediation,
@@ -323,6 +324,7 @@ export interface CrmApiConfig {
   webhookMasterSecret?: string;
   commerceWebhookSecret?: string;
   stripeWebhookSecret?: string;
+  resendWebhookSecret?: string;
   webhookFetch?: typeof fetch;
   enrichmentFetch?: typeof fetch;
   allowPrivateWebhookUrls?: boolean;
@@ -665,6 +667,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       });
     });
   }
+  const trackingSecret = process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret;
   const workerDeps: CrmWorkerDeps = {
     pool: cfg.repo.pool,
     repo: cfg.repo,
@@ -674,6 +677,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     shadow,
     shadowFetch: cfg.shadowFetch,
     vaultMasterKey: cfg.vaultMasterKey,
+    trackingSecret,
+    publicBaseUrl,
     resolveConnectToken: (bindingRef, targetOrgId) =>
       oauthBroker.resolveAccessToken(targetOrgId ?? cfg.auth.defaultOrgId ?? 'org_demo', bindingRef),
     onEvent: async (orgId, eventName, props) => {
@@ -797,7 +802,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       if (cfg.mailboxAdapters?.[provider] || resolvedToken || provider === 'bcc' || provider === 'imap_smtp') {
         const adapterRes = await mailboxAdapters[provider]!.sync(
           (mailbox.cursor_json as Record<string, unknown>) ?? {},
-          { accessToken: resolvedToken },
+          { accessToken: resolvedToken, privacyTier: tier },
         );
         rawMessages = adapterRes.messages.map((m) => ({
           externalMessageId: m.externalMessageId,
@@ -2678,6 +2683,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
       c.req.path === '/v1/extensions/templates' ||
       c.req.path === '/v1/mail/inbound/bcc' ||
       c.req.path === '/v1/mail/inbound/reply' ||
+      c.req.path === '/v1/mail/webhooks/resend' ||
       c.req.path === '/v1/commerce/payments/webhook' ||
       c.req.path === '/v1/oauth/google/callback' ||
       c.req.path === '/v1/oauth/microsoft/callback' ||
@@ -8368,6 +8374,8 @@ export function createCrmApp(cfg: CrmApiConfig) {
     delay_hours: step.delay_days * 24,
     subject: step.subject,
     body_text: step.body_template,
+    ...(step.subject_b ? { subject_b: step.subject_b } : {}),
+    ...(step.body_template_b ? { body_text_b: step.body_template_b } : {}),
     requires_approval: requiresApproval,
   }));
 
@@ -8446,6 +8454,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
             mailbox_id: assignment.mailbox_id,
             person_id: assignment.person_id,
             steps,
+            ab_enabled: tpl.ab_enabled,
           });
           enrolled.push({
             run_id: String(run.id),
@@ -8510,7 +8519,7 @@ export function createCrmApp(cfg: CrmApiConfig) {
           throw new CrmDomainError(409, 'ALREADY_ENROLLED', 'This person is already in the sequence.');
         }
         return enrollRepCadence(workerDeps, actor, {
-          ...input, cadence_slug: tpl.slug, steps: savedSteps(tpl.steps_json, false),
+          ...input, cadence_slug: tpl.slug, steps: savedSteps(tpl.steps_json, false), ab_enabled: tpl.ab_enabled,
         });
       });
       return c.json({ ok: true, run }, 201);
@@ -11268,6 +11277,17 @@ export function createCrmApp(cfg: CrmApiConfig) {
     trackingSecret: process.env.CRM_TRACKING_SECRET ?? webhookMasterSecret,
     slackMasterSigningSecret: process.env.CRM_SLACK_SIGNING_SECRET ?? webhookMasterSecret,
     buildAskSnapshot: buildAskSnapshotForActor,
+    emitEvent: async (orgId, eventType, payload) => {
+      await events.emit(orgId, eventType, payload);
+    },
+  });
+
+  registerMailWebhookRoutes(app, {
+    repo: cfg.repo,
+    wave6,
+    trackingSecret,
+    resendWebhookSecret: cfg.resendWebhookSecret,
+    defaultOrgId: cfg.auth.defaultOrgId,
     emitEvent: async (orgId, eventType, payload) => {
       await events.emit(orgId, eventType, payload);
     },

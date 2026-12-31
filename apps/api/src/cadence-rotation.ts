@@ -93,7 +93,12 @@ export function planMultiInboxBatchEnrollment(input: {
   }
 
   const pool = input.mailboxes
-    .filter((m) => (m.status ?? 'active') === 'active' && (!allowedMailboxSet || allowedMailboxSet.has(m.id)))
+    .filter(
+      (m) =>
+        (m.status ?? 'active') === 'active' &&
+        String(m.provider ?? 'gmail').toLowerCase() !== 'bcc' &&
+        (!allowedMailboxSet || allowedMailboxSet.has(m.id)),
+    )
     .map((m) => {
       const cap = Math.max(1, Number(m.daily_send_cap ?? 100) || 100);
       const sent = Math.max(0, Number(m.sent_today ?? 0) || 0);

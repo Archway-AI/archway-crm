@@ -1625,7 +1625,7 @@ export class CrmV24Repository {
            tracking_clicks_enabled = COALESCE($6, tracking_clicks_enabled),
            updated_at = now()
        WHERE org_id = $1 AND id = $2::uuid
-       RETURNING id, account_email, provider, daily_send_limit, hourly_send_limit,
+       RETURNING id, email_address AS account_email, email_address, provider, daily_send_limit, hourly_send_limit,
                  tracking_opens_enabled, tracking_clicks_enabled`,
       [
         ctx.orgId,
