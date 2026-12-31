@@ -322,7 +322,7 @@ export const cdpCohortMemberSchema = z.object({
   company_domain: z.string().max(255).optional(),
   company_name: z.string().max(256).optional(),
   cdp_account_id: z.string().max(128).optional(),
-  consent_state: z.enum(['unknown', 'granted', 'withdrawn']).default('granted'),
+  consent_state: z.enum(['unknown', 'granted', 'withdrawn']).default('unknown'),
   traits: z.record(z.unknown()).default({}),
 }).strict();
 
